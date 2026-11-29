@@ -23,6 +23,7 @@ main = defaultMain $ testGroup "hyperdrive-tls"
   , testProperty "versions and ciphers refused" (once prop_refused)
   , testProperty "no session tickets (T7)" (once prop_noTickets)
   , testProperty "data both ways, ciphertext cut anywhere" prop_data
+  , testProperty "pieces gathered into records" prop_gathered
   , testProperty "close_notify is the end, not an error" (once prop_close)
   , testProperty "garbage after the handshake: an error and an alert" (once prop_garbage)
   , testProperty "input buffered beyond the bound is refused" (once prop_bound)
@@ -232,6 +233,29 @@ prop_data =
     run (pass (pServer p) (pClient p) (reverse cuts))
     (back, _) <- run (receiveAll (pClient p))
     assert (got == msg && end == NeedInput && back == msg)
+
+-- pieces gathered into records: the ciphertext as long as one 'send' of
+-- them joined (every record full but the last), and the same plaintext
+prop_gathered :: Property
+prop_gathered =
+  forAll (capped 50000 <$> listOf piece) $ \pieces ->
+  forAll (elements [TLS12, TLS13]) $ \v -> monadicIO $ do
+    scs <- run (server "ec.pem" "ec.key")
+    p <- run (pairOrFail scs client { csVersions = (v, v) })
+    q <- run (pairOrFail scs client { csVersions = (v, v) })
+    run (sendMany (pServer p) pieces >>= either (fail . show) pure)
+    run (send (pServer q) (B.concat pieces) >>= either (fail . show) pure)
+    gathered <- run (pendingOutput (pServer p))
+    joined <- run (pendingOutput (pServer q))
+    run (pass (pServer p) (pClient p) [])
+    (got, end) <- run (receiveAll (pClient p))
+    assert (gathered == joined && got == B.concat pieces && end == NeedInput)
+  where
+    piece = do
+      n <- frequency [(6, choose (0, 20)), (3, choose (21, 3000)), (1, choose (16000, 40000))]
+      B.pack <$> vectorOf n (choose (0, 255))
+    capped room (b : bs) | B.length b <= room = b : capped (room - B.length b) bs
+    capped _ _ = []
 
 prop_close :: Property
 prop_close = ioProperty $ do

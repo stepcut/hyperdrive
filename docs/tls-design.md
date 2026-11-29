@@ -297,6 +297,37 @@ handshake record answered with an alert; a wrong key failing the start;
 1 MiB to a slow reader. `trySend` (HTTP/2's writes) is exercised in
 step 4, with HTTP/2 over TLS.
 
+## As built: step 4, HTTP/2 through ALPN (under way, 2026-11-28)
+
+Records: the transport encrypted each piece the driver offered as a
+record of its own, so HTTP/2's 9-octet frame headers each cost a
+record's header, tag and sealing. `hd_tls_writev` (`TLS.sendMany`)
+gathers the pieces into records of up to 16 KiB, every record full but
+the last: small pieces are copied into a 16 KiB stage on the C stack
+(nothing kept per session), and whole records of a large piece met with
+the stage empty are encrypted from it in place. A test checks the
+ciphertext is exactly as long as one `send` of the pieces joined; four
+mutants.
+
+`trySend` over TLS: a property over the memory transport, the socket
+taking a random amount on each call (none, a few octets, up to 40,000)
+while the driver offers what it has not seen reported and more pieces
+join: never more reported than offered, what the client decrypts always
+covers what was reported and is a prefix of what was offered, and once
+the socket takes everything all of it is reported and arrives once. On
+the way, the transport's `ahead` lost its sum over the queue, which is
+always empty where it is read (encryption follows only a `push` that
+emptied it, or `pushAll`). Five mutants (reported early, a piece sent
+again, the skip of what is encrypted, encrypting while ciphertext waits,
+reported twice).
+
+h2spec over TLS (`TLS=1 scripts/h2spec`, h2 by ALPN): 142 of 146, one
+more than over h2c: a preface that is not HTTP/2's is the core's
+connection error once ALPN has chosen `h2`, where on a cleartext listener
+it is an HTTP/1.1 request (`[h2c]` in `scripts/h2spec-expected.txt`).
+`bench/local.project` gained `hyperdrive-tls` (the h2spec script had
+not built since step 2).
+
 ## Decisions in short
 
 - **T1.** TLS as a `Transport` over the socket's: decrypt what is held

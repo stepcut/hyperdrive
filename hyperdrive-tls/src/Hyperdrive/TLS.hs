@@ -24,6 +24,7 @@ module Hyperdrive.TLS
   , Received(..)
   , receive
   , send
+  , sendMany
   , closeNotify
   , keyUpdate
   , Agreed(..)
@@ -48,8 +49,9 @@ import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CInt)
 import Foreign.ForeignPtr (ForeignPtr, newForeignPtr, withForeignPtr)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
+import Foreign.Marshal.Array (allocaArray)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
-import Foreign.Storable (peek)
+import Foreign.Storable (peek, pokeElemOff)
 import qualified Hyperdrive.TLS.Shim as C
 
 data Role = Server | Client
@@ -220,6 +222,24 @@ send sess bs = withSession sess $ \s -> BU.unsafeUseAsCStringLen bs $ \(p, n) ->
   if n == 0 then pure (Right ()) else do
     r <- C.writePlain s (castPtr p) (fromIntegral n)
     if fromIntegral r == n then pure (Right ()) else Left <$> lastError s
+
+-- | Encrypt all of the pieces, gathered into records of up to 16 KiB (a
+-- record each would cost its header, tag and sealing for every small
+-- piece); the ciphertext is in 'takeOutput'.
+sendMany :: Session -> [ByteString] -> IO (Either TLSError ())
+sendMany sess pieces = withSession sess $ \s ->
+  allocaArray count $ \ps -> allocaArray count $ \ls -> do
+    let go !_ [] = do
+          r <- C.writePlainMany s ps ls (fromIntegral count)
+          if fromIntegral r == total then pure (Right ()) else Left <$> lastError s
+        go i (b : bs) = BU.unsafeUseAsCStringLen b $ \(p, n) -> do
+          pokeElemOff ps i (ConstPtr (castPtr p))
+          pokeElemOff ls i (fromIntegral n)
+          go (i + 1) bs
+    go 0 pieces
+  where
+    count = length pieces
+    total = sum (map B.length pieces)
 
 -- | Queue close_notify (T6).
 closeNotify :: Session -> IO (Either TLSError ())

@@ -25,6 +25,7 @@ module Hyperdrive.TLS.Shim
   , drain
   , readPlain
   , writePlain
+  , writePlainMany
   , shutdown
   , keyUpdate
     -- * What was agreed
@@ -86,6 +87,8 @@ foreign import capi unsafe "hd_tls.h hd_tls_read"
   readPlain :: Ptr Session -> Ptr Word8 -> CSize -> IO CLong
 foreign import capi unsafe "hd_tls.h hd_tls_write"
   writePlain :: Ptr Session -> Ptr Word8 -> CSize -> IO CLong
+foreign import capi unsafe "hd_tls.h hd_tls_writev"
+  writePlainMany :: Ptr Session -> Ptr (ConstPtr Word8) -> Ptr CSize -> CInt -> IO CLong
 foreign import capi unsafe "hd_tls.h hd_tls_shutdown"
   shutdown :: Ptr Session -> IO CInt
 foreign import capi unsafe "hd_tls.h hd_tls_key_update"

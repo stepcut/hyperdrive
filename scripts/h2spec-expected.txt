@@ -1,11 +1,14 @@
 # h2spec 2.6.0's cases that hyperdrive fails on purpose, by section and
 # name, each with the reason (docs/http2-driver-design.md, "h2spec's
 # first run"; docs/http2-core-design.md, C4, C10, C13). scripts/h2spec
-# fails on any other failure, and on any case here that passes.
+# fails on any other failure, and on any case here that passes. A line
+# starting "[h2c] " is expected only over cleartext, not with TLS=1.
 
 # D2, V6: on a cleartext listener, octets that are not HTTP/2's preface
-# are an HTTP/1.1 request; this one is answered 400 over HTTP/1.1
-http2/3.5: Sends invalid connection preface
+# are an HTTP/1.1 request; this one is answered 400 over HTTP/1.1. Over
+# TLS, ALPN has chosen HTTP/2, and the core's connection error is what
+# h2spec expects.
+[h2c] http2/3.5: Sends invalid connection preface
 
 # C4: DATA on a closed stream is discarded and its credit given back
 # (RFC 9113 Section 5.1 makes an error there a MAY; h2spec follows RFC

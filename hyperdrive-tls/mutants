@@ -83,3 +83,20 @@ why: a server needs a certificate
 why: the peer's close_notify is reported as such
 - -2 -> pure PeerClosed
 + -2 -> pure NeedInput
+
+file: cbits/hd_tls.c
+why: small pieces gathered into one record, not a record each (step 4)
+- if (fill == HD_RECORD) {
++ if (fill > 0) {
+
+why: whole records straight from a large piece, the rest gathered
+- size_t whole = len - len % HD_RECORD;
++ size_t whole = len;
+
+why: the last, partial record is written
+- if (fill > 0 && !write_all(t, stage, fill)) return HD_ERROR;
++ if (0 && !write_all(t, stage, fill)) return HD_ERROR;
+
+why: a large piece straight to records only with nothing staged before it (else the order changes)
+- if (fill == 0 && len >= HD_RECORD) {
++ if (len >= HD_RECORD) {

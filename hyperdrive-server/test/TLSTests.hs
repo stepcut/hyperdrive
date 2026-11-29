@@ -4,7 +4,7 @@
 module TLSTests (tlsTests) where
 
 import Control.Concurrent (threadDelay)
-import Control.Exception
+import Control.Exception hiding (assert)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
@@ -15,11 +15,14 @@ import Hyperdrive.Semantics.Field (emptyFields)
 import Hyperdrive.Semantics.Message
 import Hyperdrive.Semantics.Status (mkStatus)
 import Hyperdrive.Server
+import Hyperdrive.Server.TLS (tlsTransport)
 import qualified Hyperdrive.TLS as TLS
+import MemoryTransport
 import Network.Socket
 import qualified Network.Socket.ByteString as SB
 import System.Timeout (timeout)
 import Test.QuickCheck
+import Test.QuickCheck.Monadic (assert, monadicIO, monitor, run)
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
 
@@ -32,6 +35,7 @@ tlsTests = testGroup "TLS (docs/tls-design.md)"
   , testProperty "plaintext HTTP to a TLS listener: closed, no response; a bad record: an alert" (once prop_plaintext)
   , testProperty "a key that is not the certificate's fails the start" (once prop_badConfig)
   , testProperty "a large response to a slow reader arrives whole" (once prop_large)
+  , testProperty "trySend over a socket that takes little: only what left reported, nothing stranded" prop_trySend
   ]
 
 tlsSettings :: Settings
@@ -202,3 +206,96 @@ clientHello = do
   sess <- TLS.newSession cfg (Just "localhost") 65536
   _ <- TLS.handshake sess
   TLS.takeOutput sess
+
+-- | A server and a client session, the handshake done in memory.
+sessionPair :: IO (TLS.Session, TLS.Session)
+sessionPair = do
+  certs <- B.readFile "test/data/ec.pem"
+  key <- B.readFile "test/data/ec.key"
+  sc <- TLS.newConfig (TLS.defaultConfigSettings TLS.Server) { TLS.csCertificate = Just (certs, key) }
+          >>= either (fail . show) pure
+  cc <- TLS.newConfig (TLS.defaultConfigSettings TLS.Client) >>= either (fail . show) pure
+  s <- TLS.newSession sc Nothing 1048576
+  c <- TLS.newSession cc (Just "localhost") 4194304
+  let go :: Int -> IO ()
+      go n = do
+        rc <- TLS.handshake c
+        TLS.takeOutput c >>= \o -> if B.null o then pure () else TLS.feed s o >>= either (fail . show) pure
+        rs <- TLS.handshake s
+        TLS.takeOutput s >>= \o -> if B.null o then pure () else TLS.feed c o >>= either (fail . show) pure
+        case (rc, rs) of
+          (Right TLS.Done, Right TLS.Done) -> pure ()
+          _ | n > 20 -> fail ("the handshake does not finish: " ++ show (rc, rs))
+            | otherwise -> go (n + 1)
+  go 0
+  pure (s, c)
+
+-- HTTP/2's writes (V1, T1): the driver offers what it has not seen
+-- reported, more joining at the end; the socket takes a random amount
+-- each time. Only plaintext whose ciphertext the socket took is reported
+-- (what the client can decrypt covers it), never more than was offered,
+-- so the driver waits for writability while anything is held; once the
+-- socket takes everything, all of it is reported and arrives once.
+prop_trySend :: Property
+prop_trySend =
+  forAll (listOf1 piece) $ \pieces ->
+  forAll (listOf (frequency [(2, pure 0), (3, choose (1, 100)), (3, choose (101, 40000))])) $ \takes ->
+  monadicIO $ do
+    (s, c) <- run sessionPair
+    (t, pipe) <- run memoryTransport
+    tt <- run (tlsTransport s t)
+    fed <- run (newIORef 0)
+    plain <- run (newIORef B.empty)
+    let -- the client decrypts all the socket took so far
+        decrypt = do
+          out <- clientReceived pipe
+          n <- readIORef fed
+          _ <- TLS.feed c (B.drop n out)
+          writeIORef fed (B.length out)
+          let go = TLS.receive c 16384 >>= \r -> case r of
+                TLS.Plain b -> modifyIORef' plain (<> b) >> go
+                _ -> pure ()
+          go
+          readIORef plain
+        whole = B.concat pieces
+        -- offered: not yet reported; later: pieces not yet offered
+        rounds reported offered later [] = pure (Right (reported, offered ++ later))
+        rounds reported offered later (k : ks) = do
+          let (now, after) = splitAt 1 later
+              offer = offered ++ now
+          clientTakes pipe k
+          n <- transportTrySend tt offer
+          got <- decrypt
+          let total = sum (map B.length offer)
+          if n > total || B.length got < reported + n || not (got `B.isPrefixOf` whole)
+            then pure (Left (reported, n, total, B.length got))
+            else rounds (reported + n) (dropOctets n offer) after ks
+        -- then the socket takes everything: each call makes progress
+        finish :: Int -> Int -> [ByteString] -> IO (Maybe Int)
+        finish i reported offered
+          | all B.null offered = pure (Just reported)
+          | i > 1000 = pure Nothing
+          | otherwise = do
+              clientTakes pipe maxBound
+              n <- transportTrySend tt offered
+              finish (i + 1) (reported + n) (dropOctets n offered)
+    r <- run (rounds 0 [] pieces takes)
+    case r of
+      Left bad -> monitor (counterexample ("a round: " ++ show bad)) >> assert False
+      Right (reported, left) -> do
+        done <- run (finish 0 reported left)
+        got <- run decrypt
+        monitor (counterexample (show (done, B.length got, B.length whole)))
+        assert (done == Just (B.length whole) && got == whole)
+  where
+    piece = do
+      n <- frequency [(5, choose (0, 20)), (3, choose (21, 3000)), (1, choose (16000, 40000))]
+      B.pack <$> vectorOf n (choose (0, 255))
+
+-- the pieces after the first n octets
+dropOctets :: Int -> [ByteString] -> [ByteString]
+dropOctets _ [] = []
+dropOctets n (b : bs)
+  | n <= 0 = b : bs
+  | B.length b <= n = dropOctets (n - B.length b) bs
+  | otherwise = B.drop n b : bs

@@ -337,6 +337,48 @@ long hd_tls_write(hd_tls *t, const uint8_t *in, size_t len) {
   return HD_ERROR;
 }
 
+/* all of it, or HD_ERROR */
+static int write_all(hd_tls *t, const uint8_t *in, size_t len) {
+  ERR_clear_error();
+  int n = SSL_write(t->ssl, in, (int)len);
+  if (n == (int)len) return 1;
+  take_error(t->error, sizeof t->error, "write");
+  return 0;
+}
+
+#define HD_RECORD 16384
+
+/* pieces of plaintext gathered into records of up to 16 KiB, rather than
+   a record each (HTTP/2's frame headers are 9 octets): every record full
+   but the last. The total, or HD_ERROR. */
+long hd_tls_writev(hd_tls *t, const uint8_t *const *pieces, const size_t *lens, int n) {
+  uint8_t stage[HD_RECORD];
+  size_t fill = 0, total = 0;
+  for (int i = 0; i < n; i++) {
+    const uint8_t *p = pieces[i];
+    size_t len = lens[i];
+    total += len;
+    while (len > 0) {
+      if (fill == 0 && len >= HD_RECORD) {
+        /* whole records straight from the piece, no copy */
+        size_t whole = len - len % HD_RECORD;
+        if (!write_all(t, p, whole)) return HD_ERROR;
+        p += whole; len -= whole;
+        continue;
+      }
+      size_t k = len < HD_RECORD - fill ? len : HD_RECORD - fill;
+      memcpy(stage + fill, p, k);
+      fill += k; p += k; len -= k;
+      if (fill == HD_RECORD) {
+        if (!write_all(t, stage, fill)) return HD_ERROR;
+        fill = 0;
+      }
+    }
+  }
+  if (fill > 0 && !write_all(t, stage, fill)) return HD_ERROR;
+  return (long)total;
+}
+
 /* close_notify queued: the first stage of SSL_shutdown, the one most
    callers should stop at (T6) */
 int hd_tls_shutdown(hd_tls *t) {

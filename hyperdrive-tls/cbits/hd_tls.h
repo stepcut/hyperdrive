@@ -32,6 +32,7 @@ long hd_tls_pending_out(hd_tls *t);
 long hd_tls_drain(hd_tls *t, uint8_t *out, size_t cap);
 long hd_tls_read(hd_tls *t, uint8_t *out, size_t cap);
 long hd_tls_write(hd_tls *t, const uint8_t *in, size_t len);
+long hd_tls_writev(hd_tls *t, const uint8_t *const *pieces, const size_t *lens, int n);
 int hd_tls_shutdown(hd_tls *t);
 int hd_tls_key_update(hd_tls *t);
 

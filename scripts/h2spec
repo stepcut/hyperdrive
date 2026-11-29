@@ -8,6 +8,9 @@
 #
 #   nix develop .#h2spec -c scripts/h2spec [H2SPEC-OPTIONS]
 #
+# TLS=1: over TLS, h2 by ALPN (h2spec --tls --insecure), with the test
+# certificate in hyperdrive-tls/test/data.
+#
 # The server is built with bench/local.project into dist-bench/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,6 +18,11 @@ cabal build --offline --project-file=bench/local.project --builddir=dist-bench b
 server=$(cabal list-bin --offline --project-file=bench/local.project --builddir=dist-bench bench-hyperdrive)
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 work=$(mktemp -d)
+tls=()
+if [ "${TLS:-}" = 1 ]; then
+  export TLS_CERT=$PWD/hyperdrive-tls/test/data/ec.pem TLS_KEY=$PWD/hyperdrive-tls/test/data/ec.key
+  tls=(-t -k)
+fi
 "$server" "$port" > "$work/server.log" 2>&1 &
 pid=$!
 trap 'kill $pid 2>/dev/null || true; rm -rf "$work"' EXIT
@@ -22,18 +30,25 @@ for _ in $(seq 50); do
   python3 -c "import socket; socket.create_connection(('127.0.0.1', $port)).close()" 2>/dev/null && break
   sleep 0.1
 done
-h2spec -h 127.0.0.1 -p "$port" -o 3 -j "$work/report.xml" "$@" > "$work/h2spec.txt" 2>&1 || true
+h2spec -h 127.0.0.1 -p "$port" -o 3 -j "$work/report.xml" "${tls[@]}" "$@" > "$work/h2spec.txt" 2>&1 || true
 tail -1 "$work/h2spec.txt"
-python3 - "$work/report.xml" scripts/h2spec-expected.txt <<'PY'
+python3 - "$work/report.xml" scripts/h2spec-expected.txt "${TLS:-}" <<'PY'
 import sys, xml.etree.ElementTree as ET
-report, expected_file = sys.argv[1], sys.argv[2]
+report, expected_file, tls = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 failed, ran = set(), set()
 for tc in ET.parse(report).getroot().iter("testcase"):
     key = f"{tc.get('package')}: {tc.get('classname')}"
     ran.add(key)
     if tc.find("failure") is not None or tc.find("error") is not None:
         failed.add(key)
-expected = {l.strip() for l in open(expected_file) if l.strip() and not l.startswith("#")}
+expected = set()
+for l in open(expected_file):
+    l = l.strip()
+    if not l or l.startswith("#"): continue
+    if l.startswith("[h2c] "):
+        if tls: continue
+        l = l[len("[h2c] "):]
+    expected.add(l)
 unexpected = sorted(failed - expected)
 now_pass = sorted((expected & ran) - failed)
 for k in unexpected: print("UNEXPECTED FAILURE:", k)

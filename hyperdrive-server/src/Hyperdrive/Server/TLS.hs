@@ -9,6 +9,7 @@ module Hyperdrive.Server.TLS
   , TLSServer
   , newTLSServer
   , handshakeTLS
+  , tlsTransport
   ) where
 
 import Control.Concurrent.MVar
@@ -126,7 +127,8 @@ handshakeTLS server timer wake sock deadline = do
           _ -> pure Nothing
   step
 
--- | The plaintext transport over the socket's, once the handshake is done.
+-- | The plaintext transport over the socket's, once the handshake is done
+-- (exported for the tests).
 tlsTransport :: TLS.Session -> Transport -> IO Transport
 tlsTransport sess sock = do
   -- ciphertext the socket has not taken yet, each piece with the plaintext
@@ -157,12 +159,6 @@ tlsTransport sess sock = do
         let cs = [ c | (c, _) <- foldr (:) [] q ]
         unless (null cs) (transportSendMany sock cs)
         modifyIORef' reportable (+ sum [ p | (_, p) <- foldr (:) [] q ])
-      -- plaintext octets at the front of what the driver offers that are
-      -- already encrypted
-      ahead = do
-        q <- readIORef pending
-        r <- readIORef reportable
-        pure (r + sum [ p | (_, p) <- foldr (:) [] q ])
       -- one record's worth of plaintext from the session, receiving from
       -- the socket only when it has none (T1)
       tryRecv recvSock = TLS.receive sess 16384 >>= \case
@@ -192,13 +188,16 @@ tlsTransport sess sock = do
         | otherwise = TLS.receive sess 16384 >>= \case
             TLS.Plain b -> (b :) <$> more (room - B.length b)
             _ -> pure []
-      -- encrypt what the driver offers beyond what is already encrypted
+      -- encrypt what the driver offers beyond what is already encrypted,
+      -- its pieces gathered into records
+      -- (called only with nothing pending, so the plaintext at the front
+      -- already encrypted is what has left and is not yet reported)
       encrypt limit pieces = do
-        skip <- ahead
+        skip <- readIORef reportable
         let fresh = take' limit (drop' skip pieces)
             n = sum (map B.length fresh)
         unless (n == 0) $ do
-          mapM_ (\p -> TLS.send sess p >>= either (\(TLS.TLSError e) -> ioError (userError ("TLS: " ++ e))) pure) fresh
+          TLS.sendMany sess fresh >>= either (\(TLS.TLSError e) -> ioError (userError ("TLS: " ++ e))) pure
           queueOutput n
       trySend pieces = do
         done <- push

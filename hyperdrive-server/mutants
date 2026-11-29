@@ -259,3 +259,23 @@ why: a failed handshake's alert is sent
 why: a graceful close sends close_notify (T6)
 - _ <- TLS.closeNotify sess
 + _ <- pure ()
+
+why: plaintext reported only when all of its ciphertext has left (T1)
+- when (n > 0) (writeIORef pending ((B.drop n c, plain) Seq.<| rest))
++ when (n > 0) (writeIORef pending ((B.drop n c, 0) Seq.<| rest) >> modifyIORef' reportable (+ plain))
+
+why: what the socket took of a piece is not sent again
+- when (n > 0) (writeIORef pending ((B.drop n c, plain) Seq.<| rest))
++ pure ()
+
+why: what is already encrypted is skipped when offered again
+- let fresh = take' limit (drop' skip pieces)
++ let fresh = take' limit pieces
+
+why: nothing more encrypted while ciphertext waits
+- when done $ do
++ when True $ do
+
+why: what trySend reports is not reported again
+- r <- readIORef reportable
++ r <- (+ 1) <$> readIORef reportable
