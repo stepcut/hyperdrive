@@ -376,6 +376,13 @@ tickets) for its Nagle to be released by, and the kernel delays the ACK.
 Real clients (browsers, curl, Go, h2load) set `TCP_NODELAY`; warp-tls
 sends tickets and so is not affected.
 
+**The session made at the first octets** (2026-11-30): `handshakeTLS`
+waits for the client's first octets, within the handshake deadline,
+before making the session, so a connection that sends nothing holds no
+TLS state: 21 KB, as a cleartext one, against 37 KB (docs/benchmarks.md,
+"2026-11-30: the TLS session made at the first octets"). Handshakes
+14k to 15k a second. The first of the two open items above is done.
+
 **m1's cost over TLS found** (docs/benchmarks.md, "2026-11-30: a buffer
 for each TLS session"): `TLS.receive` allocated 16 KiB a call, found or
 not, so the collector ran seven times as often. A buffer for each

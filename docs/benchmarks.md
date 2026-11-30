@@ -1937,6 +1937,28 @@ Against warp-tls (2026-11-29's figures): HTTP/1.1 4.0-4.3x, h2 m1 8.9x,
 m10 18x. One mutant (the buffer handed out without a new one taken),
 caught.
 
+## 2026-11-30: the TLS session made at the first octets, not at accept
+
+The session (AWS-LC's `SSL` and its buffers, and since ff08919 the
+session's 16 KiB receive buffer) was made at accept, so a connection
+that never sent anything cost its TLS state. `handshakeTLS` now waits
+for the first octets (within the same handshake deadline, from accept)
+and makes the session then. 10,000 idle connections (`bench/idle.py`),
+bytes a connection:
+
+| | at accept (ff08919) | at the first octets |
+|---|---|---|
+| plain TCP | | 20,235 |
+| TCP to a TLS listener, no ClientHello | 37,277 | 21,076 |
+| TLS, HTTP/1.1 after the handshake | 44,863 | 45,148 |
+| TLS, h2 after the prefaces | 46,143 | 46,141 |
+
+(ff08919's receive buffer had taken the first row from 28,562 to 37,277;
+the others moved within the measurement's spread.) Quiet machine, four
+alternating rounds over TLS: handshakes (a new connection a request)
+14k to 15k a second (user 236 to 229 µs, the ranges apart), wrk's
+minimal request level (610k, 614k).
+
 ## Experiments for later: what a large gain would take
 
 Not planned for soon (the user, 2026-11-24); set down so that they are

@@ -96,36 +96,45 @@ maxEncrypted = 65536
 -- if the handshake failed, the client went, the deadline passed or the
 -- server is shutting down. A failure's alert is sent, best effort; a
 -- timeout closes without one.
+--
+-- The session is made when the first octets arrive, not at accept: a
+-- connection that sends nothing (or is a flood) costs no TLS state. The
+-- client speaks first in TLS, so nothing is lost by waiting.
 handshakeTLS :: TLSServer -> Timer -> MVar Wake -> Transport -> Word64 -> IO (Maybe (Transport, Maybe ByteString))
-handshakeTLS server timer wake sock deadline = do
-  sess <- TLS.newSession (tsConfig server) Nothing maxBuffered
-  let wait readable writable = waitFor timer wake sock readable writable deadline True (pure False)
-      -- all of the session's output, without blocking past the deadline
-      flush = do
-        out <- TLS.takeOutput sess
-        unless (B.null out) (sendAll out)
-      sendAll out = do
-        n <- transportTrySend sock [out]
-        when (n < B.length out) $ wait False True >>= \case
-          WakeWritable -> sendAll (B.drop n out)
-          _ -> ioError (userError "TLS handshake: no progress")
-      step = do
-        r <- bracket_ (waitQSem (tsSteps server)) (signalQSem (tsSteps server)) (TLS.handshake sess)
-        case r of
-          Left _ -> Nothing <$ flush
-          Right TLS.Done -> do
-            flush
-            a <- TLS.agreed sess
-            t <- tlsTransport sess sock
-            pure (Just (t, TLS.agreedALPN a))
-          Right TLS.WantInput -> flush >> input
-      input = transportTryRecv sock >>= \case
-        Just bs | B.null bs -> pure Nothing
-                | otherwise -> TLS.feed sess bs >>= either (const (pure Nothing)) (const step)
-        Nothing -> wait True False >>= \case
-          WakeReadable -> input
-          _ -> pure Nothing
-  step
+handshakeTLS server timer wake sock deadline = firstInput
+  where
+    wait readable writable = waitFor timer wake sock readable writable deadline True (pure False)
+    -- what the socket has, or Nothing at its end, the deadline or shutdown
+    receive got = transportTryRecv sock >>= \case
+      Just bs | B.null bs -> pure Nothing
+              | otherwise -> got bs
+      Nothing -> wait True False >>= \case
+        WakeReadable -> receive got
+        _ -> pure Nothing
+    firstInput = receive $ \bs -> do
+      sess <- TLS.newSession (tsConfig server) Nothing maxBuffered
+      TLS.feed sess bs >>= either (const (pure Nothing)) (const (shake sess))
+    shake sess = step
+      where
+        -- all of the session's output, without blocking past the deadline
+        flush = do
+          out <- TLS.takeOutput sess
+          unless (B.null out) (sendAll out)
+        sendAll out = do
+          n <- transportTrySend sock [out]
+          when (n < B.length out) $ wait False True >>= \case
+            WakeWritable -> sendAll (B.drop n out)
+            _ -> ioError (userError "TLS handshake: no progress")
+        step = do
+          r <- bracket_ (waitQSem (tsSteps server)) (signalQSem (tsSteps server)) (TLS.handshake sess)
+          case r of
+            Left _ -> Nothing <$ flush
+            Right TLS.Done -> do
+              flush
+              a <- TLS.agreed sess
+              t <- tlsTransport sess sock
+              pure (Just (t, TLS.agreedALPN a))
+            Right TLS.WantInput -> flush >> receive (\bs -> TLS.feed sess bs >>= either (const (pure Nothing)) (const step))
 
 -- | The plaintext transport over the socket's, once the handshake is done
 -- (exported for the tests).
