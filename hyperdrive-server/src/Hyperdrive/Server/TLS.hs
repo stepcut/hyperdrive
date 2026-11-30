@@ -131,6 +131,9 @@ handshakeTLS server timer wake sock deadline = firstInput
             Left _ -> Nothing <$ flush
             Right TLS.Done -> do
               flush
+              -- the client's Finished came last; with nothing of ours to
+              -- carry the ACK, send it now (transportAckNow)
+              transportAckNow sock -- after the handshake
               a <- TLS.agreed sess
               t <- tlsTransport sess sock
               pure (Just (t, TLS.agreedALPN a))
@@ -232,6 +235,7 @@ tlsTransport sess sock = do
     , transportOnReadable = transportOnReadable sock
     , transportTrySend = trySend
     , transportOnWritable = transportOnWritable sock
+    , transportAckNow = transportAckNow sock
     , transportShutdownWrite = do
         -- close_notify, then the socket's half-close (T6)
         _ <- TLS.closeNotify sess

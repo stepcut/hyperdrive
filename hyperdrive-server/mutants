@@ -279,3 +279,13 @@ why: nothing more encrypted while ciphertext waits
 why: what trySend reports is not reported again
 - r <- readIORef reportable
 + r <- (+ 1) <$> readIORef reportable
+
+file: src/Hyperdrive/Server/TLS.hs
+why: after a TLS 1.3 handshake the ACK of the client's Finished is sent at once, else a client with Nagle on waits 40 ms for its first request
+- transportAckNow sock -- after the handshake
++ pure ()
+
+file: src/Hyperdrive/Server/Transport.hs
+why: TCP_QUICKACK is what sends the pending ACK at once
+- , transportAckNow        = when (os == "linux") $
++ , transportAckNow        = when False $

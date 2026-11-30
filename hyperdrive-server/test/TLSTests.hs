@@ -35,6 +35,7 @@ tlsTests = testGroup "TLS (docs/tls-design.md)"
   , testProperty "plaintext HTTP to a TLS listener: closed, no response; a bad record: an alert" (once prop_plaintext)
   , testProperty "a key that is not the certificate's fails the start" (once prop_badConfig)
   , testProperty "a large response to a slow reader arrives whole" (once prop_large)
+  , testProperty "TLS 1.3: a client with Nagle on is not held 40 ms after the handshake" (once prop_firstRequestNagle)
   , testProperty "trySend over a socket that takes little: only what left reported, nothing stranded" prop_trySend
   ]
 
@@ -113,6 +114,21 @@ prop_http1 = ioProperty $ withServer tlsSettings secureApp $ \server -> do
     pure (TLS.agreedALPN a, B.take 15 body, "secure=True" `B.isSuffixOf` body, clean)
   -- the server's close_notify before its socket's end (T6)
   pure (r === Right (Just "http/1.1", "HTTP/1.1 200 OK", True, True))
+
+-- After a TLS 1.3 handshake the client's Finished is the last message and
+-- the server sends nothing back; without transportAckNow the kernel
+-- delays its ACK (about 40 ms), and a client with Nagle's algorithm on
+-- holds its first request until then. The fastest of three: the delay,
+-- when there, is never less than 40 ms, and load only adds to a time.
+prop_firstRequestNagle :: Property
+prop_firstRequestNagle = ioProperty $ withServer tlsSettings secureApp $ \server -> do
+  times <- mapM (const (withTLSClient (serverPort server) ["http/1.1"] $ \s sess -> do
+             setSocketOption s NoDelay 0
+             a <- TLS.agreed sess
+             (_, t) <- timed (sendPlain s sess request >> recvPlainEnd 0 s sess)
+             pure (TLS.agreedVersion a, t))) [1 :: Int .. 3]
+  pure $ counterexample (show times) $
+    either (const False) (\ts -> all ((== TLS.TLS13) . fst) ts && minimum (map snd ts) < 0.02) (sequence times)
 
 prop_h2 :: Property
 prop_h2 = ioProperty $ withServer tlsSettings secureApp $ \server -> do

@@ -21,6 +21,7 @@ import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Foreign.Storable (peek, pokeByteOff)
 import GHC.Conc (threadWaitRead)
 import GHC.Event (Event, Lifetime(OneShot), evtRead, evtWrite, getSystemEventManager, registerFd, unregisterFd)
+import System.Info (os)
 import System.Posix.Types (CSsize(..), Fd(..))
 import qualified Network.Socket as S
 import qualified Network.Socket.ByteString as SB
@@ -56,6 +57,12 @@ data Transport = Transport
   , transportOnWritable    :: IO () -> IO (IO ())
     -- ^ call the action, once, when 'transportTrySend' would take
     -- something; as 'transportOnReadable'
+  , transportAckNow        :: IO ()
+    -- ^ acknowledge what has been received now, not after the kernel's
+    -- delay (TCP_QUICKACK on Linux; nothing elsewhere). After a TLS 1.3
+    -- handshake the client's Finished is the last message and we send
+    -- nothing back, so a client with Nagle's algorithm on holds its
+    -- first request for the delayed ACK, about 40 ms.
   , transportShutdownWrite :: IO ()
   , transportAbort         :: IO ()
     -- ^ make a write blocked in another thread fail (shut the socket
@@ -79,6 +86,10 @@ socketTransport s = do
     , transportOnReadable    = onReady evtRead s
     , transportTrySend       = trySendPieces s
     , transportOnWritable    = onReady evtWrite s
+    , transportAckNow        = when (os == "linux") $
+        -- TCP_QUICKACK (IPPROTO_TCP 6, option 12): set while an ACK is
+        -- pending, it is sent at once
+        S.setSocketOption s (S.SockOpt 6 12) 1 `catch` \e -> const (pure ()) (e :: IOException)
     , transportShutdownWrite = S.shutdown s S.ShutdownSend `catch` \e -> const (pure ()) (e :: IOException)
     , transportAbort         = S.shutdown s S.ShutdownBoth `catch` \e -> const (pure ()) (e :: IOException)
     , transportClose         = S.close s

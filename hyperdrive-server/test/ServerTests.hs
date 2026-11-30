@@ -491,6 +491,7 @@ prop_noLeak = once $ monadicIO $ do
           { transportRecv = next, transportTryRecv = Just <$> next, transportTryRecvLarge = \_ -> Just <$> next
           , transportSendMany = \_ -> pure (), transportOnReadable = \_ -> pure (pure ())
           , transportTrySend = pure . sum . map B.length, transportOnWritable = \_ -> pure (pure ())
+          , transportAckNow = pure ()
           , transportShutdownWrite = pure (), transportAbort = pure (), transportClose = pure () }
         sample _ req = do
           k <- readIORef left

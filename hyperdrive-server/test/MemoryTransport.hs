@@ -77,6 +77,7 @@ memoryTransport = do
         , transportOnWritable = \callback -> do
             t' <- forkIO (atomically (readTVar (pipeTakes p) >>= check . (> 0)) >> callback)
             pure (killThread t')
+        , transportAckNow = pure ()
         , transportShutdownWrite = atomically (writeTVar (pipeShutWrite p) True)
         , transportAbort = atomically (writeTVar (pipeClosed p) True)
         , transportClose = atomically (writeTVar (pipeClosed p) True)

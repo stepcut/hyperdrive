@@ -383,6 +383,20 @@ TLS state: 21 KB, as a cleartext one, against 37 KB (docs/benchmarks.md,
 "2026-11-30: the TLS session made at the first octets"). Handshakes
 14k to 15k a second. The first of the two open items above is done.
 
+**The 40 ms stall** (2026-11-30): only with TLS 1.3, where the
+client's Finished is the last handshake message (in TLS 1.2 the server's
+Finished comes last and carries the ACK). We send nothing back (no
+tickets, T7), the kernel delays its ACK about 40 ms, and a client with
+Nagle's algorithm on holds its first request until then: 41.3 ms for
+HTTP/1.1 and h2 with Python's default socket, 0.07-0.16 ms with
+`TCP_NODELAY` or TLS 1.2, warp-tls 0.2 ms (it sends tickets). Fixed with
+a new `Transport` field, `transportAckNow` (on Linux `TCP_QUICKACK`,
+which sends a pending ACK at once when set; nothing elsewhere), called
+once the handshake is done: 0.09 ms. Tickets would also do it but are
+against T7; sending h2's SETTINGS at once would fix h2 only. A test (the
+fastest of three first requests from a client with Nagle on, under 20
+ms) and two mutants, caught.
+
 **m1's cost over TLS found** (docs/benchmarks.md, "2026-11-30: a buffer
 for each TLS session"): `TLS.receive` allocated 16 KiB a call, found or
 not, so the collector ran seven times as often. A buffer for each

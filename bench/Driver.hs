@@ -56,6 +56,7 @@ main = do
         , transportTryRecv = Just <$> next
         , transportSendMany = \bs -> modifyIORef' written (+ sum (map B.length bs))
         , transportOnReadable = \_ -> pure (pure ())
+        , transportAckNow = pure ()
         , transportShutdownWrite = pure ()
         , transportAbort = pure ()
         , transportClose = pure () }
