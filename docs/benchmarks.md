@@ -1843,6 +1843,40 @@ No request failed in any run. m10 over TLS here (461k) is below the
 coalesced 9.10 build in the first table (500k); those were different
 runs, so it is a hint, not a measurement, of a 9.14 cost on that path.
 
+## 2026-11-30: the chunked decoder's thunks on GHC 9.14
+
+Ticky (`-ticky -ticky-dyn-thunk`, `scripts/ticky-thunks`) on
+bench-driver's chunked request, 9.10.3 against 9.14.1: of the extra
+2,944 bytes a request, 2,832 were in `decodeChunked` and `discard`, in
+three places where 9.14 no longer saw a value was needed:
+
+- `go`'s `used` counter, boxed at each step (no path but `DecodeError`
+  ignores it): 328 bytes a request;
+- `sizeLine`'s fold, `Just (n * 16 + hexValue w)` with the sum left a
+  thunk inside the `Just`: 46 thunks, 1,472 bytes;
+- `discard` passed `configChunkLimits (cConfig c)` as a thunk over the
+  whole `Conn`, one a chunk: 1,224 bytes.
+
+Bangs on `used`, `limits` and the fold's sum, and one on `maxSizeLine`
+(three thunks a chunk on both compilers, 1,224 bytes), take the request
+from 34,144 bytes to 28,672, below 9.10's 31,200. Minimal and browser
+unchanged (5,024 and 7,007); their extra 112 and 136 bytes on 9.14 are
+spread over many closures, none worth a change.
+
+Quiet machine, `scripts/compare-builds`, five rounds, every build from
+`nix build .#hyperdrive-bench` (a cabal-built bench-driver ran 3% slower
+than a Nix-built one on minimal and browser, with the same allocation:
+compare builds made the same way):
+
+| bench-driver | 9.14 before | 9.14 with the bangs | 9.10 |
+|---|---|---|---|
+| minimal | 1.399 µs | 1.379 (-1.5%, 5 of 5) | 1.375 |
+| browser | 2.371 | 2.392 (+0.9%, 0 of 5) | 2.357 |
+| chunked | 4.047 | 3.339 (-17.5%, 5 of 5) | 3.491 |
+
+Chunked is now 4% faster than on 9.10. Minimal and browser run code the
+change does not touch; their ±1.5% is the build's layout.
+
 ## Experiments for later: what a large gain would take
 
 Not planned for soon (the user, 2026-11-24); set down so that they are

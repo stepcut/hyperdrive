@@ -155,8 +155,8 @@ why: a chunk size needs at least one digit
 + | False = Left InvalidChunkSize
 
 why: a size too large for 64 bits is an error, not wrapped around (RFC 9112 Section 7.1)
-- if n > maxBound `div` 16 then Nothing else Just (n * 16 + hexValue w)
-+ Just (n * 16 + hexValue w)
+- if n > maxBound `div` 16 then Nothing else Just $! n * 16 + hexValue w
++ Just $! n * 16 + hexValue w
 
 why: hex digits are case-insensitive
 - | w >= 0x61 = fromIntegral (w - 0x61 + 10)

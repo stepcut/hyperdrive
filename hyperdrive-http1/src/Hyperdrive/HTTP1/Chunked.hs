@@ -139,9 +139,14 @@ data ChunkError
 -- the header section later, and the one who sends them is not to be
 -- trusted with the rest of the connection.
 decodeChunked :: ChunkedLimits -> Decoder -> ByteString -> Decoded
-decodeChunked limits = go 0
+decodeChunked !limits = go 0
   where
-    go used d input = case decoderPhase d of
+    -- the bangs here, on maxSizeLine and in sizeLine's step are worth
+    -- 5.5 KB a request of 16 chunks on GHC 9.14, which no longer saw
+    -- that every path but DecodeError needs used, passed limits from
+    -- discard as a thunk of the whole Conn, and left the size in a Just
+    -- unevaluated (docs/benchmarks.md, 2026-11-30)
+    go !used d input = case decoderPhase d of
       InData n
         | B.null input -> NeedMore used d
         | otherwise ->
@@ -169,7 +174,7 @@ decodeChunked limits = go 0
 
     -- a chunk-size line: 64 octets for the size (16 digits are enough for
     -- any size, the rest allows leading zeros) and the extensions allowed
-    maxSizeLine = 64 + maxChunkExtensions limits
+    !maxSizeLine = 64 + maxChunkExtensions limits
 
     trailers used searched input
       | B.take 2 input == "\r\n" = Finished emptyFields (used + 2)
@@ -225,7 +230,7 @@ sizeLine line
     (digits, ext) = B.span isHEXDIG line
     step acc w = do
       n <- acc
-      if n > maxBound `div` 16 then Nothing else Just (n * 16 + hexValue w)
+      if n > maxBound `div` 16 then Nothing else Just $! n * 16 + hexValue w
     hexValue w
       | w <= 0x39 = fromIntegral (w - 0x30)
       | w >= 0x61 = fromIntegral (w - 0x61 + 10)
