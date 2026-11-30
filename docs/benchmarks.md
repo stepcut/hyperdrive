@@ -1778,6 +1778,71 @@ header, a field block, DATA), so a small HTTP/2 response is several
 small records. Coalescing the pieces into records of up to 16 KiB is
 step 4's first measurement.
 
+## 2026-11-29: records coalesced over TLS (step 4), and GHC 9.14.1
+
+Quiet machine, four alternating rounds each (`-N8 -A2m`; requests a
+second, user µs a request), builds from `nix build .#hyperdrive-bench`
+of each commit.
+
+Records coalesced (13006ed) against a record for each piece (ff23838),
+both on GHC 9.10.3, HTTP/2 over TLS:
+
+| h2load over TLS | a record a piece | coalesced | |
+|---|---|---|---|
+| m1 | 200.2k, 15.91 | 201.5k, 15.00 | +0.7% |
+| m10 | 439.9k, 11.65 | 499.7k, 10.07 | +14% |
+| m64 | 383.0k, 12.04 | 712.1k, 8.54 | +86% |
+| large | 6.8k | 6.5k | ranges overlap |
+| upload | 4.4k | 4.4k | level |
+
+So m1's cost over TLS (15 µs user against 6.5 in cleartext) is not the
+small records: a response is a few pieces either way. Still to find.
+
+GHC 9.10.3 (13006ed) against 9.14.1 (271d0a7), the same code, warp
+built with each compiler too:
+
+| | hyperdrive 9.10 | hyperdrive 9.14 | warp 9.10 | warp 9.14 |
+|---|---|---|---|---|
+| HTTP/1.1 minimal | 733k, 1.37 | 738k, 1.36 | 726k, 1.49 | 737k, 1.38 |
+| HTTP/1.1 browser | 732k, 1.86 | 740k, 1.87 | 681k, 2.29 | 689k, 2.14 |
+| h2c m1 | 428.2k, 6.51 | 429.3k, 6.41 | 61.4k | 61.8k |
+| h2c m10 | 583.2k, 8.08 | 583.2k, 8.37 | 37.8k | 38.2k |
+| h2c m64 | 815.0k, 7.35 | 827.2k, 7.24 | 46.9k | 47.9k |
+| h2c large | 8.1k | 8.3k | 6.7k | 6.8k |
+| h2c upload | 7.5k, 277 | 7.3k, 296 | 5.6k | 5.7k |
+
+In process (`scripts/compare-builds`, five rounds, one core):
+
+| bench-driver | 9.10 | 9.14 | |
+|---|---|---|---|
+| minimal | 1.376 µs, 4,911 bytes | 1.386 µs, 5,023 bytes | +0.7%, faster in 1 of 5 |
+| browser | 2.347 µs, 6,870 bytes | 2.377 µs, 7,006 bytes | +1.3%, 0 of 5 |
+| chunked | 3.509 µs, 31,200 bytes | 4.024 µs, 34,144 bytes | +14.7%, 0 of 5 |
+
+Over sockets the compilers are level within the ranges except uploads
+(-3%, 7% more user time); warp gained more from 9.14 than we did, and on
+wrk's minimal request it is now level with us (user 1.38 µs against
+1.36). In process the chunked decoder is 15% slower on 9.14 and
+allocates 9% more: to look into.
+
+Against warp-tls, both on 9.14 (271d0a7; compare with 2026-11-28):
+
+| over TLS | hyperdrive | warp-tls | |
+|---|---|---|---|
+| HTTP/1.1 minimal | 431k, 4.33 + 6.58 | 154k, 16.66 + 14.78 | 2.8x |
+| HTTP/1.1 browser | 407k, 5.09 + 6.77 | 140k, 19.95 + 15.32 | 2.9x |
+| handshake, our default groups | 13k, 245 + 89 | 5k, 794 + 188 | 2.6x |
+| handshake, hyperdrive X25519 | 14k, 211 + 85 | 5k, 786 + 189 | 2.8x |
+| h2 m1 | 193.1k, 16.31 + 9.43 | 39.9k, 74.31 + 38.61 | 4.8x |
+| h2 m10 | 461.2k, 10.66 + 1.89 | 31.6k, 88.45 + 34.14 | 14.6x |
+| h2 m64 | 732.9k, 8.36 + 0.48 | 38.2k, 74.22 + 33.57 | 19.2x |
+| h2 large | 6.4k | 1.3k | 4.9x |
+| h2 upload | 4.3k | 1.0k | 4.3x |
+
+No request failed in any run. m10 over TLS here (461k) is below the
+coalesced 9.10 build in the first table (500k); those were different
+runs, so it is a hint, not a measurement, of a 9.14 cost on that path.
+
 ## Experiments for later: what a large gain would take
 
 Not planned for soon (the user, 2026-11-24); set down so that they are
