@@ -39,7 +39,7 @@ library
                   , bytestring       >= 0.11.2 && < 0.13
                   , containers       >= 0.6  && < 0.9
                   , QuickCheck       >= 2.14 && < 2.18
-                  , template-haskell >= 2.20 && < 2.24
+                  , template-haskell >= 2.20 && < 2.25
 
 test-suite hyperdrive-abnf-tests
   import:           warnings

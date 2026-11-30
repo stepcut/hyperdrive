@@ -14,7 +14,10 @@
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
-      haskellPackages = pkgs: pkgs.haskellPackages.extend (final: prev: {
+      # GHC 9.14: 9.10.3's runtime left threads blocked on a black hole
+      # with no wake-up (hyperdrive-tls-tests hung about 3% of runs under
+      # load; none in 200 on 9.14.1)
+      haskellPackages = pkgs: pkgs.haskell.packages.ghc914.extend (final: prev: {
         # the differential tests run Python's ipaddress module; the tests
         # read the structured-field corpus from SF_TESTS
         hyperdrive-semantics = (pkgs.haskell.lib.addTestToolDepends

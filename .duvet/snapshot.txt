@@ -2836,9 +2836,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9113
     TEXT[implementation]:    A client that knows that a server supports HTTP/2 can establish a TCP
     TEXT[implementation]:    connection and send the connection preface (Section 3.4) followed by
     TEXT[implementation]:    HTTP/2 frames.
-    TEXT[!MUST]: This only affects the
-    TEXT[!MUST]:    establishment of HTTP/2 connections over cleartext TCP; HTTP/2
-    TEXT[!MUST]:    connections over TLS MUST use protocol negotiation in TLS [TLS-ALPN].
+    TEXT[!MUST,implementation]: This only affects the
+    TEXT[!MUST,implementation]:    establishment of HTTP/2 connections over cleartext TCP; HTTP/2
+    TEXT[!MUST,implementation]:    connections over TLS MUST use protocol negotiation in TLS [TLS-ALPN].
     TEXT[!MUST]:    Likewise, the server MUST send a connection preface (Section 3.4).
 
   SECTION: [HTTP/2 Connection Preface](#section-3.4)
