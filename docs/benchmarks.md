@@ -1905,6 +1905,38 @@ idle timeout (60 s) frees; warp has no limit. `idle.py` now times the
 request from its connect, so that the wait shows (50-56 s, or 3.7 s for
 connections waiting for their ClientHello).
 
+## 2026-11-30: a buffer for each TLS session, not for each receive
+
+Why HTTP/2 m1 over TLS cost 16 µs of user time a request against 6.5 in
+cleartext: a perf profile under h2load (`M=1 scripts/profile-h2`, now
+taking M) put the collector's copying (`evacuate`, `scavenge_*`) at 23%
+of the server's instructions over TLS against 3% in cleartext, and
+AWS-LC at only 11%. `+RTS -s` under the same load: 97 KB allocated a
+request over TLS against 29 KB, 4.3 KB copied against 277 bytes, 28,642
+young collections in 5 s against 4,014. `TLS.receive` allocated a fresh
+16 KiB for every call, including those that find no plaintext, and the
+driver makes several a request. Now each session has one buffer, reused:
+nothing is allocated when nothing is read, a small record is copied out,
+and a record of half the buffer or more keeps it (the session takes a
+new one). After: 31 KB a request, 290 bytes copied, 3,710 collections.
+
+Quiet machine, four alternating rounds, over TLS (requests a second,
+user µs a request):
+
+| | before (3a78848) | after | |
+|---|---|---|---|
+| h2 m1 | 189.8k, 16.07 | 354.6k, 9.07 | +87% |
+| h2 m10 | 461.4k, 10.42 | 575.5k, 8.88 | +25% |
+| h2 m64 | 747.8k, 8.23 | 751.0k, 8.16 | level |
+| h2 large | 6.5k | 6.4k | ranges overlap |
+| h2 upload | 4.5k | 4.7k | +4% |
+| HTTP/1.1 minimal | 435k, 4.13 | 610k, 2.81 | +40% |
+| HTTP/1.1 browser | 412k, 4.94 | 599k, 3.37 | +45% |
+
+Against warp-tls (2026-11-29's figures): HTTP/1.1 4.0-4.3x, h2 m1 8.9x,
+m10 18x. One mutant (the buffer handed out without a new one taken),
+caught.
+
 ## Experiments for later: what a large gain would take
 
 Not planned for soon (the user, 2026-11-24); set down so that they are

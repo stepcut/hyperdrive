@@ -376,6 +376,11 @@ tickets) for its Nagle to be released by, and the kernel delays the ACK.
 Real clients (browsers, curl, Go, h2load) set `TCP_NODELAY`; warp-tls
 sends tickets and so is not affected.
 
+**m1's cost over TLS found** (docs/benchmarks.md, "2026-11-30: a buffer
+for each TLS session"): `TLS.receive` allocated 16 KiB a call, found or
+not, so the collector ran seven times as often. A buffer for each
+session, reused: HTTP/2 m1 over TLS +87%, HTTP/1.1 over TLS +40-45%.
+
 ## Decisions in short
 
 - **T1.** TLS as a `Transport` over the socket's: decrypt what is held

@@ -116,3 +116,8 @@ why: no protocol in common: a fatal no_application_protocol alert, not a warning
 why: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 over P-256 is supported (RFC 9113 Section 9.2.2)
 - "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
 + "ECDHE-ECDSA-AES128-GCM-SHA256:"
+
+file: src/Hyperdrive/TLS.hs
+why: a record kept whole takes the buffer, and the session gets a new one; else the next receive overwrites plaintext already returned
+- BI.mallocByteString recordSize >>= writeIORef scratchRef
++ pure ()

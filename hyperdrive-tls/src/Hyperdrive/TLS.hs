@@ -40,10 +40,11 @@ module Hyperdrive.TLS
   ) where
 
 import Data.ByteString (ByteString)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Internal as BI
 import qualified Data.ByteString.Unsafe as BU
-import Data.Word (Word16)
+import Data.Word (Word16, Word8)
 import Foreign.C.ConstPtr (ConstPtr(..))
 import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CInt)
@@ -152,7 +153,10 @@ newConfig cs = allocaBytes errorCap $ \err -> do
     runAll (a : rest) = a >>= either (pure . Left) (const (runAll rest))
 
 -- | A session; its configuration is kept alive with it.
-data Session = Session !(ForeignPtr C.Session) !Config
+-- | The C session, its configuration, and the buffer 'receive' reads
+-- into (one record's worth, reused until a record large enough to keep
+-- it whole takes it).
+data Session = Session !(ForeignPtr C.Session) !Config !(IORef (ForeignPtr Word8))
 
 -- | A new session: for a client, the server's name (SNI); the bound on
 -- ciphertext received and not yet processed (T1).
@@ -161,10 +165,11 @@ newSession cfg@(Config cfp) name maxBuffered = withForeignPtr cfp $ \c -> do
   p <- maybe ($ nullPtr) B.useAsCString name $ \np -> C.sessionNew c np (fromIntegral maxBuffered)
   if p == nullPtr then ioError (userError "TLS session: out of memory") else do
     fp <- newForeignPtr C.p_sessionFree p
-    pure (Session fp cfg)
+    scratch <- BI.mallocByteString recordSize >>= newIORef
+    pure (Session fp cfg scratch)
 
 withSession :: Session -> (Ptr C.Session -> IO a) -> IO a
-withSession (Session fp (Config cfp)) act =
+withSession (Session fp (Config cfp) _) act =
   -- the configuration's ALPN list is read by a callback during the
   -- handshake: alive for every call
   withForeignPtr cfp $ \_ -> withForeignPtr fp act
@@ -202,6 +207,10 @@ takeOutput sess = withSession sess $ \s -> do
   if n == 0 then pure B.empty
     else BI.createAndTrim n $ \p -> fromIntegral <$> C.drain s p (fromIntegral n)
 
+-- | The most plaintext one record holds.
+recordSize :: Int
+recordSize = 16384
+
 data Received
   = Plain !ByteString      -- ^ plaintext
   | NeedInput              -- ^ none until more ciphertext is fed
@@ -211,14 +220,22 @@ data Received
 
 -- | At most the given number of octets of plaintext (one record at a
 -- time, so at most 16 KiB).
+--
+-- It reads into the session's buffer, so a call that finds nothing
+-- allocates nothing (a fresh 16 KiB each call was most of what HTTP/2
+-- over TLS allocated a request): a small record is copied out, one of at
+-- least half the buffer keeps it, and the session takes a new one.
 receive :: Session -> Int -> IO Received
-receive sess cap = withSession sess $ \s -> do
-  fp <- BI.mallocByteString cap
-  n <- withForeignPtr fp $ \p -> C.readPlain s p (fromIntegral cap)
+receive sess@(Session _ _ scratchRef) cap = withSession sess $ \s -> do
+  scratch <- readIORef scratchRef
+  let size = min cap recordSize
+  n <- withForeignPtr scratch $ \p -> C.readPlain s p (fromIntegral size)
   case n of
-    _ | n > 0 -> pure (Plain (if fromIntegral n * 2 < cap
-                                then B.copy (BI.BS fp (fromIntegral n))
-                                else BI.BS fp (fromIntegral n)))
+    _ | n > 0 -> if fromIntegral n * 2 < size
+                   then pure (Plain (B.copy (BI.BS scratch (fromIntegral n))))
+                   else do
+                     BI.mallocByteString recordSize >>= writeIORef scratchRef
+                     pure (Plain (BI.BS scratch (fromIntegral n)))
     0 -> pure NeedInput
     -2 -> pure PeerClosed
     _ -> ReceiveFailed <$> lastError s
