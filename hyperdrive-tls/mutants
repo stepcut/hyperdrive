@@ -100,3 +100,19 @@ why: the last, partial record is written
 why: a large piece straight to records only with nothing staged before it (else the order changes)
 - if (fill == 0 && len >= HD_RECORD) {
 + if (len >= HD_RECORD) {
+
+file: cbits/hd_tls.c
+why: TLS 1.2 or later (RFC 9113 Section 9.2): a TLS 1.1 ClientHello gets protocol_version.
+# Not the lowest version set when the configuration is made: newConfig
+# always sets the versions again from csVersions, which has only TLS 1.2
+# and 1.3 (tried: that mutant survived)
+- return SSL_CTX_set_min_proto_version(c->ctx, (uint16_t)min_version)
++ return SSL_CTX_set_min_proto_version(c->ctx, TLS1_1_VERSION)
+
+why: no protocol in common: a fatal no_application_protocol alert, not a warning (RFC 7301 Section 3.2)
+- return SSL_TLSEXT_ERR_ALERT_FATAL;
++ return SSL_TLSEXT_ERR_ALERT_WARNING;
+
+why: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 over P-256 is supported (RFC 9113 Section 9.2.2)
+- "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
++ "ECDHE-ECDSA-AES128-GCM-SHA256:"

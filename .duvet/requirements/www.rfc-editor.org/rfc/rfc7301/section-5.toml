@@ -1,0 +1,36 @@
+target = "https://www.rfc-editor.org/rfc/rfc7301#section-5"
+
+# Security Considerations
+#
+#    The ALPN extension does not impact the security of TLS session
+#    establishment or application data exchange.  ALPN serves to provide
+#    an externally visible marker for the application-layer protocol
+#    associated with the TLS connection.  Historically, the application-
+#    layer protocol associated with a connection could be ascertained from
+#    the TCP or UDP port number in use.
+# 
+#    Implementers and document editors who intend to extend the protocol
+#    identifier registry by adding new protocol identifiers should
+#    consider that in TLS versions 1.2 and below the client sends these
+#    identifiers in the clear.  They should also consider that, for at
+#    least the next decade, it is expected that browsers would normally
+#    use these earlier versions of TLS in the initial ClientHello.
+# 
+#    Care must be taken when such identifiers may leak personally
+#    identifiable information, or when such leakage may lead to profiling
+#    or to leaking of sensitive information.  If any of these apply to
+#    this new protocol identifier, the identifier SHOULD NOT be used in
+#    TLS configurations where it would be visible in the clear, and
+#    documents specifying such protocol identifiers SHOULD recommend
+#    against such unsafe use.
+
+[[spec]]
+level = "SHOULD"
+quote = '''
+If any of these apply to
+this new protocol identifier, the identifier SHOULD NOT be used in
+TLS configurations where it would be visible in the clear, and
+documents specifying such protocol identifiers SHOULD recommend
+against such unsafe use.
+'''
+

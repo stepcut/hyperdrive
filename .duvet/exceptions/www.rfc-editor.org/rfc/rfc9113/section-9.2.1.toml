@@ -3,6 +3,16 @@ target = "https://www.rfc-editor.org/rfc/rfc9113#section-9.2.1"
 
 [[exception]]
 quote = '''
+A
+server SHOULD request a client certificate if it sees a renegotiation
+request immediately after establishing a connection.
+'''
+reason = '''
+Applies to requesting client certificates, which hyperdrive does not do (docs/tls-design.md, T2); a renegotiation is refused with a fatal alert in any case.
+'''
+
+[[exception]]
+quote = '''
 Clients MUST accept DHE sizes of up to 4096 bits.
 '''
 reason = '''

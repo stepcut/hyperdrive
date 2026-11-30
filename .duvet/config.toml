@@ -6,6 +6,10 @@
 pattern = "hyperdrive*/src/**/*.hs"
 comment-style = { meta = "-- =", content = "-- #" }
 
+# the TLS shim's C (duvet's default comment style, `//=` and `//#`)
+[[source]]
+pattern = "hyperdrive-tls/cbits/*.c"
+
 [[source]]
 pattern = "hyperdrive*/test/**/*.hs"
 type = "test"
@@ -40,6 +44,9 @@ source = "https://www.rfc-editor.org/rfc/rfc9218"
 
 [[specification]]
 source = "https://www.rfc-editor.org/rfc/rfc9651"
+
+[[specification]]
+source = "https://www.rfc-editor.org/rfc/rfc7301"
 
 
 [report.html]

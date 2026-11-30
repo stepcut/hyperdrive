@@ -4,7 +4,7 @@
 module Main (main) where
 
 import Data.ByteString (ByteString)
-import Data.Word (Word16)
+import Data.Word (Word16, Word8)
 import qualified Data.ByteString as B
 import qualified Data.Map.Strict as M
 import Hyperdrive.TLS
@@ -29,6 +29,10 @@ main = defaultMain $ testGroup "hyperdrive-tls"
   , testProperty "input buffered beyond the bound is refused" (once prop_bound)
   , testProperty "a client's KeyUpdate is answered" (once prop_keyUpdate)
   , testProperty "the server's name (SNI)" (once prop_sni)
+  , testProperty "nothing in common: a no_application_protocol alert" (once prop_noProtocolAlert)
+  , testProperty "TLS 1.1 refused with protocol_version" (once prop_tls11)
+  , testProperty "no compression: DEFLATE alone refused, null chosen" (once prop_noCompression)
+  , testProperty "TLS 1.2 with ECDHE-RSA-AES128-GCM-SHA256 over P-256 (RFC 9113 9.2.2)" (once prop_h2Mandatory)
   , testProperty "QUIC: the handshake by level, secrets agreeing" (once prop_quic)
   ]
 
@@ -165,6 +169,10 @@ prop_configErrors = ioProperty $ do
     , ("an unknown group", client { csGroups = Just "nosuchgroup" }) ]
   pure $ conjoin [ counterexample name (either (const True) (const False) r) | (name, r) <- results ]
 
+-- = https://www.rfc-editor.org/rfc/rfc7301#section-3.2
+-- # In that case, the server SHOULD select the most
+-- # highly preferred protocol that it supports and that is also
+-- # advertised by the client.
 prop_alpn :: Property
 prop_alpn = ioProperty $ do
   scs <- server "ec.pem" "ec.key"
@@ -313,11 +321,103 @@ prop_keyUpdate = ioProperty $ do
     .&&. counterexample "the reply goes with the next record" (B.length withReply > B.length plain)
     .&&. back === "afterafter" .&&. more === "more"
 
+-- = https://www.rfc-editor.org/rfc/rfc9113#section-9.2
+-- # The TLS implementation MUST support the Server Name Indication (SNI)
+-- # [TLS-EXT] extension to TLS.
 prop_sni :: Property
 prop_sni = ioProperty $ do
   scs <- server "ec.pem" "ec.key"
   r <- handshakePair scs client (Just "example.test") >>= traverse (agreed . pServer)
   pure (fmap agreedServerName r === Right (Just "example.test"))
+
+-- | A server session given one ClientHello: the result of its step and
+-- what it sends back.
+serverAnswer :: ConfigSettings -> ByteString -> IO (Either TLSError (), ByteString)
+serverAnswer scs hello = do
+  s <- config scs >>= \c -> newSession c Nothing 65536
+  r <- feed s hello >>= either (pure . Left) (const (fmap (const ()) <$> handshake s))
+  (,) r <$> takeOutput s
+
+-- | The description of the fatal alert that starts this output, if it is one.
+fatalAlert :: ByteString -> Maybe Word8
+fatalAlert out
+  | B.length out >= 7, B.index out 0 == 0x15, B.index out 5 == 2 = Just (B.index out 6)
+  | otherwise = Nothing
+
+-- | A ClientHello in a record, built by hand: a version, cipher suites,
+-- compression methods, and for TLS 1.2's ECDHE the groups P-256, point
+-- formats, and the signatures of the test keys.
+rawHello :: Word16 -> [Word16] -> [Word8] -> ByteString
+rawHello version suites compressions = B.pack (record 0x16 handshakeMsg)
+  where
+    handshakeMsg = 1 : u24 (length body) ++ body
+    body = u16 (fromIntegral version) ++ replicate 32 0x2a ++ [0]
+        ++ u16 (2 * length suites) ++ concatMap (u16 . fromIntegral) suites
+        ++ fromIntegral (length compressions) : compressions
+        ++ u16 (length exts) ++ exts
+    exts = ext 0x000a (u16 2 ++ u16 0x0017)                  -- supported_groups: P-256
+        ++ ext 0x000b [1, 0]                                  -- ec_point_formats: uncompressed
+        ++ ext 0x000d (u16 4 ++ u16 0x0403 ++ u16 0x0804)     -- ECDSA P-256, RSA-PSS
+    ext t d = u16 t ++ u16 (length d) ++ d
+    record t b = [t, 0x03, 0x01] ++ u16 (length b) ++ b
+    u16, u24 :: Int -> [Word8]
+    u16 n = [fromIntegral (n `div` 256), fromIntegral n]
+    u24 n = [fromIntegral (n `div` 65536), fromIntegral (n `div` 256), fromIntegral n]
+
+-- = https://www.rfc-editor.org/rfc/rfc7301#section-3.2
+-- # In the event that the server supports no
+-- # protocols that the client advertises, then the server SHALL respond
+-- # with a fatal "no_application_protocol" alert.
+prop_noProtocolAlert :: Property
+prop_noProtocolAlert = ioProperty $ do
+  scs <- server "ec.pem" "ec.key"
+  c <- config client { csALPN = ["h3"] } >>= \cc -> newSession cc (Just "localhost") 65536
+  _ <- handshake c
+  hello <- takeOutput c
+  (r, out) <- serverAnswer scs hello
+  pure $ counterexample (show (r, B.take 8 out)) $
+    either (const True) (const False) r .&&. fatalAlert out === Just 120
+
+-- = https://www.rfc-editor.org/rfc/rfc9113#section-9.2
+-- # Implementations of HTTP/2 MUST use TLS version 1.2 [TLS12] or higher
+-- # for HTTP/2 over TLS.
+prop_tls11 :: Property
+prop_tls11 = ioProperty $ do
+  scs <- server "ec.pem" "ec.key"
+  -- TLS 1.1, no supported_versions extension; ECDHE-ECDSA-AES128-SHA,
+  -- which TLS 1.1 can use
+  (r, out) <- serverAnswer scs (rawHello 0x0302 [0xc009] [0])
+  pure $ counterexample (show (r, B.take 8 out)) $
+    either (const True) (const False) r .&&. fatalAlert out === Just 70
+
+-- = https://www.rfc-editor.org/rfc/rfc9113#section-9.2.1
+-- # A deployment of HTTP/2 over TLS 1.2 MUST disable compression.
+prop_noCompression :: Property
+prop_noCompression = ioProperty $ do
+  scs <- server "ec.pem" "ec.key"
+  let suite = 0xc02b  -- ECDHE-ECDSA-AES128-GCM-SHA256
+  (deflateOnly, out1) <- serverAnswer scs (rawHello 0x0303 [suite] [1])
+  (both, out2) <- serverAnswer scs (rawHello 0x0303 [suite] [1, 0])
+  -- the ServerHello: record (5), handshake header (4), version (2),
+  -- random (32), the session ID's length and itself, the suite (2), then
+  -- the compression method
+  let sid = fromIntegral (B.index out2 43)
+      method = B.index out2 (44 + sid + 2)
+  pure $ counterexample (show (deflateOnly, B.take 8 out1)) (either (const True) (const False) deflateOnly)
+    .&&. counterexample (show (both, B.take 8 out2)) (both === Right () .&&. B.index out2 5 === 2 .&&. method === 0)
+
+-- = https://www.rfc-editor.org/rfc/rfc9113#section-9.2.2
+-- # To avoid this
+-- # problem, which causes TLS handshake failures, deployments of HTTP/2
+-- # that use TLS 1.2 MUST support TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+-- # [TLS-ECDHE] with the P-256 elliptic curve [RFC8422].
+prop_h2Mandatory :: Property
+prop_h2Mandatory = ioProperty $ do
+  scs <- server "rsa.pem" "rsa.key"
+  r <- handshakePair scs client { csVersions = (TLS12, TLS12), csCiphers = Just "ECDHE-RSA-AES128-GCM-SHA256", csGroups = Just "P-256" } Nothing
+       >>= traverse (agreed . pServer)
+  pure $ fmap (\a -> (agreedCipher a, agreedGroup a, agreedALPN a)) r
+    === Right ("ECDHE-RSA-AES128-GCM-SHA256", "P-256", Just "h2")
 
 prop_quic :: Property
 prop_quic = ioProperty $ do

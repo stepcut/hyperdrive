@@ -256,6 +256,51 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5952
     TEXT[!MUST]:    URIs containing IPv6 address literals, [RFC3986] MUST be followed, as
     TEXT[!MUST]:    well as the rules defined in this document.
 
+SPECIFICATION: https://www.rfc-editor.org/rfc/rfc7301
+  SECTION: [The Application-Layer Protocol Negotiation Extension](#section-3.1)
+    TEXT[!MAY,exception]:    A new extension type ("application_layer_protocol_negotiation(16)")
+    TEXT[!MAY,exception]:    is defined and MAY be included by the client in its "ClientHello"
+    TEXT[!MAY,exception]:    message.
+    TEXT[!MUST,implementation]:    The "extension_data" field of the
+    TEXT[!MUST,implementation]:    ("application_layer_protocol_negotiation(16)") extension SHALL
+    TEXT[!MUST,implementation]:    contain a "ProtocolNameList" value.
+    TEXT[!MUST,implementation]: Empty strings
+    TEXT[!MUST,implementation]:    MUST NOT be included and byte strings MUST NOT be truncated.
+    TEXT[!MAY,implementation]:    Servers that receive a ClientHello containing the
+    TEXT[!MAY,implementation]:    "application_layer_protocol_negotiation" extension MAY return a
+    TEXT[!MAY,implementation]:    suitable protocol selection response to the client.
+    TEXT[!MAY]: A new
+    TEXT[!MAY]:    ServerHello extension type
+    TEXT[!MAY]:    ("application_layer_protocol_negotiation(16)") MAY be returned to the
+    TEXT[!MAY]:    client within the extended ServerHello message.
+    TEXT[!MUST,implementation]: The "extension_data"
+    TEXT[!MUST,implementation]:    field of the ("application_layer_protocol_negotiation(16)") extension
+    TEXT[!MUST,implementation]:    is structured the same as described above for the client
+    TEXT[!MUST,implementation]:    "extension_data", except that the "ProtocolNameList" MUST contain
+    TEXT[!MUST,implementation]:    exactly one "ProtocolName".
+
+  SECTION: [Protocol Selection](#section-3.2)
+    TEXT[!SHOULD,implementation,test]: In that case, the server SHOULD select the most
+    TEXT[!SHOULD,implementation,test]:    highly preferred protocol that it supports and that is also
+    TEXT[!SHOULD,implementation,test]:    advertised by the client.
+    TEXT[!MUST,implementation,test]: In the event that the server supports no
+    TEXT[!MUST,implementation,test]:    protocols that the client advertises, then the server SHALL respond
+    TEXT[!MUST,implementation,test]:    with a fatal "no_application_protocol" alert.
+    TEXT[!MUST,implementation]:    The protocol identified in the
+    TEXT[!MUST,implementation]:    "application_layer_protocol_negotiation" extension type in the
+    TEXT[!MUST,implementation]:    ServerHello SHALL be definitive for the connection, until
+    TEXT[!MUST,implementation]:    renegotiated.
+    TEXT[!MUST,implementation]: The server SHALL NOT respond with a selected protocol
+    TEXT[!MUST,implementation]:    and subsequently use a different protocol for application data
+    TEXT[!MUST,implementation]:    exchange.
+
+  SECTION: [Security Considerations](#section-5)
+    TEXT[!SHOULD,exception]: If any of these apply to
+    TEXT[!SHOULD,exception]:    this new protocol identifier, the identifier SHOULD NOT be used in
+    TEXT[!SHOULD,exception]:    TLS configurations where it would be visible in the clear, and
+    TEXT[!SHOULD,exception]:    documents specifying such protocol identifiers SHOULD recommend
+    TEXT[!SHOULD,exception]:    against such unsafe use.
+
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc7405
   SECTION: [Terminal Values - Literal Text Strings](#section-2.1)
     TEXT[implementation]:    Literal text strings in ABNF may be either case sensitive or case
@@ -3691,13 +3736,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9113
     TEXT[!MUST]:    in the URI.
 
   SECTION: [Use of TLS Features](#section-9.2)
-    TEXT[!MUST]:    Implementations of HTTP/2 MUST use TLS version 1.2 [TLS12] or higher
-    TEXT[!MUST]:    for HTTP/2 over TLS.
-    TEXT[!SHOULD]: The general TLS usage guidance in [TLSBCP]
-    TEXT[!SHOULD]:    SHOULD be followed, with some additional restrictions that are
-    TEXT[!SHOULD]:    specific to HTTP/2.
-    TEXT[!MUST]:    The TLS implementation MUST support the Server Name Indication (SNI)
-    TEXT[!MUST]:    [TLS-EXT] extension to TLS.
+    TEXT[!MUST,implementation,test]:    Implementations of HTTP/2 MUST use TLS version 1.2 [TLS12] or higher
+    TEXT[!MUST,implementation,test]:    for HTTP/2 over TLS.
+    TEXT[!SHOULD,implementation]: The general TLS usage guidance in [TLSBCP]
+    TEXT[!SHOULD,implementation]:    SHOULD be followed, with some additional restrictions that are
+    TEXT[!SHOULD,implementation]:    specific to HTTP/2.
+    TEXT[!MUST,implementation,test]:    The TLS implementation MUST support the Server Name Indication (SNI)
+    TEXT[!MUST,implementation,test]:    [TLS-EXT] extension to TLS.
     TEXT[!MUST,exception]: If the server is identified by a domain
     TEXT[!MUST,exception]:    name [DNS-TERMS], clients MUST send the server_name TLS extension
     TEXT[!MUST,exception]:    unless an alternative mechanism to indicate the target host is used.
@@ -3706,42 +3751,42 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9113
     TEXT[!MAY]: An endpoint MAY immediately terminate an HTTP/2 connection that
     TEXT[!MAY]:    does not meet these TLS requirements with a connection error
     TEXT[!MAY]:    (Section 5.4.1) of type INADEQUATE_SECURITY.
-    TEXT[!MUST]:    A deployment of HTTP/2 over TLS 1.2 MUST disable compression.
-    TEXT[!MUST]:    A deployment of HTTP/2 over TLS 1.2 MUST disable renegotiation.
-    TEXT[!MUST]: An
-    TEXT[!MUST]:    endpoint MUST treat a TLS renegotiation as a connection error
-    TEXT[!MUST]:    (Section 5.4.1) of type PROTOCOL_ERROR.
-    TEXT[!MUST]:    An endpoint MAY use renegotiation to provide confidentiality
-    TEXT[!MUST]:    protection for client credentials offered in the handshake, but any
-    TEXT[!MUST]:    renegotiation MUST occur prior to sending the connection preface.
-    TEXT[!SHOULD]:    server SHOULD request a client certificate if it sees a renegotiation
-    TEXT[!SHOULD]:    request immediately after establishing a connection.
-    TEXT[!MUST]:    Implementations MUST support ephemeral key exchange sizes of at least
-    TEXT[!MUST]:    2048 bits for cipher suites that use ephemeral finite field Diffie-
-    TEXT[!MUST]:    Hellman (DHE) (Section 8.1.2 of [TLS12]) and 224 bits for cipher
-    TEXT[!MUST]:    suites that use ephemeral elliptic curve Diffie-Hellman (ECDHE)
-    TEXT[!MUST]:    [RFC8422].
+    TEXT[!MUST,implementation,test]:    A deployment of HTTP/2 over TLS 1.2 MUST disable compression.
+    TEXT[!MUST,implementation]:    A deployment of HTTP/2 over TLS 1.2 MUST disable renegotiation.
+    TEXT[!MUST,implementation]: An
+    TEXT[!MUST,implementation]:    endpoint MUST treat a TLS renegotiation as a connection error
+    TEXT[!MUST,implementation]:    (Section 5.4.1) of type PROTOCOL_ERROR.
+    TEXT[!MUST,implementation]:    An endpoint MAY use renegotiation to provide confidentiality
+    TEXT[!MUST,implementation]:    protection for client credentials offered in the handshake, but any
+    TEXT[!MUST,implementation]:    renegotiation MUST occur prior to sending the connection preface.
+    TEXT[!SHOULD,exception]:    server SHOULD request a client certificate if it sees a renegotiation
+    TEXT[!SHOULD,exception]:    request immediately after establishing a connection.
+    TEXT[!MUST,implementation]:    Implementations MUST support ephemeral key exchange sizes of at least
+    TEXT[!MUST,implementation]:    2048 bits for cipher suites that use ephemeral finite field Diffie-
+    TEXT[!MUST,implementation]:    Hellman (DHE) (Section 8.1.2 of [TLS12]) and 224 bits for cipher
+    TEXT[!MUST,implementation]:    suites that use ephemeral elliptic curve Diffie-Hellman (ECDHE)
+    TEXT[!MUST,implementation]:    [RFC8422].
     TEXT[!MUST,exception]: Clients MUST accept DHE sizes of up to 4096 bits.
     TEXT[!MAY]:    Endpoints MAY treat negotiation of key sizes smaller than the lower
     TEXT[!MAY]:    limits as a connection error (Section 5.4.1) of type
     TEXT[!MAY]:    INADEQUATE_SECURITY.
 
   SECTION: [TLS 1.2 Cipher Suites](#section-9.2.2)
-    TEXT[!SHOULD]:    A deployment of HTTP/2 over TLS 1.2 SHOULD NOT use any of the
-    TEXT[!SHOULD]:    prohibited cipher suites listed in Appendix A.
+    TEXT[!SHOULD,implementation]:    A deployment of HTTP/2 over TLS 1.2 SHOULD NOT use any of the
+    TEXT[!SHOULD,implementation]:    prohibited cipher suites listed in Appendix A.
     TEXT[!MAY]:    Endpoints MAY choose to generate a connection error (Section 5.4.1)
     TEXT[!MAY]:    of type INADEQUATE_SECURITY if one of the prohibited cipher suites is
     TEXT[!MAY]:    negotiated.
-    TEXT[!MUST]:    Implementations MUST NOT generate this error in reaction to the
-    TEXT[!MUST]:    negotiation of a cipher suite that is not prohibited.
-    TEXT[!MUST]: To avoid this
-    TEXT[!MUST]:    problem, which causes TLS handshake failures, deployments of HTTP/2
-    TEXT[!MUST]:    that use TLS 1.2 MUST support TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-    TEXT[!MUST]:    [TLS-ECDHE] with the P-256 elliptic curve [RFC8422].
+    TEXT[!MUST,implementation]:    Implementations MUST NOT generate this error in reaction to the
+    TEXT[!MUST,implementation]:    negotiation of a cipher suite that is not prohibited.
+    TEXT[!MUST,implementation,test]: To avoid this
+    TEXT[!MUST,implementation,test]:    problem, which causes TLS handshake failures, deployments of HTTP/2
+    TEXT[!MUST,implementation,test]:    that use TLS 1.2 MUST support TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+    TEXT[!MUST,implementation,test]:    [TLS-ECDHE] with the P-256 elliptic curve [RFC8422].
 
   SECTION: [TLS 1.3 Features](#section-9.2.3)
-    TEXT[!MUST]:    HTTP/2 servers MUST NOT send post-handshake TLS 1.3
-    TEXT[!MUST]:    CertificateRequest messages.
+    TEXT[!MUST,implementation]:    HTTP/2 servers MUST NOT send post-handshake TLS 1.3
+    TEXT[!MUST,implementation]:    CertificateRequest messages.
     TEXT[!MUST,exception]: HTTP/2 clients MUST treat a TLS post-
     TEXT[!MUST,exception]:    handshake CertificateRequest message as a connection error
     TEXT[!MUST,exception]:    (Section 5.4.1) of type PROTOCOL_ERROR.

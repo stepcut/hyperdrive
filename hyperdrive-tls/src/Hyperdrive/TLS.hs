@@ -114,6 +114,13 @@ newConfig cs = allocaBytes errorCap $ \err -> do
   p <- C.configNew (if csRole cs == Server then 1 else 0) (if csQuic cs then 1 else 0) err (fromIntegral errorCap)
   if p == nullPtr then Left . TLSError <$> peekCString err else do
     fp <- newForeignPtr C.p_configFree p
+    -- = https://www.rfc-editor.org/rfc/rfc7301#section-3.1
+    -- # The "extension_data" field of the
+    -- # ("application_layer_protocol_negotiation(16)") extension SHALL
+    -- # contain a "ProtocolNameList" value.
+    -- = https://www.rfc-editor.org/rfc/rfc7301#section-3.1
+    -- # Empty strings
+    -- # MUST NOT be included and byte strings MUST NOT be truncated.
     let alpnWire = B.concat [ B.cons (fromIntegral (B.length a)) a | a <- csALPN cs ]
         bad = any (\a -> B.null a || B.length a > 255) (csALPN cs)
     r <- withForeignPtr fp $ \c -> runAll

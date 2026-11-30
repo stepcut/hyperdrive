@@ -126,6 +126,16 @@ serveConnectionTLS settings timers server sock context app = do
             -- driver takes no input as the end
             chooseProtocol settings { settingsHTTP2 = Nothing } timer wake tls >>= \case
               Nothing -> pure ()
+              -- = https://www.rfc-editor.org/rfc/rfc7301#section-3.2
+              -- # The protocol identified in the
+              -- # "application_layer_protocol_negotiation" extension type in the
+              -- # ServerHello SHALL be definitive for the connection, until
+              -- # renegotiated.
+              -- = https://www.rfc-editor.org/rfc/rfc7301#section-3.2
+              -- # The server SHALL NOT respond with a selected protocol
+              -- # and subsequently use a different protocol for application data
+              -- # exchange.
+              -- (h2 is selected only when HTTP/2 is on, so the two agree)
               Just (_, first) -> case (alpn, settingsHTTP2 settings) of
                 (Just "h2", Just config) -> serveHTTP2 settings config timer wake tls context' app first
                 _ -> serveHTTP1 settings timer wake tls context' app first)

@@ -1,0 +1,141 @@
+target = "https://www.rfc-editor.org/rfc/rfc7301#section-3.1"
+
+# The Application-Layer Protocol Negotiation Extension
+#
+#    A new extension type ("application_layer_protocol_negotiation(16)")
+#    is defined and MAY be included by the client in its "ClientHello"
+#    message.
+# 
+#    enum {
+#        application_layer_protocol_negotiation(16), (65535)
+#    } ExtensionType;
+# 
+#    The "extension_data" field of the
+#    ("application_layer_protocol_negotiation(16)") extension SHALL
+#    contain a "ProtocolNameList" value.
+# 
+#    opaque ProtocolName<1..2^8-1>;
+# 
+#    struct {
+#        ProtocolName protocol_name_list<2..2^16-1>
+#    } ProtocolNameList;
+# 
+#    "ProtocolNameList" contains the list of protocols advertised by the
+#    client, in descending order of preference.  Protocols are named by
+#    IANA-registered, opaque, non-empty byte strings, as described further
+#    in Section 6 ("IANA Considerations") of this document.  Empty strings
+#    MUST NOT be included and byte strings MUST NOT be truncated.
+# 
+#    Servers that receive a ClientHello containing the
+#    "application_layer_protocol_negotiation" extension MAY return a
+#    suitable protocol selection response to the client.  The server will
+#    ignore any protocol name that it does not recognize.  A new
+#    ServerHello extension type
+#    ("application_layer_protocol_negotiation(16)") MAY be returned to the
+#    client within the extended ServerHello message.  The "extension_data"
+#    field of the ("application_layer_protocol_negotiation(16)") extension
+#    is structured the same as described above for the client
+#    "extension_data", except that the "ProtocolNameList" MUST contain
+#    exactly one "ProtocolName".
+# 
+#    Therefore, a full handshake with the
+#    "application_layer_protocol_negotiation" extension in the ClientHello
+#    and ServerHello messages has the following flow (contrast with
+#    Section 7.3 of [RFC5246]):
+# 
+#    Client                                              Server
+# 
+#    ClientHello                     -------->       ServerHello
+#      (ALPN extension &                               (ALPN extension &
+#       list of protocols)                              selected protocol)
+#                                                    Certificate*
+#                                                    ServerKeyExchange*
+#                                                    CertificateRequest*
+#                                    <--------       ServerHelloDone
+#    Certificate*
+#    ClientKeyExchange
+#    CertificateVerify*
+#    [ChangeCipherSpec]
+#    Finished                        -------->
+#                                                    [ChangeCipherSpec]
+#                                    <--------       Finished
+#    Application Data                <------->       Application Data
+# 
+#                                  Figure 1
+# 
+#    * Indicates optional or situation-dependent messages that are not
+#    always sent.
+# 
+#    An abbreviated handshake with the
+#    "application_layer_protocol_negotiation" extension has the following
+#    flow:
+# 
+#    Client                                              Server
+# 
+#    ClientHello                     -------->       ServerHello
+#      (ALPN extension &                               (ALPN extension &
+#       list of protocols)                              selected protocol)
+#                                                    [ChangeCipherSpec]
+#                                    <--------       Finished
+#    [ChangeCipherSpec]
+#    Finished                        -------->
+#    Application Data                <------->       Application Data
+# 
+#                                  Figure 2
+# 
+#    Unlike many other TLS extensions, this extension does not establish
+#    properties of the session, only of the connection.  When session
+#    resumption or session tickets [RFC5077] are used, the previous
+#    contents of this extension are irrelevant, and only the values in the
+#    new handshake messages are considered.
+
+[[spec]]
+level = "MAY"
+quote = '''
+A new extension type ("application_layer_protocol_negotiation(16)")
+is defined and MAY be included by the client in its "ClientHello"
+message.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+The "extension_data" field of the
+("application_layer_protocol_negotiation(16)") extension SHALL
+contain a "ProtocolNameList" value.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+Empty strings
+MUST NOT be included and byte strings MUST NOT be truncated.
+'''
+
+[[spec]]
+level = "MAY"
+quote = '''
+Servers that receive a ClientHello containing the
+"application_layer_protocol_negotiation" extension MAY return a
+suitable protocol selection response to the client.
+'''
+
+[[spec]]
+level = "MAY"
+quote = '''
+A new
+ServerHello extension type
+("application_layer_protocol_negotiation(16)") MAY be returned to the
+client within the extended ServerHello message.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+The "extension_data"
+field of the ("application_layer_protocol_negotiation(16)") extension
+is structured the same as described above for the client
+"extension_data", except that the "ProtocolNameList" MUST contain
+exactly one "ProtocolName".
+'''
+

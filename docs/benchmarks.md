@@ -1877,6 +1877,34 @@ compare builds made the same way):
 Chunked is now 4% faster than on 9.10. Minimal and browser run code the
 change does not touch; their ±1.5% is the build's layout.
 
+## 2026-11-30: idle TLS connections (docs/tls-design.md, T8)
+
+`bench/idle.py PORT PID 10000 MODE` against each bench server, built on
+GHC 9.14 at 3a78848 plus the TLS citations (no code change), a fresh
+process for each, `-N8`; RSS growth over 10,000 connections, two seconds
+after the last one opened. The client sets `TCP_NODELAY` and, for h2,
+acknowledges the server's SETTINGS (else the server may end the
+connection, RFC 9113 Section 6.5.3).
+
+| bytes an idle connection | hyperdrive | warp(-tls) |
+|---|---|---|
+| plain TCP, nothing sent | 21,060 | 21,137 |
+| TCP to a TLS listener, no ClientHello | 28,562 | 22,770 |
+| TLS (ECDSA P-256, TLS 1.3, X25519MLKEM768 for us), ALPN http/1.1, then nothing | 43,194 | 104,097 |
+| TLS, ALPN h2, prefaces and SETTINGS exchanged, then nothing | 51,564 | 178,435 |
+
+hyperdrive keeps a TLS connection in 40% of warp-tls's memory, and an
+HTTP/2 one in 29%. Its TLS session is made at accept, so a connection
+that has sent nothing costs 7.5 KB more than in cleartext; warp-tls
+waits for the ClientHello.
+
+A request made alongside the 10,000 is not timed here: hyperdrive's
+default limit is 10,000 connections (`settingsMaxConnections`), so the
+10,001st waits for a slot, which the handshake timeout (10 s) or the
+idle timeout (60 s) frees; warp has no limit. `idle.py` now times the
+request from its connect, so that the wait shows (50-56 s, or 3.7 s for
+connections waiting for their ClientHello).
+
 ## Experiments for later: what a large gain would take
 
 Not planned for soon (the user, 2026-11-24); set down so that they are

@@ -1,0 +1,57 @@
+target = "https://www.rfc-editor.org/rfc/rfc7301#section-3.2"
+
+# Protocol Selection
+#
+#    It is expected that a server will have a list of protocols that it
+#    supports, in preference order, and will only select a protocol if the
+#    client supports it.  In that case, the server SHOULD select the most
+#    highly preferred protocol that it supports and that is also
+#    advertised by the client.  In the event that the server supports no
+#    protocols that the client advertises, then the server SHALL respond
+#    with a fatal "no_application_protocol" alert.
+# 
+#    enum {
+#        no_application_protocol(120),
+#        (255)
+#    } AlertDescription;
+# 
+#    The protocol identified in the
+#    "application_layer_protocol_negotiation" extension type in the
+#    ServerHello SHALL be definitive for the connection, until
+#    renegotiated.  The server SHALL NOT respond with a selected protocol
+#    and subsequently use a different protocol for application data
+#    exchange.
+
+[[spec]]
+level = "SHOULD"
+quote = '''
+In that case, the server SHOULD select the most
+highly preferred protocol that it supports and that is also
+advertised by the client.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+In the event that the server supports no
+protocols that the client advertises, then the server SHALL respond
+with a fatal "no_application_protocol" alert.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+The protocol identified in the
+"application_layer_protocol_negotiation" extension type in the
+ServerHello SHALL be definitive for the connection, until
+renegotiated.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+The server SHALL NOT respond with a selected protocol
+and subsequently use a different protocol for application data
+exchange.
+'''
+

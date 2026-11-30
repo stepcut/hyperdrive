@@ -204,6 +204,14 @@ chosen at build time), once HTTP/1.1 and HTTP/2 over TLS work on
 AWS-LC; the benchmarks pick the default, as D3 says. Simpler after T5.
 Recommended at the end of step 7.
 
+*Postponed (the user, 2026-11-30), kept as planned.* What it would bring
+is not speed (AWS-LC is the faster, and OpenSSL 3.x contends across
+threads) but an LTS to 2030, the distributions' default library, a
+second QUIC interface (`SSL_set_quic_tls_cbs`), and a check that
+`hd_tls.h` is ours and not AWS-LC's shape. That check is worth most
+once HTTP/3 has used the interface's QUIC half, so it waits until then;
+the rest of T8/T10 and HTTP/3 come first.
+
 **T10. Tests and assurance.** In hyperdrive-server's tests: a TLS
 client from the shim's client side (as `H2Client` is HTTP/2's), for
 handshakes, ALPN's choice, requests over both protocols, the handshake
@@ -241,7 +249,7 @@ later. Recommended.
 3. Benchmarks against warp-tls over HTTP/1.1 (T8), quiet machine.
 4. HTTP/2 through ALPN, h2spec over TLS, the h2load comparisons.
 5. OpenSSL 3.5 behind the interface, and the benchmarks that pick the
-   default (T9).
+   default (T9). Postponed until HTTP/3 has used the interface (T9).
 
 ## As built: step 1, the shim (2026-11-27)
 
@@ -328,6 +336,46 @@ it is an HTTP/1.1 request (`[h2c]` in `scripts/h2spec-expected.txt`).
 `bench/local.project` gained `hyperdrive-tls` (the h2spec script had
 not built since step 2).
 
+## As built: the rest of T8 and T10 (2026-11-30)
+
+**RFC 9113 Section 9.2 and RFC 7301 in duvet.** Duvet now reads the
+shim's C (`hyperdrive-tls/cbits/*.c`, `//=` and `//#`), where most of
+9.2 is met, and RFC 7301 is a specification of its own. Every MUST and
+SHOULD of 9.2-9.2.3 and of RFC 7301 is cited where it is met or is an
+exception with its reason: the client's (RFC 7301 3.1's first MAY, 9.2's
+SNI by clients, 9.2.1's DHE sizes for clients, 9.2.3's client rule),
+RFC 7301 Section 5's advice on new identifiers (registration), and
+9.2.1's SHOULD to request a client certificate on a renegotiation
+request (`no-client-certs`: no client certificates, T2; a renegotiation
+is refused with a fatal alert in any case). Read in AWS-LC's source
+(`ssl/s3_pkt.cc`, `ssl_lib.cc`): a TLS 1.2 server refuses every
+renegotiation with a fatal `no_renegotiation` alert, which ends the
+connection, so no GOAWAY follows it (Section 5.4.1's GOAWAY is a
+SHOULD). Section 9.2.2's mandatory suite needs an RSA certificate and
+P-256 among the groups, as in the default list: a deployment with an
+ECDSA certificate alone does not meet it. New tests in hyperdrive-tls, from a ClientHello built by hand where
+AWS-LC's client cannot express it: TLS 1.1 refused with
+`protocol_version`; DEFLATE alone refused, DEFLATE with null answered
+with null; nothing in common answered with a fatal
+`no_application_protocol` (120); ECDHE-RSA-AES128-GCM-SHA256 over P-256
+with TLS 1.2. Three new C mutants, caught (22 of 22 in hd_tls.c); the
+lowest version set in `hd_tls_config_new` cannot be mutated usefully,
+since `newConfig` sets the versions again from `csVersions`, whose type
+has only TLS 1.2 and 1.3.
+
+**Memory at 10,000 idle connections** (`bench/idle.py PORT PID N MODE`,
+docs/benchmarks.md, "2026-11-30: idle TLS connections"): 21 KB a
+cleartext connection, 29 KB a TLS one waiting for its ClientHello,
+43 KB after an HTTP/1.1 handshake, 52 KB for HTTP/2 after the prefaces;
+warp-tls 23, 104 and 178 KB. Two things seen on the way, open:
+a TLS session is made at accept, before any octet arrives (7.5 KB a
+connection that may never send one; it could wait for the first
+octets); and a client without `TCP_NODELAY` waits 40 ms for its first
+write after the handshake, since we send nothing after our Finished (no
+tickets) for its Nagle to be released by, and the kernel delays the ACK.
+Real clients (browsers, curl, Go, h2load) set `TCP_NODELAY`; warp-tls
+sends tickets and so is not affected.
+
 ## Decisions in short
 
 - **T1.** TLS as a `Transport` over the socket's: decrypt what is held
@@ -352,7 +400,7 @@ not built since step 2).
 - **T8.** Benchmarks against warp-tls (HTTPS, h2, handshake rate), the
   negotiated group recorded, memory at 10,000 idle connections.
 - **T9.** OpenSSL 3.5 behind the same interface at the end; benchmarks
-  pick the default.
+  pick the default. Postponed until after HTTP/3 (2026-11-30).
 - **T10.** A TLS test client and the robustness cases, h2spec over TLS,
   the shim brought up to standard, RFC 9113 Section 9.2 and RFC 7301 in
   duvet.

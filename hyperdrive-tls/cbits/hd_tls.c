@@ -86,6 +86,26 @@ static int select_alpn(SSL *ssl, const uint8_t **out, uint8_t *out_len,
      protocol of its first list that is in its second, so ours goes
      first (RFC 7301: the server selects; with none in common,
      no_application_protocol) */
+  //= https://www.rfc-editor.org/rfc/rfc7301#section-3.2
+  //# In that case, the server SHOULD select the most
+  //# highly preferred protocol that it supports and that is also
+  //# advertised by the client.
+  //= https://www.rfc-editor.org/rfc/rfc7301#section-3.2
+  //# In the event that the server supports no
+  //# protocols that the client advertises, then the server SHALL respond
+  //# with a fatal "no_application_protocol" alert.
+  //= https://www.rfc-editor.org/rfc/rfc7301#section-3.1
+  //# Servers that receive a ClientHello containing the
+  //# "application_layer_protocol_negotiation" extension MAY return a
+  //# suitable protocol selection response to the client.
+  //= https://www.rfc-editor.org/rfc/rfc7301#section-3.1
+  //# The "extension_data"
+  //# field of the ("application_layer_protocol_negotiation(16)") extension
+  //# is structured the same as described above for the client
+  //# "extension_data", except that the "ProtocolNameList" MUST contain
+  //# exactly one "ProtocolName".
+  /* one protocol, which AWS-LC writes as the ServerHello's list; with
+     SSL_TLSEXT_ERR_ALERT_FATAL it sends no_application_protocol */
   uint8_t *selected;
   if (SSL_select_next_proto(&selected, out_len, c->alpn, (unsigned)c->alpn_len, in, in_len)
       != OPENSSL_NPN_NEGOTIATED)
@@ -144,11 +164,45 @@ hd_tls_config *hd_tls_config_new(int server, int quic, char *err, size_t errcap)
   c->ctx = SSL_CTX_new(TLS_method());
   if (!c->ctx) { take_error(err, errcap, "SSL_CTX_new"); free(c); return NULL; }
   /* RFC 9113 Section 9.2: TLS 1.2 or later; QUIC needs TLS 1.3 */
+  //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2
+  //# Implementations of HTTP/2 MUST use TLS version 1.2 [TLS12] or higher
+  //# for HTTP/2 over TLS.
+  //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2
+  //# The general TLS usage guidance in [TLSBCP]
+  //# SHOULD be followed, with some additional restrictions that are
+  //# specific to HTTP/2.
+  /* (newConfig then sets the versions from csVersions, whose type has
+     only TLS 1.2 and 1.3: hd_tls_config_set_versions decides) */
+  /* RFC 9325's main points: TLS 1.2 or 1.3 only, AEAD suites with
+     ephemeral key exchange only, no compression, no renegotiation, our
+     preference order; the rest (certificates, HSTS) is the deployment's */
   SSL_CTX_set_min_proto_version(c->ctx, quic ? TLS1_3_VERSION : TLS1_2_VERSION);
   SSL_CTX_set_max_proto_version(c->ctx, TLS1_3_VERSION);
   /* RFC 9113 Section 9.2.2 and Appendix A: TLS 1.2 with ephemeral key
      exchange and AEAD ciphers only, for the whole listener, so that h2
      cannot be negotiated over a prohibited suite (T2) */
+  //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2.2
+  //# A deployment of HTTP/2 over TLS 1.2 SHOULD NOT use any of the
+  //# prohibited cipher suites listed in Appendix A.
+  //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2.2
+  //# To avoid this
+  //# problem, which causes TLS handshake failures, deployments of HTTP/2
+  //# that use TLS 1.2 MUST support TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+  //# [TLS-ECDHE] with the P-256 elliptic curve [RFC8422].
+  /* (with an RSA certificate, and P-256 among the groups, as in the
+     default list; an ECDSA certificate alone cannot use the suite) */
+  //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2.2
+  //# Implementations MUST NOT generate this error in reaction to the
+  //# negotiation of a cipher suite that is not prohibited.
+  /* hyperdrive never sends INADEQUATE_SECURITY: only these suites can be
+     negotiated */
+  //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2.1
+  //# Implementations MUST support ephemeral key exchange sizes of at least
+  //# 2048 bits for cipher suites that use ephemeral finite field Diffie-
+  //# Hellman (DHE) (Section 8.1.2 of [TLS12]) and 224 bits for cipher
+  //# suites that use ephemeral elliptic curve Diffie-Hellman (ECDHE)
+  //# [RFC8422].
+  /* no DHE suites; ECDHE over X25519 or P-256 (and P-384 if asked) */
   if (!SSL_CTX_set_strict_cipher_list(c->ctx,
         "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
         "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
@@ -162,6 +216,29 @@ hd_tls_config *hd_tls_config_new(int server, int quic, char *err, size_t errcap)
        resumption (T7): no TLS 1.3 tickets, no TLS 1.2 session cache.
        Renegotiation needs nothing: AWS-LC as a server rejects every one
        (RFC 9113 Section 9.2.1). */
+    //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2.1
+    //# A deployment of HTTP/2 over TLS 1.2 MUST disable renegotiation.
+    //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2.1
+    //# An
+    //# endpoint MUST treat a TLS renegotiation as a connection error
+    //# (Section 5.4.1) of type PROTOCOL_ERROR.
+    //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2.1
+    //# An endpoint MAY use renegotiation to provide confidentiality
+    //# protection for client credentials offered in the handshake, but any
+    //# renegotiation MUST occur prior to sending the connection preface.
+    /* a ClientHello after the handshake fails the session with a fatal
+       no_renegotiation alert, which ends the connection: no GOAWAY can
+       follow a TLS error (Section 5.4.1 asks it with a SHOULD); AWS-LC's
+       ssl/s3_pkt.cc and ssl_lib.cc, ssl_do_post_handshake */
+    //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2.1
+    //# A deployment of HTTP/2 over TLS 1.2 MUST disable compression.
+    /* AWS-LC has no TLS compression: it chooses the null method, and
+       refuses a ClientHello without it */
+    //= https://www.rfc-editor.org/rfc/rfc9113#section-9.2.3
+    //# HTTP/2 servers MUST NOT send post-handshake TLS 1.3
+    //# CertificateRequest messages.
+    /* no client certificates: SSL_CTX_set_verify is never called, so no
+       CertificateRequest at all */
     SSL_CTX_set_options(c->ctx, SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_NO_TICKET);
     SSL_CTX_set_session_cache_mode(c->ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_alpn_select_cb(c->ctx, select_alpn, c);
@@ -401,6 +478,9 @@ int hd_tls_key_update(hd_tls *t) {
 const uint8_t *hd_tls_alpn(hd_tls *t, unsigned *len) {
   const uint8_t *p; SSL_get0_alpn_selected(t->ssl, &p, len); return p;
 }
+//= https://www.rfc-editor.org/rfc/rfc9113#section-9.2
+//# The TLS implementation MUST support the Server Name Indication (SNI)
+//# [TLS-EXT] extension to TLS.
 const char *hd_tls_servername(hd_tls *t) { return SSL_get_servername(t->ssl, TLSEXT_NAMETYPE_host_name); }
 int hd_tls_version(hd_tls *t) { return SSL_version(t->ssl); }
 const char *hd_tls_cipher(hd_tls *t) {

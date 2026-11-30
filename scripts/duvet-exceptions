@@ -42,6 +42,7 @@ REASONS = {
     "response-recipient": "Applies to recipients of responses (clients, caches and proxies); hyperdrive only receives requests.",
     "unused-permission":  "A permission hyperdrive does not use: it does not cache responses.",
     "no-push":      "Applies to sending server push, which hyperdrive does not do (docs/http2-core-design.md, D7).",
+    "no-client-certs": "Applies to requesting client certificates, which hyperdrive does not do (docs/tls-design.md, T2); a renegotiation is refused with a fatal alert in any case.",
     "ws-stripped":  "Deliberately not followed: whitespace around a field value is removed, as HTTP/1.1 removes it, rather than making the message malformed. Of nine implementations surveyed only h2o refuses it, and enforcing it broke real deployments (docs/http2-core-design.md, D11).",
 }
 
@@ -130,6 +131,7 @@ OVERRIDES = {
         ("8.4.1",  "PUSH_PROMISE frames MUST NOT be sent by the client"): "client",
         ("9.2",    "If the server is identified by a domain name"): "client",
         ("10.5",   "A client that accepts server push"): "client",
+        ("9.2.1",  "A server SHOULD request a client certificate"): "no-client-certs",
         # D7: the server never pushes. The rules on receiving a
         # PUSH_PROMISE stay in scope: the server refuses every one
         # (8.4), which meets them.
@@ -149,6 +151,14 @@ OVERRIDES = {
         ("10.4",   "Pushed responses for which an origin server"): "client",
         # D11, after the survey of implementations
         ("8.2.1",  "* A field value MUST NOT start or end with an ASCII whitespace"): "ws-stripped",
+    },
+    "rfc7301": {
+        # what a client's ClientHello may carry
+        ("3.1",  "A new extension type"): "client",
+        # the server's ServerHello, described by reference to the client's
+        ("3.1",  "The \"extension_data\" field of the"): None,
+        # advice to whoever defines a new protocol identifier
+        ("5", ""): "registration",
     },
     "rfc7541": {
         # forwarding a field, which only an intermediary does
