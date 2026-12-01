@@ -126,3 +126,8 @@ file: cbits/hd_tls.c
 why: input fed ends the starved state, else a read after a WANT_READ never looks again
 - t->starved = 0;
 + (void)0;
+
+file: cbits/hd_tls.c
+why: no SHA-1 signatures (RFC 9155)
+- SSL_SIGN_RSA_PKCS1_SHA512 };
++ SSL_SIGN_RSA_PKCS1_SHA512, SSL_SIGN_ECDSA_SHA1 };

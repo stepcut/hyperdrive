@@ -49,7 +49,90 @@ h2Tests = testGroup "HTTP/2 over h2c (docs/http2-driver-design.md)"
   , testProperty "a dead connection's handlers are killed after the grace period (C2)" prop_deadHandlers
   , testProperty "which protocol: the preface in pieces; h2c off" prop_choice
   , testProperty "a client that stops reading: the connection ends after the write timeout" prop_stopReading
+  , knownAttacks
   ]
+
+-- | Known attacks that need the driver as well as the core (most are
+-- tested in the core: hyperdrive-http2's StreamTests and ConnectionTests,
+-- and docs/http2-core-design.md, "Known attacks").
+knownAttacks :: TestTree
+knownAttacks = testGroup "known attacks, end to end"
+  [ testProperty "CVE-2019-9517 (internal data buffering): see 'a client that stops reading'" (once True)
+  , testProperty "CVE-2019-9512 (ping flood): PINGs to a client that does not read end the connection" (once (prop_controlFlood (renderPing False "12345678")))
+  , testProperty "CVE-2019-9515 (settings flood): SETTINGS to a client that does not read end the connection" (once (prop_controlFlood (renderSettings [])))
+  , testProperty "h2c upgrade smuggling: Upgrade: h2c is answered as HTTP/1.1, never 101" prop_h2cUpgrade
+  , testProperty "connection floods: at the limit, a new connection waits for a slot" prop_connectionLimit
+  ]
+
+-- A frame the server must answer (PING, SETTINGS), 20,000 times from a
+-- client that has stopped reading: the answers owed are capped at 10,000
+-- (docs/http2-core-design.md, D9), so the connection ends at once rather
+-- than queueing them, well before the write timeout.
+prop_controlFlood :: ByteString -> Property
+prop_controlFlood frame = monadicIO $ do
+  (ended, took) <- run $ do
+    (t, pipe) <- memoryTransport
+    clientTakes pipe 1000
+    clientSend pipe (B.concat (connectionPreface : renderSettings [] : replicate 20000 frame))
+    tmp <- getTemporaryDirectory
+    lg <- Log <$> newIORef Nothing <*> newEmptyMVar <*> newEmptyMVar <*> pure tmp
+    let settings = defaultSettings
+          { settingsTimerResolution = 10000, settingsOnException = \_ -> pure ()
+          , settingsTimeouts = defaultTimeouts { timeoutWrite = 30000000, timeoutLinger = 100000 } }
+    start <- getMonotonicTimeNSec
+    ended <- withTimers 10000 $ \timers ->
+      timeout 10000000 (serveConnection settings timers t (Context (SockAddrInet 0 0) (SockAddrInet 0 0) False) (app lg))
+    end <- getMonotonicTimeNSec
+    pure (ended, fromIntegral (end - start) / 1e9 :: Double)
+  monitor (counterexample (show (ended, took)))
+  -- the write timeout is 30 s: ending within 5 is the cap's doing
+  assert (ended == Just ())
+  assert (took < 5)
+
+-- H2C smuggling (Bishop Fox, 2020): a proxy that forwards an HTTP/1.1
+-- Upgrade: h2c and then the server's HTTP/2 gives the client a channel
+-- the proxy no longer inspects. The server never upgrades (D2: h2c by
+-- prior knowledge only): the request is answered as HTTP/1.1, and an
+-- HTTP/2 preface after it is not HTTP/2.
+prop_h2cUpgrade :: Property
+prop_h2cUpgrade = once $ monadicIO $ do
+  out <- run $ withH2 id $ \_ srv _ -> do
+    c <- connectRaw (serverPort srv)
+    SB.sendAll c (B.concat [ "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade, HTTP2-Settings\r\n"
+                           , "Upgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAoAAAAAIAAAAA\r\n\r\n" ])
+    first <- recvUntilClosed c 300000
+    SB.sendAll c (connectionPreface <> renderSettings [])
+    later <- recvUntilClosed c 2000000
+    S.close c
+    pure (first, later)
+  monitor (counterexample (show out))
+  let (first, later) = out
+  assert ("HTTP/1.1 200" `B.isPrefixOf` first && not ("101" `B.isInfixOf` B.take 12 first))
+  -- the preface read as an HTTP/1.1 request (PRI * HTTP/2.0): refused
+  -- with 505, not answered with SETTINGS
+  assert (B.null later || any (`B.isPrefixOf` later) ["HTTP/1.1 4", "HTTP/1.1 505"])
+
+-- Connection floods: at settingsMaxConnections, accepting waits (C2):
+-- a third connection is not served while two are open, and is once one
+-- of them closes.
+prop_connectionLimit :: Property
+prop_connectionLimit = once $ monadicIO $ do
+  r <- run $ withH2 (\s -> s { settingsMaxConnections = Just 2 }) $ \_ srv _ -> do
+    a <- connectRaw (serverPort srv)
+    b <- connectRaw (serverPort srv)
+    threadDelay 100000
+    c <- connectRaw (serverPort srv)
+    SB.sendAll c "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    waiting <- timeout 300000 (SB.recv c 4096)
+    S.close a
+    served <- timeout 2000000 (SB.recv c 4096)
+    mapM_ S.close [b, c]
+    pure (waiting, served)
+  monitor (counterexample (show r))
+  let (waiting, served) = r
+  assert (waiting == Nothing)
+  assert (maybe False ("HTTP/1.1 200" `B.isPrefixOf`) served)
+
 
 ------------------------------------------------------------------------------
 -- the application

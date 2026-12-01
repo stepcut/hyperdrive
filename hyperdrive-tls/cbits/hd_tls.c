@@ -244,6 +244,19 @@ hd_tls_config *hd_tls_config_new(int server, int quic, char *err, size_t errcap)
     SSL_CTX_set_options(c->ctx, SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_NO_TICKET);
     SSL_CTX_set_session_cache_mode(c->ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_alpn_select_cb(c->ctx, select_alpn, c);
+    /* AWS-LC's own order of signatures, without SHA-1 (RFC 9155, which
+       deprecates it in TLS 1.2; testssl.sh flagged ECDSA+SHA1): a TLS
+       1.2 client that can verify nothing else is refused */
+    static const uint16_t sigalgs[] = {
+      SSL_SIGN_ED25519, SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA256,
+      SSL_SIGN_RSA_PKCS1_SHA256, SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA384,
+      SSL_SIGN_RSA_PKCS1_SHA384, SSL_SIGN_ECDSA_SECP521R1_SHA512, SSL_SIGN_RSA_PSS_RSAE_SHA512,
+      SSL_SIGN_RSA_PKCS1_SHA512 };
+    if (!SSL_CTX_set_signing_algorithm_prefs(c->ctx, sigalgs, sizeof sigalgs / sizeof sigalgs[0])) {
+      take_error(err, errcap, "signature algorithms");
+      hd_tls_config_free(c);
+      return NULL;
+    }
   }
   return c;
 }

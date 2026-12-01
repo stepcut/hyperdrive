@@ -35,6 +35,7 @@ streamTests = testGroup "The connection core: streams and field blocks (C4, C6, 
   , testProperty "credit: windows, Consumed, WINDOW_UPDATE at half, credit given back (C3, D6)" prop_credit
   , testProperty "100 (Continue) on the first read with nothing queued (C9)" prop_continue
   , testProperty "small slices of a large buffer are copied (C3)" prop_copy
+  , testProperty "MadeYouReset (CVE-2025-8671): streams the server resets keep their slots and cost budget" prop_madeYouReset
   ]
 
 ------------------------------------------------------------------------------
@@ -294,6 +295,49 @@ prop_refusals = once $ conjoin
       in closed (snd (run (received (malformed 999)))) === False
          .&&. closed (snd (run (received (malformed 1000)))) === True
   ]
+
+-- MadeYouReset (CVE-2025-8671, 2025): the client makes the server reset
+-- streams (a stream error it provokes) instead of resetting them itself,
+-- so that a server which frees a stream's slot at its reset, its handler
+-- still running, does unbounded work while the client stays under
+-- SETTINGS_MAX_CONCURRENT_STREAMS and sends no RST_STREAM a rapid-reset
+-- defence would count. Here a reset stream keeps its slot until its
+-- handler returns (C6), whoever reset it, and every stream error costs
+-- one of the budget.
+prop_madeYouReset :: Property
+prop_madeYouReset = once $ conjoin
+  [ counterexample (name ++ ": 100 reset streams whose handlers still run, the next refused") $
+      let bs = blocks (replicate 101 hs)
+          provoked = B.concat [headers sid end b <> provoke sid | (sid, b) <- zip sids (take 100 bs)]
+          outs = snd (run (received (provoked <> headers 201 False (last bs))))
+      in counterexample (show (take 3 (seen outs), take 2 (aborted outs), drop 98 (seen outs))) $
+           length (aborted outs) === 100
+           .&&. length [() | SeenReset _ code <- seen outs, code == expected] === 100
+           .&&. [s' | SeenReset s' RefusedStream <- seen outs] === [201]
+  | (name, hs, end, provoke, expected) <- kinds ]
+  .&&. conjoin
+  [ counterexample (name ++ ": each provoked reset costs one, the handler done or not") $
+      let resets n = foldl (\(c, outs) i ->
+                              let [b] = blocks [hs]
+                                  sid = 2 * i + 1
+                                  (c1, o1) = step 0 (Received (headers sid end b <> provoke sid)) c
+                                  (c2, o2) = step 0 (HandlerDone (StreamId sid)) c1
+                              in (c2, outs ++ o1 ++ o2))
+                           (run (received ""))
+                           [0 .. n - 1]
+      in closed (snd (resets (999 :: Word32))) === False .&&. closed (snd (resets 1000)) === True
+  | (name, hs, end, provoke, _) <- kinds ]
+  .&&. counterexample "a WINDOW_UPDATE of 0 on a stream ends the connection (F2: Section 5.4 lets the core widen a stream error), so it cannot be repeated" (
+      let [b] = blocks [post]
+      in seen (snd (run (received (headers 1 False b <> rawFrame 8 0 1 (B.pack [0, 0, 0, 0])))))
+           === [SeenGoAway ProtocolError])
+  where
+    sids = [2 * i + 1 | i <- [0 .. 99]] :: [Word32]
+    declared = post ++ [("content-length", "1")]
+    kinds =
+      [ ("a stream window past 2^31-1", post, False, \sid -> rawFrame 8 0 sid (B.pack [0x7f, 0xff, 0xff, 0xff]), FlowControlError)
+      , ("content beyond its content-length", declared, False, \sid -> dataFrames sid False "ab", ProtocolError)
+      , ("DATA after the request's end", base, True, \sid -> dataFrames sid False "a", StreamClosed) ]
 
 prop_streams :: Property
 prop_streams = once $ conjoin

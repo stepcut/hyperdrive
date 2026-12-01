@@ -397,6 +397,17 @@ against T7; sending h2's SETTINGS at once would fix h2 only. A test (the
 fastest of three first requests from a client with Nagle on, under 20
 ms) and two mutants, caught.
 
+**Known attacks, from outside** (2026-11-30): testssl.sh 3.2.3 against
+the bench server found no vulnerability (Heartbleed, CCS, ROBOT, CRIME,
+BREACH, POODLE, SWEET32, FREAK, DROWN, Logjam, BEAST, Lucky13, RC4,
+Winshock; a client's renegotiation refused) and one weakness: TLS 1.2
+offered ECDSA+SHA1 signatures. Now the server signs with AWS-LC's own
+order without SHA-1 (RFC 9155; a test, a mutant): a TLS 1.2 client that
+can verify nothing else is refused. New server tests for T10's cases: a
+client's flights an octet at a time or after pauses, and 100 handshakes
+at once with one step at a time (the cap queues, refuses no one).
+tlsfuzzer: see `scripts/tlsfuzzer`.
+
 **m1's cost over TLS found** (docs/benchmarks.md, "2026-11-30: a buffer
 for each TLS session"): `TLS.receive` allocated 16 KiB a call, found or
 not, so the collector ran seven times as often. A buffer for each

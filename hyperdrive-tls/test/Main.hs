@@ -4,6 +4,7 @@
 module Main (main) where
 
 import Data.ByteString (ByteString)
+import Data.Maybe (isJust)
 import Data.Word (Word16, Word8)
 import qualified Data.ByteString as B
 import qualified Data.Map.Strict as M
@@ -33,6 +34,7 @@ main = defaultMain $ testGroup "hyperdrive-tls"
   , testProperty "TLS 1.1 refused with protocol_version" (once prop_tls11)
   , testProperty "no compression: DEFLATE alone refused, null chosen" (once prop_noCompression)
   , testProperty "TLS 1.2 with ECDHE-RSA-AES128-GCM-SHA256 over P-256 (RFC 9113 9.2.2)" (once prop_h2Mandatory)
+  , testProperty "no SHA-1 signatures: a TLS 1.2 client offering only ECDSA+SHA1 is refused (RFC 9155)" (once prop_noSha1)
   , testProperty "QUIC: the handshake by level, secrets agreeing" (once prop_quic)
   ]
 
@@ -348,7 +350,11 @@ fatalAlert out
 -- compression methods, and for TLS 1.2's ECDHE the groups P-256, point
 -- formats, and the signatures of the test keys.
 rawHello :: Word16 -> [Word16] -> [Word8] -> ByteString
-rawHello version suites compressions = B.pack (record 0x16 handshakeMsg)
+rawHello version suites compressions = rawHelloSigning version suites compressions [0x0403, 0x0804]
+
+-- | The same, offering these signature algorithms.
+rawHelloSigning :: Word16 -> [Word16] -> [Word8] -> [Int] -> ByteString
+rawHelloSigning version suites compressions sigs = B.pack (record 0x16 handshakeMsg)
   where
     handshakeMsg = 1 : u24 (length body) ++ body
     body = u16 (fromIntegral version) ++ replicate 32 0x2a ++ [0]
@@ -357,7 +363,7 @@ rawHello version suites compressions = B.pack (record 0x16 handshakeMsg)
         ++ u16 (length exts) ++ exts
     exts = ext 0x000a (u16 2 ++ u16 0x0017)                  -- supported_groups: P-256
         ++ ext 0x000b [1, 0]                                  -- ec_point_formats: uncompressed
-        ++ ext 0x000d (u16 4 ++ u16 0x0403 ++ u16 0x0804)     -- ECDSA P-256, RSA-PSS
+        ++ ext 0x000d (u16 (2 * length sigs) ++ concatMap u16 sigs)
     ext t d = u16 t ++ u16 (length d) ++ d
     record t b = [t, 0x03, 0x01] ++ u16 (length b) ++ b
     u16, u24 :: Int -> [Word8]
@@ -411,6 +417,16 @@ prop_noCompression = ioProperty $ do
 -- # problem, which causes TLS handshake failures, deployments of HTTP/2
 -- # that use TLS 1.2 MUST support TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
 -- # [TLS-ECDHE] with the P-256 elliptic curve [RFC8422].
+-- RFC 9155 deprecates SHA-1 in TLS 1.2's signatures; with only
+-- ecdsa_sha1 (0x0203) offered, nothing can be signed: refused
+prop_noSha1 :: Property
+prop_noSha1 = ioProperty $ do
+  scs <- server "ec.pem" "ec.key"
+  (sha1, out) <- serverAnswer scs (rawHelloSigning 0x0303 [0xc02b] [0] [0x0203])
+  (sha256, _) <- serverAnswer scs (rawHelloSigning 0x0303 [0xc02b] [0] [0x0403])
+  pure $ counterexample (show (sha1, B.take 8 out, sha256)) $
+    either (const True) (const False) sha1 .&&. isJust (fatalAlert out) .&&. sha256 === Right ()
+
 prop_h2Mandatory :: Property
 prop_h2Mandatory = ioProperty $ do
   scs <- server "rsa.pem" "rsa.key"

@@ -3,7 +3,7 @@
 -- hyperdrive-tls over a real socket.
 module TLSTests (tlsTests) where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Exception hiding (assert)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
@@ -36,6 +36,8 @@ tlsTests = testGroup "TLS (docs/tls-design.md)"
   , testProperty "a key that is not the certificate's fails the start" (once prop_badConfig)
   , testProperty "a large response to a slow reader arrives whole" (once prop_large)
   , testProperty "TLS 1.3: a client with Nagle on is not held 40 ms after the handshake" (once prop_firstRequestNagle)
+  , testProperty "a client's flights an octet at a time, or each after a pause: served (T10)" (once prop_slowClients)
+  , testProperty "a burst of handshakes, one step at a time: all served, none refused (T5)" (once prop_burst)
   , testProperty "trySend over a socket that takes little: only what left reported, nothing stranded" prop_trySend
   ]
 
@@ -57,7 +59,11 @@ largeApp _ _ = either (throwIO . userError . show) pure
 
 -- | A TLS client: connect, handshake over the socket.
 withTLSClient :: PortNumber -> [ByteString] -> (Socket -> TLS.Session -> IO a) -> IO (Either TLS.TLSError a)
-withTLSClient port alpn act = do
+withTLSClient port = withTLSClientSending port SB.sendAll
+
+-- | The same, each of the client's flights sent by the given action.
+withTLSClientSending :: PortNumber -> (Socket -> ByteString -> IO ()) -> [ByteString] -> (Socket -> TLS.Session -> IO a) -> IO (Either TLS.TLSError a)
+withTLSClientSending port sendFlight alpn act = do
   cfg <- TLS.newConfig (TLS.defaultConfigSettings TLS.Client) { TLS.csALPN = alpn }
            >>= either (fail . show) pure
   addr : _ <- getAddrInfo (Just defaultHints { addrSocketType = Stream }) (Just "127.0.0.1") (Just (show port))
@@ -67,7 +73,7 @@ withTLSClient port alpn act = do
     let shake = do
           r <- TLS.handshake sess
           out <- TLS.takeOutput sess
-          if B.null out then pure () else SB.sendAll s out
+          if B.null out then pure () else sendFlight s out
           case r of
             Left e -> pure (Left e)
             Right TLS.Done -> Right <$> act s sess
@@ -129,6 +135,37 @@ prop_firstRequestNagle = ioProperty $ withServer tlsSettings secureApp $ \server
              pure (TLS.agreedVersion a, t))) [1 :: Int .. 3]
   pure $ counterexample (show times) $
     either (const False) (\ts -> all ((== TLS.TLS13) . fst) ts && minimum (map snd ts) < 0.02) (sequence times)
+
+-- T10's robustness cases: every receive of the handshake a single octet,
+-- and a client that stalls 300 ms before each flight (within the
+-- handshake timeout, 10 s; the timeout itself is T4's test)
+prop_slowClients :: Property
+prop_slowClients = ioProperty $ withServer tlsSettings secureApp $ \server -> do
+  let served sendFlight = withTLSClientSending (serverPort server) sendFlight ["http/1.1"] $ \s sess -> do
+        sendPlain s sess request
+        (body, _) <- recvPlainEnd 0 s sess
+        pure ("secure=True" `B.isSuffixOf` body)
+      octets s b = mapM_ (\i -> SB.sendAll s (B.take 1 (B.drop i b))) [0 .. B.length b - 1]
+      paused s b = threadDelay 300000 >> SB.sendAll s b
+  a <- served octets
+  b <- served paused
+  pure (counterexample (show (a, b)) (a == Right True && b == Right True))
+
+-- A burst of handshakes against the cap on handshake steps at once (T5),
+-- here one: the cap queues the steps, it refuses no one
+prop_burst :: Property
+prop_burst = ioProperty $ do
+  let settings = tlsSettings { settingsTLS = fmap (\t -> t { tlsMaxHandshakeSteps = Just 1 }) (settingsTLS tlsSettings) }
+  withServer settings secureApp $ \server -> do
+    results <- newEmptyMVar
+    let one = withTLSClient (serverPort server) ["http/1.1"] (\s sess -> do
+                sendPlain s sess request
+                (body, _) <- recvPlainEnd 0 s sess
+                pure ("secure=True" `B.isSuffixOf` body))
+              `catch` \(e :: SomeException) -> pure (Left (TLS.TLSError (show e)))
+    mapM_ (\_ -> forkIO (one >>= putMVar results)) [1 :: Int .. 100]
+    rs <- mapM (const (takeMVar results)) [1 :: Int .. 100]
+    pure (counterexample (show (filter (/= Right True) rs)) (all (== Right True) rs))
 
 prop_h2 :: Property
 prop_h2 = ioProperty $ withServer tlsSettings secureApp $ \server -> do
