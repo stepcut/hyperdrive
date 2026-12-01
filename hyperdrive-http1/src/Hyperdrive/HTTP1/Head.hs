@@ -156,6 +156,8 @@ parseRequestHead limits searched input
   | otherwise = case findEnd (max start (searched - 3)) of
       Just end -> parseHead (B.take (end - start) (B.drop start input)) (end + 4)
       Nothing
+        -- as in the whole head's checks, a bare LF before the lengths
+        | Just e <- bareLineFeed (max start (searched - 1)) -> HeadError e
         | Just e <- tooLong -> HeadError e
         | otherwise         -> HeadIncomplete (B.length input)
   where
@@ -180,6 +182,23 @@ parseRequestHead limits searched input
       | otherwise                          = i
     -- the index of the CRLF CRLF that ends the head, at or after i
     findEnd !i = (+ i) <$> indexCRLFCRLF (B.drop i input)
+    -- A bare LF, which no head may hold (checkLine), rejected as soon
+    -- as it arrives: a head whose lines end in bare LFs never has the
+    -- CRLF CRLF that would complete it, and would otherwise wait for the
+    -- head timeout (found by tlsfuzzer, whose requests end "\n\n"). The
+    -- error is the one the whole head would give, the first of
+    -- checkLine's over the lines up to the LF (a bare CR before it, in
+    -- an earlier line, comes first). Searched from one octet before what
+    -- is new, so that a CRLF split between receives is seen whole.
+    bareLineFeed !i = case B.elemIndex 0x0A (B.drop i input) of
+      Nothing -> Nothing
+      Just k
+        | p > start && BU.unsafeIndex input (p - 1) == 0x0D -> bareLineFeed (p + 1)
+        | otherwise -> either Just (const Nothing) (mapM_ checkLine (crlfLines (B.take (p + 1 - start) fromStart)))
+        where p = i + k
+    crlfLines b = case breakCRLF b of
+      (line, rest) | B.null rest -> [line]
+                   | otherwise   -> line : crlfLines (B.drop 2 rest)
     -- what can be rejected before the head is complete: a request line
     -- too long, or more after it than a header section may hold
     tooLong = case breakCRLF (B.drop start input) of

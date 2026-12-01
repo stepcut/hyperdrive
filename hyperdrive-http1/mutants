@@ -642,3 +642,12 @@ file: src/Hyperdrive/HTTP1/Target.hs
 why: an https target on cleartext is accepted only from a trusted gateway (RFC 9110 Section 7.4)
 - if scheme == HTTPS && contextScheme ctx /= HTTPS && not (contextTrustedGateway ctx)
 + if scheme == HTTPS && contextScheme ctx /= HTTPS
+
+file: src/Hyperdrive/HTTP1/Head.hs
+why: a bare LF is refused as soon as it arrives, not left waiting for a CRLF CRLF that will not come
+- | Just e <- bareLineFeed (max start (searched - 1)) -> HeadError e
++ | False -> HeadError BareLineFeed
+
+why: an LF after a CR is a line's end, not a bare LF (a CRLF split between receives)
+- | p > start && BU.unsafeIndex input (p - 1) == 0x0D -> bareLineFeed (p + 1)
++ | False -> bareLineFeed (p + 1)

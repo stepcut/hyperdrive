@@ -90,13 +90,18 @@ expected s =
   let start = skip 0
       skip i = if B.take 2 (B.drop i s) == "\r\n" then skip (i + 2) else i
   in case B.breakSubstring "\r\n\r\n" (B.drop start s) of
-       (_, rest) | B.null rest -> Left "incomplete"
+       -- unfinished: an error once a bare LF (not after a CR) has come
+       (_, rest) | B.null rest -> if bareLF (B.drop start s) then Left "error" else Left "incomplete"
        (before, _) ->
          let candidate = B.take (B.length before + 4) (B.drop start s)
              major = B.take 1 (B.drop 6 (snd (B.breakSubstring " HTTP/" (C.takeWhile (/= '\r') candidate))))
          in if not (isHead candidate) then Left "error"
             else if major == "1" then Right (start + B.length candidate)
             else Left "505"
+
+-- | Whether an LF comes without a CR before it.
+bareLF :: ByteString -> Bool
+bareLF b = or [ B.index b i == 0x0A && (i == 0 || B.index b (i - 1) /= 0x0D) | i <- [0 .. B.length b - 1] ]
 
 outcome :: HeadResult -> Either String Int
 outcome r = case r of
@@ -350,7 +355,12 @@ prop_examples = once $ conjoin
   [ result "GET / HTTP/1.1\r\nHost: a\r\n\r\n" === "complete 27"
   , result "\r\n\r\nGET / HTTP/1.1\r\n\r\n" === "complete 22"
   , result "GET / HTTP/1.1\r\nHost: a\r\n" === "incomplete"
-  , result "GET / HTTP/1.1\nHost: a\n\n" === "incomplete"
+  -- bare LFs: refused at once, not left waiting for a CRLF CRLF that
+  -- will not come
+  , result "GET / HTTP/1.1\nHost: a\n\n" === "BareLineFeed"
+  , result "GET / HTTP/1.0\n\n" === "BareLineFeed"
+  , result "GET / HTTP/1.1\r\nHost: a\n" === "BareLineFeed"
+  , result "GET / HTTP/1.1\r\nHost: a\r" === "incomplete"
   , result "GET / HTTP/1.1\r\nHost: a\n\r\n\r\n" === "BareLineFeed"
   , result "GET / HTTP/1.1\r\nHost: a\rb\r\n\r\n" === "BareCarriageReturn"
   , result "GET / HTTP/1.1\r\n Host: a\r\n\r\n" === "LineFolding"
