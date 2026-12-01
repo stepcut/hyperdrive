@@ -8,8 +8,12 @@
   # the httpwg's tests of structured fields (RFC 9651), for
   # hyperdrive-semantics's parser and serializer (BSD licence)
   inputs.structured-field-tests = { url = "github:httpwg/structured-field-tests"; flake = false; };
+  # tlsfuzzer, Red Hat's TLS conformance and attack scripts, and the TLS
+  # library it is built on, for scripts/tlsfuzzer (LGPL 2.1)
+  inputs.tlsfuzzer = { url = "github:tlsfuzzer/tlsfuzzer/51aad6e9ae42f5b045fa9b76129fe0746631784d"; flake = false; };
+  inputs.tlslite-ng = { url = "github:tlsfuzzer/tlslite-ng/v0.9.0b2"; flake = false; };
 
-  outputs = { self, nixpkgs, hpack-test-case, structured-field-tests }:
+  outputs = { self, nixpkgs, hpack-test-case, structured-field-tests, tlsfuzzer, tlslite-ng }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
@@ -135,6 +139,17 @@
         # nix develop .#h2spec -c scripts/h2spec
         h2spec = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
           nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.h2spec ];
+        });
+        # tlsfuzzer against the TLS listener: nix develop .#tlsfuzzer -c
+        # scripts/tlsfuzzer. python-ecdsa is marked insecure for its timing
+        # side channels, which do not matter in a test client.
+        tlsfuzzer = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
+          # first, so that its python3 is the one found
+          nativeBuildInputs = [
+            (pkgs.python3.withPackages (p: [ (p.ecdsa.overrideAttrs (o: { meta = o.meta // { knownVulnerabilities = [ ]; }; })) ]))
+          ] ++ old.nativeBuildInputs;
+          TLSFUZZER = "${tlsfuzzer}";
+          TLSLITE = "${tlslite-ng}";
         });
         # the TLS spike's clients and certificates (docs/tls-spike-design.md,
         # S6): nix develop .#tls -c scripts/tls-spike

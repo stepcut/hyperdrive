@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Conformance and known attacks over TLS: tlsfuzzer (Red Hat's scripted
+# TLS tests) against the benchmark application, each script listed in
+# scripts/tlsfuzzer-scripts.txt (with its arguments) run against a fresh
+# server, its failing cases compared with scripts/tlsfuzzer-expected.txt
+# (each listed with its reason; * in an entry matches the random part of
+# a case's name). Scripts that sample their cases are given -n 0, so
+# every case runs. Fails on a failure not listed, on a listed case that
+# ran and passed, and on a script that gives no result.
+#
+# Usage (from the repository root):
+#
+#   nix develop .#tlsfuzzer -c scripts/tlsfuzzer
+#   ONLY="test-ccs.py test-tls13-finished.py" nix develop .#tlsfuzzer -c scripts/tlsfuzzer
+#
+# With ONLY, just those scripts (as listed, with their arguments). The
+# certificate is hyperdrive-tls/test/data's RSA one unless a line says
+# CERT=ec. The server is built with bench/local.project into
+# dist-bench/. Each script's output is kept in $OUT (default a fresh
+# temporary directory, printed at the end).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cabal build --offline --project-file=bench/local.project --builddir=dist-bench bench-hyperdrive >&2
+server=$(cabal list-bin --offline --project-file=bench/local.project --builddir=dist-bench bench-hyperdrive)
+out=${OUT:-$(mktemp -d)}
+mkdir -p "$out"
+data=$PWD/hyperdrive-tls/test/data
+pid=
+trap '[ -n "$pid" ] && kill $pid 2>/dev/null || true' EXIT
+
+run_script() {  # cert script args...
+  local cert=$1 script=$2; shift 2
+  local port
+  port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  TLS_CERT=$data/$cert.pem TLS_KEY=$data/$cert.key "$server" "$port" > "$out/$script.server" 2>&1 &
+  pid=$!
+  for _ in $(seq 50); do
+    python3 -c "import socket; socket.create_connection(('127.0.0.1', $port)).close()" 2>/dev/null && break
+    sleep 0.1
+  done
+  # tlsfuzzer's scripts find their package by their own path, so they
+  # run from the pinned source, its library on the path
+  PYTHONPATH=$TLSFUZZER:$TLSLITE timeout "${TIMEOUT:-900}" \
+    python3 "$TLSFUZZER/scripts/$script" -h 127.0.0.1 -p "$port" "$@" > "$out/$script.txt" 2>&1 || true
+  kill $pid 2>/dev/null || true
+  wait $pid 2>/dev/null || true
+  pid=
+}
+
+while read -r line; do
+  line=${line%%#*}
+  [ -z "${line// }" ] && continue
+  # shellcheck disable=SC2086
+  set -- $line
+  cert=rsa
+  case $1 in CERT=*) cert=${1#CERT=}; shift ;; esac
+  script=$1; shift
+  if [ -n "${ONLY:-}" ] && ! grep -qw -- "$script" <<<"$ONLY"; then continue; fi
+  echo "$script $*" >&2
+  run_script "$cert" "$script" "$@"
+done < scripts/tlsfuzzer-scripts.txt
+
+python3 - "$out" scripts/tlsfuzzer-scripts.txt scripts/tlsfuzzer-expected.txt "${ONLY:-}" <<'PY'
+import fnmatch, os, re, sys
+out, listed, expected_file, only = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4].split()
+scripts = []
+for l in open(listed):
+    l = l.split("#")[0].split()
+    if not l: continue
+    if l[0].startswith("CERT="): l = l[1:]
+    if only and l[0] not in only: continue
+    scripts.append(l[0])
+expected = set()
+for l in open(expected_file):
+    l = l.strip()
+    if l and not l.startswith("#"):
+        expected.add(l)
+# an entry may hold * for the random part of a case's name (fuzzed
+# values, positions)
+def matches(entry, case):
+    return fnmatch.fnmatchcase(case, entry) if "*" in entry else case == entry
+failed, ran, broken, executed = set(), set(), [], set()
+totals = [0, 0]
+for s in scripts:
+    text = open(os.path.join(out, s + ".txt"), errors="replace").read()
+    m = re.search(r"^TOTAL: (\d+)", text, re.M)
+    p = re.search(r"^PASS: (\d+)", text, re.M)
+    if not m:
+        broken.append(s)
+        continue
+    totals[0] += int(m.group(1)); totals[1] += int(p.group(1)) if p else 0
+    ran.add(s)
+    for name in re.findall(r"^(.+) \.\.\.$", text, re.M):
+        executed.add(f"{s}: {name}")
+    tail = text.split("FAILED:", 1)
+    if len(tail) == 2:
+        for name in re.findall(r"^\t'(.*)'$", tail[1], re.M):
+            failed.add(f"{s}: {name}")
+unexpected = sorted(f for f in failed if not any(matches(e, f) for e in expected))
+# a listed case that ran and did not fail; a pattern, when some case it
+# matches ran and none failed
+now_pass = sorted(e for e in expected
+                  if any(matches(e, x) for x in executed) and not any(matches(e, f) for f in failed))
+for k in broken: print("NO RESULT (see its output):", k)
+for k in unexpected: print("UNEXPECTED FAILURE:", k)
+for k in now_pass: print("NOW PASSES (remove it from the list):", k)
+print(f"{len(ran)} scripts, {totals[0]} cases, {totals[1]} passed, {len(failed)} failed, "
+      f"{len(failed) - len(unexpected)} of them expected; output in {out}")
+sys.exit(1 if broken or unexpected or now_pass else 0)
+PY

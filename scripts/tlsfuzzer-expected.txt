@@ -1,0 +1,1632 @@
+# tlsfuzzer's cases that fail against hyperdrive on purpose or by
+# AWS-LC's choice, grouped by reason (docs/tls-design.md, "tlsfuzzer").
+# scripts/tlsfuzzer fails on any other failure and on any listed case
+# that passes.
+
+# TLS 1.2 fallbacks that offer only RSA key exchange or CBC, or versions
+# below TLS 1.2: the server offers TLS 1.2 with ECDHE and AEAD only, and
+# TLS 1.3 (docs/tls-design.md, T2)
+test-aes-gcm-nonces.py: aes-128-gcm cipher
+test-aes-gcm-nonces.py: aes-256-gcm cipher
+test-tls13-version-negotiation.py: TLS 1.3 in client hello legacy field
+test-tls13-version-negotiation.py: TLS 1.8 in client hello legacy field
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft0 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft1 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft10 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft100 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft101 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft102 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft103 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft104 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft105 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft106 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft107 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft108 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft109 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft11 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft110 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft111 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft112 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft113 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft114 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft115 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft116 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft117 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft118 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft119 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft12 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft120 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft121 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft122 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft123 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft124 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft125 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft126 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft127 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft128 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft129 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft13 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft130 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft131 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft132 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft133 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft134 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft135 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft136 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft137 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft138 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft139 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft14 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft140 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft141 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft142 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft143 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft144 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft145 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft146 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft147 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft148 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft149 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft15 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft150 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft151 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft152 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft153 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft154 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft155 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft156 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft157 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft158 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft159 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft16 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft160 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft161 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft162 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft163 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft164 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft165 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft166 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft167 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft168 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft169 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft17 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft170 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft171 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft172 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft173 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft174 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft175 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft176 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft177 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft178 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft179 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft18 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft180 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft181 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft182 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft183 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft184 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft185 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft186 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft187 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft188 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft189 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft19 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft190 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft191 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft192 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft193 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft194 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft195 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft196 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft197 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft198 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft199 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft2 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft20 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft200 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft201 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft202 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft203 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft204 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft205 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft206 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft207 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft208 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft209 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft21 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft210 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft211 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft212 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft213 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft214 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft215 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft216 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft217 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft218 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft219 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft22 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft220 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft221 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft222 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft223 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft224 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft225 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft226 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft227 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft228 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft229 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft23 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft230 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft231 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft232 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft233 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft234 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft235 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft236 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft237 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft238 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft239 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft24 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft240 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft241 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft242 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft243 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft244 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft245 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft246 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft247 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft248 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft249 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft25 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft250 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft251 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft252 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft253 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft254 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft255 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft26 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft27 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft28 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft29 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft3 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft30 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft31 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft32 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft33 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft34 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft35 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft36 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft37 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft38 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft39 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft4 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft40 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft41 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft42 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft43 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft44 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft45 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft46 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft47 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft48 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft49 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft5 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft50 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft51 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft52 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft53 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft54 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft55 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft56 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft57 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft58 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft59 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft6 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft60 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft61 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft62 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft63 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft64 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft65 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft66 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft67 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft68 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft69 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft7 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft70 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft71 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft72 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft73 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft74 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft75 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft76 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft77 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft78 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft79 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft8 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft80 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft81 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft82 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft83 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft84 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft85 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft86 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft87 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft88 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft89 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft9 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft90 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft91 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft92 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft93 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft94 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft95 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft96 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft97 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft98 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.3-draft99 to 1.2
+test-tls13-version-negotiation.py: fallback from TLS 1.8 to 1.1
+test-tls13-version-negotiation.py: fallback from TLS 1.8 to 1.2
+
+# TLS 1.3's CCM suites: not offered (AWS-LC has AES-GCM and
+# ChaCha20-Poly1305 only)
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 1 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 128 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 16 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 2 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 32 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 4 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 64 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on application data with 8 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 1 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 128 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 16 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 2 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 32 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 4 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 64 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_8_SHA256 - fuzz tag on finished message with 8 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 1 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 128 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 16 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 2 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 32 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 4 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 64 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on application data with 8 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 1 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 128 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 16 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 2 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 32 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 4 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 64 on pos -9
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -1
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -10
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -11
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -12
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -13
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -14
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -15
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -16
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -2
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -3
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -4
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -5
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -6
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -7
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -8
+test-tls13-symetric-ciphers.py: check connection with TLS_AES_128_CCM_SHA256 - fuzz tag on finished message with 8 on pos -9
+
+# finite-field groups (FFDHE): not offered (T2: X25519MLKEM768, X25519,
+# P-256)
+test-tls13-dhe-shared-secret-padding.py: TLS 1.3 with ffdhe2048
+test-tls13-dhe-shared-secret-padding.py: TLS 1.3 with ffdhe3072
+test-tls13-ffdhe-groups.py: sanity
+test-tls13-ffdhe-groups.py: sanity - ffdhe2048
+test-tls13-ffdhe-groups.py: sanity - ffdhe3072
+test-tls13-ffdhe-groups.py: sanity - ffdhe4096
+test-tls13-ffdhe-groups.py: sanity - ffdhe6144
+test-tls13-ffdhe-groups.py: sanity - ffdhe8192
+test-tls13-ffdhe-sanity.py: ffdhe2048
+test-tls13-ffdhe-sanity.py: ffdhe3072
+test-tls13-ffdhe-sanity.py: ffdhe4096
+test-tls13-ffdhe-sanity.py: ffdhe6144
+test-tls13-ffdhe-sanity.py: ffdhe8192
+test-tls13-ffdhe-sanity.py: sanity
+test-tls13-serverhello-random.py: TLS 1.3 with ffdhe2048
+test-tls13-serverhello-random.py: TLS 1.3 with ffdhe3072
+test-tls13-unrecognised-groups.py: known group ffdhe2048 and unknown groups from EC range, key_share of size 64
+test-tls13-unrecognised-groups.py: known group ffdhe2048 and unknown groups from FFDHE range, key_share of size 64
+test-tls13-unrecognised-groups.py: known group secp256r1 and unknown groups from FFDHE range, key_share of size 64
+test-tls13-unrecognised-groups.py: only unknown key_share from EC range, key_share of size 64 + ffdhe2048 in supported_groups
+test-tls13-unrecognised-groups.py: only unknown key_share from FFDHE range, key_share of size 64 + ffdhe2048 in supported_groups
+test-tls13-unrecognised-groups.py: only unknown key_share from FFDHE range, key_share of size 64 + secp256r1 in supported_groups
+
+# groups and signatures not offered: P-384, P-521, brainpool, x448 and
+# Ed448 groups, SHA-224 signatures (T2, T3), and ECDSA signatures that
+# need another key than the test certificate's P-256
+test-ecdsa-sig-flexibility.py: connect with sha1+ecdsa only
+test-ecdsa-sig-flexibility.py: connect with sha224+ecdsa only
+test-tls13-crfg-curves.py: all zero x448 key share
+test-tls13-crfg-curves.py: empty x448 key share
+test-tls13-crfg-curves.py: sanity x448 with compression ansiX962_compressed_char2
+test-tls13-crfg-curves.py: sanity x448 with compression ansiX962_compressed_prime
+test-tls13-crfg-curves.py: sanity x448 with compression uncompressed
+test-tls13-crfg-curves.py: too big x448 key share
+test-tls13-crfg-curves.py: too small x448 key share
+test-tls13-crfg-curves.py: x448 key share of "1"
+test-tls13-dhe-shared-secret-padding.py: TLS 1.3 with secp384r1
+test-tls13-dhe-shared-secret-padding.py: TLS 1.3 with secp521r1
+test-tls13-dhe-shared-secret-padding.py: TLS 1.3 with x448
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP256r1tls13 - key share from other curve
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP256r1tls13 - point at infinity
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP256r1tls13 - point outside curve
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP256r1tls13 - right 0-padded key_share
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP256r1tls13 - right-truncated key_share
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP256r1tls13 - x=0, y=0
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP384r1tls13 - key share from other curve
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP384r1tls13 - point at infinity
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP384r1tls13 - point outside curve
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP384r1tls13 - right 0-padded key_share
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP384r1tls13 - right-truncated key_share
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP384r1tls13 - x=0, y=0
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP512r1tls13 - key share from other curve
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP512r1tls13 - point at infinity
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP512r1tls13 - point outside curve
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP512r1tls13 - right 0-padded key_share
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP512r1tls13 - right-truncated key_share
+test-tls13-ecdhe-brainpool-curves.py: brainpoolP512r1tls13 - x=0, y=0
+test-tls13-ecdhe-brainpool-curves.py: sanity
+test-tls13-ecdhe-brainpool-curves.py: sanity - brainpoolP256r1tls13
+test-tls13-ecdhe-brainpool-curves.py: sanity - brainpoolP384r1tls13
+test-tls13-ecdhe-brainpool-curves.py: sanity - brainpoolP512r1tls13
+test-tls13-ecdhe-curves.py: sanity - secp384r1
+test-tls13-ecdhe-curves.py: sanity - secp521r1
+test-tls13-ecdhe-curves.py: sanity - x448
+test-tls13-ecdhe-curves.py: secp384r1 - key share from other curve
+test-tls13-ecdhe-curves.py: secp384r1 - point at infinity
+test-tls13-ecdhe-curves.py: secp384r1 - point outside curve
+test-tls13-ecdhe-curves.py: secp384r1 - right 0-padded key_share
+test-tls13-ecdhe-curves.py: secp384r1 - right-truncated key_share
+test-tls13-ecdhe-curves.py: secp384r1 - x=0, y=0
+test-tls13-ecdhe-curves.py: secp521r1 - key share from other curve
+test-tls13-ecdhe-curves.py: secp521r1 - point at infinity
+test-tls13-ecdhe-curves.py: secp521r1 - point outside curve
+test-tls13-ecdhe-curves.py: secp521r1 - right 0-padded key_share
+test-tls13-ecdhe-curves.py: secp521r1 - right-truncated key_share
+test-tls13-ecdhe-curves.py: secp521r1 - x=0, y=0
+test-tls13-ecdhe-curves.py: x448 - key share from other curve
+test-tls13-ecdhe-curves.py: x448 - point at infinity
+test-tls13-ecdhe-curves.py: x448 - right 0-padded key_share
+test-tls13-ecdhe-curves.py: x448 - right-truncated key_share
+test-tls13-ecdsa-support.py: Test with ecdsa_brainpoolP256r1tls13_sha256
+test-tls13-ecdsa-support.py: Test with ecdsa_brainpoolP384r1tls13_sha384
+test-tls13-ecdsa-support.py: Test with ecdsa_brainpoolP512r1tls13_sha512
+test-tls13-ecdsa-support.py: Test with ecdsa_secp384r1_sha384
+test-tls13-ecdsa-support.py: Test with ecdsa_secp521r1_sha512
+test-tls13-eddsa.py: ed448 only
+test-tls13-obsolete-curves.py: brainpoolP256r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: brainpoolP256r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: brainpoolP256r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: brainpoolP256r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: brainpoolP256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: brainpoolP384r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: brainpoolP384r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: brainpoolP384r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: brainpoolP384r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: brainpoolP384r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: brainpoolP512r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: brainpoolP512r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: brainpoolP512r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: brainpoolP512r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: brainpoolP512r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and brainpoolP256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and brainpoolP384r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and brainpoolP512r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp384r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp521r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: x448 in supported_groups and key_share
+test-tls13-serverhello-random.py: TLS 1.3 with secp384r1
+test-tls13-serverhello-random.py: TLS 1.3 with secp521r1
+test-tls13-serverhello-random.py: TLS 1.3 with x448
+
+# a ClientHello with obsolete or unknown groups in key_share or
+# supported_groups beside a usable one: accepted, as RFC 8446 Section
+# 4.2.8 lets a server check these rules (MAY) and AWS-LC does not;
+# tlsfuzzer's default is the strict reading
+test-tls13-no-unknown-groups.py: long list of unknown (between 4356 and 4611)
+test-tls13-no-unknown-groups.py: sanity
+test-tls13-obsolete-curves.py: secp160k1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp160k1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: secp160k1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: secp160r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp160r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: secp160r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: secp160r2 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp160r2 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: secp160r2 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: secp192k1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp192k1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: secp192k1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: secp192r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp192r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: secp192r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: secp224k1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp224k1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: secp224k1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: secp224r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp224r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: secp224r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: secp256k1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256k1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: secp256k1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: secp256r1 and secp160k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and secp160r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and secp160r2 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and secp192k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and secp192r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and secp224k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and secp224r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and secp224r1 in supported_groups, secp224r1 in key_share - HRR
+test-tls13-obsolete-curves.py: secp256r1 and secp256k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect163k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect163r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect163r2 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect193r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect193r2 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect233k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect233r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect239k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect283k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect283r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect409k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect409r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect571k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and sect571r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and unknown (65281) in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256r1 and unknown (65282) in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect163k1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect163k1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect163k1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect163r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect163r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect163r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect163r2 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect163r2 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect163r2 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect193r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect193r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect193r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect193r2 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect193r2 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect193r2 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect233k1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect233k1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect233k1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect233r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect233r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect233r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect239k1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect239k1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect239k1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect283k1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect283k1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect283k1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect283r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect283r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect283r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect409k1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect409k1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect409k1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect409r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect409r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect409r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect571k1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect571k1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect571k1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: sect571r1 and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect571r1 and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: sect571r1 in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: unknown (65281) and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: unknown (65281) and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: unknown (65281) in key_share and secp256r1 in supported_groups (inconsistent extensions)
+test-tls13-obsolete-curves.py: unknown (65282) and secp256r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: unknown (65282) and secp256r1 in supported_groups and secp256r1 in key_share
+test-tls13-obsolete-curves.py: unknown (65282) in key_share and secp256r1 in supported_groups (inconsistent extensions)
+
+# legacy_version ignored when supported_versions is present, as RFC 8446
+# Section 4.2.1 requires (MUST NOT use legacy_version); tlsfuzzer
+# expects protocol_version
+test-tls13-legacy-version.py: version (0, 0)
+test-tls13-legacy-version.py: version (0, 1)
+test-tls13-legacy-version.py: version (0, 2)
+test-tls13-legacy-version.py: version (1, 0)
+test-tls13-legacy-version.py: version (1, 2)
+test-tls13-legacy-version.py: version (1, 3)
+test-tls13-legacy-version.py: version (2, 0)
+test-tls13-legacy-version.py: version (3, 0)
+
+# RSA-PSS with SHA-384 and SHA-512 offered alone: the server signs with
+# them (they are among its signature algorithms); tlsfuzzer expects
+# SHA-256 only
+test-tls13-rsapss-signatures.py: sanity
+test-tls13-rsapss-signatures.py: tls13 signature rsa_pss_pss_sha256
+test-tls13-rsapss-signatures.py: tls13 signature rsa_pss_pss_sha384
+test-tls13-rsapss-signatures.py: tls13 signature rsa_pss_pss_sha512
+test-tls13-rsapss-signatures.py: tls13 signature rsa_pss_rsae_sha256
+test-tls13-rsapss-signatures.py: tls13 signature rsa_pss_rsae_sha384
+test-tls13-rsapss-signatures.py: tls13 signature rsa_pss_rsae_sha512
+
+# a ClientHello over 16 KiB (1,024 extensions, 8,130 signature schemes,
+# many large key shares, a padding extension of 16 KiB or more): refused
+# by AWS-LC's limit on handshake messages; real ClientHellos are under 2
+# KiB, post-quantum key shares included
+test-cve-2016-6309.py: Large ClientHello padding
+test-cve-2016-6309.py: Large incorrect ClientHello length
+test-record-layer-fragmentation.py: big, needs fragmentation: max fragment - 16335B extension
+test-record-layer-fragmentation.py: big, needs fragmentation: max fragment - 16336B extension
+test-record-layer-fragmentation.py: big, needs fragmentation: max fragment - 32768B extension
+test-record-layer-fragmentation.py: maximum size without fragmentation: max fragment - 16331B extension
+test-record-layer-fragmentation.py: maximum size: max fragment - 65385B extension
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 131072
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 16777183
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 196608
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 131072
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 16777167
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 196608
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 12312 to 16407
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 16408 to 20503
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 2 to 4119
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 20504 to 24599
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 24600 to 28695
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 28696 to 32791
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 32792 to 36887
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 36888 to 40983
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 40984 to 45079
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 4120 to 8215
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 45080 to 49175
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 49176 to 53271
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 53272 to 57367
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 57368 to 61463
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 61464 to 65535
+test-tls13-large-number-of-extensions.py: empty unassigned extensions, ids in range from 8216 to 12311
+test-tls13-large-number-of-extensions.py: unassigned extensions with random payload, ids in range from * to *
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 12341 to 16436
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 16437 to 20532
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 20533 to 24628
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 24629 to 28724
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 28725 to 32820
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 32821 to 36916
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 36917 to 41012
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 41013 to 45108
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 4149 to 8244
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 45109 to 49204
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 49205 to 53300
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 52 to 4148
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 53301 to 57396
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 57397 to 61492
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 61493 to 65278
+test-tls13-shuffled-extentions.py: HRR reversed order of unassigned extensions, ext_ids in range from 8245 to 12340
+test-tls13-signature-algorithms.py: 23752 invalid schemes
+test-tls13-signature-algorithms.py: 32715 invalid schemes
+test-tls13-signature-algorithms.py: 8130 invalid schemes
+test-tls13-signature-algorithms.py: duplicated 23752 non-rsa schemes
+test-tls13-signature-algorithms.py: duplicated 32715 non-rsa schemes
+test-tls13-signature-algorithms.py: duplicated 8130 non-rsa schemes
+test-tls13-signature-algorithms.py: tolerance 23752 methods
+test-tls13-signature-algorithms.py: tolerance 32715 methods
+test-tls13-signature-algorithms.py: tolerance 32715 methods with sig_alg_cert
+test-tls13-signature-algorithms.py: tolerance 8130 methods
+test-tls13-unrecognised-groups.py: known group ffdhe2048 and unknown groups from EC range, key_share of size 128
+test-tls13-unrecognised-groups.py: known group ffdhe2048 and unknown groups from EC range, key_share of size 256
+test-tls13-unrecognised-groups.py: known group ffdhe2048 and unknown groups from FFDHE range, key_share of size 128
+test-tls13-unrecognised-groups.py: known group ffdhe2048 and unknown groups from FFDHE range, key_share of size 256
+test-tls13-unrecognised-groups.py: known group secp256r1 and unknown groups from EC range, key_share of size 128
+test-tls13-unrecognised-groups.py: known group secp256r1 and unknown groups from EC range, key_share of size 256
+test-tls13-unrecognised-groups.py: known group secp256r1 and unknown groups from FFDHE range, key_share of size 128
+test-tls13-unrecognised-groups.py: known group secp256r1 and unknown groups from FFDHE range, key_share of size 256
+test-tls13-unrecognised-groups.py: only unknown key_share from EC range, key_share of size 128 + ffdhe2048 in supported_groups
+test-tls13-unrecognised-groups.py: only unknown key_share from EC range, key_share of size 128 + secp256r1 in supported_groups
+test-tls13-unrecognised-groups.py: only unknown key_share from EC range, key_share of size 256 + ffdhe2048 in supported_groups
+test-tls13-unrecognised-groups.py: only unknown key_share from EC range, key_share of size 256 + secp256r1 in supported_groups
+test-tls13-unrecognised-groups.py: only unknown key_share from FFDHE range, key_share of size 128 + ffdhe2048 in supported_groups
+test-tls13-unrecognised-groups.py: only unknown key_share from FFDHE range, key_share of size 128 + secp256r1 in supported_groups
+test-tls13-unrecognised-groups.py: only unknown key_share from FFDHE range, key_share of size 256 + ffdhe2048 in supported_groups
+test-tls13-unrecognised-groups.py: only unknown key_share from FFDHE range, key_share of size 256 + secp256r1 in supported_groups
+test-tls13-unrecognised-groups.py: only unknown supported_groups from EC range, key_share of size 128
+test-tls13-unrecognised-groups.py: only unknown supported_groups from EC range, key_share of size 256
+test-tls13-unrecognised-groups.py: only unknown supported_groups from FFDHE range, key_share of size 128
+test-tls13-unrecognised-groups.py: only unknown supported_groups from FFDHE range, key_share of size 256
+
+# a second ClientHello whose extensions are in another order than the
+# first's: refused by AWS-LC (RFC 8446 Section 4.1.2: the same
+# ClientHello, with the listed changes only)
+test-tls13-shuffled-extentions.py: HRR reversed order of known extensions
+
+# session tickets, resumption, PSK and early data: none (T7); with no
+# ticket from us no client can send 0-RTT
+test-tls13-0rtt-garbage.py: handshake with 0-RTT, HRR and early data after 2nd Client Hello
+test-tls13-0rtt-garbage.py: handshake with invalid 0-RTT
+test-tls13-0rtt-garbage.py: handshake with invalid 0-RTT and CCS
+test-tls13-0rtt-garbage.py: handshake with invalid 0-RTT and CCS between early data records
+test-tls13-0rtt-garbage.py: handshake with invalid 0-RTT and HRR
+test-tls13-0rtt-garbage.py: handshake with invalid 0-RTT and unknown version (downgrade to TLS 1.2)
+test-tls13-0rtt-garbage.py: handshake with invalid 0-RTT with fragmented early data
+test-tls13-0rtt-garbage.py: undecryptable record later in handshake together with early_data
+test-tls13-connection-abort.py: After NewSessionTicket
+test-tls13-keyupdate-from-server.py: post-handshake KeyUpdate msg from server
+test-tls13-keyupdate.py: app data split, conversation with KeyUpdate msg
+test-tls13-psk_dhe_ke.py: ffdhe2048
+test-tls13-psk_dhe_ke.py: sanity
+test-tls13-psk_dhe_ke.py: x25519
+test-tls13-psk_ke.py: sanity
+test-tls13-session-resumption.py: sanity
+test-tls13-session-resumption.py: sanity - TLS 1.2
+test-tls13-session-resumption.py: session resumption
+test-tls13-session-resumption.py: session resumption - PSK_ONLY
+test-tls13-session-resumption.py: session resumption - PSK_WITH_DHE
+test-tls13-session-resumption.py: use TLS 1.2 ticket in TLS 1.3
+
+# certificate compression (RFC 8879): not offered
+test-tls13-certificate-compression.py: duplicated algos
+test-tls13-certificate-compression.py: sending extension in TLS-1.2
+test-tls13-certificate-compression.py: smoke, brotli
+test-tls13-certificate-compression.py: smoke, zlib
+test-tls13-certificate-compression.py: unreasonable algorithm 0, fall back to zlib
+test-tls13-certificate-compression.py: unreasonable algorithm 10, fall back to zlib
+test-tls13-certificate-compression.py: unreasonable algorithm 16383, fall back to zlib
+test-tls13-certificate-compression.py: unreasonable algorithm 16384, fall back to zlib
+test-tls13-certificate-compression.py: unreasonable algorithm 16385, fall back to zlib
+test-tls13-certificate-compression.py: unreasonable algorithm 256, fall back to zlib
+test-tls13-certificate-compression.py: unreasonable algorithm 65534, fall back to zlib
+test-tls13-certificate-compression.py: unreasonable algorithm 65535, fall back to zlib
+test-tls13-certificate-compression.py: unreasonable algorithm 770, fall back to zlib
+test-tls13-certificate-compression.py: zlib is preferred
+
+# renegotiation: refused with a fatal no_renegotiation alert, where
+# tlsfuzzer expects a warning or a renegotiation (RFC 9113 Section
+# 9.2.1; docs/tls-design.md)
+test-interleaved-application-data-and-fragmented-handshakes-in-renegotiation.py: Application data inside Client Hello
+test-interleaved-application-data-and-fragmented-handshakes-in-renegotiation.py: Application data inside Client Key Exchange
+test-interleaved-application-data-and-fragmented-handshakes-in-renegotiation.py: Application data inside Finished
+test-interleaved-application-data-in-renegotiation.py: Application data before Change Cipher Spec
+test-interleaved-application-data-in-renegotiation.py: Application data before Client Key Exchange
+test-interleaved-application-data-in-renegotiation.py: Application data before Finished
+test-renegotiation-disabled.py: try insecure (legacy) renegotiation with GET after 2nd CH
+test-renegotiation-disabled.py: try insecure (legacy) renegotiation with incomplete GET
+test-renegotiation-disabled.py: try secure renegotiation with GET after 2nd CH
+test-renegotiation-disabled.py: try secure renegotiation with incomplete GET
+
+# several KeyUpdates each requesting an update: answered with one
+# KeyUpdate before the next record, which RFC 8446 Section 4.6.3 asks
+# (prior to the next application data); AWS-LC does not answer each, so
+# a client cannot make it repeat the work
+test-tls13-keyupdate.py: multiple KeyUpdate messages
+
+# refused with another alert, or at another step, than tlsfuzzer
+# expects: AWS-LC's choice (the connection is refused either way); among
+# them a second ChangeCipherSpec ended before the client's Finished, and
+# an unencrypted alert after the handshake answered with bad_record_mac
+test-ccs.py: two bytes long CCS
+test-point-extension.py: Empty ec_point_formats extension
+test-tls13-ccs.py: CCS message after Finished message
+test-tls13-crfg-curves.py: empty x25519 key share
+test-tls13-empty-alert.py: empty alert with 2 bytes of padding using application keys
+test-tls13-empty-alert.py: empty alert with 2 bytes of padding using handshake keys
+test-tls13-empty-alert.py: empty alert with 30 bytes of padding using application keys
+test-tls13-empty-alert.py: empty alert with 30 bytes of padding using handshake keys
+test-tls13-empty-alert.py: empty alert with 5 bytes of padding using application keys
+test-tls13-empty-alert.py: empty alert with 5 bytes of padding using handshake keys
+test-tls13-empty-alert.py: empty alert with no padding using application keys
+test-tls13-empty-alert.py: empty alert with no padding using handshake keys
+test-tls13-ffdhe-groups.py: ffdhe2048 - 0 as key share
+test-tls13-ffdhe-groups.py: ffdhe2048 - 0 as one byte
+test-tls13-ffdhe-groups.py: ffdhe2048 - 1 as key share
+test-tls13-ffdhe-groups.py: ffdhe2048 - all bits set key share
+test-tls13-ffdhe-groups.py: ffdhe2048 - duplicated key share entry
+test-tls13-ffdhe-groups.py: ffdhe2048 - empty key share entry in key_share ext
+test-tls13-ffdhe-groups.py: ffdhe2048 - key share from other group
+test-tls13-ffdhe-groups.py: ffdhe2048 - p as key share
+test-tls13-ffdhe-groups.py: ffdhe2048 - p-1 as key share
+test-tls13-ffdhe-groups.py: ffdhe2048 - right 0-padded key_share
+test-tls13-ffdhe-groups.py: ffdhe2048 - right-truncated key_share
+test-tls13-ffdhe-groups.py: ffdhe3072 - 0 as key share
+test-tls13-ffdhe-groups.py: ffdhe3072 - 0 as one byte
+test-tls13-ffdhe-groups.py: ffdhe3072 - 1 as key share
+test-tls13-ffdhe-groups.py: ffdhe3072 - all bits set key share
+test-tls13-ffdhe-groups.py: ffdhe3072 - duplicated key share entry
+test-tls13-ffdhe-groups.py: ffdhe3072 - empty key share entry in key_share ext
+test-tls13-ffdhe-groups.py: ffdhe3072 - key share from other group
+test-tls13-ffdhe-groups.py: ffdhe3072 - p as key share
+test-tls13-ffdhe-groups.py: ffdhe3072 - p-1 as key share
+test-tls13-ffdhe-groups.py: ffdhe3072 - right 0-padded key_share
+test-tls13-ffdhe-groups.py: ffdhe3072 - right-truncated key_share
+test-tls13-ffdhe-groups.py: ffdhe4096 - 0 as key share
+test-tls13-ffdhe-groups.py: ffdhe4096 - 0 as one byte
+test-tls13-ffdhe-groups.py: ffdhe4096 - 1 as key share
+test-tls13-ffdhe-groups.py: ffdhe4096 - all bits set key share
+test-tls13-ffdhe-groups.py: ffdhe4096 - duplicated key share entry
+test-tls13-ffdhe-groups.py: ffdhe4096 - empty key share entry in key_share ext
+test-tls13-ffdhe-groups.py: ffdhe4096 - key share from other group
+test-tls13-ffdhe-groups.py: ffdhe4096 - p as key share
+test-tls13-ffdhe-groups.py: ffdhe4096 - p-1 as key share
+test-tls13-ffdhe-groups.py: ffdhe4096 - right 0-padded key_share
+test-tls13-ffdhe-groups.py: ffdhe4096 - right-truncated key_share
+test-tls13-ffdhe-groups.py: ffdhe6144 - 0 as key share
+test-tls13-ffdhe-groups.py: ffdhe6144 - 0 as one byte
+test-tls13-ffdhe-groups.py: ffdhe6144 - 1 as key share
+test-tls13-ffdhe-groups.py: ffdhe6144 - all bits set key share
+test-tls13-ffdhe-groups.py: ffdhe6144 - duplicated key share entry
+test-tls13-ffdhe-groups.py: ffdhe6144 - empty key share entry in key_share ext
+test-tls13-ffdhe-groups.py: ffdhe6144 - key share from other group
+test-tls13-ffdhe-groups.py: ffdhe6144 - p as key share
+test-tls13-ffdhe-groups.py: ffdhe6144 - p-1 as key share
+test-tls13-ffdhe-groups.py: ffdhe6144 - right 0-padded key_share
+test-tls13-ffdhe-groups.py: ffdhe6144 - right-truncated key_share
+test-tls13-ffdhe-groups.py: ffdhe8192 - 0 as key share
+test-tls13-ffdhe-groups.py: ffdhe8192 - 0 as one byte
+test-tls13-ffdhe-groups.py: ffdhe8192 - 1 as key share
+test-tls13-ffdhe-groups.py: ffdhe8192 - all bits set key share
+test-tls13-ffdhe-groups.py: ffdhe8192 - duplicated key share entry
+test-tls13-ffdhe-groups.py: ffdhe8192 - empty key share entry in key_share ext
+test-tls13-ffdhe-groups.py: ffdhe8192 - key share from other group
+test-tls13-ffdhe-groups.py: ffdhe8192 - p as key share
+test-tls13-ffdhe-groups.py: ffdhe8192 - p-1 as key share
+test-tls13-ffdhe-groups.py: ffdhe8192 - right 0-padded key_share
+test-tls13-ffdhe-groups.py: ffdhe8192 - right-truncated key_share
+test-tls13-finished-plaintext.py: Unencrypted Finished message
+test-tls13-finished.py: empty - cipher TLS_AES_128_GCM_SHA256
+test-tls13-finished.py: empty - cipher TLS_AES_256_GCM_SHA384
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 1
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 16
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 16348
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 2
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 32
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 4
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 48
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 0, pad_right 8
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 1, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 1, pad_right 1
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 12, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 16, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 16348, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 2, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 32, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 4, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 48, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 8, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_128_GCM_SHA256, pad_byte 0, pad_left 8, pad_right 8
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 1
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 12
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 16
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 16332
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 2
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 32
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 4
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 48
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 0, pad_right 8
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 1, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 1, pad_right 1
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 16, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 16332, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 2, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 32, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 4, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 48, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 8, pad_right 0
+test-tls13-finished.py: padding - cipher TLS_AES_256_GCM_SHA384, pad_byte 0, pad_left 8, pad_right 8
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 0, end -1
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 0, end -16
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 0, end -2
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 0, end -32
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 0, end -4
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 0, end -8
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 0, end 12
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 1, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 16, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 2, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 32, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 4, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_128_GCM_SHA256, start 8, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 0, end -1
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 0, end -16
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 0, end -2
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 0, end -32
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 0, end -4
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 0, end -8
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 0, end 12
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 1, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 16, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 2, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 32, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 4, end None
+test-tls13-finished.py: truncation - cipher TLS_AES_256_GCM_SHA384, start 8, end None
+test-tls13-keyupdate.py: invalid message_type - 10, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 100, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 101, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 102, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 103, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 104, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 105, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 106, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 107, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 108, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 109, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 11, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 110, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 111, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 112, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 113, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 114, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 115, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 116, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 117, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 118, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 119, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 12, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 120, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 121, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 122, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 123, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 124, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 125, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 126, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 127, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 128, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 129, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 13, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 130, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 131, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 132, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 133, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 134, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 135, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 136, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 137, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 138, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 139, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 14, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 140, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 141, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 142, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 143, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 144, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 145, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 146, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 147, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 148, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 149, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 15, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 150, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 151, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 152, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 153, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 154, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 155, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 156, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 157, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 158, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 159, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 16, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 160, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 161, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 162, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 163, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 164, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 165, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 166, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 167, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 168, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 169, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 17, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 170, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 171, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 172, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 173, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 174, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 175, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 176, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 177, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 178, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 179, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 18, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 180, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 181, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 182, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 183, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 184, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 185, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 186, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 187, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 188, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 189, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 19, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 190, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 191, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 192, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 193, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 194, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 195, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 196, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 197, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 198, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 199, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 2, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 20, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 200, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 201, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 202, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 203, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 204, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 205, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 206, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 207, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 208, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 209, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 21, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 210, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 211, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 212, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 213, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 214, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 215, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 216, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 217, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 218, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 219, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 22, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 220, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 221, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 222, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 223, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 224, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 225, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 226, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 227, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 228, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 229, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 23, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 230, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 231, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 232, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 233, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 234, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 235, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 236, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 237, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 238, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 239, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 24, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 240, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 241, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 242, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 243, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 244, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 245, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 246, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 247, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 248, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 249, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 25, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 250, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 251, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 252, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 253, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 254, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 255, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 26, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 27, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 28, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 29, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 3, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 30, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 31, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 32, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 33, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 34, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 35, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 36, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 37, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 38, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 39, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 4, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 40, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 41, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 42, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 43, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 44, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 45, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 46, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 47, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 48, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 49, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 5, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 50, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 51, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 52, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 53, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 54, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 55, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 56, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 57, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 58, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 59, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 6, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 60, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 61, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 62, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 63, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 64, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 65, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 66, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 67, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 68, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 69, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 7, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 70, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 71, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 72, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 73, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 74, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 75, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 76, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 77, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 78, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 79, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 8, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 80, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 81, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 82, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 83, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 84, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 85, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 86, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 87, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 88, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 89, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 9, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 90, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 91, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 92, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 93, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 94, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 95, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 96, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 97, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 98, in KeyUpdate msg
+test-tls13-keyupdate.py: invalid message_type - 99, in KeyUpdate msg
+test-tls13-multiple-ccs-messages.py: CH and multiple CCS Messages in one TCP packet
+test-tls13-multiple-ccs-messages.py: multiple CCS Messages in one TCP packet
+test-tls13-multiple-ccs-messages.py: multiple CCS Messages in one TLS record
+test-tls13-multiple-ccs-messages.py: sanity with one CCS message
+test-tls13-multiple-ccs-messages.py: second CCS before client finished
+test-tls13-obsolete-curves.py: secp160k1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: secp160k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp160r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: secp160r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp160r2 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: secp160r2 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp192k1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: secp192k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp192r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: secp192r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp224k1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: secp224k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp224r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: secp224r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: secp256k1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: secp256k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect163k1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect163k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect163r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect163r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect163r2 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect163r2 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect193r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect193r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect193r2 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect193r2 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect233k1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect233k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect233r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect233r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect239k1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect239k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect283k1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect283k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect283r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect283r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect409k1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect409k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect409r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect409r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect571k1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect571k1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: sect571r1 in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: sect571r1 in supported_groups and key_share
+test-tls13-obsolete-curves.py: unknown (65281) in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: unknown (65281) in supported_groups and key_share
+test-tls13-obsolete-curves.py: unknown (65282) in supported_groups and empty key_share
+test-tls13-obsolete-curves.py: unknown (65282) in supported_groups and key_share
+test-tls13-record-layer-limits.py: max size payload (2**14) of Finished msg, with 16348 bytes of left padding, cipher TLS_AES_128_GCM_SHA256
+test-tls13-record-layer-limits.py: max size payload (2**14) of Finished msg, with 16348 bytes of left padding, cipher TLS_CHACHA20_POLY1305_SHA256
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -1
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -10
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -11
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -12
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -13
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -14
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -15
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -16
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -2
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -3
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -4
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -5
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -6
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -7
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -8
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 1 on pos -9
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -1
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -10
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -11
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -12
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -13
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -14
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -15
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -16
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -2
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -3
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -4
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -5
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -6
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -7
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -8
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 128 on pos -9
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -1
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -10
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -11
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -12
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -13
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -14
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -15
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -16
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -2
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -3
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -4
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -5
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -6
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -7
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -8
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 16 on pos -9
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -1
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -10
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -11
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -12
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -13
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -14
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -15
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -16
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -2
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -3
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -4
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -5
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -6
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -7
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -8
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 2 on pos -9
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -1
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -10
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -11
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -12
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -13
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -14
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -15
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -16
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -2
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -3
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -4
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -5
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -6
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -7
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -8
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 32 on pos -9
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -1
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -10
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -11
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -12
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -13
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -14
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -15
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -16
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -2
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -3
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -4
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -5
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -6
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -7
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -8
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 4 on pos -9
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -1
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -10
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -11
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -12
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -13
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -14
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -15
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -16
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -2
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -3
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -4
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -5
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -6
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -7
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -8
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 64 on pos -9
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -1
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -10
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -11
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -12
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -13
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -14
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -15
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -16
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -2
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -3
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -4
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -5
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -6
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -7
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -8
+test-tls13-record-layer-limits.py: too big ciphertext with size 2**14 + 256 andfuzzed tag with 8 on pos -9
+test-tls13-unencrypted-alert.py: unencrypted Alert
+test-tls13-unrecognised-groups.py: only unknown supported_groups from FFDHE range, key_share of size 64
+test-tls13-zero-content-type.py: zero content type after handshake
+test-tls13-zero-content-type.py: zero content type and padding during application data
+test-tls13-zero-content-type.py: zero content type during application data
+test-tls13-zero-content-type.py: zero content type during handshake
+test-tls13-zero-content-type.py: zero content type with padding after handshake
+test-tls13-zero-content-type.py: zero content type with padding during handshake
+test-truncating-of-client-hello.py: big pad: 65536 of "0" byte padding
+test-truncating-of-client-hello.py: huge pad: 131584 of "0" byte padding
+test-truncating-of-client-hello.py: max pad: 16777021 of "0" byte padding

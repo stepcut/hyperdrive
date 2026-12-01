@@ -406,7 +406,35 @@ order without SHA-1 (RFC 9155; a test, a mutant): a TLS 1.2 client that
 can verify nothing else is refused. New server tests for T10's cases: a
 client's flights an octet at a time or after pauses, and 100 handshakes
 at once with one step at a time (the cap queues, refuses no one).
-tlsfuzzer: see `scripts/tlsfuzzer`.
+tlsfuzzer: below.
+
+**tlsfuzzer** (2026-11-30): Red Hat's scripted TLS tests, pinned as
+flake inputs (tlsfuzzer 51aad6e, tlslite-ng 0.9.0b2), run by
+`nix develop .#tlsfuzzer -c scripts/tlsfuzzer` against the bench server,
+a fresh one for each script, with the test certificates (RSA; ECDSA or
+Ed25519 where a script is about them). `scripts/tlsfuzzer-scripts.txt`
+lists the 71 scripts run, each with its arguments (TLS 1.2 ones with an
+ECDHE-AEAD suite, `-C`; every case, `-n 0`, since many sample at
+random), and the 97 not run with the reason: TLS 1.2 with RSA key
+exchange or CBC hard-coded, client certificates, DSA, CBC-only fuzzing,
+an echo server's lengths, timing measurements, a library we lack
+(kyber-py), a server without TLS 1.3. 10,544 cases: 9,668 pass, and the
+1,624 that fail are each in `scripts/tlsfuzzer-expected.txt` under its
+reason; the runner fails on any other failure and on a listed case that
+passes. The reasons, by count: AWS-LC refusing with another alert, or
+at another step, than tlsfuzzer expects (582); TLS 1.3's CCM suites, not
+in AWS-LC (386); TLS 1.2 fallbacks with RSA key exchange or CBC, and
+versions below 1.2 (262, T2); obsolete or unknown groups beside a usable
+one accepted, which RFC 8446 Section 4.2.8 lets a server check (MAY) and
+AWS-LC does not (99); groups and signatures not offered: P-384, P-521,
+brainpool, x448, Ed448, SHA-224 (84); ClientHellos over 16 KiB, AWS-LC's
+limit on handshake messages (76); FFDHE (22); tickets, resumption, PSK,
+0-RTT (21, T7); certificate compression (14); renegotiation refused with
+a fatal alert (10); legacy_version ignored as RFC 8446 Section 4.2.1
+requires (8); RSA-PSS with SHA-384 and SHA-512 supported (7); several
+KeyUpdates answered with one (1); a second ClientHello with its
+extensions reordered (1). The one defect found was in HTTP/1.1, not
+TLS: a head with bare LFs waited 30 s for the head timeout (bfb2630).
 
 **m1's cost over TLS found** (docs/benchmarks.md, "2026-11-30: a buffer
 for each TLS session"): `TLS.receive` allocated 16 KiB a call, found or

@@ -1,0 +1,196 @@
+# The tlsfuzzer scripts scripts/tlsfuzzer runs, each with its arguments
+# (CERT=ec first for the ECDSA certificate; the RSA one otherwise), and,
+# as comments, those it does not, each with the reason. TLS 1.2 scripts
+# run with an ECDHE-AEAD suite (-C); the others assume RSA key exchange
+# or CBC, which the server does not offer (docs/tls-design.md, T2).
+
+test-aes-gcm-nonces.py -C TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 -n 0
+test-ccs.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-connection-abort.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-conversation.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-cve-2004-0079.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-cve-2016-6309.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-cve-2016-7054.py -C TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 -n 0
+test-early-application-data.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-ecdhe-rsa-key-exchange-with-bad-messages.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+CERT=ec test-ecdsa-sig-flexibility.py -C TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 -n 0
+test-fuzzed-ciphertext.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-hello-request-by-client.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-interleaved-CKE-with-CCS.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-interleaved-application-data-and-fragmented-handshakes-in-renegotiation.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-interleaved-application-data-in-renegotiation.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-invalid-client-hello-w-record-overflow.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-invalid-compression-methods.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-invalid-content-type.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-no-mlkem-in-old-tls.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-point-extension.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-record-layer-fragmentation.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-renegotiation-disabled.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-tls13-0rtt-garbage.py -n 0
+test-tls13-ccs.py -n 0
+test-tls13-certificate-compression.py -n 0
+test-tls13-connection-abort.py -n 0
+test-tls13-conversation.py -n 0
+test-tls13-count-tickets.py -n 0
+test-tls13-crfg-curves.py -n 0
+test-tls13-dhe-shared-secret-padding.py -n 0
+test-tls13-ecdhe-brainpool-curves.py -n 0
+test-tls13-ecdhe-curves.py -n 0
+CERT=ec test-tls13-ecdsa-support.py -n 0
+CERT=ed25519 test-tls13-eddsa.py -n 0
+test-tls13-empty-alert.py -n 0
+test-tls13-ffdhe-groups.py -n 0
+test-tls13-ffdhe-sanity.py -n 0
+test-tls13-finished-plaintext.py -n 0
+test-tls13-finished.py -n 0
+test-tls13-hrr.py -n 0
+test-tls13-invalid-ciphers.py -n 0
+test-tls13-keyshare-omitted.py -n 0
+test-tls13-keyupdate-from-server.py -n 0
+test-tls13-keyupdate.py -n 0
+test-tls13-large-number-of-extensions.py -n 0
+test-tls13-legacy-version.py -n 0
+CERT=ec test-tls13-minerva.py -n 0
+test-tls13-multiple-ccs-messages.py -n 0
+test-tls13-no-unknown-groups.py -n 0
+test-tls13-nociphers.py -n 0
+test-tls13-obsolete-curves.py -n 0
+test-tls13-pkcs-signature.py -n 0
+test-tls13-psk_dhe_ke.py -n 0
+test-tls13-psk_ke.py -n 0
+test-tls13-record-layer-limits.py -n 0
+test-tls13-record-padding.py -n 0
+test-tls13-rsa-signatures.py -n 0
+test-tls13-rsapss-signatures.py -n 0
+test-tls13-serverhello-random.py -n 0
+test-tls13-session-resumption.py -n 0
+test-tls13-shuffled-extentions.py -n 0
+test-tls13-signature-algorithms.py -n 0
+test-tls13-symetric-ciphers.py -n 0
+test-tls13-unencrypted-alert.py -n 0
+test-tls13-unrecognised-groups.py -n 0
+test-tls13-version-negotiation.py -n 0
+test-tls13-zero-content-type.py -n 0
+test-tls13-zero-length-data.py -n 0
+test-truncating-of-client-hello.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-version-numbers.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+test-zero-length-data.py -C TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 -n 0
+
+# not run
+
+# CBC with HMAC only: the server offers AEAD suites only (T2):
+#   test-fuzzed-MAC.py
+#   test-lucky13.py
+
+# TLS 1.2 with RSA key exchange or CBC hard-coded (no -C): the server offers ECDHE with AEAD only (T2):
+#   test-SSLv3-padding.py
+#   test-TLSv1_2-rejected-without-TLSv1_2.py
+#   test-aesccm.py
+#   test-alpn-negotiation.py
+#   test-atypical-padding.py
+#   test-bleichenbacher-workaround.py
+#   test-chacha20.py
+#   test-client-compatibility.py
+#   test-client-hello-max-size.py
+#   test-clienthello-md5.py
+#   test-dhe-key-share-random.py
+#   test-dhe-no-shared-secret-padding.py
+#   test-dhe-rsa-key-exchange-signatures.py
+#   test-dhe-rsa-key-exchange-with-bad-messages.py
+#   test-dhe-rsa-key-exchange.py
+#   test-downgrade-protection.py
+#   test-ecdhe-padded-shared-secret.py
+#   test-ecdhe-rsa-key-exchange.py
+#   test-ecdhe-rsa-key-share-random.py
+#   test-empty-extensions.py
+#   test-encrypt-then-mac-renegotiation.py
+#   test-encrypt-then-mac.py
+#   test-export-ciphers-rejected.py
+#   test-extended-master-secret-extension.py
+#   test-extensions.py
+#   test-fallback-scsv.py
+#   test-ffdhe-expected-params.py
+#   test-ffdhe-negotiation.py
+#   test-fuzzed-finished.py
+#   test-fuzzed-padding.py
+#   test-heartbeat.py
+#   test-invalid-cipher-suites.py
+#   test-invalid-client-hello.py
+#   test-invalid-rsa-key-exchange-messages.py
+#   test-invalid-server-name-extension-resumption.py
+#   test-invalid-server-name-extension.py
+#   test-invalid-session-id.py
+#   test-invalid-version.py
+#   test-large-hello.py
+#   test-large-number-of-extensions.py
+#   test-legacy-renegotiation.py
+#   test-message-duplication.py
+#   test-message-skipping.py
+#   test-no-heartbeat.py
+#   test-ocsp-stapling.py
+#   test-openssl-3712.py
+#   test-record-size-limit.py
+#   test-renegotiation-changed-clienthello.py
+#   test-resumption-with-wrong-ciphers.py
+#   test-serverhello-random.py
+#   test-session-ticket-resumption.py
+#   test-sessionID-resumption.py
+#   test-sig-algs-renegotiation-resumption.py
+#   test-sig-algs.py
+#   test-signature-algorithms.py
+#   test-ssl-death-alert.py
+#   test-sslv2-connection.py
+#   test-sslv2-force-cipher-3des.py
+#   test-sslv2-force-cipher-non3des.py
+#   test-sslv2-force-cipher.py
+#   test-sslv2-force-export-cipher.py
+#   test-sslv2hello-protocol.py
+#   test-truncating-of-finished.py
+#   test-truncating-of-kRSA-client-key-exchange.py
+#   test-unsupported-curve-fallback.py
+#   test-x25519.py
+
+# client certificates, which the server does not request (T2):
+#   test-certificate-malformed.py
+#   test-certificate-verify-malformed-sig.py
+#   test-certificate-verify-malformed.py
+#   test-certificate-verify.py
+#   test-dsa-in-certificate-verify.py
+#   test-ecdsa-in-certificate-verify.py
+#   test-eddsa-in-certificate-verify.py
+#   test-extended-master-secret-extension-with-client-cert.py
+#   test-renegotiation-disabled-client-cert.py
+#   test-rsa-pss-sigs-on-certificate-verify.py
+#   test-rsa-sigs-on-certificate-verify.py
+#   test-tls13-certificate-verify.py
+#   test-tls13-client-certificate-compression.py
+#   test-tls13-ecdsa-brainpool-in-certificate-verify.py
+#   test-tls13-ecdsa-in-certificate-verify.py
+#   test-tls13-eddsa-in-certificate-verify.py
+#   test-tls13-mldsa-in-certificate-verify.py
+
+# needs the kyber-py library; X25519MLKEM768 is tested in hyperdrive-tls:
+#   test-tls13-mlkem.py
+
+# timing side-channel measurement: needs packet capture and hours of statistics:
+#   test-bleichenbacher-timing-marvin.py
+#   test-bleichenbacher-timing-pregenerate.py
+
+# client certificates, which the server does not request (T2):
+#   test-certificate-request.py
+#   test-tls13-certificate-request.py
+#   test-tls13-post-handshake-auth.py
+
+# CBC only: replace_plaintext works with CBC suites alone; with AEAD the record is sent unchanged:
+#   test-cve-2016-2107.py
+#   test-fuzzed-plaintext.py
+
+# DSA certificates and DHE_DSS, which the server does not offer (T2):
+#   test-dsa-sig-flexibility.py
+
+# an echo server: every length sent is expected back as application data; the server is HTTP:
+#   test-lengths.py
+#   test-tls13-lengths.py
+
+# written for servers without TLS 1.3:
+#   test-tls13-non-support.py
