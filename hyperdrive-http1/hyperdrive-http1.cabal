@@ -64,6 +64,7 @@ test-suite hyperdrive-http1-tests
                     ConnectionTests
                     FramingTests
                     HeadTests
+                    SmugglingTests
                     TargetTests
   default-language: GHC2021
   build-depends:    base

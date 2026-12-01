@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedStrings, PatternSynonyms #-}
-module ConnectionTests (connectionTests) where
+module ConnectionTests (connectionTests, simulate, Run(..), Served(..)) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B

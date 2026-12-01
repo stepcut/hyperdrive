@@ -439,3 +439,46 @@ others do with the same requests:
   Section 6.5.1), and they would mislead whoever merged trailers into
   the header fields later. Now the body is invalid
   (`FramingFieldInTrailers`): 400, and the connection is closed.
+
+## Known smuggling payloads (2026-11-30)
+
+`hyperdrive-http1/test/SmugglingTests.hs` runs 573 named payloads
+through the connection core, each whole and one octet at a time (the
+two must agree), and checks what the core serves and answers:
+
+- 74 payloads of our own, one for each class of HTTP/1.1 bug in the
+  HTTP Garden's list of bugs found in other servers and proxies
+  (TROPHIES.md of github.com/narfindustries/http-garden, each case
+  naming its bug's number). The Garden is GPL-3.0: neither its code nor
+  its payload strings are used (the user's decision, 2026-11-30), only
+  the classes of bug;
+- a catalogue of 499 from PortSwigger's research (James Kettle's desync
+  papers of 2019, 2021, 2022 and 2025, the Web Security Academy), the
+  HTTP Request Smuggler extension's and smuggler.py's obfuscations of
+  Transfer-Encoding and Content-Length (every prefix and suffix octet),
+  "Funky chunks" (2025), and the published payloads of parser CVEs in
+  llhttp, h11, hyper, Netty, Go, Puma, Gunicorn and Waitress.
+
+Every outcome was checked against RFC 9112 and RFC 9110 before it was
+recorded; none was a defect. Where the catalogue expected otherwise:
+`100 Continue` is sent before a body that came with its head (a MAY);
+a transfer coding other than chunked alone gets 400, not 501, since
+chunked is then not final (Section 6.3, a MUST, before Section 6.1's
+SHOULD); an HTTP/1.0 request without Host is refused when no default
+authority is configured (Section 3.3). One thing to improve, not a
+smuggling risk: a request line that cannot be valid (`GET /` with no
+version) is checked only when the head is complete, so on an open
+connection it waits for the head timeout; the bare-LF case was the same
+and is fixed (bfb2630).
+
+The two refusals above, to be looked at again with the Garden: an empty
+`Content-Length` element and framing fields in trailers are the classes
+of the Garden's bugs 16, 38 and 42 and transducer bugs 5 and 11 (empty Content-Length
+read as 0 or as "read until close"), and the catalogue's D14 and H01-H02.
+Refusing them is what avoids those bugs, so both stay.
+
+Not yet done: the Garden's differential runs, which compare servers'
+parses of the same bytes. They need Docker and an echo handler of ours
+(each request's parse returned as base64 JSON); its fuzzer is no longer
+in the repository, so the runs are by hand (its REPL), or a generator
+of ours from its mutation operators.
