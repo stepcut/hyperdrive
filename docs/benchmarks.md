@@ -1959,6 +1959,43 @@ alternating rounds over TLS: handshakes (a new connection a request)
 14k to 15k a second (user 236 to 229 µs, the ranges apart), wrk's
 minimal request level (610k, 614k).
 
+## 2026-11-30: the rest of HTTP/2 m1's cost over TLS
+
+After ff08919 the collector was level (`+RTS -s`: 31.2 KB allocated and
+290 bytes copied a request over TLS, 29.3 KB and 270 in cleartext), so
+the gap was in code run. Profiles of m1 (`M=1 scripts/profile-h2`,
+instructions a request from the samples): cleartext 36.6k, TLS 45.8k.
+Of the 9.2k more, AWS-LC 6.9k, of which the cipher itself (AES-GCM
+sealing and opening) about 1k: the rest was each call's machinery, most
+of all `ERR_clear_error` (1,053) and `free` (about 900, AWS-LC releasing
+its read buffer whenever it is empty). Two changes in the shim:
+
+- after `SSL_read` wants input, the shim answers "none" until the next
+  feed without calling it (AWS-LC's `ssl_read_impl` processes every
+  whole record, post-handshake messages too, before wanting more); the
+  driver asks several times a request, most often when nothing came;
+- no `ERR_clear_error` of ours before `SSL_read` and `SSL_write`, which
+  clear the queue themselves (`ssl_reset_error_state`).
+
+`perf stat` (every user instruction, the idle capabilities' spinning
+too, so only for comparing builds): 72.5k-73.3k a request before,
+67.3k-67.4k after, cleartext 53.5k-54.0k: the TLS overhead 19k to 14k.
+Left, from the profile after: AWS-LC about 5k (the cipher 1k), our
+transport about 2.3k, libc 0.7k (AWS-LC's buffer released and taken
+again, which keeps idle connections small).
+
+Quiet machine, four alternating rounds over TLS (user µs a request):
+
+| | before (a1e4146) | after | |
+|---|---|---|---|
+| h2 m1 | 363.5k, 9.04 | 370.7k, 8.42 | +2% (ranges overlap), user -7% |
+| h2 m10 | 548.4k, 9.09 | 553.8k, 9.03 | level |
+| h2 m64, large, upload | | | level |
+| HTTP/1.1 minimal | 615k, 2.81 | 621k, 2.69 | +1%, user -4% |
+| HTTP/1.1 browser | 602k, 3.46 | 607k, 3.27 | +1%, user -5.5% |
+
+One mutant (a feed not ending the starved state), caught.
+
 ## Experiments for later: what a large gain would take
 
 Not planned for soon (the user, 2026-11-24); set down so that they are

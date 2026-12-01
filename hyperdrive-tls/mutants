@@ -121,3 +121,8 @@ file: src/Hyperdrive/TLS.hs
 why: a record kept whole takes the buffer, and the session gets a new one; else the next receive overwrites plaintext already returned
 - BI.mallocByteString recordSize >>= writeIORef scratchRef
 + pure ()
+
+file: cbits/hd_tls.c
+why: input fed ends the starved state, else a read after a WANT_READ never looks again
+- t->starved = 0;
++ (void)0;

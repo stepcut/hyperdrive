@@ -43,6 +43,8 @@ struct hd_secret { int level, direction; size_t len; uint8_t secret[64]; };
 struct hd_tls {
   SSL *ssl;
   size_t max_buffered;       /* ciphertext received and not yet processed */
+  int starved;               /* SSL_read wanted input and none has been fed
+                                since: another read would want it too */
   char error[HD_ERROR_LEN];
   /* QUIC: handshake octets to send, by level; secrets as they come */
   struct hd_buf out[HD_LEVELS];
@@ -382,6 +384,7 @@ int hd_tls_feed(hd_tls *t, const uint8_t *in, size_t len) {
     take_error(t->error, sizeof t->error, "BIO_write");
     return HD_ERROR;
   }
+  t->starved = 0;
   return 0;
 }
 
@@ -395,19 +398,24 @@ long hd_tls_drain(hd_tls *t, uint8_t *out, size_t cap) {
 
 /* plaintext: >0 octets; 0, none until more input; HD_CLOSED, the peer's
    close_notify; HD_ERROR, an error (an alert may be waiting to be sent) */
+/* The driver asks for plaintext several times a request, most often
+   when no ciphertext has come: after a WANT_READ, nothing but more input
+   can give SSL_read anything (it processes every whole record it has,
+   post-handshake messages too, before wanting more), so until the next
+   feed the answer is known without the call. SSL_read clears the error
+   queue itself (ssl_reset_error_state), as SSL_write does. */
 long hd_tls_read(hd_tls *t, uint8_t *out, size_t cap) {
-  ERR_clear_error();
+  if (t->starved) return 0;
   int n = SSL_read(t->ssl, out, (int)cap);
   if (n > 0) return n;
   switch (SSL_get_error(t->ssl, n)) {
-    case SSL_ERROR_WANT_READ: return 0;
+    case SSL_ERROR_WANT_READ: t->starved = 1; return 0;
     case SSL_ERROR_ZERO_RETURN: return HD_CLOSED;
     default: take_error(t->error, sizeof t->error, "read"); return HD_ERROR;
   }
 }
 
 long hd_tls_write(hd_tls *t, const uint8_t *in, size_t len) {
-  ERR_clear_error();
   int n = SSL_write(t->ssl, in, (int)len);
   if (n > 0) return n;
   take_error(t->error, sizeof t->error, "write");
@@ -416,7 +424,6 @@ long hd_tls_write(hd_tls *t, const uint8_t *in, size_t len) {
 
 /* all of it, or HD_ERROR */
 static int write_all(hd_tls *t, const uint8_t *in, size_t len) {
-  ERR_clear_error();
   int n = SSL_write(t->ssl, in, (int)len);
   if (n == (int)len) return 1;
   take_error(t->error, sizeof t->error, "write");
