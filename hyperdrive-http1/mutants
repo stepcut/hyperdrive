@@ -93,122 +93,44 @@ why: the search resumes three octets back, in case the CRLF CRLF straddles two r
 + case findEnd (max start searched) of
 
 why: a request line of exactly the limit is accepted
-- | B.length line > maxRequestLine limits -> Just (lineTooLong line)
-+ | B.length line >= maxRequestLine limits -> Just (lineTooLong line)
+- [ if maxRequestLine limits < e then Just (maxRequestLine limits, lineTooLong (B.take (maxRequestLine limits + 1) s)) else Nothing
++ [ if maxRequestLine limits <= e then Just (maxRequestLine limits, lineTooLong (B.take (maxRequestLine limits + 1) s)) else Nothing
 
-why: a complete head's request line is checked against the limit too
-- if B.length requestLine > maxRequestLine limits then Left (lineTooLong requestLine) else Right ()
-+ if False then Left (lineTooLong requestLine) else Right ()
+why: an unfinished request line over the limit is refused at the octet past it
+- else overAt (maxRequestLine limits) (lineTooLong (B.take (maxRequestLine limits + 1) s))
++ else overAt (maxRequestLine limits + 1) (lineTooLong (B.take (maxRequestLine limits + 1) s))
 
-why: the header section counts its final CRLF
-- if B.length head' + 4 - B.length requestLine - 2 > maxFieldSection limits
-+ if B.length head' + 2 - B.length requestLine - 2 > maxFieldSection limits
+why: a CR at the end of an unfinished request line may be the start of its CRLF, so a line of exactly the limit is not refused when a read ends between its CR and LF
+- Nothing -> earliest [ if pendingCR (maxRequestLine limits) then Nothing
++ Nothing -> earliest [ if False then Nothing
+
+why: the header section counts every octet after the request line's CRLF, its final CRLF too
+- sectionOver = k + 2 + maxFieldSection limits
++ sectionOver = k + 3 + maxFieldSection limits
 
 why: exactly the limit's number of field lines is accepted
-- if length fieldLines > maxFields limits then Left TooManyFields else Right ()
-+ if length fieldLines >= maxFields limits then Left TooManyFields else Right ()
+- | n + 1 > maxFields limits = Just TooManyFields
++ | n + 1 >= maxFields limits = Just TooManyFields
 
 why: only HTTP/1.x is served
-- if major /= 1 then Left (UnsupportedVersion major) else Right ()
-+ if False then Left (UnsupportedVersion major) else Right ()
+- Right (_, _, major, _) | major /= 1 -> Just (i + 1, UnsupportedVersion major)
++ Right (_, _, major, _) | False -> Just (i + 1, UnsupportedVersion major)
 
-why: a line starting with a tab is folded too
-- | Just (w, _) <- B.uncons line, w == 0x20 || w == 0x09 = Left LineFolding
-+ | Just (w, _) <- B.uncons line, w == 0x20 = Left LineFolding
+why: a bare LF is refused at itself
+- | BU.unsafeIndex s (a + j) == 0x0A -> Just (a + j, BareLineFeed)
++ | False -> Just (a + j, BareLineFeed)
 
-why: whitespace between a field name and its colon is its own error (RFC 9112 Section 5.1)
-- , B.take 1 (B.dropWhile (\x -> x == 0x20 || x == 0x09) rest) == ":" -> Left WhitespaceBeforeColon
-+ , False -> Left WhitespaceBeforeColon
+why: a bare CR is refused at the octet after it (RFC 9112 Section 2.2)
+- | a + j + 1 < B.length s -> Just (a + j + 1, BareCarriageReturn)
++ | False -> Just (a + j + 1, BareCarriageReturn)
 
-why: a request target is visible ASCII only
-- , not (B.null target), B.all (\w -> w >= 0x21 && w <= 0x7E) target
-+ , not (B.null target), B.all (\w -> w >= 0x21) target
+why: the error is the one whose octet comes first, however the head was split between reads
+- found -> Just (minimumBy (comparing fst) found)
++ found -> Just (head found)
 
-why: the minor version is a digit
-- , digit (BU.unsafeIndex v 5), digit (BU.unsafeIndex v 7)
-+ , digit (BU.unsafeIndex v 5)
-
-why: a method too long gets 501 (RFC 9112 Section 3), a target too long 414
-- | not (B.elem 0x20 line) = MethodTooLong
-+ | B.elem 0x20 line = MethodTooLong
-
-why: a header section too large gets 431 (RFC 6585)
-- FieldSectionTooLarge   -> requestHeaderFieldsTooLarge
-+ FieldSectionTooLarge   -> BadRequest
-
-file: src/Hyperdrive/HTTP1/Chunked.hs
-
-why: a chunk's data ends exactly where its size says
-- left  = n - fromIntegral (B.length piece)
-+ left  = n - fromIntegral (B.length piece) - 1
-
-why: chunk data must be followed by CRLF, not just any two octets
-- | B.take 2 input == "\r\n" -> go (used + 2) d { decoderPhase = SizeLine } (B.drop 2 input)
-+ | True -> go (used + 2) d { decoderPhase = SizeLine } (B.drop 2 input)
-
-why: a chunk-size line ends with CRLF, and a bare CR or LF in it is an error
-- | B.elem 0x0A line || B.elem 0x0D line = Left ChunkLineEnding
-+ | B.elem 0x0A line = Left ChunkLineEnding
-
-why: a chunk size needs at least one digit
-- | B.null digits = Left InvalidChunkSize
-+ | False = Left InvalidChunkSize
-
-why: a size too large for 64 bits is an error, not wrapped around (RFC 9112 Section 7.1)
-- if n > maxBound `div` 16 then Nothing else Just $! n * 16 + hexValue w
-+ Just $! n * 16 + hexValue w
-
-why: hex digits are case-insensitive
-- | w >= 0x61 = fromIntegral (w - 0x61 + 10)
-+ | w >= 0x61 = fromIntegral (w - 0x61)
-
-why: a size of zero ends the chunks, whatever the number of zeros
-- , decoderPhase = if size == 0 then Trailers 0 else InData size }
-+ , decoderPhase = if B.length line == 1 && size == 0 then Trailers 0 else InData size }
-
-why: chunk extensions are counted over the whole body, not per chunk
-- | decoderExtensions d + extLength > maxChunkExtensions limits -> DecodeError ChunkExtensionsTooLong
-+ | extLength > maxChunkExtensions limits -> DecodeError ChunkExtensionsTooLong
-
-why: a chunk-size line is limited even before its CRLF arrives
-- | B.length line > maxSizeLine -> DecodeError ChunkSizeLineTooLong
-+ | B.length line > maxSizeLine, not (B.null rest) -> DecodeError ChunkSizeLineTooLong
-
-why: an extension needs a name
-- if B.null name then Left InvalidChunkExtension else Right ()
-+ Right ()
-
-why: whitespace is allowed around the "=" of an extension (BWS)
-- Just (0x3D, s4) -> value (B.dropWhile isOWS s4) >>= extensions
-+ Just (0x3D, s4) -> value s4 >>= extensions
-
-why: an extension's value needs at least one octet
-- in if B.null t then Left InvalidChunkExtension else Right rest
-+ in Right rest
-
-why: anything but an extension after the size is an error
-- _ -> Left InvalidChunkExtension
-+ _ -> Right ()
-
-why: quoted-string values must be terminated
-- Just (0x22, _) -> either (const (Left InvalidChunkExtension)) (Right . snd) (parseQuotedString s)
-+ Just (0x22, _) -> Right (B.drop 1 (B.dropWhile (/= 0x22) (B.drop 1 s)))
-
-why: an empty trailer section is just the final CRLF
-- | B.take 2 input == "\r\n" = Finished emptyFields (used + 2)
-+ | B.take 2 input == "\r\n" = Finished emptyFields used
-
-why: the trailer section is limited even before it is complete
-- if B.length input >= limit then DecodeError TrailerSectionTooLarge
-+ if False then DecodeError TrailerSectionTooLarge
-
-why: a resumed search may find a CRLF CRLF that started in the earlier input
-- where start = max 0 (searched - 3)
-+ where start = searched
-
-why: trailer lines are field lines, with the same strictness as the head
-- fieldLine l = checkLine l >> parseFieldLine l
-+ fieldLine l = parseFieldLine l
+why: a later call resumes at the line that was unfinished, not past it
+- | otherwise = maybe f (\j -> max f (j + 1)) (B.elemIndexEnd 0x0A (BU.unsafeTake (min from (B.length s)) s))
++ | otherwise = maybe f (\j -> max f (j + 2)) (B.elemIndexEnd 0x0A (BU.unsafeTake (min from (B.length s)) s))
 
 file: src/Hyperdrive/HTTP1/Target.hs
 
@@ -644,10 +566,6 @@ why: an https target on cleartext is accepted only from a trusted gateway (RFC 9
 + if scheme == HTTPS && contextScheme ctx /= HTTPS
 
 file: src/Hyperdrive/HTTP1/Head.hs
-why: a bare LF is refused as soon as it arrives, not left waiting for a CRLF CRLF that will not come
-- | Just e <- bareLineFeed (max start (searched - 1)) -> HeadError e
+why: a head that cannot be valid is refused as soon as the octet that shows it arrives, not at the head timeout
+- | Just e <- firstHeadError limits (max 0 (searched - start)) fromStart -> HeadError e
 + | False -> HeadError BareLineFeed
-
-why: an LF after a CR is a line's end, not a bare LF (a CRLF split between receives)
-- | p > start && BU.unsafeIndex input (p - 1) == 0x0D -> bareLineFeed (p + 1)
-+ | False -> bareLineFeed (p + 1)

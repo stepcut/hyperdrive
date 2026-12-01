@@ -465,11 +465,22 @@ recorded; none was a defect. Where the catalogue expected otherwise:
 a transfer coding other than chunked alone gets 400, not 501, since
 chunked is then not final (Section 6.3, a MUST, before Section 6.1's
 SHOULD); an HTTP/1.0 request without Host is refused when no default
-authority is configured (Section 3.3). One thing to improve, not a
-smuggling risk: a request line that cannot be valid (`GET /` with no
-version) is checked only when the head is complete, so on an open
-connection it waits for the head timeout; the bare-LF case was the same
-and is fixed (bfb2630).
+authority is configured (Section 3.3). A head that cannot be valid is now refused as soon as the octet that
+shows it arrives (2026-12-01; before, only when the head was complete
+or at the head timeout, so `GET /` with no version, or a field line
+without a colon, held the connection for 30 s): `firstHeadError` in
+`Hyperdrive.HTTP1.Head` reports the error whose octet comes first (a
+bare LF at itself, a bare CR at the octet after it, a limit at the
+octet past it, an invalid line at its LF, a version not served at the
+end), and the parse of a complete head reports the same one, so reading
+in pieces still agrees with reading at once (also with limits small
+enough that a limit and a bad octet compete). Each read resumes at the
+line that was unfinished, so a client sending one octet at a time does
+not have every line parsed again. The pause-based desync (Kettle,
+2022: a client stops mid-body past the server's timeout, then sends the
+rest as a request) is tested in the core: the timeout closes the
+connection, whether the body was being read or discarded, and the late
+octets are never read as a request.
 
 The two refusals above, to be looked at again with the Garden: an empty
 `Content-Length` element and framing fields in trailers are the classes

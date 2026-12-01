@@ -375,6 +375,7 @@ prop_examples = once $ conjoin
   , result "0\r\nA : b\r\n\r\n" === Failed (InvalidTrailer WhitespaceBeforeColon)
   , result "0\r\nA\r\n\r\n" === Failed (InvalidTrailer InvalidFieldLine)
   , result "0\r\nA: b\nC: d\r\n\r\n" === Failed (InvalidTrailer BareLineFeed)
+  , result "0\r\nA: b\rc\r\n\r\n" === Failed (InvalidTrailer BareCarriageReturn)
     -- the fields of framing are not trailers
   , result "0\r\nContent-Length: 0\r\n\r\n" === Failed FramingFieldInTrailers
   , result "0\r\nA: b\r\ntransfer-encoding: chunked\r\n\r\n" === Failed FramingFieldInTrailers

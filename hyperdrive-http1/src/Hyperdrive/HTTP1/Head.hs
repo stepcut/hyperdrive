@@ -32,7 +32,9 @@ import Data.Array.Base (unsafeAt)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Internal as BI
 import qualified Data.ByteString.Unsafe as BU
+import Data.List (minimumBy)
 import Data.Maybe (fromJust)
+import Data.Ord (comparing)
 import qualified Data.Sequence as Seq
 import Data.Bits (complement, countTrailingZeros, unsafeShiftL, unsafeShiftR, xor, (.&.), (.|.))
 import GHC.ByteOrder (ByteOrder(..), targetByteOrder)
@@ -146,20 +148,19 @@ headErrorStatus e = case e of
 -- | Parse the head of a request from the start of the input, resuming
 -- the search for its end where an earlier, shorter input left off.
 --
--- Empty lines before the request line are skipped. Nothing is parsed
--- until the whole head (up to the empty line that ends it) has
--- arrived, except that a request line, or a head, longer than the
--- limits is rejected as soon as it is known to be.
+-- Empty lines before the request line are skipped. The head is parsed
+-- once all of it (up to the empty line that ends it) has arrived, but
+-- an error is reported as soon as the octet that shows it arrives
+-- ('firstHeadError'), so that a head that cannot be valid does not wait
+-- for the head timeout.
 parseRequestHead :: Limits -> Int -> ByteString -> HeadResult
 parseRequestHead limits searched input
   | searched == 0, Just complete <- inOneRead = complete
   | otherwise = case findEnd (max start (searched - 3)) of
       Just end -> parseHead (B.take (end - start) (B.drop start input)) (end + 4)
       Nothing
-        -- as in the whole head's checks, a bare LF before the lengths
-        | Just e <- bareLineFeed (max start (searched - 1)) -> HeadError e
-        | Just e <- tooLong -> HeadError e
-        | otherwise         -> HeadIncomplete (B.length input)
+        | Just e <- firstHeadError limits (max 0 (searched - start)) fromStart -> HeadError e
+        | otherwise -> HeadIncomplete (B.length input)
   where
     -- A head that is all here, valid and within the limits, read once:
     -- its end is the empty line the field lines come to, rather than
@@ -182,31 +183,6 @@ parseRequestHead limits searched input
       | otherwise                          = i
     -- the index of the CRLF CRLF that ends the head, at or after i
     findEnd !i = (+ i) <$> indexCRLFCRLF (B.drop i input)
-    -- A bare LF, which no head may hold (checkLine), rejected as soon
-    -- as it arrives: a head whose lines end in bare LFs never has the
-    -- CRLF CRLF that would complete it, and would otherwise wait for the
-    -- head timeout (found by tlsfuzzer, whose requests end "\n\n"). The
-    -- error is the one the whole head would give, the first of
-    -- checkLine's over the lines up to the LF (a bare CR before it, in
-    -- an earlier line, comes first). Searched from one octet before what
-    -- is new, so that a CRLF split between receives is seen whole.
-    bareLineFeed !i = case B.elemIndex 0x0A (B.drop i input) of
-      Nothing -> Nothing
-      Just k
-        | p > start && BU.unsafeIndex input (p - 1) == 0x0D -> bareLineFeed (p + 1)
-        | otherwise -> either Just (const Nothing) (mapM_ checkLine (crlfLines (B.take (p + 1 - start) fromStart)))
-        where p = i + k
-    crlfLines b = case breakCRLF b of
-      (line, rest) | B.null rest -> [line]
-                   | otherwise   -> line : crlfLines (B.drop 2 rest)
-    -- what can be rejected before the head is complete: a request line
-    -- too long, or more after it than a header section may hold
-    tooLong = case breakCRLF (B.drop start input) of
-      (line, rest)
-        | B.length line > maxRequestLine limits -> Just (lineTooLong line)
-        | not (B.null rest), B.length rest - 2 > maxFieldSection limits -> Just FieldSectionTooLarge
-        | otherwise -> Nothing
-
     parseHead head' consumed =
       let (requestLine, rest) = breakCRLF head'
           fieldLines = if B.null rest then [] else splitLines (B.drop 2 rest)
@@ -226,23 +202,92 @@ parseRequestHead limits searched input
              | Just fields <- fast -> HeadComplete (RawRequestHead method target (HttpVersion 1 minor) fields) consumed
            _ -> full requestLine fieldLines
       where
-       full requestLine fieldLines = either HeadError (\h -> HeadComplete h consumed) $ do
-           checkLine requestLine
-           mapM_ checkLine fieldLines
-           if B.length requestLine > maxRequestLine limits then Left (lineTooLong requestLine) else Right ()
-           if B.length head' + 4 - B.length requestLine - 2 > maxFieldSection limits
-             then Left FieldSectionTooLarge else Right ()
-           if length fieldLines > maxFields limits then Left TooManyFields else Right ()
-           (method, target, major, minor) <- parseRequestLine requestLine
-           fields <- mapM parseFieldLine fieldLines
-           -- a version we do not serve is reported only for a head that
-           -- is otherwise well formed; a malformed one gets 400
-           if major /= 1 then Left (UnsupportedVersion major) else Right ()
-           Right (RawRequestHead method target (HttpVersion 1 minor) (reverse fields))
+       -- the error a reader meets first, the same as reading in pieces
+       -- finds; with none, the head parses
+       full requestLine fieldLines
+         | Just e <- firstHeadError limits 0 (B.take (B.length head' + 4) (B.drop start input)) = HeadError e
+         | otherwise = either HeadError (\h -> HeadComplete h consumed) $ do
+             (method, target, _, minor) <- parseRequestLine requestLine
+             fields <- mapM parseFieldLine fieldLines
+             Right (RawRequestHead method target (HttpVersion 1 minor) (reverse fields))
 
-    lineTooLong line
-      | not (B.elem 0x20 line) = MethodTooLong
-      | otherwise              = RequestTargetTooLong
+
+-- | The first error in a head, or in as much of it as has arrived (from
+-- the request line on), in the order a reader receiving it one octet at
+-- a time meets them: each error belongs to the octet that shows it, and
+-- the first such octet decides. A bare LF shows at itself, a bare CR at
+-- the octet after it, a line or a header section over its limit at the
+-- octet past the limit, an invalid line (or one field line too many) at
+-- the LF that ends it, a version we do not serve at the end of the head.
+-- On a tie the limit comes first. Lines that ended before @from@ were
+-- checked by an earlier call and are not checked again (a client
+-- sending an octet at a time would otherwise have every line parsed on
+-- every receive).
+firstHeadError :: Limits -> Int -> ByteString -> Maybe HeadError
+firstHeadError limits from s = case indexCRLF s of
+    -- the request line, unfinished (a CR at the end may be the start of
+    -- its CRLF, not part of it)
+    Nothing -> earliest [ if pendingCR (maxRequestLine limits) then Nothing
+                          else overAt (maxRequestLine limits) (lineTooLong (B.take (maxRequestLine limits + 1) s))
+                        , bare 0 (B.length s) ]
+    Just k
+      | from < k + 2, Just e <- requestLine k -> Just e
+      | otherwise -> let r = resume (k + 2) in fields k r (B.count 0x0A (BU.unsafeTake (r - k - 2) (BU.unsafeDrop (k + 2) s)))
+  where
+    -- the request line, ending at e: too long, a bare CR or LF, or invalid
+    requestLine e = earliest
+      [ if maxRequestLine limits < e then Just (maxRequestLine limits, lineTooLong (B.take (maxRequestLine limits + 1) s)) else Nothing
+      , bare 0 e
+      , (,) (e + 1) <$> either Just (const Nothing) (parseRequestLine (BU.unsafeTake e s)) ]
+    -- the field lines from the line at i (n before it), the request line
+    -- ending at k; the field section's limit is passed at its octet
+    fields k !i !n = case indexCRLF (BU.unsafeDrop i s) of
+        Nothing -> earliest [ overAt sectionOver FieldSectionTooLarge, bare i (B.length s) ]
+        -- the empty line: the head is complete
+        Just 0 -> earliest
+          [ overAt sectionOver FieldSectionTooLarge
+          , case parseRequestLine (BU.unsafeTake k s) of
+              Right (_, _, major, _) | major /= 1 -> Just (i + 1, UnsupportedVersion major)
+              _ -> Nothing ]
+        Just m -> case earliest' [ overUpTo sectionOver (i + m + 1) FieldSectionTooLarge
+                                 , bare i (i + m)
+                                 , (,) (i + m + 1) <$> lineError (BU.unsafeTake m (BU.unsafeDrop i s)) ] of
+          Just (_, e) -> Just e
+          Nothing -> fields k (i + m + 2) (n + 1)
+      where
+        sectionOver = k + 2 + maxFieldSection limits
+        lineError line
+          | n + 1 > maxFields limits = Just TooManyFields
+          | otherwise = either Just (const Nothing) (parseFieldLine line)
+    -- where to resume: the start of the line that was unfinished when
+    -- the input was @from@ octets long (its lines end in CRLF: a bare LF
+    -- was refused)
+    resume f
+      | from <= f = f
+      | otherwise = maybe f (\j -> max f (j + 1)) (B.elemIndexEnd 0x0A (BU.unsafeTake (min from (B.length s)) s))
+    -- whether the octet at p is a CR that is the last octet so far
+    pendingCR p = p == B.length s - 1 && BU.unsafeIndex s p == 0x0D
+    -- the octet past a limit, if it has arrived
+    overAt p e = if p < B.length s then Just (p, e) else Nothing
+    -- the same, within a line whose LF is at j
+    overUpTo p j e = if p < B.length s && p <= j then Just (p, e) else Nothing
+    -- the first bare LF or bare CR in [a, b): an LF at itself, a CR at
+    -- the octet after it, once that has arrived
+    bare a b = case B.findIndex (\w -> w == 0x0A || w == 0x0D) (BU.unsafeTake (b - a) (BU.unsafeDrop a s)) of
+      Nothing -> Nothing
+      Just j
+        | BU.unsafeIndex s (a + j) == 0x0A -> Just (a + j, BareLineFeed)
+        | a + j + 1 < B.length s -> Just (a + j + 1, BareCarriageReturn)
+        | otherwise -> Nothing
+    earliest = fmap snd . earliest'
+    earliest' cs = case [ c | Just c <- cs ] of
+      [] -> Nothing
+      found -> Just (minimumBy (comparing fst) found)
+
+lineTooLong :: ByteString -> HeadError
+lineTooLong line
+  | not (B.elem 0x20 line) = MethodTooLong
+  | otherwise              = RequestTargetTooLong
 
 -- | The index of the first CRLF CRLF, or CRLF. A short pattern made
 -- breakSubstring roll a word through the input an octet at a time,

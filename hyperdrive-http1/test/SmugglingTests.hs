@@ -1820,6 +1820,9 @@ cases =
   , ( "H07 trailer: 0\\r\\nX: y\\n\\r\\n", "RFC 9110 6.5.1; RFC 9112 7.1.2"
     , "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: y\n\r\n"
     , (Outcome [("POST","/","")] [400]) )
+  , ( "H08 trailer with a bare CR", "RFC 9112 2.2, 7.1.2"
+    , "POST /up HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: a\rb\r\n\r\n"
+    , (Outcome [("POST","/up","")] [400]) )
   , ( "I01 head: GET / HTTP/1.1\\nHost: h\\n\\n", "Waitress CVE-2019-16785"
     , "GET / HTTP/1.1\nHost: h\n\n"
     , (Outcome [] [400]) )
@@ -1913,11 +1916,9 @@ cases =
   , ( "J14 request line: GET / HTTP/2.0\\r\\nHost: h\\r\\n\\r\\n", "RFC 9112 3; PortSwigger, HTTP/2: The Sequel (2021)"
     , "GET / HTTP/2.0\r\nHost: h\r\n\r\n"
     , (Outcome [] [505]) )
-  -- no answer: the request line is checked only once the head is
-  -- complete (or at the head timeout)
   , ( "J15 request line: GET /\\r\\n", "RFC 9112 3; PortSwigger, HTTP/2: The Sequel (2021)"
     , "GET /\r\n"
-    , (Outcome [] []) )
+    , (Outcome [] [400]) )
   , ( "J16 request line: GET / HTTP/1.0\\r\\n\\r\\n", "RFC 9112 3; PortSwigger, HTTP/2: The Sequel (2021)"
     , "GET / HTTP/1.0\r\n\r\n"
     , (Outcome [] [400]) )

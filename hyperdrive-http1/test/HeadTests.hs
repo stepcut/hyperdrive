@@ -24,7 +24,8 @@ import Test.Tasty.QuickCheck (testProperty)
 headTests :: TestTree
 headTests = testGroup "Request head (RFC 9112 Sections 2 to 5)"
   [ testProperty "agrees with RFC 9112's grammar, on generated heads and near misses" prop_grammar
-  , testProperty "reading in pieces gives the same result as reading at once" prop_incremental
+  , testProperty "reading in pieces gives the same result as reading at once" (prop_incremental defaultLimits)
+  , testProperty "the same with tight limits, where a limit and a bad octet compete" (prop_incremental tight)
   , testProperty "what is parsed is what was sent" prop_contents
   , testProperty "limits, at their boundaries" prop_limits
   , testProperty "the one-pass field lines agree with the line-by-line parse" prop_scanFieldLines
@@ -90,8 +91,9 @@ expected s =
   let start = skip 0
       skip i = if B.take 2 (B.drop i s) == "\r\n" then skip (i + 2) else i
   in case B.breakSubstring "\r\n\r\n" (B.drop start s) of
-       -- unfinished: an error once a bare LF (not after a CR) has come
-       (_, rest) | B.null rest -> if bareLF (B.drop start s) then Left "error" else Left "incomplete"
+       -- unfinished: an error once something shows it cannot become a
+       -- head: a bare LF or CR, or a finished line the grammar refuses
+       (_, rest) | B.null rest -> if cannotBeHead (B.drop start s) then Left "error" else Left "incomplete"
        (before, _) ->
          let candidate = B.take (B.length before + 4) (B.drop start s)
              major = B.take 1 (B.drop 6 (snd (B.breakSubstring " HTTP/" (C.takeWhile (/= '\r') candidate))))
@@ -99,9 +101,23 @@ expected s =
             else if major == "1" then Right (start + B.length candidate)
             else Left "505"
 
--- | Whether an LF comes without a CR before it.
-bareLF :: ByteString -> Bool
-bareLF b = or [ B.index b i == 0x0A && (i == 0 || B.index b (i - 1) /= 0x0D) | i <- [0 .. B.length b - 1] ]
+-- | Whether an unfinished head already cannot become one: an LF without
+-- a CR before it, a CR followed by anything but LF, or a line ended by
+-- CRLF that is not a request line (the first) or a field line.
+cannotBeHead :: ByteString -> Bool
+cannotBeHead b = bare || any not (zipWith fits [0 :: Int ..] finished)
+  where
+    bare = or [ (B.index b i == 0x0A && (i == 0 || B.index b (i - 1) /= 0x0D))
+                || (B.index b i == 0x0D && i + 1 < B.length b && B.index b (i + 1) /= 0x0A)
+              | i <- [0 .. B.length b - 1] ]
+    -- the lines ended by CRLF; the last piece is unfinished
+    finished = init (splitOn b)
+    splitOn x = case B.breakSubstring "\r\n" x of
+      (l, r) | B.null r -> [l]
+             | otherwise -> l : splitOn (B.drop 2 r)
+    fits 0 l = rule "request-line" l
+    fits _ l = rule "field-line" l
+    rule r = either (error . show) id . matches Recipient grammarLibrary "T" (fromJust (mkRuleName r))
 
 outcome :: HeadResult -> Either String Int
 outcome r = case r of
@@ -128,17 +144,22 @@ prop_grammar = checkCoverage $ withMaxSuccess 2000 $ forAll genInput $ \s ->
 -- with where its last search stopped. Until the head is complete the
 -- result is incomplete (or an early rejection), and in the end it is
 -- what parsing all of it at once gives.
-prop_incremental :: Property
-prop_incremental = withMaxSuccess 1000 $ forAll genInput $ \s ->
+-- | Limits small enough that generated heads reach them, so that which
+-- error comes first (by the octet that shows it) is tested.
+tight :: Limits
+tight = defaultLimits { maxRequestLine = 12, maxFieldSection = 24, maxFields = 2 }
+
+prop_incremental :: Limits -> Property
+prop_incremental limits = withMaxSuccess 1000 $ forAll genInput $ \s ->
   forAll (sort <$> listOf (choose (0, B.length s))) $ \cuts ->
-    let once' = parseRequestHead defaultLimits 0 s
+    let once' = parseRequestHead limits 0 s
         go _ [] = Nothing
-        go searched (n : ns) = case parseRequestHead defaultLimits searched (B.take n s) of
+        go searched (n : ns) = case parseRequestHead limits searched (B.take n s) of
           HeadIncomplete k -> go k ns
           r                -> Just (n, r)
         final = case go 0 (cuts ++ [B.length s]) of
           Just (_, r) -> r
-          Nothing     -> parseRequestHead defaultLimits 0 s
+          Nothing     -> parseRequestHead limits 0 s
     in counterexample (show (s, cuts)) $ show final === show once'
 
 -- | A head built from known parts parses back to those parts.

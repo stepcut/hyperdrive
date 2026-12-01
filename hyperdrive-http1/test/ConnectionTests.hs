@@ -5,6 +5,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
 import Data.Char (toLower)
+import Data.List (isPrefixOf)
 import Data.Maybe (fromJust)
 import Hyperdrive.HTTP1.Connection
 import Hyperdrive.Semantics.Field
@@ -487,6 +488,11 @@ prop_responses = once $ conjoin
 -- # The 408 (Request Timeout) status code indicates that the server did
 -- # not receive a complete request message within the time that it was
 -- # prepared to wait.
+-- a head declaring 44 octets of body, and 44 octets that are a request
+pauseHead, smuggled :: ByteString
+pauseHead = "POST /form HTTP/1.1\r\nHost: a\r\nContent-Length: 44\r\n\r\n"
+smuggled = "GET /admin HTTP/1.1\r\nHost: a\r\nX-Pad: abc\r\n\r\n"
+
 prop_events :: Property
 prop_events = once $ conjoin
   [ -- timeouts by phase (D8)
@@ -498,6 +504,17 @@ prop_events = once $ conjoin
           , "send \"HTTP/1.1 408 Request Timeout\\r\\ncontent-length: 0\\r\\nconnection: close\\r\\n\\r\\n\"", "Close" ]
   , shown (outputs defaultConfig [Received get, TimedOut])
       === ["request GET Just 0", "ProtocolMisuse TimedOutWithoutTimer", "Close"]
+    -- pause-based desync (PortSwigger, Browser-Powered Desync Attacks,
+    -- 2022): the client stops mid-body past the timeout, then sends the
+    -- rest, which forms a request. The connection is closed at the
+    -- timeout, so the late octets are never read as one: whether the
+    -- application was reading the body or the core was discarding it.
+  , shown (outputs defaultConfig [Received pauseHead, WantBody, TimedOut, Received smuggled])
+      === [ "request POST Just 44", "NeedInput", "RequestAborted"
+          , "send \"HTTP/1.1 408 Request Timeout\\r\\ncontent-length: 0\\r\\nconnection: close\\r\\n\\r\\n\"", "Close" ]
+  , let outs = shown (outputs defaultConfig [Received pauseHead, Respond (response 204 Nothing), EndBody emptyFields, TimedOut, Received smuggled])
+    in counterexample (show outs) $
+         last outs === "Close" .&&. not (any ("request GET" `isPrefixOf`) outs)
   , phases [Received "GET"] === ReadingHead
   , phases [] === Idle
   , phases [Received post] === WaitingForApplication
