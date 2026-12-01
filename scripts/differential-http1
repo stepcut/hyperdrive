@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Differential tests of the HTTP/1.1 core against other parsers: h11
+# (python-hyper) and Go's net/http, each an oracle program in
+# scripts/oracles. The same generated sessions go to hyperdrive and to
+# each; every request both read whose method, target or body differs is
+# reported, by kind, with a count and an example. (llhttp is compared
+# in process: scripts/differential-llhttp.)
+#
+#   scripts/differential-http1                    20,000 sessions
+#   ORACLES_SESSIONS=100000 scripts/differential-http1
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p dist-llhttp
+nix develop .#llhttp -c bash -c '
+  set -e
+  GOCACHE=$PWD/dist-llhttp/go-cache GOFLAGS=-mod=mod go build -o dist-llhttp/oracle-go scripts/oracles/go/main.go
+  ORACLES="h11=python3 $PWD/scripts/oracles/h11-oracle.py;go=$PWD/dist-llhttp/oracle-go" \
+    cabal test --offline --builddir=dist-llhttp --constraint="hyperdrive-http1 +llhttp" \
+      --test-show-details=streaming hyperdrive-http1:hyperdrive-http1-llhttp'

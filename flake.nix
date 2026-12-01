@@ -127,8 +127,10 @@
         };
         # the default shell with llhttp's C library, for the differential
         # tests against it: scripts/differential-llhttp
+        # (and the other parsers of scripts/differential-http1: h11, Go)
         llhttp = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
           buildInputs = old.buildInputs ++ [ pkgs.llhttp ];
+          nativeBuildInputs = [ (pkgs.python3.withPackages (p: [ p.h11 ])) pkgs.go ] ++ old.nativeBuildInputs;
         });
         # the default shell with nghttp2's C library, for the differential
         # tests of HPACK against it: scripts/differential-nghttp2

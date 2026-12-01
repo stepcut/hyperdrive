@@ -493,3 +493,31 @@ parses of the same bytes. They need Docker and an echo handler of ours
 (each request's parse returned as base64 JSON); its fuzzer is no longer
 in the repository, so the runs are by hand (its REPL), or a generator
 of ours from its mutation operators.
+
+## Differential tests against h11 and Go (2026-12-01)
+
+`scripts/differential-http1` sends the same generated sessions (the
+llhttp tests' generator: valid requests, the known obfuscations of the
+framing fields and of chunked bodies, damage) to hyperdrive and to two
+other parsers, each an oracle program in `scripts/oracles` reading
+connection inputs on stdin: h11 (python-hyper; `h11-oracle.py` drives
+its server state machine, answering each request so that it goes on to
+the next) and Go's `net/http` (`go/main.go`, `ReadRequest` and the whole
+body). The property that matters is that a request both read has the
+same method, target and body: a parser in front of hyperdrive framing
+it otherwise is a desync. In 100,000 sessions: none, for either.
+
+Where hyperdrive read more requests than the other parser (about 1.2%
+for h11, 1.6% for Go; it stopped or refused, which is safe), the
+request it did not read has something RFC 9112 allows, counted by kind:
+an empty line before the request line (Section 2.2, which says to
+ignore it), an empty element in a Transfer-Encoding list (RFC 9110
+Section 5.6.1), a chunk-size with leading zeros or whitespace before a
+chunk extension (Section 7.1.1), and, for Go, a Content-Length list or
+repeated lines of equal values (Section 6.3). Where the other parser
+read more, hyperdrive refused: its strict choices (bare LF, obs-fold,
+Content-Length with Transfer-Encoding, and the rest above).
+
+Not done: proxies in front of hyperdrive (nginx, HAProxy, Envoy, Caddy
+from nixpkgs), each forwarding the same payloads, to check that the
+requests reaching hyperdrive are the ones the proxy meant to forward.

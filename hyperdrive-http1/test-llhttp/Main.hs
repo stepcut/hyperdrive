@@ -6,8 +6,17 @@
 -- With @LLHTTP_SURVEY=n@ in the environment, n sessions are run and
 -- every kind of difference is printed with its count and an example,
 -- the expected ones as well.
+--
+-- With @ORACLES=name=command;...@, the generated sessions go to other
+-- parsers instead, each an oracle program (scripts/oracles) reading
+-- connection inputs on stdin and printing, for each, the requests it
+-- read in full (scripts/differential-http1). What matters there is a
+-- request both sides read whose method, target or body differs: a
+-- parser in front of hyperdrive that frames it otherwise is a desync.
+-- @ORACLES_SESSIONS@ (default 20000) sets the number of sessions.
 module Main (main) where
 
+import Control.Concurrent (forkIO)
 import Control.Monad (forM_, replicateM)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
@@ -37,6 +46,8 @@ import Hyperdrive.Testing.Model (pairs)
 import Hyperdrive.Testing.Session (damage, fields, splitInput)
 import Numeric (showHex)
 import System.Environment (lookupEnv)
+import System.IO (hClose, hSetBinaryMode)
+import System.Process (CreateProcess(..), StdStream(..), createProcess, shell, waitForProcess)
 import System.IO.Unsafe (unsafePerformIO)
 import Test.QuickCheck
 import Test.Tasty
@@ -45,9 +56,12 @@ import Test.Tasty.QuickCheck (testProperty)
 main :: IO ()
 main = do
   survey <- lookupEnv "LLHTTP_SURVEY"
-  case survey of
-    Just n -> runSurvey (read n)
-    Nothing -> defaultMain $ testGroup "hyperdrive-http1 against llhttp"
+  oracles <- lookupEnv "ORACLES"
+  sessions <- maybe 20000 read <$> lookupEnv "ORACLES_SESSIONS"
+  case (oracles, survey) of
+    (Just specs, _) -> runOracles sessions [ (takeWhile (/= '=') o, drop 1 (dropWhile (/= '=') o)) | o <- splitOn ';' specs, not (null o) ]
+    (_, Just n) -> runSurvey (read n)
+    _ -> defaultMain $ testGroup "hyperdrive-http1 against llhttp"
       [ testProperty "the same messages, and nothing accepted that llhttp refuses" prop_agrees ]
 
 ------------------------------------------------------------------------------
@@ -546,3 +560,105 @@ runSurvey n = do
     putStrLn ("    hyperdrive: " ++ show (hyperdrive pieces))
     putStrLn ("    llhttp:     " ++ show (llhttp pieces))
   putStrLn (show (sum (map fst (M.elems found))) ++ " of " ++ show n ++ " differ")
+
+------------------------------------------------------------------------------
+-- other parsers, as oracle programs
+------------------------------------------------------------------------------
+
+splitOn :: Char -> String -> [String]
+splitOn c xs = case break (== c) xs of
+  (a, _ : rest) -> a : splitOn c rest
+  (a, [])       -> [a]
+
+-- | What an oracle read: how the input ended, and each request in full
+-- (method, target, body).
+type OracleRun = (String, [(ByteString, ByteString, ByteString)])
+
+-- | Every session to the oracle, one record each, and its answer for
+-- each (the input written from another thread, so that neither side
+-- waits on a full pipe).
+askOracle :: String -> [ByteString] -> IO [OracleRun]
+askOracle cmd sessions = do
+  (Just hin, Just hout, _, ph) <- createProcess (shell cmd) { std_in = CreatePipe, std_out = CreatePipe }
+  hSetBinaryMode hin True
+  hSetBinaryMode hout True
+  _ <- forkIO $ do
+    forM_ sessions $ \s -> B.hPut hin (B.pack [ fromIntegral (B.length s `div` 256 ^ i) | i <- [3, 2, 1, 0 :: Int] ] <> s)
+    hClose hin
+  out <- B.hGetContents hout
+  _ <- waitForProcess ph
+  pure (map readLine (C.lines out))
+  where
+    readLine l = case C.split '\t' l of
+      (end : msgs) -> (C.unpack end, [ (unhex m, unhex t, unhex b) | x <- msgs, [m, t, b] <- [C.split ':' x] ])
+      [] -> ("no answer", [])
+    unhex h = B.pack [ fromIntegral (digit a * 16 + digit b) | (a, b) <- pairsOf (C.unpack h) ]
+    pairsOf (a : b : rest) = (a, b) : pairsOf rest
+    pairsOf _ = []
+    digit ch = if ch <= '9' then fromEnum ch - 48 else fromEnum ch - 87
+
+-- | The first request both read whose method, target or body differs.
+frameDifference :: ([Msg], End) -> OracleRun -> Maybe String
+frameDifference (ours, _) (_, theirs) =
+  case [ (i, what) | (i, m, (tm, tt, tb)) <- zip3 [1 :: Int ..] ours theirs
+       , what <- take 1 ([ "method" | mMethod m /= tm ] ++ [ "target" | mTarget m /= tt ] ++ [ "body" | mBody m /= tb ]) ] of
+    ((i, what) : _) -> Just ("request " ++ show i ++ ": the " ++ what ++ " differs")
+    [] -> Nothing
+
+runOracles :: Int -> [(String, String)] -> IO ()
+runOracles n specs = do
+  sessions <- generate (replicateM n genSession)
+  let ours = map (\s -> hyperdrive [s]) sessions
+  forM_ specs $ \(name, cmd) -> do
+    theirs <- askOracle cmd sessions
+    if length theirs /= n then ioError (userError (name ++ ": " ++ show (length theirs) ++ " answers for " ++ show n ++ " sessions")) else pure ()
+    let shorter a@(x, _) b@(y, _) = if B.length x <= B.length y then a else b
+        found = M.fromListWith (\(c, e) (c', e') -> (c + c', shorter e e'))
+          [ (d, (1 :: Int, (s, t))) | (s, o, t) <- zip3 sessions ours theirs, Just d <- [frameDifference o t] ]
+        servedMore = length [ () | ((os, _), (_, ts)) <- zip ours theirs, length os > length ts ]
+        servedFewer = length [ () | ((os, _), (_, ts)) <- zip ours theirs, length os < length ts ]
+    putStrLn ("== " ++ name ++ ": " ++ show (sum (map fst (M.elems found))) ++ " of " ++ show n
+              ++ " sessions with a request both read framed differently; hyperdrive read more requests in "
+              ++ show servedMore ++ ", fewer in " ++ show servedFewer)
+    -- where hyperdrive read more: something the other parser refused
+    -- or stopped at, by how it ended, with the shortest example
+    -- (a CRLF before a request line, which RFC 9112 Section 2.2 says to
+    -- ignore, is told apart: h11 and Go refuse it)
+    let leadingCRLF s (_, ts) = "\r\n" `B.isPrefixOf` (starts s !! length ts)
+        more = M.fromListWith (\(c, e) (c', e') -> (c + c', shorter e e'))
+          [ ((fst t, kind s t), (1 :: Int, (s, t)))
+          | (s, (os, _), t@(_, ts)) <- zip3 sessions ours theirs, length os > length ts ]
+        -- what the request the other parser did not read has that RFC
+        -- 9112 allows: the first of these that applies
+        kind s t@(_, ts)
+          | leadingCRLF s t = "an empty line before the request line (Section 2.2)"
+          | otherwise =
+              let missed = starts s !! length ts
+                  (h, rest) = B.breakSubstring "\r\n\r\n" missed
+                  lower = C.map toLower h
+                  has x = x `B.isInfixOf` lower
+                  te = [ v | l <- C.lines lower, Just v <- [B.stripPrefix "transfer-encoding:" l] ]
+                  firstChunk = fst (B.breakSubstring "\r\n" (B.drop 4 rest))
+              in case () of
+                _ | any (\v -> "," `B.isPrefixOf` C.dropWhile isOWS v || "," `B.isSuffixOf` C.dropWhileEnd (\c -> isOWS c || c == '\r') v) te
+                    -> "an empty element in a Transfer-Encoding list (RFC 9110 Section 5.6.1)"
+                  | not (null te), "00" `B.isPrefixOf` firstChunk || "\r\n00" `B.isInfixOf` rest || " ;" `B.isInfixOf` rest || "\t;" `B.isInfixOf` rest
+                    -> "a chunk-size with leading zeros or whitespace before its extension (Section 7.1)"
+                  | has "content-length:" && (length [ () | l <- C.lines lower, "content-length:" `B.isPrefixOf` l ] > 1
+                      || C.elem ',' (C.takeWhile (/= '\r') (B.drop 15 (snd (B.breakSubstring "content-length:" lower)))))
+                    -> "a Content-Length list, or lines, of equal values (Section 6.3)"
+                  | has "upgrade:" -> "an Upgrade field"
+                  | B.any (>= 0x80) h -> "obs-text in a field value"
+                  | has " http://" || has " https://" -> "an absolute-form target"
+                  | otherwise -> "other"
+        isOWS c = c == ' ' || c == '\t'
+
+    forM_ (M.toList more) $ \((end, k), (count, (s, t))) -> do
+      putStrLn ("  " ++ show count ++ " hyperdrive read more; " ++ name ++ " " ++ end ++ ": " ++ k ++ ", e.g. " ++ show s)
+      putStrLn ("    hyperdrive: " ++ show [ (mMethod m, mTarget m, mBody m) | m <- fst (hyperdrive [s]) ])
+      putStrLn ("    " ++ name ++ ": " ++ show t)
+    forM_ (M.toList found) $ \(d, (count, (s, t))) -> do
+      putStrLn (show count ++ "  " ++ d)
+      putStrLn ("    " ++ show s)
+      putStrLn ("    hyperdrive: " ++ show [ (mMethod m, mTarget m, mBody m) | m <- fst (hyperdrive [s]) ])
+      putStrLn ("    " ++ name ++ ": " ++ show t)
