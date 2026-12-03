@@ -9,9 +9,11 @@
 -- reconfigured each time)
 --
 -- (bench-warp needs warp, which only the bench dev shell has.)
-packages: hyperdrive-semantics/
+packages: hyperdrive-schedule/
+          hyperdrive-semantics/
           hyperdrive-abnf/
           hyperdrive-http1/
+          hyperdrive-hpack-codec/
           hyperdrive-http2/
           hyperdrive-server/
           hyperdrive-tls/

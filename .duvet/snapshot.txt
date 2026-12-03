@@ -3899,9 +3899,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[!MUST,implementation,test]:    of unexpected types MUST be ignored.
 
   SECTION: [Urgency](#section-4.1)
-    TEXT[implementation]:    The urgency (u) parameter value is Integer (see Section 3.3.1 of
-    TEXT[implementation]:    [STRUCTURED-FIELDS]), between 0 and 7 inclusive, in descending order
-    TEXT[implementation]:    of priority.  The default is 3.
+    TEXT[implementation,test]:    The urgency (u) parameter value is Integer (see Section 3.3.1 of
+    TEXT[implementation,test]:    [STRUCTURED-FIELDS]), between 0 and 7 inclusive, in descending order
+    TEXT[implementation,test]:    of priority.  The default is 3.
     TEXT[!SHOULD]:    A client that fetches a document that likely consists of multiple
     TEXT[!SHOULD]:    HTTP resources (e.g., HTML) SHOULD assign the default urgency level
     TEXT[!SHOULD]:    to the main resource.
@@ -3909,7 +3909,7 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[!SHOULD]:    for fetching responses that have any impact on user interaction.
 
   SECTION: [Incremental](#section-4.2)
-    TEXT[implementation]:    The default value of the incremental parameter is false (0).
+    TEXT[implementation,test]:    The default value of the incremental parameter is false (0).
 
   SECTION: [The PRIORITY_UPDATE Frame](#section-7)
     TEXT[implementation]:    A PRIORITY_UPDATE frame communicates a complete set of all priority

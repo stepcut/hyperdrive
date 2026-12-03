@@ -5,9 +5,9 @@ module ScheduleTests (scheduleTests) where
 import Data.List (sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromJust)
-import Hyperdrive.HTTP2.Schedule (Schedule)
-import qualified Hyperdrive.HTTP2.Schedule as Sch
-import Hyperdrive.Semantics.Priority
+import Hyperdrive.Schedule (Schedule)
+import qualified Hyperdrive.Schedule as Sch
+import Hyperdrive.Priority
 import Test.QuickCheck
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)

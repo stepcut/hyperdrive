@@ -55,7 +55,10 @@ HTTP/3 shares it; the field stays in the request's fields for the
 application to read. The scheduler a pure module of its own
 (`Hyperdrive.HTTP2.Schedule`), written without anything of HTTP/2 in
 it, so that HTTP/3's core can use it as it is (QUIC streams are
-scheduled the same way). Recommended.
+scheduled the same way). Recommended. (Moved on 2026-12-03, with the
+`Priority` type, to `Hyperdrive.Schedule` and `Hyperdrive.Priority` in
+the package `hyperdrive-schedule`, so the QUIC transport can use it
+without HTTP/2: docs/quic-design.md, Q1.)
 
 **P3. The scheduling policy, and starvation.** Eight urgency levels,
 the lowest number first. Within one: the non-incremental streams one

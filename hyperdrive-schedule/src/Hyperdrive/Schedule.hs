@@ -8,7 +8,7 @@
 -- ones in turn, one frame each; and when both kinds are there, they
 -- alternate, the first non-incremental stream that can send and the
 -- incremental ones in turn (as Go's scheduler does).
-module Hyperdrive.HTTP2.Schedule
+module Hyperdrive.Schedule
   ( Schedule
   , empty
   , null
@@ -28,7 +28,7 @@ import qualified Data.Map.Strict as M
 import Data.Sequence (Seq, (|>))
 import qualified Data.Sequence as Seq
 import qualified Data.Set as S
-import Hyperdrive.Semantics.Priority
+import Hyperdrive.Priority
 
 -- | The streams that have something to send, and their priorities.
 data Schedule k = Schedule

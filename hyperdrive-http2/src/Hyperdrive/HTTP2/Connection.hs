@@ -49,8 +49,8 @@ import Data.Word (Word32, Word64)
 import Hyperdrive.HPACK.Decode
 import Hyperdrive.HPACK.Encode (Encoder, encodeBlock, newEncoder, setPeerTableSize)
 import Hyperdrive.HTTP2.Frame
-import Hyperdrive.HTTP2.Schedule (Schedule)
-import qualified Hyperdrive.HTTP2.Schedule as Sch
+import Hyperdrive.Schedule (Schedule)
+import qualified Hyperdrive.Schedule as Sch
 import Hyperdrive.Semantics.ControlData hiding (Refused)
 import qualified Hyperdrive.Semantics.ControlData as CD
 import Hyperdrive.Semantics.Field (Fields, emptyFields, fieldNameBytes, fieldValueBytes, fieldsToList)

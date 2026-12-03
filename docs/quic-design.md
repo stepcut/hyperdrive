@@ -224,6 +224,20 @@ of the octets the transport delivers.
   - The transport sees two numbers per stream and nothing HTTP. The
     alternatives were a second scheduler in the QUIC core, or a round
     trip to HTTP/3 for every packet. (Second review ERROR 4.)
+- **Done (2026-12-03):**
+  - `hyperdrive-hpack-codec` holds `Hyperdrive.HPACK.Integer` and
+    `.Huffman`, with their tests, their 15 mutants and its own copy of
+    RFC 7541. `nix flake check` compares that copy with duvet's.
+  - `hyperdrive-schedule` holds `Hyperdrive.Schedule` and
+    `Hyperdrive.Priority` (the type, its range and defaults), with their
+    tests and 20 mutants. `Hyperdrive.Semantics.Priority` keeps the
+    field parsing and re-exports the type, so its users didn't change.
+  - All 286 of HTTP/2's mutants are accounted for: 253 stay, 33 moved.
+    The 38 moved or touched were run in their new packages, and all are
+    caught.
+  - The test suites of semantics, HTTP/2 and both new packages pass.
+  - duvet's snapshot changed only where the new package's test now
+    cites RFC 9218 §4.1 and §4.2 (implementation, now also test).
 
 **Q2. The core's interface: an endpoint and connections; crypto, time
 and randomness given to it.**
@@ -1355,7 +1369,7 @@ first.
 
 0. **Before step 1:**
    - **The package moves of Q1:** `hyperdrive-hpack-codec` and
-     `hyperdrive-schedule`.
+     `hyperdrive-schedule`. Done (2026-12-03, Q1).
    - **The flow tests of the interface:** done (2026-12-03; "The
      interface, checked").
    - **The spike** of the shell and the pure core's boundary (Q2, Q4).

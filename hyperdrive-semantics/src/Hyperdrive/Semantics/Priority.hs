@@ -2,7 +2,8 @@
 -- | Extensible priorities (RFC 9218): the urgency and incremental
 -- parameters, read from the @Priority@ field or a PRIORITY_UPDATE
 -- frame's value (docs/priorities-design.md, P2). Shared by HTTP/2 and
--- HTTP/3.
+-- HTTP/3. The 'Priority' type itself is in "Hyperdrive.Priority"
+-- (hyperdrive-schedule), re-exported here.
 module Hyperdrive.Semantics.Priority
   ( Priority
   , priorityUrgency
@@ -16,34 +17,8 @@ module Hyperdrive.Semantics.Priority
   ) where
 
 import Data.ByteString (ByteString)
+import Hyperdrive.Priority
 import Hyperdrive.Semantics.StructuredField
-
--- | A response's priority: urgency 0 (first) to 7 (last), and whether
--- the client can use it in parts. Made only with 'mkPriority', so the
--- urgency is always in range.
-data Priority = Priority !Int !Bool
-  deriving (Eq, Ord, Show)
-
-priorityUrgency :: Priority -> Int
-priorityUrgency (Priority u _) = u
-
-priorityIncremental :: Priority -> Bool
-priorityIncremental (Priority _ i) = i
-
-mkPriority :: Int -> Bool -> Maybe Priority
-mkPriority u i
-  | u >= 0 && u <= 7 = Just (Priority u i)
-  | otherwise = Nothing
-
--- = https://www.rfc-editor.org/rfc/rfc9218#section-4.1
--- # The urgency (u) parameter value is Integer (see Section 3.3.1 of
--- # [STRUCTURED-FIELDS]), between 0 and 7 inclusive, in descending order
--- # of priority.  The default is 3.
---
--- = https://www.rfc-editor.org/rfc/rfc9218#section-4.2
--- # The default value of the incremental parameter is false (0).
-defaultPriority :: Priority
-defaultPriority = Priority 3 False
 
 -- | The parameters a field value names; those it does not name are
 -- 'Nothing'. What that means differs: defaults in a request and in
@@ -99,5 +74,8 @@ parsePriorityParams fieldLines = do
 -- # The absence of a priority parameter in an HTTP response indicates the
 -- # server's disinterest in changing the client-provided value.
 applyParams :: PriorityParams -> Priority -> Priority
-applyParams (PriorityParams u i) (Priority u0 i0) =
-  Priority (maybe u0 priorityUrgency (u >>= \u' -> mkPriority u' i0)) (maybe i0 id i)
+applyParams (PriorityParams u i) p0 =
+  maybe p0 id (mkPriority urgency incremental) -- always in range
+  where
+    urgency = maybe (priorityUrgency p0) priorityUrgency (u >>= \u' -> mkPriority u' (priorityIncremental p0))
+    incremental = maybe (priorityIncremental p0) id i

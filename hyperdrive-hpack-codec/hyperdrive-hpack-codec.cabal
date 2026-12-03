@@ -1,0 +1,49 @@
+cabal-version:      3.0
+name:               hyperdrive-hpack-codec
+version:            0.1.0.0
+synopsis:           HPACK's prefixed integers and Huffman code (RFC 7541), for HPACK and QPACK
+description:
+  The two encodings that HPACK (RFC 7541) defines and QPACK (RFC 9204,
+  Section 4.1) uses unchanged: prefixed integers (Section 5.1) and the
+  Huffman code (Section 5.2, Appendix B). Moved out of hyperdrive-http2
+  so that hyperdrive-http3 can use them without the HTTP/2 core
+  (docs/quic-design.md, Q1; docs/http2-core-design.md, D1).
+license:            BSD-3-Clause
+license-file:       LICENSE
+author:             Jeremy Shaw
+maintainer:         jeremy@seereason.com
+category:           Web
+build-type:         Simple
+extra-source-files: test/data/README.md
+                    test/data/*.txt
+
+common warnings
+  ghc-options: -Wall
+
+library
+  import:           warnings
+  hs-source-dirs:   src
+  default-language: GHC2021
+  ghc-options:      -O2
+  exposed-modules:  Hyperdrive.HPACK.Huffman
+                    Hyperdrive.HPACK.Integer
+  build-depends:    base                 >= 4.18 && < 5
+                  , array                >= 0.5  && < 0.6
+                  , bytestring           >= 0.11 && < 0.13
+
+test-suite hyperdrive-hpack-codec-tests
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Main.hs
+  other-modules:    HuffmanTests
+                    IntegerTests
+                    RFC7541
+  default-language: GHC2021
+  build-depends:    base
+                  , bytestring
+                  , containers
+                  , hyperdrive-hpack-codec
+                  , QuickCheck       >= 2.14 && < 2.18
+                  , tasty            >= 1.4  && < 1.6
+                  , tasty-quickcheck >= 0.10 && < 0.12

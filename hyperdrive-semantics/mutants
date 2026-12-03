@@ -583,14 +583,6 @@ why: CONNECT to an IPvFuture host is refused too
 + _ <- Right ()
 
 file: src/Hyperdrive/Semantics/Priority.hs
-why: urgency is 0 to 7 (RFC 9218 Section 4.1)
-- | u >= 0 && u <= 7 = Just (Priority u i)
-+ | u >= 0 && u <= 8 = Just (Priority u i)
-
-why: incremental is false by default (RFC 9218 Section 4.2)
-- defaultPriority = Priority 3 False
-+ defaultPriority = Priority 3 True
-
 why: an urgency out of range is ignored (RFC 9218 Section 4)
 - Just (MemberItem (Item (SFInteger u) _)) | u >= 0 && u <= 7 -> Just (fromInteger u)
 + Just (MemberItem (Item (SFInteger u) _)) | u <= 7 -> Just (fromInteger u)
@@ -600,8 +592,8 @@ why: incremental is the Boolean given
 + Just (MemberItem (Item (SFBoolean _) _)) -> Just True
 
 why: the parameters not named are kept (RFC 9218 Section 8)
-- Priority (maybe u0 priorityUrgency (u >>= \u' -> mkPriority u' i0)) (maybe i0 id i)
-+ Priority (maybe u0 priorityUrgency (u >>= \u' -> mkPriority u' i0)) i0
+- incremental = maybe (priorityIncremental p0) id i
++ incremental = priorityIncremental p0
 
 file: src/Hyperdrive/Semantics/StructuredField.hs
 why: a List may not end with a comma (Section 4.2.1)
