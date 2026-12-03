@@ -1,0 +1,42 @@
+cabal-version:      3.0
+name:               hyperdrive-quic
+version:            0.1.0.0
+synopsis:           QUIC (RFC 9000, 9001, 9002) for hyperdrive, without IO
+description:
+  The QUIC transport of hyperdrive: a pure connection core and endpoint,
+  with a thin shell for the cryptography (docs/quic-design.md). It does
+  no IO and nothing of HTTP.
+license:            BSD-3-Clause
+license-file:       LICENSE
+author:             Jeremy Shaw
+maintainer:         jeremy@seereason.com
+category:           Network
+build-type:         Simple
+extra-source-files: test/data/README.md
+                    test/data/*.txt
+
+common warnings
+  ghc-options: -Wall
+
+library
+  import:           warnings
+  hs-source-dirs:   src
+  default-language: GHC2021
+  ghc-options:      -O2
+  exposed-modules:  Hyperdrive.QUIC.Varint
+  build-depends:    base                 >= 4.18 && < 5
+                  , bytestring           >= 0.11 && < 0.13
+
+test-suite hyperdrive-quic-tests
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Main.hs
+  other-modules:    VarintTests
+  default-language: GHC2021
+  build-depends:    base
+                  , bytestring
+                  , hyperdrive-quic
+                  , QuickCheck       >= 2.14 && < 2.18
+                  , tasty            >= 1.4  && < 1.6
+                  , tasty-quickcheck >= 0.10 && < 0.12

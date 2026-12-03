@@ -1,0 +1,55 @@
+# Deliberate bugs that the test suite must catch. See scripts/mutation-test.
+#
+# Each mutant should be a plausible mistake that changes behaviour. If
+# one survives, either add a test that catches it or, if the change
+# really makes no observable difference, remove it from this file.
+
+file: src/Hyperdrive/QUIC/Varint.hs
+
+why: the largest value has 62 bits (RFC 9000 Section 16, Table 4)
+- maxVarint = 0x3fffffffffffffff
++ maxVarint = 0x7fffffffffffffff
+
+why: an integer that ends exactly at the end of the input is complete
+- | i + n > B.length bs = Incomplete
++ | i + n >= B.length bs = Incomplete
+
+why: an offset before the input is not an integer
+- | i < 0 || i >= B.length bs = Incomplete
++ | i >= B.length bs = Incomplete
+
+why: the two high bits are the length, not part of the value
+- | otherwise = Decoded (go 1 (fromIntegral (b0 .&. 0x3f))) (i + n)
++ | otherwise = Decoded (go 1 (fromIntegral (b0 .&. 0x7f))) (i + n)
+
+why: the two high bits are the base-2 logarithm of the length
+- n = 1 `shiftL` fromIntegral (b0 `shiftR` 6)
++ n = 1 `shiftL` fromIntegral (b0 `shiftR` 5)
+
+why: the value is in network byte order, eight bits an octet
+- | otherwise = go (k + 1) (acc `shiftL` 8 .|. fromIntegral (BU.unsafeIndex bs (i + k)))
++ | otherwise = go (k + 1) (acc `shiftL` 7 .|. fromIntegral (BU.unsafeIndex bs (i + k)))
+
+why: 64 needs two octets (Table 4: 0-63 in one)
+- | v < 0x40 = 1
++ | v <= 0x40 = 1
+
+why: 16384 needs four octets (Table 4: 0-16383 in two)
+- | v < 0x4000 = 2
++ | v < 0x8000 = 2
+
+why: 2^30 needs eight octets (Table 4: 0-1073741823 in four)
+- | v < 0x40000000 = 4
++ | v <= 0x40000000 = 4
+
+why: a two-octet integer starts with 01
+- 2 -> 0x40
++ 2 -> 0x80
+
+why: a four-octet integer starts with 10
+- 4 -> 0x80
++ 4 -> 0xc0
+
+why: the octets are written most significant first
+- byte k = fromIntegral (v `shiftR` (8 * (n - 1 - k))) :: Word8
++ byte k = fromIntegral (v `shiftR` (8 * k)) :: Word8
