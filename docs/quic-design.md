@@ -1376,6 +1376,43 @@ first.
      It settles four things before step 1 fixes the shape: allocation
      per packet, the cost of two C calls, buffer ownership under the
      overwriting test shell, and `Time` in nanoseconds.
+     - **Correctness (2026-12-03):** `spike/quic-crypto/` (`hd_quic.c`
+       and `Spike.hs`) does packet protection through AWS-LC. It passes
+       all 14 checks against RFC 9001 Appendix A, read from duvet's copy
+       of the RFC:
+       - the Initial secrets and keys;
+       - the client and server Initial packets sealed, protected and
+         opened;
+       - the Retry integrity tag, with its key and nonce derived from
+         the secret the RFC gives;
+       - ChaCha20-Poly1305 with a short header, and the next key
+         generation's secret ("quic ku");
+       - the one-call path agreeing with the two-call one.
+     - **Allocation, per 1200-octet packet,** over 10^6 packets: about
+       17 bytes for receiving with two C calls (the design), for
+       receiving with one call, and for sending. A baseline that only
+       copies the packet allocates the same 17 bytes, so that is the
+       measuring loop. The protection paths allocate nothing.
+     - **Two calls against one, timed** (2026-12-03, quiet machine,
+       pinned to one core, 5 runs of 10^6 packets of 1200 octets):
+
+       | path | mean | min | max |
+       |---|---|---|---|
+       | the copy alone | 17.8 ns | 17.1 | 18.6 |
+       | receive, one call | 333.8 ns | 331.8 | 335.9 |
+       | receive, two calls (the design) | 339.0 ns | 333.7 | 356.2 |
+       | send | 296.9 ns | 295.9 | 298.1 |
+
+       The second call costs 2-5 ns a packet (about 1.5%), within the
+       spread; one slow run gives most of the difference in means.
+       Keeping key choice and packet-number recovery in Haskell
+       (CONCERN 17) costs nothing measurable. Less the copy, receiving
+       takes about 320 ns and sending 280 ns, about 3.5 GB/s of
+       AES-128-GCM on one core.
+     - **`Time` in nanoseconds:** `GHC.Clock.getMonotonicTimeNSec`
+       serves.
+     - **Buffer ownership:** checked when the core exists, with the
+       overwriting test shell (Q4).
    - **A per-packet measurement**, like `scripts/h2-core-measure`, from
      the start (second review SUGGESTION 11). Sent packets keyed by
      monotone packet numbers suit a ring or `Seq` (append and drop a
