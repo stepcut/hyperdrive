@@ -155,3 +155,125 @@ why: Version Negotiation sets 0x40, as if it had the Fixed Bit (Section 17.2.1)
 why: Version Negotiation's Destination Connection ID is the client's Source Connection ID (RFC 8999 Section 6)
 - , B.singleton (fromIntegral (B.length theirScid)), theirScid
 + , B.singleton (fromIntegral (B.length theirDcid)), theirDcid
+
+file: src/Hyperdrive/QUIC/Frame.hs
+
+why: a packet with no frames is a connection error (RFC 9000 Section 12.4)
+- | B.null bs = Left (FrameError protocolViolation 0 "a packet with no frames")
++ | B.null bs = Right []
+
+why: unknown frame types are a connection error (Section 12.4)
+- | ty > 0x1e -> Left (FrameError frameEncodingError ty "an unknown frame type")
++ | ty > 0x1f -> Left (FrameError frameEncodingError ty "an unknown frame type")
+
+why: DATAGRAM, never negotiated, is refused (RFC 9221 Section 3)
+- | ty == 0x30 || ty == 0x31 ->
++ | ty == 0x30 ->
+
+why: a frame type must use its shortest encoding (Section 12.4)
+- | j - i /= varintLength ty -> Left (FrameError protocolViolation ty "a frame type not in its shortest encoding")
++ | False -> Left (FrameError protocolViolation ty "a frame type not in its shortest encoding")
+
+why: a frame not permitted in the packet type is a connection error (Section 12.4)
+- | not (permitted pt ty) -> Left (FrameError protocolViolation ty "a frame not permitted in this packet type")
++ | False -> Left (FrameError protocolViolation ty "a frame not permitted in this packet type")
+
+why: a run of PADDING counts its first octet too
+- in Right (Padding (end - i + 1), end)
++ in Right (Padding (end - i), end)
+
+why: CRYPTO may not reach past 2^62 - 1 (Section 19.6)
+- if off > maxOffset - n then bad frameEncodingError "CRYPTO past 2^62 - 1" else pure (Crypto off d, i3)
++ if off > maxOffset then bad frameEncodingError "CRYPTO past 2^62 - 1" else pure (Crypto off d, i3)
+
+why: the OFF bit is 0x04 (Section 19.8)
+- (off, i2) <- if testBit ty 2 then var i1 else pure (0, i1)
++ (off, i2) <- if testBit ty 1 then var i1 else pure (0, i1)
+
+why: without the LEN bit, the data runs to the end of the packet (Section 19.8)
+- else pure (BU.unsafeDrop i2 bs, len)
++ else pure (B.empty, i2)
+
+why: STREAM may not reach past 2^62 - 1 (Section 19.8)
+- if off > maxOffset - fromIntegral (B.length d)
++ if off > maxOffset
+
+why: the FIN bit is 0x01 (Section 19.8)
+- else pure (Stream s off d (testBit ty 0), i3)
++ else pure (Stream s off d (testBit ty 1), i3)
+
+why: 0x13 is MAX_STREAMS for unidirectional streams (Section 19.11)
+- 0x13 -> streams MaxStreams Unidirectional
++ 0x13 -> streams MaxStreams Bidirectional
+
+why: stream counts above 2^60 are refused (Sections 19.11, 19.14)
+- if n > maxStreamCount then bad frameEncodingError "a stream count above 2^60" else pure (mk dir n, i1)
++ if n > maxStreamCount + 1 then bad frameEncodingError "a stream count above 2^60" else pure (mk dir n, i1)
+
+why: 2^60 is the limit (Section 19.11)
+- maxStreamCount = 0x1000000000000000
++ maxStreamCount = 0x2000000000000000
+
+why: a connection ID in NEW_CONNECTION_ID is 1 to 20 octets (Section 19.15)
+- if cidLen < 1 || cidLen > 20 then bad frameEncodingError "a connection ID length not 1 to 20" else do
++ if cidLen > 20 then bad frameEncodingError "a connection ID length not 1 to 20" else do
+
+why: a connection ID in NEW_CONNECTION_ID is at most 20 octets (Section 19.15)
+- (cid, i4) <- octets cidLen i3
++ (cid, i4) <- octets (min cidLen 19) i3
+
+why: Retire Prior To above the Sequence Number is refused (Section 19.15)
+- if rpt > sq then bad frameEncodingError "Retire Prior To above the Sequence Number"
++ if rpt > sq + 1 then bad frameEncodingError "Retire Prior To above the Sequence Number"
+
+why: the reset token is 16 octets (Section 19.15)
+- (token, i5) <- octets 16 i4
++ (token, i5) <- octets 15 i4
+
+why: 0x1d carries no frame type (Section 19.19)
+- pure (ConnectionClose e Nothing r, i3)
++ pure (ConnectionClose e (Just 0) r, i3)
+
+why: a first ACK range larger than the largest acknowledged is negative (Section 19.3.1)
+- if first > largest then bad frameEncodingError "an ACK range below packet number 0" else do
++ if first > largest + 1 then bad frameEncodingError "an ACK range below packet number 0" else do
+
+why: the next range's largest is two below the previous smallest, less the gap (Section 19.3.1)
+- let high = low - gap - 2
++ let high = low - gap - 1
+
+why: a gap that goes below 0 is refused (Section 19.3.1)
+- if low < gap + 2 then bad frameEncodingError "an ACK range below packet number 0" else do
++ if low < gap + 1 then bad frameEncodingError "an ACK range below packet number 0" else do
+
+why: a range length that goes below 0 is refused (Section 19.3.1)
+- if high < rangeLen then bad frameEncodingError "an ACK range below packet number 0" else do
++ if False then bad frameEncodingError "an ACK range below packet number 0" else do
+
+why: an ACK of type 0x03 carries ECN counts (Section 19.3)
+- 0x03 -> ack True
++ 0x03 -> ack False
+
+why: ACK and CRYPTO are not in 0-RTT packets (Table 3: IH_1)
+- | ty == 0x02 || ty == 0x03 || ty == 0x06 = pt /= ZeroRtt  -- ACK, CRYPTO: IH_1
++ | ty == 0x02 || ty == 0x03 || ty == 0x06 = True  -- ACK, CRYPTO: IH_1
+
+why: a transport CONNECTION_CLOSE may be in any packet (Table 3: ih01)
+- | ty == 0x1c = True                                   -- CONNECTION_CLOSE 0x1c: ih01
++ | ty == 0x1c = pt /= Initial                                   -- CONNECTION_CLOSE 0x1c: ih01
+
+why: NEW_TOKEN, PATH_RESPONSE and HANDSHAKE_DONE are only in 1-RTT packets (Table 3: ___1)
+- | ty == 0x07 || ty == 0x1b || ty == 0x1e = pt == OneRtt   -- NEW_TOKEN, PATH_RESPONSE, HANDSHAKE_DONE: ___1
++ | ty == 0x07 || ty == 0x1b = pt == OneRtt   -- NEW_TOKEN, PATH_RESPONSE, HANDSHAKE_DONE: ___1
+
+why: the encoder writes ECN counts with type 0x03
+- [ v (if ecn == Nothing then 0x02 else 0x03), v largest, v delay
++ [ v 0x02, v largest, v delay
+
+why: the encoder writes the gap less two (Section 19.3.1)
+- go prevLow ((low, high) : rest) = v (prevLow - high - 2) : v (high - low) : go low rest
++ go prevLow ((low, high) : rest) = v (prevLow - high - 1) : v (high - low) : go low rest
+
+why: a STREAM frame with an offset sets OFF
+- [ v (0x08 .|. (if off /= 0 then 0x04 else 0) .|. 0x02 .|. (if fin then 0x01 else 0))
++ [ v (0x08 .|. 0x02 .|. (if fin then 0x01 else 0))

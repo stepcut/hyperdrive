@@ -1432,34 +1432,34 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    Section 9.5 of [QUIC-TLS].
 
   SECTION: [Frames and Frame Types](#section-12.4)
-    TEXT[!MUST]:    The payload of a packet that contains frames MUST contain at least
-    TEXT[!MUST]:    one frame, and MAY contain multiple frames and multiple frame types.
-    TEXT[!MUST]:    An endpoint MUST treat receipt of a packet containing no frames as a
-    TEXT[!MUST]:    connection error of type PROTOCOL_VIOLATION.
-    TEXT[!MUST]: An endpoint MUST treat
-    TEXT[!MUST]:    receipt of a frame in a packet type that is not permitted as a
-    TEXT[!MUST]:    connection error of type PROTOCOL_VIOLATION.
-    TEXT[!MUST]:    An endpoint MUST treat the receipt of a frame of unknown type as a
-    TEXT[!MUST]:    connection error of type FRAME_ENCODING_ERROR.
-    TEXT[!MUST]: To ensure simple and efficient
-    TEXT[!MUST]:    implementations of frame parsing, a frame type MUST use the shortest
-    TEXT[!MUST]:    possible encoding.
-    TEXT[!MAY]: An endpoint MAY treat the
-    TEXT[!MAY]:    receipt of a frame type that uses a longer encoding than necessary as
-    TEXT[!MAY]:    a connection error of type PROTOCOL_VIOLATION.
+    TEXT[!MUST,implementation,test]:    The payload of a packet that contains frames MUST contain at least
+    TEXT[!MUST,implementation,test]:    one frame, and MAY contain multiple frames and multiple frame types.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST treat receipt of a packet containing no frames as a
+    TEXT[!MUST,implementation,test]:    connection error of type PROTOCOL_VIOLATION.
+    TEXT[!MUST,implementation,test]: An endpoint MUST treat
+    TEXT[!MUST,implementation,test]:    receipt of a frame in a packet type that is not permitted as a
+    TEXT[!MUST,implementation,test]:    connection error of type PROTOCOL_VIOLATION.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST treat the receipt of a frame of unknown type as a
+    TEXT[!MUST,implementation,test]:    connection error of type FRAME_ENCODING_ERROR.
+    TEXT[!MUST,implementation,test]: To ensure simple and efficient
+    TEXT[!MUST,implementation,test]:    implementations of frame parsing, a frame type MUST use the shortest
+    TEXT[!MUST,implementation,test]:    possible encoding.
+    TEXT[!MAY,implementation,test]: An endpoint MAY treat the
+    TEXT[!MAY,implementation,test]:    receipt of a frame type that uses a longer encoding than necessary as
+    TEXT[!MAY,implementation,test]:    a connection error of type PROTOCOL_VIOLATION.
 
   SECTION: [Frames and Number Spaces](#section-12.5)
     TEXT[!MAY]:    *  PADDING, PING, and CRYPTO frames MAY appear in any packet number
     TEXT[!MAY]:       space.
     TEXT[!MAY]:    *  CONNECTION_CLOSE frames signaling errors at the QUIC layer (type
     TEXT[!MAY]:       0x1c) MAY appear in any packet number space.
-    TEXT[!MUST]: CONNECTION_CLOSE
-    TEXT[!MUST]:       frames signaling application errors (type 0x1d) MUST only appear
-    TEXT[!MUST]:       in the application data packet number space.
+    TEXT[!MUST,implementation,test]: CONNECTION_CLOSE
+    TEXT[!MUST,implementation,test]:       frames signaling application errors (type 0x1d) MUST only appear
+    TEXT[!MUST,implementation,test]:       in the application data packet number space.
     TEXT[!MAY]:    *  ACK frames MAY appear in any packet number space but can only
     TEXT[!MAY]:       acknowledge packets that appeared in that packet number space.
-    TEXT[!MUST]:    *  All other frame types MUST only be sent in the application data
-    TEXT[!MUST]:       packet number space.
+    TEXT[!MUST,implementation,test]:    *  All other frame types MUST only be sent in the application data
+    TEXT[!MUST,implementation,test]:       packet number space.
     TEXT[!MAY,exception]: A server MAY treat receipt
     TEXT[!MAY,exception]:    of these frames in 0-RTT packets as a connection error of type
     TEXT[!MAY,exception]:    PROTOCOL_VIOLATION.
@@ -1898,14 +1898,14 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    error of type TRANSPORT_PARAMETER_ERROR.
 
   SECTION: [ACK Frames](#section-19.3)
-    TEXT[!MUST]: QUIC implementations MUST properly handle both
-    TEXT[!MUST]:    types, and, if they have enabled ECN for packets they send, they
-    TEXT[!MUST]:    SHOULD use the information in the ECN section to manage their
-    TEXT[!MUST]:    congestion state.
+    TEXT[!MUST,implementation,test]: QUIC implementations MUST properly handle both
+    TEXT[!MUST,implementation,test]:    types, and, if they have enabled ECN for packets they send, they
+    TEXT[!MUST,implementation,test]:    SHOULD use the information in the ECN section to manage their
+    TEXT[!MUST,implementation,test]:    congestion state.
 
   SECTION: [ACK Ranges](#section-19.3.1)
-    TEXT[!MUST]:    If any computed packet number is negative, an endpoint MUST generate
-    TEXT[!MUST]:    a connection error of type FRAME_ENCODING_ERROR.
+    TEXT[!MUST,implementation,test]:    If any computed packet number is negative, an endpoint MUST generate
+    TEXT[!MUST,implementation,test]:    a connection error of type FRAME_ENCODING_ERROR.
 
   SECTION: [RESET_STREAM Frames](#section-19.4)
     TEXT[!MUST]:    An endpoint that receives a RESET_STREAM frame for a send-only stream
@@ -1920,9 +1920,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    MUST terminate the connection with error STREAM_STATE_ERROR.
 
   SECTION: [CRYPTO Frames](#section-19.6)
-    TEXT[!MUST]: Receipt of a frame that exceeds
-    TEXT[!MUST]:    this limit MUST be treated as a connection error of type
-    TEXT[!MUST]:    FRAME_ENCODING_ERROR or CRYPTO_BUFFER_EXCEEDED.
+    TEXT[!MUST,implementation,test]: Receipt of a frame that exceeds
+    TEXT[!MUST,implementation,test]:    this limit MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    FRAME_ENCODING_ERROR or CRYPTO_BUFFER_EXCEEDED.
 
   SECTION: [NEW_TOKEN Frames](#section-19.7)
     TEXT[!MUST,exception]: The token MUST NOT be empty.
@@ -1939,9 +1939,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    STREAM_STATE_ERROR if it receives a STREAM frame for a locally
     TEXT[!MUST]:    initiated stream that has not yet been created, or for a send-only
     TEXT[!MUST]:    stream.
-    TEXT[!MUST]: Receipt of a frame that exceeds this limit
-    TEXT[!MUST]:    MUST be treated as a connection error of type FRAME_ENCODING_ERROR or
-    TEXT[!MUST]:    FLOW_CONTROL_ERROR.
+    TEXT[!MUST,implementation,test]: Receipt of a frame that exceeds this limit
+    TEXT[!MUST,implementation,test]:    MUST be treated as a connection error of type FRAME_ENCODING_ERROR or
+    TEXT[!MUST,implementation,test]:    FLOW_CONTROL_ERROR.
 
   SECTION: [MAX_DATA Frames](#section-19.9)
     TEXT[!MUST]: The sum of
@@ -1967,9 +1967,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    the affected stream.
 
   SECTION: [MAX_STREAMS Frames](#section-19.11)
-    TEXT[!MUST]: Receipt of a frame that
-    TEXT[!MUST]:       permits opening of a stream larger than this limit MUST be treated
-    TEXT[!MUST]:       as a connection error of type FRAME_ENCODING_ERROR.
+    TEXT[!MUST,implementation,test]: Receipt of a frame that
+    TEXT[!MUST,implementation,test]:       permits opening of a stream larger than this limit MUST be treated
+    TEXT[!MUST,implementation,test]:       as a connection error of type FRAME_ENCODING_ERROR.
     TEXT[!MUST]:    MAX_STREAMS frames that do not increase the stream limit MUST be
     TEXT[!MUST]:    ignored.
     TEXT[!MUST]:    An endpoint MUST NOT open more streams than permitted by the current
@@ -1994,14 +1994,14 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    A sender SHOULD send a STREAMS_BLOCKED frame (type=0x16 or 0x17) when
     TEXT[!SHOULD]:    it wishes to open a stream but is unable to do so due to the maximum
     TEXT[!SHOULD]:    stream limit set by its peer; see Section 19.11.
-    TEXT[!MUST]: Receipt of a frame that encodes a larger
-    TEXT[!MUST]:       stream ID MUST be treated as a connection error of type
-    TEXT[!MUST]:       STREAM_LIMIT_ERROR or FRAME_ENCODING_ERROR.
+    TEXT[!MUST,implementation,test]: Receipt of a frame that encodes a larger
+    TEXT[!MUST,implementation,test]:       stream ID MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:       STREAM_LIMIT_ERROR or FRAME_ENCODING_ERROR.
 
   SECTION: [NEW_CONNECTION_ID Frames](#section-19.15)
-    TEXT[!MUST]: Values less than 1 and greater than 20 are invalid
-    TEXT[!MUST]:       and MUST be treated as a connection error of type
-    TEXT[!MUST]:       FRAME_ENCODING_ERROR.
+    TEXT[!MUST,implementation,test]: Values less than 1 and greater than 20 are invalid
+    TEXT[!MUST,implementation,test]:       and MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:       FRAME_ENCODING_ERROR.
     TEXT[!MUST]:    An endpoint MUST NOT send this frame if it currently requires that
     TEXT[!MUST]:    its peer send packets with a zero-length Destination Connection ID.
     TEXT[!MUST]:    An endpoint that is sending packets with a zero-length Destination
@@ -2018,9 +2018,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    PROTOCOL_VIOLATION.
     TEXT[!MUST]: The value in the Retire Prior To field
     TEXT[!MUST]:    MUST be less than or equal to the value in the Sequence Number field.
-    TEXT[!MUST]:    Receiving a value in the Retire Prior To field that is greater than
-    TEXT[!MUST]:    that in the Sequence Number field MUST be treated as a connection
-    TEXT[!MUST]:    error of type FRAME_ENCODING_ERROR.
+    TEXT[!MUST,implementation,test]:    Receiving a value in the Retire Prior To field that is greater than
+    TEXT[!MUST,implementation,test]:    that in the Sequence Number field MUST be treated as a connection
+    TEXT[!MUST,implementation,test]:    error of type FRAME_ENCODING_ERROR.
     TEXT[!MUST]: A receiver
     TEXT[!MUST]:    MUST ignore any Retire Prior To fields that do not increase the
     TEXT[!MUST]:    largest received Retire Prior To value.
@@ -2053,10 +2053,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    MAY generate a connection error of type PROTOCOL_VIOLATION.
 
   SECTION: [CONNECTION_CLOSE Frames](#section-19.19)
-    TEXT[!SHOULD]: This SHOULD be a UTF-8 encoded
-    TEXT[!SHOULD]:       string [RFC3629], though the frame does not carry information,
-    TEXT[!SHOULD]:       such as language tags, that would aid comprehension by any entity
-    TEXT[!SHOULD]:       other than the one that created the text.
+    TEXT[!SHOULD,implementation]: This SHOULD be a UTF-8 encoded
+    TEXT[!SHOULD,implementation]:       string [RFC3629], though the frame does not carry information,
+    TEXT[!SHOULD,implementation]:       such as language tags, that would aid comprehension by any entity
+    TEXT[!SHOULD,implementation]:       other than the one that created the text.
 
   SECTION: [HANDSHAKE_DONE Frames](#section-19.20)
     TEXT[!MUST]: Servers MUST
