@@ -1,0 +1,1400 @@
+# QUIC and HTTP/3: design proposal
+
+Status (2026-12-02): decided, after Fable's independent review
+(`~/src/quic-survey/fable-review.md`: 8 errors, 11 concerns, 45
+suggestions; the errors were checked against the RFC text). The user
+made the explicit decisions marked below (Q1, Q2's interface to the C
+shim, Q8's port rule, Q9's PATH_RESPONSE deviation, Q13's
+`disable_active_migration`, Q15, Q19) and accepted every other
+recommendation, including those under "Missing decisions" (the user,
+2026-12-02), and chose (b) for what `contextPeer` means under migration
+(Missing decisions 16). Every requirement of the six RFCs was then
+checked against the note; the gaps and conflicts found are resolved in
+"Decided after checking every requirement". A second review, by a
+reviewer new to the note (`~/src/quic-survey/second-review.md`: 10
+errors, 17 concerns, 19 suggestions), found no missed RFC requirement.
+It found interfaces that couldn't carry what the note promised, claims
+about existing code that were wrong, and contradictions between
+decisions.
+- **The interfaces are now Haskell:** `docs/quic-interface.hs`, which
+  type-checks. The table "The interface, checked" maps each promised
+  behaviour to the constructors that carry it.
+- **Every claim about existing code** cites a `file:line` that was
+  opened.
+- **The user decided two changes (2026-12-02):** the RFC 9218 scheduler
+  moves to a shared package (Q1), and the core is pure with a thin
+  crypto shell (Q2, replacing the monadic `step`).
+- **The rest:** the other errors and concerns are fixed in place,
+  marked "(second review)".
+- **A third review** (`~/src/quic-survey/third-review.md`) checked only
+  the fixes. 25 of the 27 were fixed and 2 partly. It found 5 new errors
+  and 7 concerns, all in the interface's data flow, the one thing
+  type-checking can't show. All are fixed, marked "(third review)".
+  From here the flows are checked by tests in the spike, not by more
+  reviews on paper (the user, 2026-12-03).
+
+Nothing is implemented. RFC 9000, 9001, 9002, 9114, 9204 and 8999 are
+extracted into `.duvet/requirements/` but not yet in
+`.duvet/config.toml`.
+
+The survey behind this note read the source of eleven implementations at
+pinned release tags: quiche 0.30.1, ngtcp2 1.26.0 with nghttp3 1.19.0,
+picoquic (2026-12-01), lsquic 4.12.1, msquic 2.6.4, HAProxy 3.4.0,
+quinn-proto 0.11.19 with hyperium h3 0.0.8, s2n-quic 1.92.0, neqo 0.36.0,
+quic-go 0.66.0, and Kazu Yamamoto's `quic` 0.3.27 with `http3` 0.1.12.
+It also gathered the published attacks and advisories. The tables with a
+`path:line` for every value are in `docs/quic-survey.md` (the user,
+2026-12-02: committed with this note), and the longer notes for each
+implementation are in `~/src/quic-survey/notes/`.
+"(survey §N)" below points at its sections. Of 76 cited lines opened to
+check, one claim failed (ngtcp2 does have a reassembly gap cap) and two
+citations were loose. Every advisory ID was checked against GitHub's
+advisory pages or NVD.
+
+## Constraints already decided
+
+- **The order and the packages** (the user, 2026-12-01).
+  - QUIC first, then HTTP/3 and QPACK.
+  - `hyperdrive-quic` is the transport, with no HTTP in it.
+  - `hyperdrive-http3` holds HTTP/3 and QPACK.
+  - The UDP driver goes in `hyperdrive-server`.
+  - Interop tests (the quic-interop-runner's cases) pass before
+    HTTP/3 starts. Some cases can't pass by design: they need features
+    we left out. Those are listed with reasons in an expected-results
+    file, as `scripts/h2spec-expected.txt` does for h2spec (Q18).
+- **Server only.** A client is written only as a test tool.
+- **Direct deployment.** The connection-ID format leaves room for a
+  load balancer's routing (QUIC-LB) later.
+- **Left out of the first version:**
+  - 0-RTT. Resumption and 0-RTT come later, as one decision for TCP and
+    QUIC.
+  - (Full migration was on this list on 2026-12-01. Q13 changed that:
+    clients may migrate from the start.)
+  - QUIC v2, DATAGRAM, WebTransport and ECN.
+- **QUIC v1**, with version negotiation.
+- **Congestion control:** NewReno first, then CUBIC behind an interface,
+  with benchmarks picking the default.
+- **UDP I/O:** plain `recvmsg`/`sendmsg` first. GSO, GRO and `recvmmsg`
+  are designed for now and added later.
+- **Comparison and process.**
+  - Benchmarks compare against Kazu's `quic`/`http3` and quiche through
+    tokio-quiche (Q19).
+  - The process is the usual one: this note, the user's decisions,
+    Fable's review, duvet, model-based tests and mutants.
+- **From earlier decisions:**
+  - TLS through our C shim over AWS-LC's BoringSSL-style QUIC interface
+    (D3 in docs/http2-core-design.md). The shim already has the QUIC
+    hooks (`hyperdrive-tls/cbits/hd_tls.c:119-140`: handshake octets by
+    level, traffic secrets).
+  - One owner thread per connection and a thread for each request
+    handler (D4).
+  - `Application`, `Request` and `Response` unchanged.
+  - No streaming library.
+  - The RFC 9218 scheduler shared with HTTP/2 (docs/priorities-design.md).
+  - QPACK reuses the HPACK integer and Huffman modules (D1, Q1).
+  - HTTP/3 does not go through `Transport` (docs/tls-design.md).
+  - No dependency on Kazu's packages.
+
+## What the survey says, in short
+
+- **The cores that take the time as an input have the deterministic
+  test harnesses.** These are ngtcp2, picoquic, quinn and neqo, and
+  quic-go's inner layers do the same. quiche and lsquic read the clock
+  themselves; msquic, HAProxy and Kazu's are not sans-IO (survey §2,
+  §23).
+- **Most advisories come from two kinds of bug:**
+  - queues the peer can grow without limit: PATH_RESPONSE, retired
+    connection IDs, CRYPTO data, stream fragments, path events and
+    datagrams;
+  - panics, use-after-frees and underflows from lengths and indices the
+    peer supplies, clustered in path and connection-ID bookkeeping and
+    in transport-parameter decoding.
+
+  (survey §12, Attacks.)
+- **Library defaults are often unsafe for a server.**
+  - quiche, ngtcp2 and msquic default to an idle timeout of 0, windows
+    of 0, or 0 streams.
+  - quinn's connection window and h3's field-section limit are
+    unlimited.
+  - picoquic's windows grow without a ceiling.
+
+  (survey §17.)
+- **QPACK in production is mostly static-only:** quiche, HAProxy,
+  quic-go, h3 and h3zero. The dynamic-table encoders (nghttp3, lsquic,
+  Kazu's, neqo) keep the table at 4 KiB, or 16-64 KiB for neqo, and
+  index conservatively (survey §19).
+- **No stack steers packets to a core by connection ID in the kernel.**
+  Only msquic steers at all, with sockets per CPU, a BPF program, and a
+  partition ID in every connection ID (survey §1).
+- **Kazu's stack, the one to beat** (survey §1-5, §15, §24):
+  - about nine threads per connection share about seventy mutable
+    variables;
+  - one dispatcher thread per socket, which allocates a fresh 2 KB
+    buffer for each datagram;
+  - one system call per datagram, with no GSO, GRO, pacing or path MTU
+    discovery;
+  - stream data capped at 1040 octets a packet;
+  - timer granularity of 10 to 20 ms, and an initial window of 4
+    packets;
+  - TLS in pure Haskell;
+  - connection IDs and its stateless-reset key from `System.Random`,
+    which isn't a cryptographically secure generator.
+
+## Proposed shape
+
+```
+hyperdrive-hpack-codec   Hyperdrive.HPACK.Integer, .Huffman (moved, Q1)
+hyperdrive-schedule      the RFC 9218 scheduler and its Priority record
+                         (moved from hyperdrive-http2 and -semantics, Q1)
+hyperdrive-quic          Hyperdrive.QUIC.Varint, .Packet (headers, packet numbers),
+                         .Frame, .TransportParameters, .Recovery (RFC 9002),
+                         .Congestion (NewReno, then CUBIC), .Stream (reassembly,
+                         flow control), .Connection (the pure core), .Endpoint
+                         (the pure endpoint), .Admission, .Shell (the crypto
+                         shell, Q2), .NullCrypto (for tests)
+hyperdrive-http3         Hyperdrive.QPACK.*, Hyperdrive.HTTP3.Frame,
+                         Hyperdrive.HTTP3.Connection (step)
+hyperdrive-server        Hyperdrive.Server.QUIC (UDP sockets, dispatcher,
+                         owner threads), Hyperdrive.Server.HTTP3 (handlers)
+```
+
+The interfaces are in `docs/quic-interface.hs`, which type-checks
+(`nix develop -c ghc -fno-code docs/quic-interface.hs`). In outline:
+
+- **The connection core is pure:** `step :: Input -> Conn -> (Conn,
+  [Output])`, as HTTP/2's is.
+  - It holds all protocol logic, including which key opens a packet,
+    packet-number recovery and key phases (`planOpen`).
+  - Its inputs are opened packets, TLS events, time, entropy, connection
+    IDs from the endpoint, and stream operations.
+  - Its outputs are plaintext packets to seal, CRYPTO octets for TLS,
+    key operations, one deadline, path and stream events, and events
+    for the endpoint.
+- **A thin crypto shell** in the same package does only the
+  cryptography, through the C shim: header masks, AEAD open and seal,
+  key derivation and key update, the TLS handshake, random bytes.
+  Tests replace it with `NullCrypto`, which also rewrites buffers in
+  place.
+- **The endpoint is pure and owned by the dispatcher thread.** It owns
+  the routing table, the client's reset tokens, the caps and counts, the
+  token buckets, and the stateless replies: Version Negotiation, Retry,
+  stateless reset, and a refusal at the cap.
+  - Owners never touch it; they post `EndpointEvent`s to the
+    dispatcher's inbox, applied between datagrams.
+  - It turns a datagram into one of: for a connection; a reply to send;
+    a new connection to admit (`admit`, a pure policy with its own
+    tests); a client's reset detected; or nothing, counted.
+- **HTTP/3's `h3Step` is pure** and sits on the QUIC core's stream
+  outputs, as HTTP/2's sits on the transport's octets.
+- **The owner thread** runs the QUIC shell and `h3Step`, and waits for
+  the earlier of their two deadlines.
+
+The core is written for both roles, server and client, as ngtcp2, quinn
+and neqo are. The client role exists only for tests: the simulator
+(Q18) and step 2's handshakes. This avoids a second state machine.
+HTTP/3's `step` sits on top of the QUIC streams, as HTTP/2's sits on top
+of the octets the transport delivers.
+
+## Decisions to make
+
+**Q1. Packages and shared code (decided, 2026-12-02: (a)).**
+- `hyperdrive-quic` and `hyperdrive-http3`, as decided.
+- QPACK needs HPACK's prefixed integers and Huffman code. D1 kept those
+  modules free of HTTP/2 so they could move; QPACK is the second user D1
+  was waiting for. Options:
+  - (a) Move them to a small package, `hyperdrive-hpack-codec`.
+  - (b) Have `hyperdrive-http3` depend on `hyperdrive-http2`. This
+    builds the HTTP/2 core for every HTTP/3 user and ties the two
+    packages' versions together.
+- The control-data mapping (pseudo-header fields to a `Request`) is
+  already in `hyperdrive-semantics` (D11) and is shared unchanged.
+- **Decided: (a).** A mechanical move.
+- **The RFC 9218 scheduler moves too (decided, the user, 2026-12-02).**
+  - The QUIC core chooses which stream's data goes into each packet
+    (Q17), so it needs the scheduler. That is
+    `Hyperdrive.HTTP2.Schedule`, whose header already says "Nothing of
+    HTTP/2 here, so that HTTP/3 can use it as it is"
+    (`hyperdrive-http2/src/Hyperdrive/HTTP2/Schedule.hs:2-3`).
+  - Its one tie to HTTP is the `Priority` type it imports from
+    `hyperdrive-semantics` (`Schedule.hs:31`).
+  - The scheduler and a plain `Priority` record (urgency 0-7,
+    incremental) move to a small package, `hyperdrive-schedule`, used by
+    `hyperdrive-http2` and `hyperdrive-quic`. Parsing the `Priority`
+    field stays in `hyperdrive-semantics`.
+  - The transport sees two numbers per stream and nothing HTTP. The
+    alternatives were a second scheduler in the QUIC core, or a round
+    trip to HTTP/3 for every packet. (Second review ERROR 4.)
+
+**Q2. The core's interface: an endpoint and connections; crypto, time
+and randomness given to it.**
+- The shape is above.
+- **Crypto: a pure core and a thin shell (decided, the user,
+  2026-12-02).** This replaces the first decision of the same day, a
+  monadic `step` taking a `Crypto` record.
+  - **What the second review found with the monadic `step`:**
+    - It costs nothing only if GHC specialises it, across packages, for
+      every polymorphic helper (CONCERN 3). Otherwise each packet pays
+      dictionary calls and allocated continuations, a cost HTTP/2's pure
+      core never had.
+    - Its one C call per packet would have hidden protocol logic where
+      duvet, mutants and the null crypto can't reach it (CONCERN 17).
+  - **The pure core:** `step :: Input -> Conn -> (Conn, [Output])`
+    holds all protocol logic. It decides which key opens a packet, what
+    its full packet number is, and whether a key phase changed
+    (`planOpen`).
+  - **The shell** (`Shell` in `docs/quic-interface.hs`) does only the
+    cryptography: header masks, AEAD, key derivation and update, the
+    TLS handshake, random bytes. Receiving a packet takes two `unsafe`
+    calls: the mask, then the AEAD open after `planOpen`. They cost a
+    few nanoseconds against about 0.3-0.5 µs of AES-GCM on 1400 octets.
+  - **TLS** is reached through outputs and inputs (`TlsProvide`, `Tls`),
+    which adds steps during the handshake only.
+  - **How this differs from the alternative rejected earlier**
+    (plaintext in and out of the driver): the shell is part of
+    `hyperdrive-quic`, tested with it, and holds no protocol decisions.
+- **Time (second review CONCERN 4):** monotonic nanoseconds (`Time`).
+  - The dispatcher stamps each datagram when `recvmsg` returns, so
+    time spent in an inbox counts toward ACK delay and not toward RTT.
+  - The core never reads a clock, as with ngtcp2, picoquic, quinn and
+    neqo.
+  - The HTTP/2 driver's clock wouldn't do here: it is the ticker's,
+    100 ms by default (`settingsTimerResolution = 100000`,
+    `hyperdrive-server/src/Hyperdrive/Server/Settings.hs:111`). On a LAN
+    a millisecond clock would round the RTT to 0 and break the pacer.
+  - Only the deadline handed to the timer is rounded up to 1 ms.
+- **Randomness (second review ERROR 5):** everything unpredictable
+  comes from `RAND_bytes`.
+  - The connection consumes entropy that the shell feeds it before a
+    step (`Entropy`, `entropyWanted`). It uses it for skipped packet
+    numbers, PATH_CHALLENGE data, the spin bit and grease.
+  - Our connection IDs and their reset tokens are made for the endpoint
+    by its crypto shell, where the reset key lives in C
+    (`EndpointShell.makeIds`: `RAND_bytes`, then HMAC). The endpoint
+    routes them and hands them to the connection (`LocalIds`).
+  - No pseudo-random generator is seeded once and stretched. A seeded
+    generator would let an observer who saw a few IDs predict the rest,
+    against RFC 9000 §5.1 ("MUST NOT contain any information that can
+    be used by an external observer ... to correlate them") and §8.2.1
+    ("MUST use unpredictable data in every PATH_CHALLENGE").
+  - Tests feed a fixed sequence of octets instead.
+- **One deadline:** `Deadline` is the earliest of every timer in the
+  connection: loss detection, PTO, ACK delay, idle, handshake, pacing,
+  key discard, path validation, and closing or draining. This is
+  ngtcp2's model.
+- **Admission:** the endpoint decides on each new connection before the
+  first Initial is decrypted, as quinn does. The decision (accept,
+  retry, refuse, drop, or close for an invalid Retry token) is a pure
+  function, `admit`, with its own tests and mutants (second review
+  SUGGESTION 9). Its thresholds come in `AdmissionSettings`.
+- **Recommended**, except the crypto shape, which is decided.
+
+**Q3. Threads and routing.**
+- **The dispatcher:** one thread per UDP socket.
+  - It receives into buffers from a pool, so there's no allocation for
+    each datagram. A datagram truncated by the buffer (`MSG_TRUNC`) is
+    dropped, not parsed.
+  - It owns the endpoint (pure) and steps it for each datagram. It
+    appends routed datagrams to the owner's inbox (an `IORef` queue
+    beside the owner's `MVar`, as in the HTTP/2 driver, V1-V6).
+  - It applies owners' `EndpointEvent`s from its own inbox between
+    datagrams.
+  - Where it runs is measured: an ordinary thread, or `forkOn` a
+    capability the owners avoid. GHC has no thread priorities, so a busy
+    capability delays every receive (second review SUGGESTION 3).
+- **Inbox limits:** each inbox holds at most 256 datagrams (quic-go's
+  number; tokio-quiche uses 2048 and Kazu's 4096). It drops when full.
+  - A server-wide budget limits the receive buffers held in all inboxes
+    together: 64 MiB, Kazu's figure. Without it, 10,000 connections ×
+    2048 datagrams × 2 KiB is 40 GB.
+  - **Under budget pressure** each inbox's bound shrinks to max(16,
+    budget / live connections), so a few connections can't fill the
+    budget for everyone (second review SUGGESTION 4).
+  - **Per wake-up,** an owner takes at most 32 datagrams before it sends,
+    so a burst can't delay its ACKs. quic-go's loop does the same.
+- **Copying:** the core copies everything it keeps out of the pooled
+  buffer before the step ends: stream data, CRYPTO data, connection IDs,
+  tokens, PATH_CHALLENGE data (second review CONCERN 6). The test shell
+  overwrites each buffer after the step, to catch anything kept by
+  reference or in an unevaluated thunk.
+- **The owner:** one thread per connection holds the core and calls
+  `sendmsg` on the shared socket itself. UDP sends need no lock.
+- **The handlers:** one thread per request, as for HTTP/2.
+- **The routing table** is part of the endpoint, so only the dispatcher
+  changes it. It has two maps (second review ERROR 6, SUGGESTION 2):
+  - **Our connection IDs:** an ordinary hash map. Attackers can't
+    choose the keys, which are random.
+  - **The clients' original IDs, keyed by (client address, ID):** a
+    SipHash map with a random key, since the client chooses these
+    (picoquic's CVE-2025-24946 and lsquic's CVE-2025-24947 were hash
+    floods on such a table).
+    - It is matched for Initial packets only, and kept until the
+      connection closes, as quinn does (`endpoint.rs:991-1002`,
+      `:1083-1085`). A retransmitted or late Initial then still reaches
+      its connection, instead of starting a second one.
+    - Keying by address also stops one client's Initial reaching
+      another's half-open connection when two pick the same ID.
+  - An ID derived by hashing the client's ID, adopted from Fable's
+    review, was withdrawn (RFC 9000 §10.3.2, Q5).
+- **Ordering (second review CONCERN 1):**
+  - **A new connection's routes come first:** when a connection is
+    accepted, its original-ID route is in place before the next
+    datagram is dispatched. A ClientHello spread over two Initials, as
+    every client with hybrid post-quantum key exchange sends, then
+    reaches one connection.
+  - **Our IDs are routed before they're announced:** they come from the
+    endpoint already routed (`WantIds` answered by `LocalIds`), so a
+    NEW_CONNECTION_ID can't announce an ID that isn't routable yet.
+    Otherwise a fast client could use it, get a stateless reset that is
+    valid for it, and drain the connection.
+- **Later, sockets per core:** `SO_REUSEPORT` and either a BPF program
+  or the kernel's 4-tuple hash, with a worker number in the connection
+  ID so that a datagram for another core can be passed to it (msquic,
+  survey §1). Q5 keeps an octet for it.
+- Against Kazu's nine threads per connection, this is one owner plus the
+  handlers.
+- **Recommended.**
+
+**Q4. Packet protection, key updates and the handshake's end.**
+- **Protection** is AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305, plus
+  the header-protection mask (AES-ECB or ChaCha20). It runs in the shim
+  through AWS-LC's `EVP_AEAD` and cipher calls.
+- **Opening a packet** takes two `unsafe` calls, in place, on a pinned
+  buffer:
+  1. The shell computes the header-protection mask (C).
+  2. The pure core (`planOpen`) decodes the packet number against the
+     largest received and chooses the key: the level's, or the current,
+     next or previous 1-RTT phase.
+  3. The shell opens the packet with that key (C).
+
+  Only arithmetic is in C. Key choice and packet-number recovery are
+  where duvet, mutants and the simulator reach them (second review
+  CONCERN 17).
+- **Sealing:** one call per datagram, covering all its coalesced
+  packets.
+- **Keys** are handles to C state; Haskell never sees the secrets.
+  - Today the shim copies the secrets out to Haskell
+    (`hd_tls_quic_secret`, `hyperdrive-tls/cbits/hd_tls.h:51`; `data
+    Secret ... secretBytes`, `hyperdrive-tls/src/Hyperdrive/TLS.hs:338`).
+    Key derivation (HKDF-Expand-Label for key, IV and header-protection
+    key, and "quic ku") moves into the shim, with C mutants as
+    `hyperdrive-tls` has.
+  - **Freeing TLS early** (second review SUGGESTION 5): once the
+    handshake is confirmed, the `SSL` object is freed. We send no
+    tickets (Missing 11), and key updates don't use TLS (RFC 9001 §6),
+    so only the packet keys remain. TLS over TCP measured about 7.5 KB
+    for the session before the first octet; idle QUIC connections can
+    be cheaper than TLS over TCP.
+- **Usage limits (RFC 9001 §6.6):**
+  - Each key generation counts the packets it seals. We start a key
+    update before the confidentiality limit: 2²³ packets for AES-GCM,
+    about 11 GB at 1400 octets, which a bulk benchmark can reach.
+  - The connection counts packets that fail authentication. Past the
+    integrity limit it closes with AEAD_LIMIT_REACHED.
+- **Key update (RFC 9001 §6), both directions:**
+  - The next generation is derived ahead of time.
+  - We start a second update only after the current phase is
+    acknowledged, and wait three PTOs after that acknowledgement
+    (§6.1, §6.5).
+  - Old read keys are kept for at most three PTOs (§6.5).
+  - A key-phase flip on a forged packet counts as a failed decryption,
+    not as an update.
+- **The handshake's end (RFC 9001 §4.1.2, §4.9):**
+  - We send HANDSHAKE_DONE as soon as the handshake completes; that is
+    when it is confirmed at a server.
+  - Initial keys are discarded when the first Handshake packet is
+    processed, and no Initial packet is sent after that.
+  - Handshake keys are discarded at confirmation.
+- **Testing:** `NullCrypto`, a shell for fuzzing and the simulator, as
+  quiche and neqo have null-protection builds. It rewrites buffers in
+  place like the real one (XOR with a fixed mask), and stands in for TLS
+  with a scripted handshake that carries transport parameters and ALPN.
+  A fixed subset of simulator seeds also runs with the AWS-LC shell, so
+  the TLS glue is exercised under loss (second review SUGGESTION 16).
+- **Recommended.** Per-packet crypto in Haskell is one of the places
+  where Kazu's stack spends time (`crypton`).
+
+**Q5. Connection IDs.**
+- **Length and contents:** eight octets.
+  - Eight is the most common length (picoquic, lsquic, HAProxy, quinn,
+    Kazu).
+  - The first octet holds a configuration number of 0 and space for a
+    server or worker number later. That is the shape QUIC-LB uses; its
+    exact layout is to be read from the current draft before we fix it.
+  - The other seven octets come from `RAND_bytes`, for every ID,
+    including the first and a Retry's (decided, 2026-12-02).
+  - **Why not a hash of the client's ID:** that was adopted from Fable's
+    review and withdrawn after the requirements check. Two clients
+    choosing the same ID would get the same server ID and reset token,
+    and so would a client reusing its ID after a reset. RFC 9000 §10.3.2
+    forbids both ("MUST NOT").
+  - A Retry's source ID is random, so it always differs from the
+    client's destination ID (§17.2.5.1). The client's next Initial isn't
+    in the routing table, so it arrives as a new `Incoming` whose token
+    carries the original ID.
+  - The 56 random bits are below the 64 that RFC 9000 §8.1 asks for
+    before an address may be treated as validated because the client
+    used our ID. We don't take that shortcut.
+- **Who makes them:** the endpoint's crypto shell makes every ID and its
+  token (`EndpointShell.makeIds`; the reset key is in C). The pure
+  endpoint routes each one before handing it to the connection
+  (`WantIds` → `EMakeIds` → `EIdsMade` → `EGiveIds` → `LocalIds`, Q3;
+  third review, part of CONCERN 1).
+- **The client's original ID** stays routable, for Initial packets only,
+  until the connection closes (Q3; second review ERROR 6).
+- **Limits:**
+  - We offer `active_connection_id_limit` 4 and issue min(peer's limit,
+    4). Others offer 2 to 8, mostly 4 to 8.
+  - We keep at most 4 of the peer's connection IDs; one more is
+    CONNECTION_ID_LIMIT_ERROR.
+  - At most 8 RETIRE_CONNECTION_ID frames wait to be sent, and one more
+    closes the connection. Others allow 2 to 50 (survey §6, Attacks); the
+    2024 flood, CVE-2024-22189 and others, is this queue.
+- **Issuing our IDs:** once at the handshake's end, then replaced one
+  for one as the peer retires them. That is no faster than the peer
+  retires, so a client can't make us issue them at a high rate. lsquic
+  caps issuing at 60 a minute.
+- **Recommended.**
+
+**Q6. Stateless reset.**
+- **Whether:** sent, unlike quiche, lsquic, s2n-quic and neqo, which
+  don't by default. A reset lets a client that sends to a connection we
+  have forgotten stop at once, rather than after its idle timeout. That
+  includes a connection dropped when its paths failed (Q14), lost to an
+  idle-timeout race, or, with a persisted key, lost to a restart.
+- **The token:** HMAC-SHA256(key, connection ID), cut to 16 octets.
+  ngtcp2, msquic, HAProxy, quinn and quic-go derive their tokens this
+  way.
+- **The key:** from `RAND_bytes` at startup, one per process, unless a
+  key file is configured.
+  - **A key file** (second review ERROR 7): with a fresh key at each
+    start, a restarted server's resets carry tokens the client doesn't
+    hold, so the client ignores them. A key kept in a file for the
+    *same* server makes resets work across a restart. That doesn't
+    break RFC 9000 §10.3.2, whose concern is one key on several servers,
+    or one ID on two connections, which 56 random bits make negligible.
+  - Sockets per core within one process share one endpoint table, so
+    they share the key safely.
+  - A key configured to be shared across servers is allowed only once
+    packets are routed by connection ID (QUIC-LB, later). Otherwise one
+    server could reset another's connections: RFC 9000 §5.2.3 and §21.11
+    (MUST).
+- **Which packets get a reset:** only short-header packets for unknown
+  connections; a long-header packet is dropped (RFC 9000 §10.3 makes
+  this optional).
+- **The size (RFC 9000 §10.3):** a reset is at least 21 octets and
+  smaller than the datagram that triggered it, so the smallest trigger
+  we answer is 22 octets.
+  - For a trigger of 43 octets or fewer, the reset is one octet shorter
+    than the trigger (a SHOULD).
+  - This prevents loops between two endpoints. A client's shortest
+    packet to our 8-octet IDs is 29 octets (RFC 9001 §5.4.2: header
+    1 + 8 + 1, at least 3 octets of frames, the 16-octet sample), so
+    every one can still get a reset. (The first draft said 27; second
+    review ERROR 8.)
+- **Recognising the client's resets (RFC 9000 §10.3.1)** is the
+  endpoint's job, because a client's reset carries random octets where
+  our ID would be, so it is exactly the datagram the endpoint can't
+  route (second review ERROR 1).
+  - Connections tell the endpoint the client's tokens, with the remote
+    address they belong to (`PeerToken`). The endpoint keeps them by
+    address, as quinn does (`endpoint.rs:1320`).
+  - **A datagram the endpoint can't route:** its last 16 octets are
+    compared, in constant time, with the tokens for that address. A
+    match goes to the connection (`EResetDetected`, then `PeerReset`),
+    which drains. The endpoint checks this before deciding to send a
+    reset of its own, so a client's reset is never answered with one of
+    ours.
+  - **A datagram routed to a connection whose first packet won't
+    decrypt:** the connection compares the last 16 octets with its own
+    tokens (`PacketUndecryptable` carries them).
+- **The rate:** resets and refusals share one token bucket per
+  endpoint: 100 at most, refilled at 10 a second (Q8). ngtcp2 uses 100
+  with 1 more a second; quinn allows 1 every 20 ms.
+- **Recommended.**
+
+**Q7. Address validation and Retry.**
+- **Handshakes in progress** are their own count per endpoint, from
+  accepting an `Incoming` to `HandshakeDone` or closing (second review
+  ERROR 9).
+  - The first draft said "T4's cap, reused", but T4 built something
+    else: a semaphore held around each *step* of a TLS handshake, 2 ×
+    capabilities by default (`tlsMaxHandshakeSteps`,
+    `hyperdrive-server/src/Hyperdrive/Server/TLS.hs:78-79`, `:129`). It
+    bounds CPU spent in handshakes, not handshakes in progress.
+  - That semaphore is reused as is, for the CPU, and shared by the TCP
+    and QUIC listeners, since they share the CPU.
+- **When to send Retry:** only under load, not always (tokio-quiche
+  retries always, which costs every client a round trip). It's sent when
+  either:
+  - more than 100 handshakes are in progress (HAProxy's number;
+    picoquic uses 64); or
+  - one IPv4 address or one IPv6 /64 has more than 10 in progress.
+
+  Above 1000 in progress, new connections are dropped. Kazu's stack
+  starts Retry at 1000 in total or 100 per address. All three numbers
+  are settings.
+- **A setting that forces Retry** on every connection, for the interop
+  runner's `retry` case and for deployments that want it.
+- **The token:**
+  - AES-128-GCM with a key from `RAND_bytes`, binding the client's
+    address and port, the original destination connection ID and the
+    time.
+  - Valid for 10 s.
+  - The key is replaced every few minutes, with the previous one still
+    accepted, as picoquic's two key slots do.
+  - An Initial with an invalid Retry token closes the connection at once
+    with INVALID_TOKEN. RFC 9000 §8.1.2 says the server "SHOULD
+    immediately close", since that client won't accept another Retry.
+
+  quiche's tokens never expire, and Kazu's last two hours.
+- **NEW_TOKEN** belongs with resumption and 0-RTT (later), since its use
+  is letting a returning client skip validation.
+- **ngtcp2's rule** of always retrying when a ClientHello spans several
+  Initials is not taken. Hybrid post-quantum key exchange makes that
+  every modern client. We buffer what we must instead, with a limit (Q9).
+- **Recommended.**
+
+**Q8. Version negotiation and the other stateless replies.**
+- QUIC v1 only.
+- **Version Negotiation** is sent only for datagrams of 1200 octets or
+  more with an unknown version; HAProxy doesn't check the size. It
+  includes a reserved version, as ngtcp2, picoquic, msquic, quinn, neqo,
+  quic-go and Kazu's do; quiche doesn't, and the survey didn't find it
+  for lsquic, HAProxy or s2n-quic.
+- **Never answer a Version Negotiation packet:** a server must not
+  answer one.
+- **Rate limits on stateless replies: two buckets per endpoint**
+  (second review CONCERN 7).
+  - **Stateless resets and refusals at the cap:** 100 at most, refilled
+    at 10 a second. A reset is triggered by any 22-octet datagram with an
+    unknown ID, the cheapest thing an attacker can send.
+  - **Version Negotiation and Retry:** their own bucket, 1000 at most,
+    refilled at 1000 a second. They answer only datagrams of at least
+    1200 octets, with something smaller, so they can't amplify.
+  - Separate buckets stop floods of reset triggers from starving Retry,
+    which is the defence that admits real clients under load.
+  - When a bucket is empty, datagrams are dropped, never answered, and
+    counted (`BucketEmpty`).
+- **Reflection ports (decided, 2026-12-02):** a datagram whose source
+  port is below 1024 is dropped before any work, as in ngtcp2's example
+  server. The ports above 1024 that are known reflectors and that a
+  client may be assigned by chance are rate-limited instead of dropped:
+  1900 (SSDP), 3702 (WS-Discovery), 5353 (mDNS), 5355 (LLMNR) and 11211
+  (memcached), as s2n-quic does.
+  - Others: picoquic and s2n-quic block lists of well-known ports
+    (0, 17, 19, 53, 111, 123, 137, 138, 161, 389, 500, ...). The lists
+    come from Cloudflare's "Reflections on reflections" and msquic.
+  - The rule is a setting: a function from the source port to
+    `Allow | Throttle | Drop`, with the rule above as its default. A
+    deployment can open up a port (a NAT that maps clients to low ports,
+    say) or replace the rule (the user, 2026-12-02).
+  - **How it stands with the RFC (the user, 2026-12-02):** a documented
+    choice under RFC 9000 §21.5.6's MAY, not a deviation. That MAY says
+    endpoints may avoid sending to "specific UDP ports that are common
+    targets of attacks" before an address is validated. Its "SHOULD NOT
+    refuse to use an address" concerns address ranges, not ports.
+    - Our range is broader than "specific ports": every port below 1024
+      belongs to a system service, and a list covers only the services
+      someone remembered.
+    - Real clients come from high ports: operating systems assign
+      32768-60999 (Linux) or 49152-65535 (Windows, macOS), and RFC 4787
+      REQ-3 recommends that NATs keep a high port high.
+    - A client blocked anyway falls back to HTTP/2 over TCP.
+- **Recommended**, except the port rule, which is decided.
+
+**Q9. Limits: every queue the peer can grow, and the nuisance budget.**
+Each limit is a number in the settings and has a test that it holds,
+plus a mutant. The proposed values, with the range others use:
+
+| resource | proposed | others |
+|---|---|---|
+| connections per endpoint | 10,000 by default, the endpoint's own count. Each listener has its own limit, as T3 made it; a QUIC endpoint counts as one listener, even when sockets per core share it (third review CONCERN 6). A connection counts until `Closed`, through closing and draining. At the cap: a stateless CONNECTION_CLOSE with CONNECTION_REFUSED (picoquic's SERVER_BUSY). To be checked against QUIC's memory per idle connection, measured as for TLS. | mostly none |
+| handshakes in progress, per endpoint | Retry above 100, or above 10 for one IPv4 address or IPv6 /64; dropped above 1000 (Q7). T4's semaphore on handshake steps also applies, for CPU. | Retry at 64 (picoquic) or 100 (HAProxy); caps up to 1,000,000 (lsquic) |
+| handshake deadline | T4's `timeoutHandshake`, 10 s total | 10 s is common |
+| datagrams buffered for keys not yet ready | 10 | 4 to 32 |
+| inbox datagrams / all inboxes | 256 per connection / 64 MiB server-wide (Q3) | 256 to 4096; Kazu 64 MiB |
+| CRYPTO data out of order, per level | 16 KiB, else CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5 requires at least 4096) | 6 KiB to 128 KiB |
+| out-of-order stream data | bytes: the window (Q13); pieces: 1024 per stream and 4096 per connection, else close. Without the per-connection cap, 100 streams × 1024 one-octet pieces cost about 10 MB of heap for 100 KB of data (second review CONCERN 8). CRYPTO pieces count toward the same 4096. | quinn 1024, Kazu 1024, quic-go 4096, neqo 4096, ngtcp2 4000, per stream; none in quiche, picoquic, s2n-quic |
+| response data held, unsent or unacknowledged | 1 MiB per stream, 2 MiB per connection. `StreamWritable` reports room in these, so a handler waits for acknowledgements, not just for sends (second review CONCERN 2). HTTP/2's 16 KiB and 256 KiB (D6) bounded only unsent data, which QUIC can't use: it keeps data until it is acknowledged. Benchmarks may raise them for bulk transfers. | |
+| ACK ranges remembered | 64 per packet-number space | 10 to 128 |
+| sent packets tracked | ack-eliciting packets: bounded by the congestion window. ACK-only packets: the newest 1000 kept, older ones forgotten (they're never resent). While we send only ACKs, a PING goes out once per round trip so the client acknowledges something (RFC 9000 §13.2.4). This replaces "25,000, then close" (second review SUGGESTION 7). | quiche 22,000; quic-go 25,000; quinn 1000 of the ACK-only tail |
+| PATH_RESPONSE waiting | one per path, a newer challenge replaces it: a recorded deviation (below) | 1 to 256 |
+| peer's connection IDs / RETIRE waiting | 4 / 8 (Q5) | |
+| paths | 4, with stable identifiers (Q14) | 3 to 15 |
+| control frames not yet sent | 10,000, then close (HTTP/2 part 6's rule) | quic-go and Kazu 16,384 |
+| streams the peer may open | 100 bidirectional; 8 unidirectional with a 4 KiB window each (HTTP/3 needs 3; the rest leave room for reserved streams, RFC 9114 §6.2, which also asks for at least 1,024 octets of credit) | bidirectional mostly 100; unidirectional 3 to 100 |
+
+- **The PATH_RESPONSE deviation (decided, the user, 2026-12-02):**
+  RFC 9000 §8.2.2 says an endpoint "MUST respond by echoing" every
+  PATH_CHALLENGE. We keep one response per path and a newer challenge
+  replaces it, so a replaced challenge gets no answer.
+  - picoquic, msquic and lsquic do the same; quic-go's CVE-2023-49295
+    and quiche's CVE-2023-6193 were unbounded queues here.
+  - It is recorded as a duvet exception with this reason.
+  - The rest of §8.2.2 holds: the response goes on the path the
+    challenge came on, in a datagram expanded to at least 1200 octets
+    unless the amplification limit forbids, and is not delayed except by
+    congestion control.
+- **Frames a server refuses outright,** with PROTOCOL_VIOLATION:
+  - NEW_TOKEN (RFC 9000 §19.7); neqo's GHSA-56c6 panicked on it.
+  - HANDSHAKE_DONE (§19.20).
+  - DATAGRAM, which we don't negotiate (RFC 9221 §3).
+- **The nuisance budget:** frames that cost us and do nothing are
+  charged to D9's leaky bucket, as in HTTP/2. ngtcp2 calls the same idea
+  "glitches". Examples:
+  - STREAM frames for closed streams;
+  - CRYPTO data already received, once the handshake is confirmed.
+    Before that, a duplicate is the client's sign that our flight was
+    lost, and we resend early (RFC 9002 §6.2.3);
+  - empty STREAM frames without a fin.
+
+  **Retired connection IDs** aren't charged (second review ERROR 10).
+  - When the client retires one of our IDs, its route stays for one PTO
+    and then goes (`RetireId`), so packets reordered past the
+    retirement still arrive.
+  - After that, a packet with the ID is unroutable, like any unknown ID.
+    Any reset we send for it is harmless: a client must not check tokens
+    of IDs it has retired (RFC 9000 §10.3.1).
+  - The first draft cited RFC 9000 §5.1.2 for the grace period, but that
+    section only says to accept IDs *until* the client retires them; the
+    grace period is our choice.
+
+  Never charged:
+  - PING, which no stack limits, since it needs no state;
+  - HTTP/3's reserved ("grease") streams and frames, which RFC 9114
+    §6.2.3 and §7.2.8 let a client send. They are bounded by stream
+    limits and by size, as CONTINUATION was in HTTP/2.
+- **When the budget runs out:** H3_EXCESSIVE_LOAD once HTTP/3 is up (RFC
+  9114 §8.1); before that, the transport's PROTOCOL_VIOLATION.
+- **Recommended**, except the deviation, which is decided.
+
+**Q10. Amplification and paths.**
+- **The limit:** three times what was received from the path. That
+  includes datagrams we could not decrypt, counted per datagram, not
+  per packet, as msquic, quiche and Kazu's do.
+- **Applies to:** the handshake, and every new path until it is
+  validated.
+- **An undecryptable datagram never changes anything** beyond that
+  count. lsquic's 209× amplification (GHSA-fg6p) came from one that took
+  over a path slot.
+- **A path is validated** only by a PATH_RESPONSE that matches data we
+  sent. msquic's CVE-2026-103577 accepted an all-zero one.
+- **Recommended.**
+
+**Q11. Loss recovery and congestion control.** RFC 9002 as written, with
+these choices:
+- **The RFC's constants:** initial RTT 333 ms, the 14720-octet initial
+  window rule, packet threshold 3, time threshold 9/8, and persistent
+  congestion. quiche and quic-go lack persistent congestion.
+- **PTO backoff** doubles on each expiry, with no cap, as RFC 9002
+  §6.2.1 requires ("MUST be increased"). The idle timeout (30 s) ends a
+  connection long before the backoff grows large. The cap I first
+  proposed copied quic-go, whose 60 s comes from TCP's RFC 8961.
+- **Pacing from the start,** as a deadline the core computes; RFC 9002
+  §7.7 says senders SHOULD pace. Every stack but quiche's CUBIC and
+  Kazu's paces.
+  - **Burst size (second review CONCERN 5):** 2 ms at the pacing rate,
+    clamped to 10-256 packets, with the initial window as the floor, not
+    the ceiling. This is quinn's rule (`pacing.rs:129-151`); ngtcp2's is
+    similar.
+  - The rule first decided capped bursts at the initial window. With
+    timers of 1 ms precision that limits a connection to about 14.7
+    MB/s (118 Mbit/s), slower in bulk than Kazu's stack, which doesn't
+    pace. RFC 9002 §7.7 allows more: "A sender with knowledge that the
+    network path to the receiver can absorb larger bursts MAY use a
+    higher limit."
+- **Optimistic ACKs:**
+  - Packet numbers are skipped at random, exponentially spaced as in
+    quinn.
+  - An ACK of a skipped number, or of one above the largest sent, is a
+    PROTOCOL_VIOLATION.
+
+  quiche's CVE-2025-4820 and CVE-2025-4821 were these. Kazu's stack only
+  does the second check.
+- **When we acknowledge:**
+  - Initial and Handshake packets at once (RFC 9000 §13.2.1).
+  - Application data after every second ack-eliciting packet, at once on
+    reordering, and otherwise when a 20 ms timer fires. We advertise
+    max_ack_delay 25 ms, leaving 5 ms for a late timer (RFC 9000 §18.2;
+    HAProxy does the same).
+  - **The 5 ms may not be enough** (second review CONCERN 9). GHC wakes
+    an owner by putting it on its capability's run queue; behind a busy
+    handler it waits for the context switch, every 20 ms by default
+    (`-C`). How late the timer really fires is measured under the
+    benchmark load in step 8, and `max_ack_delay` or `-C` set from that.
+
+  This is the consensus; s2n-quic acknowledges every tenth, and quiche
+  on every send.
+- **ACK_FREQUENCY** is not supported in the first version. Every stack
+  that accepts it leaves the requested delay unbounded.
+- **Received packet numbers** are kept as ranges, never as a set of
+  single numbers (Kazu's `IntSet`).
+- **Checking a received ACK** walks the sent packets once, never
+  comparing each range with each packet (Kazu's O(sent × ranges)).
+- **The `Congestion` interface** is the first thing designed: a record
+  of functions over a state, so CUBIC drops in later. quinn's
+  `Controller` trait is the model.
+- **Recommended.**
+
+**Q12. Datagram size.**
+- **Sending:** 1200 octets until the handshake is confirmed. Then
+  probes of a fixed list, the largest first, up to Ethernet's maximum:
+  1472 octets of UDP payload over IPv4, 1452 over IPv6. Each probe is a
+  PING with PADDING. This is ngtcp2's method: a list rather than a
+  binary search, simple to test.
+- **Errors:** a probe the kernel refuses with `EMSGSIZE` comes back as
+  `SendFailed`, and that size is marked as failed.
+- **The don't-fragment bit:** set with `IP_PMTUDISC_PROBE`, through both
+  `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` on the dual-stack socket, so
+  a forged ICMP message cannot shrink our size (quic-go's
+  CVE-2024-53259).
+- **Receiving:** we advertise `max_udp_payload_size` 1472 and use
+  2048-octet buffers.
+- At 1452 a packet carries about a third more stream data than Kazu's
+  1040.
+- **Recommended.**
+
+**Q13. Flow control and transport parameters.**
+- **Credit:** given back as the handler reads (`StreamConsumed`, D6's
+  rule).
+- **Windows:**
+  - 1 MiB for the connection and 1 MiB for each request stream, as
+    HTTP/2's (D6).
+    - The per-stream window decides upload speed. Memory is bounded by
+      the connection's window either way.
+    - The 256 KiB first proposed was Kazu's value.
+  - 4 KiB for each unidirectional stream (Q9).
+  - Others use 64 KiB to 3.75 MB for a stream and 768 KiB to unlimited
+    for the connection.
+  - No automatic tuning at first. Six stacks tune and five don't;
+    tuning is a measured change for later.
+- **Other transport parameters:**
+  - idle timeout 30 s (the consensus);
+  - `max_ack_delay` 25 ms, `ack_delay_exponent` 3;
+  - streams as in Q9.
+- **`disable_active_migration` (decided, the user, 2026-12-02: not
+  sent).** I first proposed sending it, to
+  stand for "the required minimum". Fable pointed out, with the RFC
+  text, that it reduces none of the server's duties:
+  - path validation (§9);
+  - validating the old path too (§9.3.3);
+  - following NAT rebinding.
+
+  All it does is ask clients not to move on purpose, for instance a
+  phone going from Wi-Fi to mobile data, while we'd have built almost
+  all the machinery anyway.
+
+  **Recommended: don't send it.** Full client migration would then be
+  supported from the start, at little extra cost. This changes a default
+  the user accepted on 2026-12-01, so it is the user's call.
+- **Recommended**, except `disable_active_migration`, which is decided.
+
+**Q13a. Idle and slow clients.**
+- **What restarts the idle timer (RFC 9000 §10.1):**
+  - any packet from the client that is received and processed
+    successfully;
+  - sending an ack-eliciting packet, when no other has been sent since
+    the last packet received.
+
+  Kazu's stack does the same. The first proposal, "only ack-eliciting
+  packets", would have timed out a download in which the client only
+  sends ACKs.
+- **The idle timeout used** is the smaller of ours and the client's, and
+  at least three PTOs (§10.1).
+- **Requests are covered by the HTTP/2 rules, applied to HTTP/3:** a
+  minimum rate per stream, the idle timer per stream, and the handler
+  grace.
+  - For a response the client reads slowly, progress is the data the
+    client has *acknowledged*, which the core reports with
+    `StreamAcknowledged`. In HTTP/2 it came from WINDOW_UPDATE inside
+    the core (second review CONCERN 2).
+  - HTTP/3's step takes the time, like every step, for these timers.
+- Only lsquic (a 60 s no-progress timer), HAProxy and Kazu's have
+  application-level timers against slowloris; quic-go's are off by
+  default.
+- **Recommended.**
+
+**Q14. NAT rebinding and address changes.**
+- **Before the handshake is confirmed,** packets from any other address
+  are dropped, without a reset (second review CONCERN 11). RFC 9000 §9:
+  "An endpoint MUST NOT initiate connection migration before the
+  handshake is confirmed". Initial protection authenticates nothing, so
+  anyone who sees the ID could otherwise move the connection. quinn
+  drops the same way (`connection/mod.rs:2294`).
+- **When we switch:** an authenticated non-probing packet with the
+  largest packet number so far, from a new address, makes that address
+  the path we send on at once, within three times what it sent. Each
+  switch and each revert is reported (`PathActive`).
+  - We validate the new path at once, and go back to the old one if
+    that fails.
+  - We also send a PATH_CHALLENGE on the previously active path, as
+    RFC 9000 §9.3.3 requires ("endpoints MUST validate the previously
+    active path"). This defends against an attacker who forwards the
+    client's packets from a spoofed address. picoquic challenges the old
+    tuple the same way.
+- **What others do:** quinn and Kazu's switch at once and revert on
+  failure, as we do; quiche and neqo switch before validating; lsquic
+  and quic-go switch only after validating.
+- **Congestion state:** kept when only the port changed, which is NAT
+  rebinding, as ngtcp2, picoquic and lsquic do. It's reset when the IP
+  address changed.
+- **Path slots:** 4, each with a stable identifier, never an index into
+  an array that shifts. msquic's path advisories (CVE-2026-62815,
+  CVE-2026-105512) were in array bookkeeping.
+  - A new address takes the oldest unvalidated slot. If all 4 are
+    validated, it takes the least recently used one that isn't active
+    (second review SUGGESTION 13).
+- **Connection IDs on a new path:** we use a spare client ID if there is
+  one. Otherwise we keep the current one, which RFC 9000 §9.5 allows
+  when the client's packets arrive with the same destination ID, as in
+  NAT rebinding.
+- **The application's view:** each request's `contextPeer` is the
+  connection's current validated address when its head was complete
+  ("Missing decisions", 16). The driver computes it from `PathActive`
+  and `PathValidated` (second review ERROR 3).
+- **Recommended.**
+
+**Q15. Timers in the driver.** The core asks for one deadline per
+connection, with millisecond precision; recovery needs 1 ms, as everyone
+but Kazu uses. The HTTP/2 driver's ticker is too coarse for this.
+Options:
+- **(a)** GHC's timer manager, with one `registerTimeout` per owner.
+  It's simple, but the handoff records the timer manager as a bottleneck
+  at a few hundred thousand events a second.
+- **(b)** A timer wheel with 1 ms slots in one thread per capability. It
+  wakes owners through their `MVar` as the ticker does now. msquic uses
+  a timer wheel per worker.
+
+**Decided (the user, 2026-12-02): both, measured.** (a) first, as the
+baseline, since it is a few lines; then (b), timed against it with the
+user's go-ahead. (b) is kept only if it measures better.
+- **Re-arming (a):** QUIC moves its deadline on almost every step (the
+  PTO on each send, ACK delay, pacing). (a) registers a new timeout
+  only when the deadline moves *earlier*; when one fires, the owner
+  computes the deadline again and re-arms. This keeps (a) from
+  distorting the step-8 comparison before (b) exists (second review
+  SUGGESTION 10).
+- **Two deadlines:** the owner waits for the earlier of the QUIC core's
+  and HTTP/3's (`Deadline`, `H3Deadline`).
+
+**Q16. UDP I/O in the first version.**
+- **The socket:** one dual-stack socket (`IPV6_V6ONLY` off) per listening
+  address, with `IP_PKTINFO`/`IPV6_RECVPKTINFO`, so that replies leave
+  from the address the client used. The local address travels in
+  `PathInfo`.
+- **System calls:** `recvmsg` and `sendmsg`, one datagram each, through
+  our own small C binding beside the shim, so that `IP_PKTINFO`,
+  `MSG_TRUNC` and later `UDP_SEGMENT` are under our control.
+- **Shaped for GSO:** the core's `Transmit` is a list of datagrams for
+  one path, all but the last of one size. That is GSO's rule: the last
+  segment may be shorter (second review SUGGESTION 1). Batching later
+  changes the driver only.
+- **What `Sent` means** (second review CONCERN 2): how many datagrams of
+  the last `Transmit` the socket took. The rest count as lost, with no
+  congestion response. On `EAGAIN` the owner waits with
+  `threadWaitWrite` on the shared socket.
+- **Buffers:** pinned, from a pool, with no copy between the socket and
+  the protection call.
+- **Socket buffers** (second review CONCERN 10): we ask for 7 MiB each
+  way (`SO_RCVBUF`, `SO_SNDBUF`), as quic-go does, trying
+  `SO_RCVBUFFORCE` when privileged, and log what we got.
+  - Linux's default, about 208 KiB, holds about a hundred datagrams. A
+    burst beyond that is loss the congestion controller pays for, and in
+    a benchmark it looks like a slow server.
+- **Addresses:** IPv4-mapped IPv6 addresses are unmapped as they arrive,
+  before the port rule, the per-/64 counts and "only the port changed"
+  compare them.
+- **Recommended.**
+
+**Q17. HTTP/3 and QPACK.**
+- **QPACK:** static-only at first. We advertise `QPACK_MAX_TABLE_CAPACITY`
+  0 and `QPACK_BLOCKED_STREAMS` 0, as quiche, HAProxy, quic-go and h3 do.
+  - The encoder uses the static table and literals, with Huffman when
+    it is shorter.
+  - With capacity 0, any instruction on the client's encoder stream is
+    QPACK_ENCODER_STREAM_ERROR, and a field section with a Required
+    Insert Count other than 0 is QPACK_DECOMPRESSION_FAILED (RFC 9204
+    §3.2.3).
+  - A dynamic table, nghttp3's conservative policy at 4 KiB, is a
+    measured change for later. Kazu's encoder uses one, so the
+    comparison will show what it is worth.
+  - The test corpus is QIF, QPACK's interop format, which plays the role
+    hpack-test-case played for HPACK.
+- **Field sections:** we send `SETTINGS_MAX_FIELD_SECTION_SIZE`
+  (proposed: the HTTP/1.1 and HTTP/2 head limit), and enforce it on the
+  decoded size as we decode. Nothing is allocated from a length the peer
+  declares. quic-go's CVE-2025-64702 and CVE-2026-40898 and quiche's
+  CVE-2026-12523 were these. D9's 100-field limit applies as in HTTP/2.
+- **GOAWAY:** two phases, as D10's HTTP/2 shutdown has. First 2^62−4,
+  then, a round trip later, the first unprocessed stream. Only nghttp3
+  and Kazu's do this; the rest send one GOAWAY. lsquic's carries the
+  highest identifier received, which RFC 9114 §5.2 would count as not
+  processed.
+  - **"A round trip later":** HTTP/3 asks the QUIC core for an
+    ack-eliciting PING (`Probe`) with the first GOAWAY, and sends the
+    second when it's acknowledged (`ProbeAcked`). This is the analogue
+    of HTTP/2's GOAWAY + PING. Kazu waits one PTO instead.
+- **Cancellation:**
+  - A handler that fails after its response started: `RESET_STREAM`
+    with H3_REQUEST_CANCELLED. RFC 9114 §4.1.1 says a server that
+    "abandons a response after partial processing ... SHOULD abort its
+    response stream with the error code H3_REQUEST_CANCELLED".
+  - A request refused before any processing: H3_REQUEST_REJECTED, which
+    RFC 9114 §4.1.1 forbids for requests partly processed.
+  - A response complete before the request was read: `STOP_SENDING`
+    with H3_NO_ERROR (RFC 9114 §4.1).
+  - A client's reset or STOP_SENDING becomes `RequestAborted`, as in
+    HTTP/2.
+- **Unknown and reserved streams and frames:**
+  - A unidirectional stream of an unknown or reserved type gets
+    `STOP_SENDING` with H3_STREAM_CREATION_ERROR (the consensus).
+  - Unknown and reserved ("grease") frames are skipped. This doesn't
+    include HTTP/2's frame types and settings, which RFC 9114 also calls
+    reserved; receiving those is an error.
+  - Neither is charged to the nuisance budget (Q9); both are bounded by
+    stream limits and by size.
+- **The control stream:** exactly one; SETTINGS first and once; frame
+  sizes checked before anything is buffered. Our SETTINGS go out
+  without waiting for the handshake to be confirmed (RFC 9114 §7.2.4.2).
+- **Priorities:** RFC 9218 with the scheduler shared with HTTP/2.
+  PRIORITY_UPDATE is supported, as in quiche, nghttp3, lsquic and
+  quic-go.
+  - The scheduler runs in the QUIC core, which chooses whose data goes
+    into each packet, as in quiche and quic-go (RFC 9000 §2.3).
+  - HTTP/3's `step` passes each stream's priority down with
+    `StreamPriority`.
+- **Recommended.**
+
+**Q18. Tests and assurance.**
+- **duvet** for RFCs 9000, 9001, 9002, 9114, 9204 and 8999 (QUIC's
+  invariants), with exceptions for:
+  - client-only requirements;
+  - the features left out (0-RTT, v2, DATAGRAM, NEW_TOKEN, and
+    preferred_address, which a server need not offer);
+  - the recorded deviation, Q9's PATH_RESPONSE, and Q8's documented
+    port choice;
+  - AWS-LC's answer to a ClientHello with a non-empty legacy_session_id:
+    an illegal_parameter alert, which becomes error 0x012f where RFC
+    9001 §8.4 suggests PROTOCOL_VIOLATION. The connection is refused
+    either way.
+- **A simulated network:** a client core and our core joined by a link
+  with loss, reordering, duplication, delay and a bandwidth limit, all
+  seeded.
+  - This is quinn's `Pair` harness and neqo's and picoquic's simulators;
+    Q2 makes it possible.
+  - Properties: every stream's data arrives exactly once, flow control
+    is never exceeded, the amplification limit is never exceeded, and
+    recovery matches RFC 9002's pseudocode run beside it.
+- **Named attack cases**, as the HTTP/1.1 smuggling suite has, one for
+  each attack in the survey's table:
+  - CID and retire floods, PATH_CHALLENGE floods;
+  - optimistic ACKs, ACK-range floods;
+  - fragmentation, CRYPTO floods;
+  - amplification through each path, reset loops;
+  - Version Negotiation, forged key-phase flips;
+  - QPACK bombs, control-stream abuse, slowloris.
+- **Mutants** for every check.
+- **Outside checks:**
+  - the quic-interop-runner's test cases against our server. They use
+    HTTP/0.9 for file transfers except the `http3` case, so step 6 has a
+    small HTTP/0.9 responder over QUIC streams, used only in tests.
+    - The cases we expect to fail are listed with reasons, as
+      `scripts/h2spec-expected.txt` does for h2spec (second review
+      CONCERN 13).
+    - Expected to fail: `connectionmigration` (needs preferred_address),
+      `resumption` and `zerortt` (no tickets), `v2`, and `ecn`.
+    - `chacha20` needs a way to restrict the server's TLS 1.3 suites;
+      whether AWS-LC allows it is checked in step 6;
+  - h3spec, Kazu's conformance tool, run as an outside program, not a
+    dependency;
+  - curl and browsers by hand.
+- **A differential test** of frames and transport parameters against
+  ngtcp2 through a shim, as for nghttp2. Later, and the user's call.
+- **Recommended.**
+
+**Q19. Benchmarks.**
+- **Against:** Kazu's `http3` server, and quiche through tokio-quiche
+  (decided, the user, 2026-12-02). tokio-quiche is Cloudflare's
+  production stack and uses every core, as we do with `-N8`, so requests
+  a second compare like with like. ngtcp2's example server is
+  single-threaded; it may be added later as a reference for CPU time a
+  request.
+- **Matching tokio-quiche to us** (second review CONCERN 14):
+  - Retry off (it retries every connection by default).
+  - Its windows and idle timeout set to ours (its defaults are 10 MB
+    for the connection, 1 MB per stream, 56 s).
+  - **Pacing can't simply be matched.** Its default CUBIC doesn't pace
+    (`get_packet_send_time` returns `now`, quiche
+    `recovery/congestion/recovery.rs:668-670`). Its pacing needs the
+    `gcongestion` feature, `SO_TXTIME`, and an `fq` or `etf` qdisc on the
+    interface.
+  - So each comparison runs twice: with our pacing on and with it off.
+    The report states the exact tokio-quiche build, features and qdisc.
+- **Load:** h2load's HTTP/3 mode. The flake's nixpkgs builds nghttp2
+  with HTTP/3 (`enableHttp3`, checked by Fable).
+- **Measured:** requests a second, user and kernel time a request, and
+  bulk throughput.
+- **Timings wait for the user's go-ahead**, as always.
+- **Recommended**, except the second server, which is decided.
+
+## Missing decisions (from Fable's review)
+
+Each needs settling before the step that builds it. The recommendation
+follows each.
+
+1. **Validating transport parameters (step 1).**
+   - RFC 9000 §7.3, §7.4 and §18.2 require it: ranges, required and
+     forbidden parameters, values matching the connection IDs actually
+     used, and duplicates refused.
+   - msquic's two decoding CVEs and quinn's CVE-2026-31812 were here.
+   - Recommended: all of it, as TRANSPORT_PARAMETER_ERROR, with a
+     mutant for each check.
+2. **MAX_STREAMS policy.** QUIC's stream limit is cumulative; credit
+   returns as we send MAX_STREAMS.
+   - Recommended: a bidirectional stream's credit returns when its
+     handler has returned and both directions are closed. That matches
+     HTTP/2's rule that a stream's slot is held until its handler
+     returns (D5), so 100 stays the limit on concurrent requests.
+   - The QUIC core knows nothing of handlers, so HTTP/3 tells it with
+     `StreamRelease` when the handler returns. The core sends
+     MAX_STREAMS only for released streams (second review ERROR 2).
+   - Every peer-initiated stream gets `StreamRelease` exactly once.
+     Normally that's when its handler returns. A stream HTTP/3 refuses
+     or abandons before any handler runs gets it at that point.
+     Otherwise 100 refused streams would use up the connection's credit
+     for good (third review CONCERN 2).
+     Returning credit when both directions close would let a client
+     reset streams faster than its handlers end: HTTP/2's rapid reset
+     again.
+   - Unidirectional credit returns when such a stream ends, normally or
+     by the client's reset. That covers a reserved stream we answered
+     with STOP_SENDING, so a client that greases generously doesn't run
+     out (second review SUGGESTION 8).
+3. **Stream state errors as a table**, as for HTTP/2's Section 5.1 model:
+   STREAM_STATE_ERROR, FINAL_SIZE_ERROR, FLOW_CONTROL_ERROR and
+   FRAME_ENCODING_ERROR, and what the handler sees for each.
+   Recommended: a model test like `test/StateTests.hs`.
+4. **The handshake's failure paths.**
+   - An invalid Retry token gets INVALID_TOKEN (Q7).
+   - No ALPN, or a missing `quic_transport_parameters` extension, ends
+     the handshake with an error.
+   - TLS alerts map to 0x0100 + the alert (RFC 9001 §4.8).
+   - The handshake deadline closes the connection.
+
+   Recommended as the RFC says, in step 2.
+5. **Idle timeout arithmetic:** in Q13a.
+6. **When we start a key update:** in Q4. Recommended: at three quarters
+   of the confidentiality limit, never sooner than RFC 9001 §6.5 allows.
+7. **HTTP/3's error-code map** for D10's cases and the budget: in Q17
+   and Q9.
+8. **Server push:** none, as D7 decided for HTTP/2.
+   - The largest MAX_PUSH_ID received is kept, and a smaller one is
+     H3_ID_ERROR (RFC 9114 §7.2.7, MUST).
+   - Every CANCEL_PUSH is H3_ID_ERROR: a server that never promises a
+     push has allowed no push ID to be cancelled (RFC 9114 §7.2.3, MUST).
+     The first draft accepted those within the client's limit; the
+     requirements check found it.
+9. **QPACK with capacity 0:** in Q17. Whether to open our own encoder
+   and decoder streams at all is left to step 7. RFC 9204 doesn't
+   require it when no dynamic table is used; what clients do with a
+   server that doesn't is to be checked then.
+10. **Discovery:** how browsers find the UDP port.
+    - An `Alt-Svc` field on the HTTP/1.1 and HTTP/2 listeners, and the
+      `HTTPS` DNS record for deployments.
+    - The handoff's per-site dispatcher assumed a UDP port per site.
+
+    Recommended: `Alt-Svc` derived from the QUIC listener actually
+    bound in the same server and still running, not a setting that could
+    name a port that failed to bind or has shut down. Browsers mark a
+    broken alternative and delay using it (second review SUGGESTION 18).
+11. **Session tickets under QUIC:** none, as for TCP (T7), until the
+    resumption decision.
+12. **The spin bit** (RFC 9000 §17.4). It lets observers on the path
+    measure the connection's round-trip time. Recommended: disabled, as
+    the RFC allows; whether to enable it is a privacy choice for later.
+13. **Buffer ownership at the stream boundary:** in Q3 (copied out).
+14. **Logging: qlog or not.** Every interop debugging session uses it,
+    but ngtcp2's two CVEs were in its qlog writer. Recommended: a
+    bounded qlog output from the driver, off by default, built in step 6
+    when the interop runner needs it.
+15. **A closing connection and the cap:** counted until `Closed` (Q9).
+16. **What `contextPeer` means under migration (decided, the user,
+    2026-12-02: (b)).** `Context`
+    already has `contextPeer :: SockAddr`. Over TCP it never changes;
+    under QUIC the client's address can. Options:
+    - (a) the address the connection was opened from, as Kazu's `http3`
+      (`Context.hs:155-156`) and quic-go's `RemoteAddrContextKey`
+      (`http3/server.go:476`) do;
+    - (b) for each request, the address of the connection's current
+      validated path when the request's head was complete;
+    - (c) both, which needs a new field.
+
+    No public API change is needed for (a) or (b).
+    Recommended: (b). Applications use the address for logs, rate
+    limits, geolocation and address-based access rules, and each wants
+    where the request came from, not where the connection started.
+    Only a validated address is given, so a packet from a path still
+    being checked never decides it.
+
+## Decided after checking every requirement (2026-12-02)
+
+Every requirement duvet extracts from RFC 8999, 9000, 9001, 9002, 9114
+and 9204 (1,013) was classified against this note: covered by a
+decision, mechanical, client-only, for intermediaries or registries, an
+excluded feature, a deviation, a gap or a conflict.
+- **Coverage:** every requirement has one verdict.
+- **Blind check:** a second classification of a random sample of 65,
+  made without seeing the first, agreed on 62. The three differences
+  were "mechanical" against "covered", and no mechanical or client-only
+  verdict in the sample hid a gap.
+- **Findings:** 53 gaps and 6 conflicts, which came to the conflicts
+  fixed above (Q5's connection ID, Q8's port rule, the AWS-LC
+  exception, server push) and the resolutions below. All were approved
+  by the user on 2026-12-02.
+- **Where the details are:** the tables and the full list are in
+  `~/src/quic-survey/requirements/`. The tables become the list of
+  duvet exceptions and the checklist for each step.
+
+**Keys and the handshake**
+- **A stalled key update (RFC 9001 §6.6):** we start an update at 3/4
+  of the confidentiality limit. If none has completed by 7/8, we close
+  with AEAD_LIMIT_REACHED. We never seal past the limit.
+- **A peer that updates keys twice without waiting, or acknowledges
+  new-key packets under old keys (§6.2):** KEY_UPDATE_ERROR.
+- **An Initial whose contents fail partway (RFC 9000 §5.2):** a
+  connection error. TLS state in the shim can't be reverted.
+- **Errors in Initial packets, which can't be authenticated (§10.2.3,
+  §11.1, §14.1):** the packet is discarded, so whoever can forge an
+  Initial can't end a handshake. The handshake deadline ends it if
+  nothing valid follows. The exception is an invalid Retry token (Q7).
+  - This agrees with the rule above only because every frame of a
+    packet is decoded and checked before any is acted on. A malformed
+    frame after a CRYPTO frame then discards the whole packet before TLS
+    sees anything. What can still fail partway is TLS's own verdict on
+    CRYPTO octets, and that is a connection error (second review
+    CONCERN 12).
+- **Tokens (§8.1.1, §8.1.3):** the first octet gives the token's type.
+  A Retry token that fails is INVALID_TOKEN; any other token we can't
+  open counts as no token, and the address is unvalidated.
+- **A duplicate Initial from the client (RFC 9002 §6.2.3):** we resend
+  unacknowledged CRYPTO data early, within the amplification limit.
+
+**Recovery, pacing, sizes**
+- **Probes:** two probe datagrams per PTO when the amplification limit
+  allows, else one (RFC 9002 §6.2.4).
+- **The pacer (RFC 9002 §7.7):** rate 1.25 × congestion window /
+  smoothed RTT. Bursts are as in Q11 (2 ms of the rate, 10-256 packets,
+  never below the initial window), corrected after the second review. A
+  GSO batch is never larger than one burst.
+- **A failed 1200-octet datagram on a path (RFC 9000 §14.2):** only
+  probes and CONNECTION_CLOSE are sent there, and the path is abandoned.
+- **Datagram size:** a property of the path. A new path starts at 1200
+  and is probed again after validation.
+
+**Paths**
+- **Path validation (§8.2.1, §8.2.4, §9.4):** PATH_CHALLENGE is resent at
+  each PTO of the path. It is abandoned after 3 × max(current PTO, new
+  path's PTO).
+- **Probing-only packets from a new address (§9.2):** the address gets
+  one of the 4 path entries (the oldest unvalidated is evicted), so its
+  amplification limit is kept. We answer its challenges there, and
+  challenge it ourselves only when a non-probing packet moves the
+  connection.
+- **No validated path left (§10):** the state is dropped silently.
+- **A non-matching PATH_RESPONSE (§19.18):** ignored. Late answers to
+  replaced challenges are expected under Q9.
+- **Moving to a special address (§21.5.6):** refused when the move is
+  from a non-loopback address to loopback, unspecified, multicast or
+  broadcast. Client IDs with suspicious patterns aren't retired.
+- **IPv6 flow labels (§9.7):** the driver sets each path's from a keyed
+  hash of its addresses, unless step 6 finds that Linux already does so
+  for unconnected UDP sockets.
+
+**Connection IDs and closing**
+- **Violations by the client, all PROTOCOL_VIOLATION:**
+  - duplicate reset tokens (§10.3.2);
+  - a NEW_CONNECTION_ID that repeats an ID with a different token or
+    sequence (§19.15);
+  - a RETIRE_CONNECTION_ID for the ID its own packet used (§19.16).
+- **The spin bit, disabled:** random per connection ID (§17.4).
+- **The closing state (§10.2.1, §10.2.2):**
+  - Read keys are kept, so the client's CONNECTION_CLOSE moves us to
+    draining.
+  - Packets are answered with our CONNECTION_CLOSE after 1, 2, 4, 8, ...
+    of them.
+  - The 3× limit holds on unvalidated paths.
+
+**Streams and HTTP/3**
+- **The client's STOP_SENDING (§3.5):** the core sends RESET_STREAM
+  with the client's code and reports `StreamStopSending`. The handler
+  sees `RequestAborted`.
+- **A request stream that ends early (RFC 9114 §4.1):**
+  - before a complete HEADERS: H3_REQUEST_INCOMPLETE;
+  - inside a frame: H3_FRAME_ERROR;
+  - short of its content-length: malformed, H3_MESSAGE_ERROR.
+- **Cancelling or rejecting while the request is still arriving
+  (§4.1.1):** RESET_STREAM and STOP_SENDING, with the same code.
+- **A response head larger than the client's
+  SETTINGS_MAX_FIELD_SECTION_SIZE (§4.2.2):**
+  - a head is replaced by a minimal 500, if nothing has been sent yet;
+  - trailers reset the stream with H3_REQUEST_CANCELLED.
+- **Duplicate SETTINGS identifiers (§7.2.4):** H3_SETTINGS_ERROR.
+- **Grease we send (§7.2.4.1, §8.1):**
+  - one reserved setting with a random identifier and value;
+  - where we would send H3_NO_ERROR, a reserved code instead, at
+    random with a small fixed probability.
+- **Oversized field sections (RFC 9204 §7.4):**
+  - larger than our SETTINGS_MAX_FIELD_SECTION_SIZE: a 431;
+  - a breach of QPACK's own limits: the stream error
+    QPACK_DECOMPRESSION_FAILED.
+
+  Confirmed against RFC 9204's text in step 7.
+
+**Deployment notes**
+- **Ingress filtering (RFC 9000 §21.5):** advice to network operators,
+  added beside the notes on key files and core dumps.
+
+## Operations and failure modes (second review)
+
+- **The listener's life cycle** (CONCERN 15). Today `startServer`
+  counts connections in a `TVar` (`live`) and shuts down in stages:
+  `beginShutdown`, a grace period, `endShutdownGrace`, then kills
+  (`hyperdrive-server/src/Hyperdrive/Server.hs:82`, `:120-141`). For
+  QUIC:
+  - Owners join the same `live` count and the same `Timers`, so they get
+    both shutdown wake-ups, and `withServer` waits for them.
+  - The dispatcher outlives every owner, since owners need it to receive
+    their packets during the grace period.
+  - During shutdown the endpoint refuses new connections
+    (`EShutdown`: CONNECTION_REFUSED within the reply bucket, else drop).
+  - An owner that dies, from a core bug or an exception from the shim,
+    posts `ConnClosed` in a `finally`, so its routes, reset tokens and
+    counts go. Otherwise the dispatcher would keep filling a dead inbox
+    with pooled buffers.
+  - If the dispatcher dies, the QUIC listener fails loudly, through
+    `settingsOnException`, rather than going quietly deaf.
+- **Counters for every silent drop** (CONCERN 16). Each `DropCause`
+  (port rule, throttled port, empty bucket, full inbox, buffer budget,
+  unparseable, short unknown version, no connection, shutdown) has a
+  counter per capability, summed when read, and readable through a hook
+  in `Settings`.
+  - When a user reports "HTTP/3 doesn't work, it falls back to TCP",
+    these say why; qlog is per connection and off by default.
+- **Certificates:** TCP's and QUIC's TLS configurations
+  (`hd_tls_config_new(server, quic, ...)`) are loaded and reloaded
+  together, so the two listeners never present different certificates.
+- **Deployment notes** (SUGGESTION 19):
+  - **Restarts:** a new process bound with `SO_REUSEPORT` beside the
+    old one splits existing QUIC flows between the two by 4-tuple hash,
+    unlike TCP's accepted sockets. Until sockets are handed over, the
+    supported restart is "stop, then start". With a persisted reset key
+    (Q6), clients of the old process are reset promptly.
+  - **Sizing:** each listener has its own connection limit (T3), and
+    browsers keep a TCP connection while using QUIC, so a host with both
+    listeners should be sized for about twice its clients.
+
+## The interface, checked
+
+Every behaviour the note promises, as a flow through
+`docs/quic-interface.hs`: who produces each message and who consumes
+it.
+- The second review found five promises with no constructor.
+- The third review found five flows with no producer or consumer, though
+  everything type-checked. Type-checking can't show that a value is ever
+  made.
+- So each row here is a flow test in `spike/quic-flows/Flows.hs`
+  (2026-12-03), run through the real wiring with the endpoint, the core
+  and HTTP/3 stubbed. Run it with `nix develop -c runghc
+  -ispike/quic-flows spike/quic-flows/Flows.hs`. It has two mechanical
+  checks:
+  - Every output is consumed by a `case` with no catch-all under
+    `-Werror`, so an output nobody handles doesn't compile.
+  - Every input constructor must be delivered by the glue in some
+    scenario, or the run fails.
+- Both checks were themselves tested with a mutant each: an extra output
+  (compile error) and an extra input (reported).
+- Writing the glue found one more gap: opening a token needs the
+  client's address, which `EOpenToken` didn't carry.
+- All 6 scenarios and their 27 checks pass, and every input constructor
+  is delivered.
+
+All three steps (`step`, `endpointStep`, `h3Step`) take the time
+first.
+
+| behaviour | flow (producer → consumer) |
+|---|---|
+| a new connection (Q2, Q7) | dispatcher: `EDatagram` → `endpointStep` (`admit` with `AdmissionSettings` and `AdmissionState`) → `EMakeIds` → `EndpointShell.makeIds` → `EIdsMade` → `EAccepted NewConn` → driver forks the owner: `newConn`, `Shell.setTransportParameters (ourTransportParameters c)`, then `receive` of the first datagram |
+| a datagram for a connection (Q3) | `EDatagram` → `ERoute` → owner's inbox → `receive`: `DatagramArrived PathInfo`, `headerMask`, `planOpen c PathInfo`, `aeadOpen`, then `PacketOpened` or `PacketUndecryptable` |
+| amplification credit (Q10) | `DatagramArrived PathInfo size` counts for a path the core already has; a new address gets a path only after an authenticated packet (`PathNew`) |
+| sealing, coalescing, GSO batches (Q4, Q16) | `Transmit PathId [OutDatagram]` → `perform` → `Shell.sealDatagram` (one call per datagram) → driver `sendmsg` → `Sent` or `SendFailed` |
+| the TLS handshake (Q2) | `TlsProvide` → `perform` → `Shell.tlsProvide` → `Tls [TlsEvent]` (send octets, keys as `KeyHandle`s, ALPN and the client's parameters, alerts) |
+| key update and limits (Q4) | `DeriveNextKeys h` → `perform` → `Shell.nextKeys` → `KeysDerived old new`; `KeysDiscard` → `Shell.discardKeys`; `PacketUndecryptable` counts toward the integrity limit; the core chooses handles in `planOpen` and `OutPacket.outKey` |
+| HANDSHAKE_DONE, confirmation (Q4) | `HandshakeConfirmed` → `perform` → `Shell.tlsFree`; `ToEndpoint HandshakeDone` → handshake count |
+| time, one deadline (Q2, Q15) | dispatcher stamps `Time` → every step; `Deadline` and `H3Deadline` → owner waits for the earlier → `Timeout`, `H3Tick` |
+| randomness (Q2) | `entropyWanted` → `Shell.randomBytes` → `Entropy`; HTTP/3: `H3Entropy`; IDs: `EndpointShell.makeIds` |
+| our IDs, routed before announced (Q3, Q5) | `ToEndpoint (WantIds n)` → dispatcher's inbox (wakes it) → `EMakeIds` → `makeIds` → `EIdsMade` (routes inserted) → `EGiveIds` → owner's inbox → `LocalIds` |
+| retiring an ID one PTO later (Q9) | `ToEndpoint (RetireId cid)` → route removed |
+| the client's original ID routed until close (Q3) | inserted with `EAccepted` (keyed by address and ID); removed on `ConnClosed` |
+| the client's reset tokens (Q6) | `ToEndpoint (PeerToken path token add)`, when we first send with that client ID and for each new remote address; removed when it's retired |
+| detecting the client's reset (Q6) | unroutable `EDatagram` → `EResetDetected` → owner's inbox → `PeerReset`; or `PacketUndecryptable`'s last 16 octets, checked by the core |
+| our stateless replies (Q6-Q8) | `endpointStep` → `ESend PathInfo StatelessReply` → `EndpointShell.buildReply` (and `resetTokenFor`) → `sendmsg` |
+| tokens (Q7) | `EOpenToken IncomingId` → `EndpointShell.openToken` → `ETokenOpened IncomingId TokenCheck` → `admit` (`CloseInvalidToken` for a bad Retry token) |
+| drops counted (Q8, Q9, operations) | endpoint: `EDropped DropCause`; `ETruncated` for `MSG_TRUNC`; connection: `Dropped DropReason` |
+| paths (Q14, Missing 16) | `PathNew`, `PathValidated`, `PathActive`, `PathAbandoned` → driver → `contextPeer` for each request |
+| request data and credit (Q13, D6) | `StreamData` → `FromQuic` → `h3Step` → `RequestData` → handler; handler reads → `HandlerConsumed` → `ToQuic (StreamConsumed)` |
+| response data (Q9, Q13a) | handler → `HandlerBody` → `ToQuic (StreamSend)`; `StreamWritable` → `ResponseWritable`; `StreamAcknowledged` → per-stream minimum rate |
+| stream credit returned (Missing 2) | `HandlerDone` → `ToQuic (StreamRelease)`; a stream HTTP/3 refuses or abandons without a handler also gets `StreamRelease`, exactly once per stream |
+| priorities (Q17) | PRIORITY_UPDATE or the field → `h3Step` → `ToQuic (StreamPriority)` |
+| resets and STOP_SENDING both ways (Q17, §3.5) | `StreamReset`, `StopSending` in; `StreamResetByPeer`, `StreamStopSending` out → `RequestAborted` |
+| the GOAWAY round trip (Q17) | `h3Step` → `ToQuic (Probe n)` → `ProbeAcked n` → `FromQuic` → second GOAWAY |
+| closing, draining, why (§10.2) | `Closing`, `Draining` → owner keeps running → `Closed CloseReason` → `ToEndpoint ConnClosed` |
+| shutdown (operations) | `Shutdown`, `H3Shutdown`, `EShutdown` (`admit` sees `shuttingDown`) |
+| an owner's death (operations) | `ToEndpoint ConnClosed` from a `finally` |
+
+## Order of work
+
+0. **Before step 1:**
+   - **The package moves of Q1:** `hyperdrive-hpack-codec` and
+     `hyperdrive-schedule`.
+   - **The flow tests of the interface:** done (2026-12-03; "The
+     interface, checked").
+   - **The spike** of the shell and the pure core's boundary (Q2, Q4).
+     It settles four things before step 1 fixes the shape: allocation
+     per packet, the cost of two C calls, buffer ownership under the
+     overwriting test shell, and `Time` in nanoseconds.
+   - **A per-packet measurement**, like `scripts/h2-core-measure`, from
+     the start (second review SUGGESTION 11). Sent packets keyed by
+     monotone packet numbers suit a ring or `Seq` (append and drop a
+     prefix in O(1)) better than a `Map`.
+1. **The codecs,** pure and fully tested:
+   - varints, packets and frames;
+   - transport parameters, with their validation;
+   - packet protection through the shim (Q4), checked against RFC
+     9001's Appendix A examples.
+2. **The handshake:**
+   - Initial and Handshake spaces, CRYPTO, the shim's QUIC half;
+   - HANDSHAKE_DONE and discarding keys;
+   - the closing and draining states, and recognising stateless resets;
+   - the handshake's failure paths;
+   - key update in both directions, with the usage counters (Q4).
+
+   Tested with the core in both roles against itself.
+3. **Streams and flow control** (Q9, Q13).
+4. **Loss recovery,** NewReno and pacing (Q11), with the simulated
+   network (Q18). Path MTU probing (Q12) on top of it.
+5. **The endpoint:** routing, Version Negotiation, Retry, stateless
+   reset, limits (Q5-Q10); NAT rebinding and address changes (Q14).
+6. **The UDP driver** (Q3, Q15, Q16), the test-only HTTP/0.9 responder,
+   qlog, then the interop runner's cases. That includes `retry`,
+   `keyupdate`, `rebind-port` and `rebind-addr`, which the earlier steps
+   have made possible.
+7. **HTTP/3:** QPACK (static) and HTTP/3 frames, then HTTP/3's `step`
+   and the driver with handlers; h3spec.
+8. **Benchmarks** against Kazu's stack and tokio-quiche (Q19).
+9. **After that, each measured:**
+   - the timer wheel against the timer manager (Q15);
+   - CUBIC;
+   - GSO, GRO and `recvmmsg`;
+   - sockets per core;
+   - QPACK's dynamic table;
+   - flow-control auto-tuning.
