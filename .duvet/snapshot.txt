@@ -568,11 +568,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    is closed.
 
   SECTION: [Controlling Concurrency](#section-4.6)
-    TEXT[!MUST]: If either is received, the connection MUST be closed
-    TEXT[!MUST]:    immediately with a connection error of type TRANSPORT_PARAMETER_ERROR
-    TEXT[!MUST]:    if the offending value was received in a transport parameter or of
-    TEXT[!MUST]:    type FRAME_ENCODING_ERROR if it was received in a frame; see
-    TEXT[!MUST]:    Section 10.2.
+    TEXT[!MUST,implementation,test]: If either is received, the connection MUST be closed
+    TEXT[!MUST,implementation,test]:    immediately with a connection error of type TRANSPORT_PARAMETER_ERROR
+    TEXT[!MUST,implementation,test]:    if the offending value was received in a transport parameter or of
+    TEXT[!MUST,implementation,test]:    type FRAME_ENCODING_ERROR if it was received in a frame; see
+    TEXT[!MUST,implementation,test]:    Section 10.2.
     TEXT[!MUST]:    Endpoints MUST NOT exceed the limit set by their peer.
     TEXT[!MUST]: An endpoint
     TEXT[!MUST]:    that receives a frame with a stream ID exceeding the limit it has
@@ -766,29 +766,29 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    they MUST be discarded.
 
   SECTION: [Authenticating Connection IDs](#section-7.3)
-    TEXT[!MUST]:    The values provided by a peer for these transport parameters MUST
-    TEXT[!MUST]:    match the values that an endpoint used in the Destination and Source
-    TEXT[!MUST]:    Connection ID fields of Initial packets that it sent (and received,
-    TEXT[!MUST]:    for servers).
-    TEXT[!MUST]: Endpoints MUST validate that received transport
-    TEXT[!MUST]:    parameters match received connection ID values.
-    TEXT[!MUST]:    An endpoint MUST treat the absence of the
-    TEXT[!MUST]:    initial_source_connection_id transport parameter from either endpoint
-    TEXT[!MUST]:    or the absence of the original_destination_connection_id transport
-    TEXT[!MUST]:    parameter from the server as a connection error of type
-    TEXT[!MUST]:    TRANSPORT_PARAMETER_ERROR.
-    TEXT[!MUST]:    An endpoint MUST treat the following as a connection error of type
-    TEXT[!MUST]:    TRANSPORT_PARAMETER_ERROR or PROTOCOL_VIOLATION:
+    TEXT[!MUST,implementation,test]:    The values provided by a peer for these transport parameters MUST
+    TEXT[!MUST,implementation,test]:    match the values that an endpoint used in the Destination and Source
+    TEXT[!MUST,implementation,test]:    Connection ID fields of Initial packets that it sent (and received,
+    TEXT[!MUST,implementation,test]:    for servers).
+    TEXT[!MUST,implementation,test]: Endpoints MUST validate that received transport
+    TEXT[!MUST,implementation,test]:    parameters match received connection ID values.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST treat the absence of the
+    TEXT[!MUST,implementation,test]:    initial_source_connection_id transport parameter from either endpoint
+    TEXT[!MUST,implementation,test]:    or the absence of the original_destination_connection_id transport
+    TEXT[!MUST,implementation,test]:    parameter from the server as a connection error of type
+    TEXT[!MUST,implementation,test]:    TRANSPORT_PARAMETER_ERROR.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST treat the following as a connection error of type
+    TEXT[!MUST,implementation,test]:    TRANSPORT_PARAMETER_ERROR or PROTOCOL_VIOLATION:
 
   SECTION: [Transport Parameters](#section-7.4)
-    TEXT[!MUST]:    An endpoint MUST treat receipt of a transport parameter with an
-    TEXT[!MUST]:    invalid value as a connection error of type
-    TEXT[!MUST]:    TRANSPORT_PARAMETER_ERROR.
-    TEXT[!MUST]:    An endpoint MUST NOT send a parameter more than once in a given
-    TEXT[!MUST]:    transport parameters extension.
-    TEXT[!SHOULD]: An endpoint SHOULD treat receipt of
-    TEXT[!SHOULD]:    duplicate transport parameters as a connection error of type
-    TEXT[!SHOULD]:    TRANSPORT_PARAMETER_ERROR.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST treat receipt of a transport parameter with an
+    TEXT[!MUST,implementation,test]:    invalid value as a connection error of type
+    TEXT[!MUST,implementation,test]:    TRANSPORT_PARAMETER_ERROR.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST NOT send a parameter more than once in a given
+    TEXT[!MUST,implementation,test]:    transport parameters extension.
+    TEXT[!SHOULD,implementation,test]: An endpoint SHOULD treat receipt of
+    TEXT[!SHOULD,implementation,test]:    duplicate transport parameters as a connection error of type
+    TEXT[!SHOULD,implementation,test]:    TRANSPORT_PARAMETER_ERROR.
 
   SECTION: [Values of Transport Parameters for 0-RTT](#section-7.4.1)
     TEXT[!MUST,exception]:    The definition of a new transport parameter (Section 7.4.2) MUST
@@ -825,8 +825,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY,exception]:    a connection error of type PROTOCOL_VIOLATION.
 
   SECTION: [New Transport Parameters](#section-7.4.2)
-    TEXT[!MUST]: An endpoint MUST ignore transport parameters that it does
-    TEXT[!MUST]:    not support.
+    TEXT[!MUST,implementation,test]: An endpoint MUST ignore transport parameters that it does
+    TEXT[!MUST,implementation,test]:    not support.
 
   SECTION: [Cryptographic Message Buffering](#section-7.5)
     TEXT[!MUST]:    Implementations MUST support buffering at least 4096 bytes of data
@@ -1887,15 +1887,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]:       type TRANSPORT_PARAMETER_ERROR.
     TEXT[!MUST]: The value of the
     TEXT[!MUST]:       active_connection_id_limit parameter MUST be at least 2.
-    TEXT[!MUST]: An
-    TEXT[!MUST]:       endpoint that receives a value less than 2 MUST close the
-    TEXT[!MUST]:       connection with an error of type TRANSPORT_PARAMETER_ERROR.
+    TEXT[!MUST,implementation,test]: An
+    TEXT[!MUST,implementation,test]:       endpoint that receives a value less than 2 MUST close the
+    TEXT[!MUST,implementation,test]:       connection with an error of type TRANSPORT_PARAMETER_ERROR.
     TEXT[!MUST,exception]:    A client MUST NOT include any server-only transport parameter:
     TEXT[!MUST,exception]:    original_destination_connection_id, preferred_address,
     TEXT[!MUST,exception]:    retry_source_connection_id, or stateless_reset_token.
-    TEXT[!MUST]: A server MUST
-    TEXT[!MUST]:    treat receipt of any of these transport parameters as a connection
-    TEXT[!MUST]:    error of type TRANSPORT_PARAMETER_ERROR.
+    TEXT[!MUST,implementation,test]: A server MUST
+    TEXT[!MUST,implementation,test]:    treat receipt of any of these transport parameters as a connection
+    TEXT[!MUST,implementation,test]:    error of type TRANSPORT_PARAMETER_ERROR.
 
   SECTION: [ACK Frames](#section-19.3)
     TEXT[!MUST,implementation,test]: QUIC implementations MUST properly handle both

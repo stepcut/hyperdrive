@@ -277,3 +277,85 @@ why: the encoder writes the gap less two (Section 19.3.1)
 why: a STREAM frame with an offset sets OFF
 - [ v (0x08 .|. (if off /= 0 then 0x04 else 0) .|. 0x02 .|. (if fin then 0x01 else 0))
 + [ v (0x08 .|. 0x02 .|. (if fin then 0x01 else 0))
+
+file: src/Hyperdrive/QUIC/TransportParameters.hs
+
+why: a duplicate parameter is refused (RFC 9000 Section 7.4)
+- if pid `S.member` seen then invalid ("a duplicate parameter " ++ show pid) else do
++ if False then invalid ("a duplicate parameter " ++ show pid) else do
+
+why: a value cannot run past the parameters
+- if n > fromIntegral (len - i2) then invalid "a value cut short" else do
++ if n > fromIntegral (len - i2) + 1 then invalid "a value cut short" else do
+
+why: a server refuses server-only parameters from a client (Section 18.2)
+- | sender == Client && pid `elem` [idOriginalDestinationConnectionId, idPreferredAddress, idRetrySourceConnectionId, idStatelessResetToken]
++ | sender == Client && pid `elem` [idOriginalDestinationConnectionId, idPreferredAddress, idRetrySourceConnectionId]
+
+why: a stateless reset token is 16 octets (Section 18.2)
+- if B.length value /= 16 then invalid "a stateless reset token not 16 octets"
++ if B.length value > 16 then invalid "a stateless reset token not 16 octets"
+
+why: max_udp_payload_size below 1200 is invalid (Section 18.2)
+- if v < 1200 then invalid "max_udp_payload_size below 1200" else pure tp { tpMaxUdpPayloadSize = v }
++ if v < 1199 then invalid "max_udp_payload_size below 1200" else pure tp { tpMaxUdpPayloadSize = v }
+
+why: initial_max_streams_bidi above 2^60 is refused (Section 4.6)
+- if v > maxStreams then invalid "initial_max_streams_bidi above 2^60" else pure tp { tpInitialMaxStreamsBidi = v }
++ if False then invalid "initial_max_streams_bidi above 2^60" else pure tp { tpInitialMaxStreamsBidi = v }
+
+why: initial_max_streams_uni above 2^60 is refused (Section 4.6)
+- if v > maxStreams then invalid "initial_max_streams_uni above 2^60" else pure tp { tpInitialMaxStreamsUni = v }
++ if v >= maxStreams then invalid "initial_max_streams_uni above 2^60" else pure tp { tpInitialMaxStreamsUni = v }
+
+why: 2^60 is the limit (Section 4.6)
+- maxStreams = 0x1000000000000000
++ maxStreams = 0x2000000000000000
+
+why: ack_delay_exponent above 20 is invalid (Section 18.2)
+- if v > 20 then invalid "ack_delay_exponent above 20" else pure tp { tpAckDelayExponent = v }
++ if v > 21 then invalid "ack_delay_exponent above 20" else pure tp { tpAckDelayExponent = v }
+
+why: max_ack_delay of 2^14 or more is invalid (Section 18.2)
+- if v >= 16384 then invalid "max_ack_delay of 2^14 or more" else pure tp { tpMaxAckDelay = v }
++ if v > 16384 then invalid "max_ack_delay of 2^14 or more" else pure tp { tpMaxAckDelay = v }
+
+why: disable_active_migration has no value (Section 18.2)
+- if B.null value then pure tp { tpDisableActiveMigration = True }
++ if True then pure tp { tpDisableActiveMigration = True }
+
+why: active_connection_id_limit below 2 is refused (Section 18.2)
+- if v < 2 then invalid "active_connection_id_limit below 2" else pure tp { tpActiveConnectionIdLimit = v }
++ if v < 1 then invalid "active_connection_id_limit below 2" else pure tp { tpActiveConnectionIdLimit = v }
+
+why: an integer parameter is one integer filling its value
+- Decoded v k | k == B.length value -> Right v
++ Decoded v _ -> Right v
+
+why: connection IDs are at most 20 octets
+- | B.length value > 20 = invalid ("parameter " ++ show pid ++ ": a connection ID over 20 octets")
++ | B.length value > 21 = invalid ("parameter " ++ show pid ++ ": a connection ID over 20 octets")
+
+why: initial_source_connection_id is required from either endpoint (Section 7.3)
+- | tpInitialSourceConnectionId tp == Nothing = invalid "no initial_source_connection_id"
++ | False = invalid "no initial_source_connection_id"
+
+why: original_destination_connection_id is required from a server (Section 7.3)
+- | sender == Server && tpOriginalDestinationConnectionId tp == Nothing = invalid "no original_destination_connection_id from a server"
++ | False = invalid "no original_destination_connection_id from a server"
+
+why: initial_source_connection_id must match the peer's first Initial (Section 7.3)
+- | tpInitialSourceConnectionId tp /= Just (cidPeerInitialSource ids) = bad "initial_source_connection_id does not match"
++ | False = bad "initial_source_connection_id does not match"
+
+why: original_destination_connection_id must match the client's first Initial (Section 7.3)
+- | sender == Server && tpOriginalDestinationConnectionId tp /= cidOriginalDestination ids = bad "original_destination_connection_id does not match"
++ | False = bad "original_destination_connection_id does not match"
+
+why: retry_source_connection_id is present exactly when there was a Retry, and matches it (Section 7.3)
+- | sender == Server && tpRetrySourceConnectionId tp /= cidRetrySource ids = bad "retry_source_connection_id does not match the Retry, or its presence or absence"
++ | False = bad "retry_source_connection_id does not match the Retry, or its presence or absence"
+
+why: parameters at their defaults are not written; others are
+- int pid f d = [ (pid, encodeVarint (f tp)) | f tp /= d ]
++ int pid f d = [ (pid, encodeVarint (f tp)) | f tp /= d, pid /= idMaxIdleTimeout ]
