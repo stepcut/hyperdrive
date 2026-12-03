@@ -131,3 +131,61 @@ file: cbits/hd_tls.c
 why: no SHA-1 signatures (RFC 9155)
 - SSL_SIGN_RSA_PKCS1_SHA512 };
 + SSL_SIGN_RSA_PKCS1_SHA512, SSL_SIGN_ECDSA_SHA1 };
+
+file: cbits/hd_quic.c
+
+why: HkdfLabel's label length counts "tls13 " (RFC 8446 Section 7.1; RFC 9001 Section 5.1)
+- info[n++] = (uint8_t)(6 + l);
++ info[n++] = (uint8_t)(5 + l);
+
+why: the labels start with "tls13 " (RFC 8446 Section 7.1)
+- memcpy(info + n, "tls13 ", 6); n += 6;
++ memcpy(info + n, "tls12 ", 6); n += 6;
+
+why: the nonce is the IV with the packet number XORed into its last octets (RFC 9001 Section 5.3)
+- for (int i = 0; i < 8; i++) nonce[11 - i] ^= (uint8_t)(pn >> (8 * i));
++ for (int i = 0; i < 8; i++) nonce[4 + i] ^= (uint8_t)(pn >> (8 * i));
+
+why: the AES mask is the first five octets of the encrypted sample (RFC 9001 Section 5.4.3)
+- memcpy(mask, block, 5);
++ memcpy(mask, block + 1, 5);
+
+why: ChaCha20's counter is the sample's first four octets, little-endian (RFC 9001 Section 5.4.4)
+- uint32_t counter = (uint32_t)sample[0] | (uint32_t)sample[1] << 8
++ uint32_t counter = (uint32_t)sample[0] | (uint32_t)sample[1] << 16
+
+why: a short header masks five bits of the first octet, a long header four (RFC 9001 Section 5.4.1)
+- buf[0] ^= mask[0] & ((buf[0] & 0x80) ? 0x0f : 0x1f);
++ buf[0] ^= mask[0] & 0x0f;
+
+why: the packet number is one to four octets, from the first octet's low two bits (RFC 9001 Section 5.4.1)
+- size_t pn_len = (buf[0] & 0x03) + 1;
++ size_t pn_len = (buf[0] & 0x01) + 1;
+
+why: the header-protection key is not updated in a key update (RFC 9001 Section 6.1)
+- n->hp_aes = k->hp_aes;
++ (void)k;
+
+why: the header-protection key is not updated, for ChaCha20 either (RFC 9001 Section 6.1)
+- memcpy(n->hp_chacha, k->hp_chacha, sizeof n->hp_chacha);
++ (void)k;
+
+why: the next generation comes from "quic ku" (RFC 9001 Section 6.1)
+- if (!expand_label(k->suite, k->secret, k->secret_len, "quic ku", next, k->secret_len)) return NULL;
++ if (!expand_label(k->suite, k->secret, k->secret_len, "quic hp", next, k->secret_len)) return NULL;
+
+why: the Initial salt (RFC 9001 Section 5.2)
+- 0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
++ 0x39, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+
+why: the server's Initial secret has its own label (RFC 9001 Section 5.2)
+- || !expand_label(SUITE_AES128, initial, initial_len, "server in", server32, 32)) return -1;
++ || !expand_label(SUITE_AES128, initial, initial_len, "client in", server32, 32)) return -1;
+
+why: the Retry key and nonce are derived from the RFC's secret (RFC 9001 Section 5.8)
+- 0xd9, 0xc9, 0x94, 0x3e, 0x61, 0x01, 0xfd, 0x20, 0x00, 0x21, 0x50, 0x6b, 0xcc, 0x02, 0x81, 0x4c,
++ 0xd9, 0xc9, 0x94, 0x3e, 0x61, 0x01, 0xfd, 0x20, 0x00, 0x21, 0x50, 0x6b, 0xcc, 0x02, 0x81, 0x4d,
+
+why: an AES-256 suite's header key is 32 octets (RFC 9001 Section 5.4.3)
+- size_t hp_len = suite == SUITE_AES128 ? 16 : 32;
++ size_t hp_len = 16;

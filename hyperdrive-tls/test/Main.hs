@@ -9,14 +9,18 @@ import Data.Word (Word16, Word8)
 import qualified Data.ByteString as B
 import qualified Data.Map.Strict as M
 import Hyperdrive.TLS
+import PacketProtectionTests (packetProtectionTests)
 import Test.QuickCheck
 import Test.QuickCheck.Monadic (assert, monadicIO, run)
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
 
 main :: IO ()
-main = defaultMain $ testGroup "hyperdrive-tls"
-  [ testProperty "handshakes: each key, each version" (once prop_handshakes)
+main = do
+ rfc9001 <- readFile "test/data/rfc9001.txt"
+ defaultMain $ testGroup "hyperdrive-tls"
+  [ packetProtectionTests rfc9001
+  , testProperty "handshakes: each key, each version" (once prop_handshakes)
   , testProperty "a certificate chain" (once prop_chain)
   , testProperty "configurations refused" (once prop_configErrors)
   , testProperty "ALPN" (once prop_alpn)

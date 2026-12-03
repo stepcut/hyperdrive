@@ -2360,9 +2360,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
   SECTION: [Initial Secrets](#section-5.2)
     TEXT[!SHOULD,exception]:    Future versions of QUIC SHOULD generate a new salt value, thus
     TEXT[!SHOULD,exception]:    ensuring that the keys are different for each version of QUIC.
-    TEXT[!MUST]:    The HKDF-Expand-Label function defined in TLS 1.3 MUST be used for
-    TEXT[!MUST]:    Initial packets even where the TLS versions offered do not include
-    TEXT[!MUST]:    TLS 1.3.
+    TEXT[!MUST,implementation,test]:    The HKDF-Expand-Label function defined in TLS 1.3 MUST be used for
+    TEXT[!MUST,implementation,test]:    Initial packets even where the TLS versions offered do not include
+    TEXT[!MUST,implementation,test]:    TLS 1.3.
 
   SECTION: [AEAD Usage](#section-5.3)
     TEXT[!MUST]: A cipher suite MUST NOT be

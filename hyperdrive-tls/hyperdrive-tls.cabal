@@ -14,6 +14,8 @@ maintainer:         jeremy@seereason.com
 category:           Web
 build-type:         Simple
 extra-source-files: cbits/hd_tls.h
+                    cbits/hd_quic.h
+                    test/data/*.txt
                     test/data/*.pem
                     test/data/*.key
 
@@ -25,10 +27,12 @@ library
   hs-source-dirs:    src
   default-language:  GHC2021
   exposed-modules:   Hyperdrive.TLS
+                     Hyperdrive.TLS.QUIC
                      Hyperdrive.TLS.Shim
   build-depends:     base >= 4.18 && < 5
                    , bytestring >= 0.11 && < 0.13
   c-sources:         cbits/hd_tls.c
+                     cbits/hd_quic.c
   include-dirs:      cbits
   cc-options:        -O2 -Wall
   -- AWS-LC as nixpkgs installs it, beside OpenSSL: libssl-awslc
@@ -39,6 +43,7 @@ test-suite hyperdrive-tls-tests
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
+  other-modules:    PacketProtectionTests
   default-language: GHC2021
   ghc-options:      -threaded
   build-depends:    base

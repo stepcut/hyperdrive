@@ -43,9 +43,22 @@ module Hyperdrive.TLS.Shim
   , quicTake
   , quicSecret
   , quicAlert
+    -- * QUIC packet protection (cbits/hd_quic.c)
+  , PacketKeys
+  , quicKeysNew
+  , quicKeysNext
+  , p_quicKeysFree
+  , quicHeaderMask
+  , quicOpen
+  , quicSeal
+  , quicProtectHeader
+  , quicInitialSecrets
+  , quicRetryTag
+  , quicKeysSecret
+  , quicKeysExport
   ) where
 
-import Data.Word (Word8)
+import Data.Word (Word64, Word8)
 import Foreign.C.ConstPtr (ConstPtr(..))
 import Foreign.C.String (CString)
 import Foreign.C.Types (CChar, CInt(..), CLong(..), CSize(..), CUInt(..))
@@ -122,3 +135,29 @@ foreign import capi unsafe "hd_tls.h hd_tls_quic_secret"
   quicSecret :: Ptr Session -> Ptr CInt -> Ptr CInt -> Ptr Word8 -> CSize -> IO CLong
 foreign import capi unsafe "hd_tls.h hd_tls_quic_alert"
   quicAlert :: Ptr Session -> IO CInt
+
+-- | QUIC packet-protection keys held in C (cbits/hd_quic.c).
+data PacketKeys
+
+foreign import capi unsafe "hd_quic.h hd_quic_keys_new"
+  quicKeysNew :: CInt -> Ptr Word8 -> CSize -> IO (Ptr PacketKeys)
+foreign import capi unsafe "hd_quic.h hd_quic_keys_next"
+  quicKeysNext :: Ptr PacketKeys -> IO (Ptr PacketKeys)
+foreign import capi unsafe "hd_quic.h &hd_quic_keys_free"
+  p_quicKeysFree :: FunPtr (Ptr PacketKeys -> IO ())
+foreign import capi unsafe "hd_quic.h hd_quic_hp_mask"
+  quicHeaderMask :: Ptr PacketKeys -> Ptr Word8 -> Ptr Word8 -> IO ()
+foreign import capi unsafe "hd_quic.h hd_quic_open"
+  quicOpen :: Ptr PacketKeys -> Word64 -> Ptr Word8 -> CSize -> CSize -> IO CLong
+foreign import capi unsafe "hd_quic.h hd_quic_seal"
+  quicSeal :: Ptr PacketKeys -> Word64 -> Ptr Word8 -> CSize -> CSize -> CSize -> IO CLong
+foreign import capi unsafe "hd_quic.h hd_quic_protect_header"
+  quicProtectHeader :: Ptr PacketKeys -> Ptr Word8 -> CSize -> IO ()
+foreign import capi unsafe "hd_quic.h hd_quic_initial_secrets"
+  quicInitialSecrets :: Ptr Word8 -> CSize -> Ptr Word8 -> Ptr Word8 -> IO CInt
+foreign import capi unsafe "hd_quic.h hd_quic_retry_tag"
+  quicRetryTag :: Ptr Word8 -> CSize -> Ptr Word8 -> IO CInt
+foreign import capi unsafe "hd_quic.h hd_quic_keys_secret"
+  quicKeysSecret :: Ptr PacketKeys -> Ptr Word8 -> IO CSize
+foreign import capi unsafe "hd_quic.h hd_quic_keys_export"
+  quicKeysExport :: Ptr PacketKeys -> Ptr Word8 -> Ptr Word8 -> Ptr Word8 -> IO ()

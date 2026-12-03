@@ -94,7 +94,7 @@
         hyperdrive-server = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-server;
         hyperdrive-tls = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-tls;
 
-        # hyperdrive-abnf's, -hpack-codec's, -http2's and -quic's tests read RFCs from
+        # hyperdrive-abnf's, -hpack-codec's, -http2's, -quic's and -tls's tests read RFCs from
         # their own copies, which must be the text duvet checks citations
         # against.
         abnf-test-data = pkgs.runCommand "abnf-test-data" { } ''
@@ -104,7 +104,7 @@
           touch $out
         '';
         http2-test-data = pkgs.runCommand "http2-test-data" { } ''
-          for f in ${./hyperdrive-http2/test/data}/rfc*.txt ${./hyperdrive-hpack-codec/test/data}/rfc*.txt ${./hyperdrive-quic/test/data}/rfc*.txt; do
+          for f in ${./hyperdrive-http2/test/data}/rfc*.txt ${./hyperdrive-hpack-codec/test/data}/rfc*.txt ${./hyperdrive-quic/test/data}/rfc*.txt ${./hyperdrive-tls/test/data}/rfc*.txt; do
             cmp "$f" ${./.duvet/specifications/www.rfc-editor.org/rfc}/"$(basename "$f")"
           done
           touch $out
