@@ -1,0 +1,51 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-4.3.1"
+
+# Set Dynamic Table Capacity
+#
+#    An encoder informs the decoder of a change to the dynamic table
+#    capacity using an instruction that starts with the '001' 3-bit
+#    pattern.  This is followed by the new dynamic table capacity
+#    represented as an integer with a 5-bit prefix; see Section 4.1.1.
+# 
+#      0   1   2   3   4   5   6   7
+#    +---+---+---+---+---+---+---+---+
+#    | 0 | 0 | 1 |   Capacity (5+)   |
+#    +---+---+---+-------------------+
+# 
+#                     Figure 5: Set Dynamic Table Capacity
+# 
+#    The new capacity MUST be lower than or equal to the limit described
+#    in Section 3.2.3.  In HTTP/3, this limit is the value of the
+#    SETTINGS_QPACK_MAX_TABLE_CAPACITY parameter (Section 5) received from
+#    the decoder.  The decoder MUST treat a new dynamic table capacity
+#    value that exceeds this limit as a connection error of type
+#    QPACK_ENCODER_STREAM_ERROR.
+# 
+#    Reducing the dynamic table capacity can cause entries to be evicted;
+#    see Section 3.2.2.  This MUST NOT cause the eviction of entries that
+#    are not evictable; see Section 2.1.1.  Changing the capacity of the
+#    dynamic table is not acknowledged as this instruction does not insert
+#    an entry.
+
+[[spec]]
+level = "MUST"
+quote = '''
+The new capacity MUST be lower than or equal to the limit described
+in Section 3.2.3.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+The decoder MUST treat a new dynamic table capacity
+value that exceeds this limit as a connection error of type
+QPACK_ENCODER_STREAM_ERROR.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+This MUST NOT cause the eviction of entries that
+are not evictable; see Section 2.1.1.
+'''
+

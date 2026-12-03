@@ -1,0 +1,32 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-2.2.3"
+
+# Invalid References
+#
+#    If the decoder encounters a reference in a field line representation
+#    to a dynamic table entry that has already been evicted or that has an
+#    absolute index greater than or equal to the declared Required Insert
+#    Count (Section 4.5.1), it MUST treat this as a connection error of
+#    type QPACK_DECOMPRESSION_FAILED.
+# 
+#    If the decoder encounters a reference in an encoder instruction to a
+#    dynamic table entry that has already been evicted, it MUST treat this
+#    as a connection error of type QPACK_ENCODER_STREAM_ERROR.
+
+[[spec]]
+level = "MUST"
+quote = '''
+If the decoder encounters a reference in a field line representation
+to a dynamic table entry that has already been evicted or that has an
+absolute index greater than or equal to the declared Required Insert
+Count (Section 4.5.1), it MUST treat this as a connection error of
+type QPACK_DECOMPRESSION_FAILED.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+If the decoder encounters a reference in an encoder instruction to a
+dynamic table entry that has already been evicted, it MUST treat this
+as a connection error of type QPACK_ENCODER_STREAM_ERROR.
+'''
+

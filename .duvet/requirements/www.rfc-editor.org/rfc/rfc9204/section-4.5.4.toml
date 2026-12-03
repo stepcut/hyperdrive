@@ -1,0 +1,58 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-4.5.4"
+
+# Literal Field Line with Name Reference
+#
+#    A literal field line with name reference representation encodes a
+#    field line where the field name matches the field name of an entry in
+#    the static table or the field name of an entry in the dynamic table
+#    with an absolute index less than the value of the Base.
+# 
+#         0   1   2   3   4   5   6   7
+#       +---+---+---+---+---+---+---+---+
+#       | 0 | 1 | N | T |Name Index (4+)|
+#       +---+---+---+---+---------------+
+#       | H |     Value Length (7+)     |
+#       +---+---------------------------+
+#       |  Value String (Length bytes)  |
+#       +-------------------------------+
+# 
+#              Figure 15: Literal Field Line with Name Reference
+# 
+#    This representation starts with the '01' 2-bit pattern.  The
+#    following bit, 'N', indicates whether an intermediary is permitted to
+#    add this field line to the dynamic table on subsequent hops.  When
+#    the 'N' bit is set, the encoded field line MUST always be encoded
+#    with a literal representation.  In particular, when a peer sends a
+#    field line that it received represented as a literal field line with
+#    the 'N' bit set, it MUST use a literal representation to forward this
+#    field line.  This bit is intended for protecting field values that
+#    are not to be put at risk by compressing them; see Section 7.1 for
+#    more details.
+# 
+#    The fourth ('T') bit indicates whether the reference is to the static
+#    or dynamic table.  The 4-bit prefix integer (Section 4.1.1) that
+#    follows is used to locate the table entry for the field name.  When
+#    T=1, the number represents the static table index; when T=0, the
+#    number is the relative index of the entry in the dynamic table.
+# 
+#    Only the field name is taken from the dynamic table entry; the field
+#    value is encoded as an 8-bit prefix string literal; see
+#    Section 4.1.2.
+
+[[spec]]
+level = "MUST"
+quote = '''
+When
+the 'N' bit is set, the encoded field line MUST always be encoded
+with a literal representation.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+In particular, when a peer sends a
+field line that it received represented as a literal field line with
+the 'N' bit set, it MUST use a literal representation to forward this
+field line.
+'''
+

@@ -1,0 +1,37 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-3.1"
+
+# Static Table
+#
+#    The static table consists of a predefined list of field lines, each
+#    of which has a fixed index over time.  Its entries are defined in
+#    Appendix A.
+# 
+#    All entries in the static table have a name and a value.  However,
+#    values can be empty (that is, have a length of 0).  Each entry is
+#    identified by a unique index.
+# 
+#    Note that the QPACK static table is indexed from 0, whereas the HPACK
+#    static table is indexed from 1.
+# 
+#    When the decoder encounters an invalid static table index in a field
+#    line representation, it MUST treat this as a connection error of type
+#    QPACK_DECOMPRESSION_FAILED.  If this index is received on the encoder
+#    stream, this MUST be treated as a connection error of type
+#    QPACK_ENCODER_STREAM_ERROR.
+
+[[spec]]
+level = "MUST"
+quote = '''
+When the decoder encounters an invalid static table index in a field
+line representation, it MUST treat this as a connection error of type
+QPACK_DECOMPRESSION_FAILED.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+If this index is received on the encoder
+stream, this MUST be treated as a connection error of type
+QPACK_ENCODER_STREAM_ERROR.
+'''
+

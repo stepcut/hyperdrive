@@ -1,0 +1,30 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-2.1.3"
+
+# Avoiding Flow-Control Deadlocks
+#
+#    Writing instructions on streams that are limited by flow control can
+#    produce deadlocks.
+# 
+#    A decoder might stop issuing flow-control credit on the stream that
+#    carries an encoded field section until the necessary updates are
+#    received on the encoder stream.  If the granting of flow-control
+#    credit on the encoder stream (or the connection as a whole) depends
+#    on the consumption and release of data on the stream carrying the
+#    encoded field section, a deadlock might result.
+# 
+#    More generally, a stream containing a large instruction can become
+#    deadlocked if the decoder withholds flow-control credit until the
+#    instruction is completely received.
+# 
+#    To avoid these deadlocks, an encoder SHOULD NOT write an instruction
+#    unless sufficient stream and connection flow-control credit is
+#    available for the entire instruction.
+
+[[spec]]
+level = "SHOULD"
+quote = '''
+To avoid these deadlocks, an encoder SHOULD NOT write an instruction
+unless sufficient stream and connection flow-control credit is
+available for the entire instruction.
+'''
+

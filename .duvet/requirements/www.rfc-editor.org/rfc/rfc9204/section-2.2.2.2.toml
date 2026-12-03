@@ -1,0 +1,30 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-2.2.2.2"
+
+# Abandonment of a Stream
+#
+#    When an endpoint receives a stream reset before the end of a stream
+#    or before all encoded field sections are processed on that stream, or
+#    when it abandons reading of a stream, it generates a Stream
+#    Cancellation instruction; see Section 4.4.2.  This signals to the
+#    encoder that all references to the dynamic table on that stream are
+#    no longer outstanding.  A decoder with a maximum dynamic table
+#    capacity (Section 3.2.3) equal to zero MAY omit sending Stream
+#    Cancellations, because the encoder cannot have any dynamic table
+#    references.  An encoder cannot infer from this instruction that any
+#    updates to the dynamic table have been received.
+# 
+#    The Section Acknowledgment and Stream Cancellation instructions
+#    permit the encoder to remove references to entries in the dynamic
+#    table.  When an entry with an absolute index lower than the Known
+#    Received Count has zero references, then it is considered evictable;
+#    see Section 2.1.1.
+
+[[spec]]
+level = "MAY"
+quote = '''
+A decoder with a maximum dynamic table
+capacity (Section 3.2.3) equal to zero MAY omit sending Stream
+Cancellations, because the encoder cannot have any dynamic table
+references.
+'''
+

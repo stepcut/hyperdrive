@@ -1,0 +1,76 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.1"
+
+# Required Insert Count
+#
+#    Required Insert Count identifies the state of the dynamic table
+#    needed to process the encoded field section.  Blocking decoders use
+#    the Required Insert Count to determine when it is safe to process the
+#    rest of the field section.
+# 
+#    The encoder transforms the Required Insert Count as follows before
+#    encoding:
+# 
+#       if ReqInsertCount == 0:
+#          EncInsertCount = 0
+#       else:
+#          EncInsertCount = (ReqInsertCount mod (2 * MaxEntries)) + 1
+# 
+#    Here MaxEntries is the maximum number of entries that the dynamic
+#    table can have.  The smallest entry has empty name and value strings
+#    and has the size of 32.  Hence, MaxEntries is calculated as:
+# 
+#       MaxEntries = floor( MaxTableCapacity / 32 )
+# 
+#    MaxTableCapacity is the maximum capacity of the dynamic table as
+#    specified by the decoder; see Section 3.2.3.
+# 
+#    This encoding limits the length of the prefix on long-lived
+#    connections.
+# 
+#    The decoder can reconstruct the Required Insert Count using an
+#    algorithm such as the following.  If the decoder encounters a value
+#    of EncodedInsertCount that could not have been produced by a
+#    conformant encoder, it MUST treat this as a connection error of type
+#    QPACK_DECOMPRESSION_FAILED.
+# 
+#    TotalNumberOfInserts is the total number of inserts into the
+#    decoder's dynamic table.
+# 
+#       FullRange = 2 * MaxEntries
+#       if EncodedInsertCount == 0:
+#          ReqInsertCount = 0
+#       else:
+#          if EncodedInsertCount > FullRange:
+#             Error
+#          MaxValue = TotalNumberOfInserts + MaxEntries
+# 
+#          # MaxWrapped is the largest possible value of
+#          # ReqInsertCount that is 0 mod 2 * MaxEntries
+#          MaxWrapped = floor(MaxValue / FullRange) * FullRange
+#          ReqInsertCount = MaxWrapped + EncodedInsertCount - 1
+# 
+#          # If ReqInsertCount exceeds MaxValue, the Encoder's value
+#          # must have wrapped one fewer time
+#          if ReqInsertCount > MaxValue:
+#             if ReqInsertCount <= FullRange:
+#                Error
+#             ReqInsertCount -= FullRange
+# 
+#          # Value of 0 must be encoded as 0.
+#          if ReqInsertCount == 0:
+#             Error
+# 
+#    For example, if the dynamic table is 100 bytes, then the Required
+#    Insert Count will be encoded modulo 6.  If a decoder has received 10
+#    inserts, then an encoded value of 4 indicates that the Required
+#    Insert Count is 9 for the field section.
+
+[[spec]]
+level = "MUST"
+quote = '''
+If the decoder encounters a value
+of EncodedInsertCount that could not have been produced by a
+conformant encoder, it MUST treat this as a connection error of type
+QPACK_DECOMPRESSION_FAILED.
+'''
+

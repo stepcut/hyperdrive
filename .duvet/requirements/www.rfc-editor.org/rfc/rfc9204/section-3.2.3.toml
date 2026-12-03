@@ -1,0 +1,62 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-3.2.3"
+
+# Maximum Dynamic Table Capacity
+#
+#    To bound the memory requirements of the decoder, the decoder limits
+#    the maximum value the encoder is permitted to set for the dynamic
+#    table capacity.  In HTTP/3, this limit is determined by the value of
+#    SETTINGS_QPACK_MAX_TABLE_CAPACITY sent by the decoder; see Section 5.
+#    The encoder MUST NOT set a dynamic table capacity that exceeds this
+#    maximum, but it can choose to use a lower dynamic table capacity; see
+#    Section 4.3.1.
+# 
+#    For clients using 0-RTT data in HTTP/3, the server's maximum table
+#    capacity is the remembered value of the setting or zero if the value
+#    was not previously sent.  When the client's 0-RTT value of the
+#    SETTING is zero, the server MAY set it to a non-zero value in its
+#    SETTINGS frame.  If the remembered value is non-zero, the server MUST
+#    send the same non-zero value in its SETTINGS frame.  If it specifies
+#    any other value, or omits SETTINGS_QPACK_MAX_TABLE_CAPACITY from
+#    SETTINGS, the encoder must treat this as a connection error of type
+#    QPACK_DECODER_STREAM_ERROR.
+# 
+#    For clients not using 0-RTT data (whether 0-RTT is not attempted or
+#    is rejected) and for all HTTP/3 servers, the maximum table capacity
+#    is 0 until the encoder processes a SETTINGS frame with a non-zero
+#    value of SETTINGS_QPACK_MAX_TABLE_CAPACITY.
+# 
+#    When the maximum table capacity is zero, the encoder MUST NOT insert
+#    entries into the dynamic table and MUST NOT send any encoder
+#    instructions on the encoder stream.
+
+[[spec]]
+level = "MUST"
+quote = '''
+The encoder MUST NOT set a dynamic table capacity that exceeds this
+maximum, but it can choose to use a lower dynamic table capacity; see
+Section 4.3.1.
+'''
+
+[[spec]]
+level = "MAY"
+quote = '''
+When the client's 0-RTT value of the
+SETTING is zero, the server MAY set it to a non-zero value in its
+SETTINGS frame.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+If the remembered value is non-zero, the server MUST
+send the same non-zero value in its SETTINGS frame.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+When the maximum table capacity is zero, the encoder MUST NOT insert
+entries into the dynamic table and MUST NOT send any encoder
+instructions on the encoder stream.
+'''
+

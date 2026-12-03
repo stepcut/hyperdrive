@@ -1,0 +1,50 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-2.2.1"
+
+# Blocked Decoding
+#
+#    Upon receipt of an encoded field section, the decoder examines the
+#    Required Insert Count.  When the Required Insert Count is less than
+#    or equal to the decoder's Insert Count, the field section can be
+#    processed immediately.  Otherwise, the stream on which the field
+#    section was received becomes blocked.
+# 
+#    While blocked, encoded field section data SHOULD remain in the
+#    blocked stream's flow-control window.  This data is unusable until
+#    the stream becomes unblocked, and releasing the flow control
+#    prematurely makes the decoder vulnerable to memory exhaustion
+#    attacks.  A stream becomes unblocked when the Insert Count becomes
+#    greater than or equal to the Required Insert Count for all encoded
+#    field sections the decoder has started reading from the stream.
+# 
+#    When processing encoded field sections, the decoder expects the
+#    Required Insert Count to equal the lowest possible value for the
+#    Insert Count with which the field section can be decoded, as
+#    prescribed in Section 2.1.2.  If it encounters a Required Insert
+#    Count smaller than expected, it MUST treat this as a connection error
+#    of type QPACK_DECOMPRESSION_FAILED; see Section 2.2.3.  If it
+#    encounters a Required Insert Count larger than expected, it MAY treat
+#    this as a connection error of type QPACK_DECOMPRESSION_FAILED.
+
+[[spec]]
+level = "SHOULD"
+quote = '''
+While blocked, encoded field section data SHOULD remain in the
+blocked stream's flow-control window.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+If it encounters a Required Insert
+Count smaller than expected, it MUST treat this as a connection error
+of type QPACK_DECOMPRESSION_FAILED; see Section 2.2.3.
+'''
+
+[[spec]]
+level = "MAY"
+quote = '''
+If it
+encounters a Required Insert Count larger than expected, it MAY treat
+this as a connection error of type QPACK_DECOMPRESSION_FAILED.
+'''
+

@@ -1,0 +1,58 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-2.1.2"
+
+# Blocked Streams
+#
+#    Because QUIC does not guarantee order between data on different
+#    streams, a decoder might encounter a representation that references a
+#    dynamic table entry that it has not yet received.
+# 
+#    Each encoded field section contains a Required Insert Count
+#    (Section 4.5.1), the lowest possible value for the Insert Count with
+#    which the field section can be decoded.  For a field section encoded
+#    using references to the dynamic table, the Required Insert Count is
+#    one larger than the largest absolute index of all referenced dynamic
+#    table entries.  For a field section encoded with no references to the
+#    dynamic table, the Required Insert Count is zero.
+# 
+#    When the decoder receives an encoded field section with a Required
+#    Insert Count greater than its own Insert Count, the stream cannot be
+#    processed immediately and is considered "blocked"; see Section 2.2.1.
+# 
+#    The decoder specifies an upper bound on the number of streams that
+#    can be blocked using the SETTINGS_QPACK_BLOCKED_STREAMS setting; see
+#    Section 5.  An encoder MUST limit the number of streams that could
+#    become blocked to the value of SETTINGS_QPACK_BLOCKED_STREAMS at all
+#    times.  If a decoder encounters more blocked streams than it promised
+#    to support, it MUST treat this as a connection error of type
+#    QPACK_DECOMPRESSION_FAILED.
+# 
+#    Note that the decoder might not become blocked on every stream that
+#    risks becoming blocked.
+# 
+#    An encoder can decide whether to risk having a stream become blocked.
+#    If permitted by the value of SETTINGS_QPACK_BLOCKED_STREAMS,
+#    compression efficiency can often be improved by referencing dynamic
+#    table entries that are still in transit, but if there is loss or
+#    reordering, the stream can become blocked at the decoder.  An encoder
+#    can avoid the risk of blocking by only referencing dynamic table
+#    entries that have been acknowledged, but this could mean using
+#    literals.  Since literals make the encoded field section larger, this
+#    can result in the encoder becoming blocked on congestion or flow-
+#    control limits.
+
+[[spec]]
+level = "MUST"
+quote = '''
+An encoder MUST limit the number of streams that could
+become blocked to the value of SETTINGS_QPACK_BLOCKED_STREAMS at all
+times.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+If a decoder encounters more blocked streams than it promised
+to support, it MUST treat this as a connection error of type
+QPACK_DECOMPRESSION_FAILED.
+'''
+

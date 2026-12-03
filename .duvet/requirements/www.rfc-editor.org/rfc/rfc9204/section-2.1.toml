@@ -1,0 +1,39 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-2.1"
+
+# Encoder
+#
+#    An encoder converts a header or trailer section into a series of
+#    representations by emitting either an indexed or a literal
+#    representation for each field line in the list; see Section 4.5.
+#    Indexed representations achieve high compression by replacing the
+#    literal name and possibly the value with an index to either the
+#    static or dynamic table.  References to the static table and literal
+#    representations do not require any dynamic state and never risk head-
+#    of-line blocking.  References to the dynamic table risk head-of-line
+#    blocking if the encoder has not received an acknowledgment indicating
+#    the entry is available at the decoder.
+# 
+#    An encoder MAY insert any entry in the dynamic table it chooses; it
+#    is not limited to field lines it is compressing.
+# 
+#    QPACK preserves the ordering of field lines within each field
+#    section.  An encoder MUST emit field representations in the order
+#    they appear in the input field section.
+# 
+#    QPACK is designed to place the burden of optional state tracking on
+#    the encoder, resulting in relatively simple decoders.
+
+[[spec]]
+level = "MAY"
+quote = '''
+An encoder MAY insert any entry in the dynamic table it chooses; it
+is not limited to field lines it is compressing.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+An encoder MUST emit field representations in the order
+they appear in the input field section.
+'''
+

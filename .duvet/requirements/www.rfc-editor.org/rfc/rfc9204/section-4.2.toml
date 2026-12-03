@@ -1,0 +1,87 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-4.2"
+
+# Encoder and Decoder Streams
+#
+#    QPACK defines two unidirectional stream types:
+# 
+#    *  An encoder stream is a unidirectional stream of type 0x02.  It
+#       carries an unframed sequence of encoder instructions from encoder
+#       to decoder.
+# 
+#    *  A decoder stream is a unidirectional stream of type 0x03.  It
+#       carries an unframed sequence of decoder instructions from decoder
+#       to encoder.
+# 
+#    HTTP/3 endpoints contain a QPACK encoder and decoder.  Each endpoint
+#    MUST initiate, at most, one encoder stream and, at most, one decoder
+#    stream.  Receipt of a second instance of either stream type MUST be
+#    treated as a connection error of type H3_STREAM_CREATION_ERROR.
+# 
+#    The sender MUST NOT close either of these streams, and the receiver
+#    MUST NOT request that the sender close either of these streams.
+#    Closure of either unidirectional stream type MUST be treated as a
+#    connection error of type H3_CLOSED_CRITICAL_STREAM.
+# 
+#    An endpoint MAY avoid creating an encoder stream if it will not be
+#    used (for example, if its encoder does not wish to use the dynamic
+#    table or if the maximum size of the dynamic table permitted by the
+#    peer is zero).
+# 
+#    An endpoint MAY avoid creating a decoder stream if its decoder sets
+#    the maximum capacity of the dynamic table to zero.
+# 
+#    An endpoint MUST allow its peer to create an encoder stream and a
+#    decoder stream even if the connection's settings prevent their use.
+
+[[spec]]
+level = "MUST"
+quote = '''
+Each endpoint
+MUST initiate, at most, one encoder stream and, at most, one decoder
+stream.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+Receipt of a second instance of either stream type MUST be
+treated as a connection error of type H3_STREAM_CREATION_ERROR.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+The sender MUST NOT close either of these streams, and the receiver
+MUST NOT request that the sender close either of these streams.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+Closure of either unidirectional stream type MUST be treated as a
+connection error of type H3_CLOSED_CRITICAL_STREAM.
+'''
+
+[[spec]]
+level = "MAY"
+quote = '''
+An endpoint MAY avoid creating an encoder stream if it will not be
+used (for example, if its encoder does not wish to use the dynamic
+table or if the maximum size of the dynamic table permitted by the
+peer is zero).
+'''
+
+[[spec]]
+level = "MAY"
+quote = '''
+An endpoint MAY avoid creating a decoder stream if its decoder sets
+the maximum capacity of the dynamic table to zero.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+An endpoint MUST allow its peer to create an encoder stream and a
+decoder stream even if the connection's settings prevent their use.
+'''
+

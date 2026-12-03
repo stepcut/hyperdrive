@@ -1,0 +1,21 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-2.2.2.1"
+
+# Completed Processing of a Field Section
+#
+#    After the decoder finishes decoding a field section encoded using
+#    representations containing dynamic table references, it MUST emit a
+#    Section Acknowledgment instruction (Section 4.4.1).  A stream may
+#    carry multiple field sections in the case of intermediate responses,
+#    trailers, and pushed requests.  The encoder interprets each
+#    Section Acknowledgment instruction as acknowledging the earliest
+#    unacknowledged field section containing dynamic table references sent
+#    on the given stream.
+
+[[spec]]
+level = "MUST"
+quote = '''
+After the decoder finishes decoding a field section encoded using
+representations containing dynamic table references, it MUST emit a
+Section Acknowledgment instruction (Section 4.4.1).
+'''
+

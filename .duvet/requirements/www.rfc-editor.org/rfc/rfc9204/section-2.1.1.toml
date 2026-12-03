@@ -1,0 +1,34 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-2.1.1"
+
+# Limits on Dynamic Table Insertions
+#
+#    Inserting entries into the dynamic table might not be possible if the
+#    table contains entries that cannot be evicted.
+# 
+#    A dynamic table entry cannot be evicted immediately after insertion,
+#    even if it has never been referenced.  Once the insertion of a
+#    dynamic table entry has been acknowledged and there are no
+#    outstanding references to the entry in unacknowledged
+#    representations, the entry becomes evictable.  Note that references
+#    on the encoder stream never preclude the eviction of an entry,
+#    because those references are guaranteed to be processed before the
+#    instruction evicting the entry.
+# 
+#    If the dynamic table does not contain enough room for a new entry
+#    without evicting other entries, and the entries that would be evicted
+#    are not evictable, the encoder MUST NOT insert that entry into the
+#    dynamic table (including duplicates of existing entries).  In order
+#    to avoid this, an encoder that uses the dynamic table has to keep
+#    track of each dynamic table entry referenced by each field section
+#    until those representations are acknowledged by the decoder; see
+#    Section 4.4.1.
+
+[[spec]]
+level = "MUST"
+quote = '''
+If the dynamic table does not contain enough room for a new entry
+without evicting other entries, and the entries that would be evicted
+are not evictable, the encoder MUST NOT insert that entry into the
+dynamic table (including duplicates of existing entries).
+'''
+

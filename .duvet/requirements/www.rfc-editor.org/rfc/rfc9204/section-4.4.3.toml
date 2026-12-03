@@ -1,0 +1,32 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-4.4.3"
+
+# Insert Count Increment
+#
+#    The Insert Count Increment instruction starts with the '00' 2-bit
+#    pattern, followed by the Increment encoded as a 6-bit prefix integer.
+#    This instruction increases the Known Received Count (Section 2.1.4)
+#    by the value of the Increment parameter.  The decoder should send an
+#    Increment value that increases the Known Received Count to the total
+#    number of dynamic table insertions and duplications processed so far.
+# 
+#      0   1   2   3   4   5   6   7
+#    +---+---+---+---+---+---+---+---+
+#    | 0 | 0 |     Increment (6+)    |
+#    +---+---+-----------------------+
+# 
+#                      Figure 11: Insert Count Increment
+# 
+#    An encoder that receives an Increment field equal to zero, or one
+#    that increases the Known Received Count beyond what the encoder has
+#    sent, MUST treat this as a connection error of type
+#    QPACK_DECODER_STREAM_ERROR.
+
+[[spec]]
+level = "MUST"
+quote = '''
+An encoder that receives an Increment field equal to zero, or one
+that increases the Known Received Count beyond what the encoder has
+sent, MUST treat this as a connection error of type
+QPACK_DECODER_STREAM_ERROR.
+'''
+

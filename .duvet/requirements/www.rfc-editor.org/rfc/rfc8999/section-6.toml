@@ -1,0 +1,94 @@
+target = "https://www.rfc-editor.org/rfc/rfc8999#section-6"
+
+# Version Negotiation
+#
+#    A QUIC endpoint that receives a packet with a long header and a
+#    version it either does not understand or does not support might send
+#    a Version Negotiation packet in response.  Packets with a short
+#    header do not trigger version negotiation.
+# 
+#    A Version Negotiation packet sets the high bit of the first byte, and
+#    thus it conforms with the format of a packet with a long header as
+#    defined in Section 5.1.  A Version Negotiation packet is identifiable
+#    as such by the Version field, which is set to 0x00000000.
+# 
+#    Version Negotiation Packet {
+#      Header Form (1) = 1,
+#      Unused (7),
+#      Version (32) = 0,
+#      Destination Connection ID Length (8),
+#      Destination Connection ID (0..2040),
+#      Source Connection ID Length (8),
+#      Source Connection ID (0..2040),
+#      Supported Version (32) ...,
+#    }
+# 
+#                     Figure 4: Version Negotiation Packet
+# 
+#    Only the most significant bit of the first byte of a Version
+#    Negotiation packet has any defined value.  The remaining 7 bits,
+#    labeled "Unused", can be set to any value when sending and MUST be
+#    ignored on receipt.
+# 
+#    After the Source Connection ID field, the Version Negotiation packet
+#    contains a list of Supported Version fields, each identifying a
+#    version that the endpoint sending the packet supports.  A Version
+#    Negotiation packet contains no other fields.  An endpoint MUST ignore
+#    a packet that contains no Supported Version fields or contains a
+#    truncated Supported Version value.
+# 
+#    Version Negotiation packets do not use integrity or confidentiality
+#    protection.  Specific QUIC versions might include protocol elements
+#    that allow endpoints to detect modification or corruption in the set
+#    of supported versions.
+# 
+#    An endpoint MUST include the value from the Source Connection ID
+#    field of the packet it receives in the Destination Connection ID
+#    field.  The value for the Source Connection ID field MUST be copied
+#    from the Destination Connection ID field of the received packet,
+#    which is initially randomly selected by a client.  Echoing both
+#    connection IDs gives clients some assurance that the server received
+#    the packet and that the Version Negotiation packet was not generated
+#    by an attacker that is unable to observe packets.
+# 
+#    An endpoint that receives a Version Negotiation packet might change
+#    the version that it decides to use for subsequent packets.  The
+#    conditions under which an endpoint changes its QUIC version will
+#    depend on the version of QUIC that it chooses.
+# 
+#    See [QUIC-TRANSPORT] for a more thorough description of how an
+#    endpoint that supports QUIC version 1 generates and consumes a
+#    Version Negotiation packet.
+
+[[spec]]
+level = "MUST"
+quote = '''
+The remaining 7 bits,
+labeled "Unused", can be set to any value when sending and MUST be
+ignored on receipt.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+An endpoint MUST ignore
+a packet that contains no Supported Version fields or contains a
+truncated Supported Version value.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+An endpoint MUST include the value from the Source Connection ID
+field of the packet it receives in the Destination Connection ID
+field.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+The value for the Source Connection ID field MUST be copied
+from the Destination Connection ID field of the received packet,
+which is initially randomly selected by a client.
+'''
+

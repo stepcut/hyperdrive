@@ -1,0 +1,1018 @@
+# Every requirement duvet extracts from RFC 8999, 9000, 9001, 9002, 9114 and 9204,
+# classified against docs/quic-design.md on 2026-12-02 (its section "Decided after
+# checking every requirement"). GAP and CONFLICT rows were all resolved there.
+# scripts/duvet-quic-exceptions makes the duvet exceptions from this file.
+# rfc	section	index	level	category	note
+rfc8999	section-6	1	MUST	MECHANICAL	ignore Unused bits; a server drops every VN anyway (Q8)
+rfc8999	section-6	2	MUST	COVERED Q8	"Never answer a Version Negotiation packet": every received VN is dropped
+rfc8999	section-6	3	MUST	MECHANICAL	VN's DCID = received SCID (Q8 sends VN)
+rfc8999	section-6	4	MUST	MECHANICAL	VN's SCID = received DCID
+rfc8999	section-7	1	MUST	CLIENT	a server never switches version on VN (QUIC v1 only, Q8)
+rfc9000	section-2.1	1	MUST	MECHANICAL	stream IDs never reused; core allocates them sequentially
+rfc9000	section-2.2	1	MUST	MECHANICAL	ordered delivery; `.Stream (reassembly ...)` in the proposed shape, `StreamData` output
+rfc9000	section-2.2	2	MAY	MECHANICAL	not taken; data delivered in order
+rfc9000	section-2.2	3	MUST	MECHANICAL	our retransmissions resend the same bytes; the receiver-side MAY check is optional
+rfc9000	section-2.2	4	MUST	MECHANICAL	send within the peer's MAX_DATA/MAX_STREAM_DATA
+rfc9000	section-2.3	1	SHOULD	GAP	see below: no way for the application to give the transport a stream's priority
+rfc9000	section-3.1	1	MAY	MECHANICAL	optional; nothing to decide
+rfc9000	section-3.2	1	MUST	MECHANICAL	peer-initiated lower-numbered streams opened implicitly; our own opened in order
+rfc9000	section-3.2	2	MAY	COVERED Q17	"A client's reset or STOP_SENDING becomes `RequestAborted`"; `StreamResetByPeer` output
+rfc9000	section-3.3	1	MUST	MECHANICAL	send-state machine (MD3's model test)
+rfc9000	section-3.3	2	MUST	MECHANICAL	no STREAM/STREAM_DATA_BLOCKED after RESET_STREAM
+rfc9000	section-3.3	3	MAY	COVERED Q17	"A response complete before the request was read: `STOP_SENDING` with H3_NO_ERROR"
+rfc9000	section-3.5	1	SHOULD	COVERED Q17	same STOP_SENDING rule; `StopSending` input in Q2's shape
+rfc9000	section-3.5	2	MUST	MECHANICAL	RESET_STREAM on STOP_SENDING in Ready/Send; outcome fixed
+rfc9000	section-3.5	3	MAY	MECHANICAL	optional deferral
+rfc9000	section-3.5	4	SHOULD	MECHANICAL	after STOP_SENDING, lost data not retransmitted
+rfc9000	section-3.5	5	SHOULD	GAP	see below (unsure): which error code our RESET_STREAM carries after STOP_SENDING, and which layer sends it
+rfc9000	section-3.5	6	MAY	MECHANICAL	optional
+rfc9000	section-3.5	7	SHOULD	MECHANICAL	state check
+rfc9000	section-4	1	SHOULD	COVERED Q9	"CRYPTO data out of order, per level \| 16 KiB, else CRYPTO_BUFFER_EXCEEDED"; the note fixes a transport limit rather than reading one from the shim (AWS-LC's `SSL_quic_max_handshake_flight_len` not named)
+rfc9000	section-4.1	1	MUST	MECHANICAL	sender respects both limits
+rfc9000	section-4.1	2	MUST	COVERED MD3	"STREAM_STATE_ERROR, FINAL_SIZE_ERROR, FLOW_CONTROL_ERROR ... as a table"
+rfc9000	section-4.1	3	MUST	MECHANICAL	non-increasing MAX_DATA ignored
+rfc9000	section-4.1	4	SHOULD	MECHANICAL	DATA_BLOCKED/STREAM_DATA_BLOCKED when blocked
+rfc9000	section-4.1	5	SHOULD	MECHANICAL	periodic BLOCKED when nothing in flight; no period named in Q2's deadline list, PTO/idle cover liveness
+rfc9000	section-4.2	1	MAY	COVERED Q13	"Credit: given back as the handler reads (`StreamConsumed`, D6's rule)"
+rfc9000	section-4.2	2	MUST	COVERED Q13	same: credit is driven by reads, not by BLOCKED frames
+rfc9000	section-4.4	1	MUST	MECHANICAL	per-direction flow state until terminal
+rfc9000	section-4.5	1	MUST	MECHANICAL	final size charged to the connection window (also on RESET_STREAM)
+rfc9000	section-4.5	2	MUST	MECHANICAL	sender never passes final size
+rfc9000	section-4.5	3	SHOULD	COVERED MD3	FINAL_SIZE_ERROR in the stream-state error table
+rfc9000	section-4.5	4	SHOULD	COVERED MD3	as above; "even after closed" is part of that table
+rfc9000	section-4.6	1	MUST	COVERED MD1	stream counts > 2^60: TRANSPORT_PARAMETER_ERROR via MD1; FRAME_ENCODING_ERROR for frames is mechanical
+rfc9000	section-4.6	2	MUST	MECHANICAL	we open only HTTP/3's unidirectional streams within the client's limit
+rfc9000	section-4.6	3	MUST	MECHANICAL	STREAM_LIMIT_ERROR; limits per Q9 (100 bidi, 8 uni)
+rfc9000	section-4.6	4	MUST	MECHANICAL	non-increasing MAX_STREAMS ignored
+rfc9000	section-4.6	5	SHOULD	MECHANICAL	STREAMS_BLOCKED when we cannot open
+rfc9000	section-4.6	6	MUST	COVERED MD2	"a bidirectional stream's credit returns when its handler has returned and both directions are closed"
+rfc9000	section-5.1	1	MUST	COVERED Q5	"the other seven octets are a keyed hash of the client's original destination connection ID"; later IDs "come from `RAND_bytes`"; first octet fixed config number (QUIC-LB shape)
+rfc9000	section-5.1	2	MUST	MECHANICAL	random 56-bit IDs: check for collision before issuing
+rfc9000	section-5.1	3	MUST	COVERED Q5	IDs are "eight octets", never zero-length
+rfc9000	section-5.1.1	1	MUST	MECHANICAL	sequence numbers +1
+rfc9000	section-5.1.1	2	MUST	COVERED Q3, Q5	routing table changed only on `IssueCID`/`RetireCID`
+rfc9000	section-5.1.1	3	SHOULD	COVERED Q5	"issue min(peer's limit, 4)"
+rfc9000	section-5.1.1	4	MUST	COVERED Q5	same
+rfc9000	section-5.1.1	5	MAY	MECHANICAL	not used (Q5 never sets Retire Prior To)
+rfc9000	section-5.1.1	6	MUST	COVERED Q5	"We keep at most 4 of the peer's connection IDs; one more is CONNECTION_ID_LIMIT_ERROR"
+rfc9000	section-5.1.1	7	SHOULD	COVERED Q5	"replaced one for one as the peer retires them"
+rfc9000	section-5.1.1	8	MAY	COVERED Q5	not taken: issuing only at handshake end and on retirement
+rfc9000	section-5.1.1	9	MAY	COVERED Q5	issuing "no faster than the peer retires"
+rfc9000	section-5.1.1	10	MAY	COVERED Q5, Q14	4 IDs, "Path slots: 4"
+rfc9000	section-5.1.1	11	SHOULD	CLIENT	binds the endpoint that initiates migration; servers do not (§9)
+rfc9000	section-5.1.2	1	SHOULD	MECHANICAL	retire the client's ID used on an abandoned path (`PathAbandoned`)
+rfc9000	section-5.1.2	2	SHOULD	MECHANICAL	applies after sending Retire Prior To, which Q5 never does; Q9 keeps accepting retired IDs
+rfc9000	section-5.1.2	3	MAY	MECHANICAL	n/a (no Retire Prior To sent)
+rfc9000	section-5.1.2	4	MUST	COVERED Q5	retire on the client's Retire Prior To, bounded RETIRE queue
+rfc9000	section-5.1.2	5	SHOULD	COVERED Q5	"At most 8 RETIRE_CONNECTION_ID frames wait to be sent"
+rfc9000	section-5.1.2	6	SHOULD	COVERED Q5	8 = 2 x our offered limit 4
+rfc9000	section-5.1.2	7	MUST	COVERED Q5	"one more closes the connection" (error code not named; RFC suggests CONNECTION_ID_LIMIT_ERROR)
+rfc9000	section-5.1.2	8	SHOULD	MECHANICAL	n/a: Q5 never updates Retire Prior To
+rfc9000	section-5.2	1	MAY	COVERED Q10	"An undecryptable datagram never changes anything beyond that count"
+rfc9000	section-5.2	2	MUST	GAP	see below (unsure): an Initial whose contents fail partway: error or revert, with TLS state in the shim
+rfc9000	section-5.2.1	1	MAY	CLIENT	
+rfc9000	section-5.2.1	2	MUST	CLIENT	
+rfc9000	section-5.2.2	1	SHOULD	COVERED Q8	"Version Negotiation is sent only for datagrams of 1200 octets or more with an unknown version"
+rfc9000	section-5.2.2	2	MAY	COVERED Q8	"share one token bucket"
+rfc9000	section-5.2.2	3	MUST	COVERED Q8	smaller ones dropped (1200 rule)
+rfc9000	section-5.2.2	4	SHOULD	COVERED Q8	as #1
+rfc9000	section-5.2.2	5	SHOULD	COVERED Q9	"At the cap: a stateless CONNECTION_CLOSE with CONNECTION_REFUSED"
+rfc9000	section-5.2.2	6	MAY	EXCLUDED-FEATURE	0-RTT
+rfc9000	section-5.2.2	7	SHOULD	MECHANICAL	Handshake packet for an unknown connection: endpoint returns "nothing" (Q2)
+rfc9000	section-5.2.2	8	MUST	MECHANICAL	endpoint's "nothing" outcome
+rfc9000	section-5.2.3	1	SHOULD	COVERED Q13	"`disable_active_migration` (decided ...: not sent)"; migration is supported
+rfc9000	section-5.2.3	2	MUST	GAP	see below (likely): shared reset key across servers, and Q3's later 4-tuple sockets, with no stated rule against a reset oracle
+rfc9000	section-6	1	SHOULD	CLIENT	
+rfc9000	section-6.1	1	MUST	COVERED Q8	"Never answer a Version Negotiation packet"
+rfc9000	section-6.1	2	MAY	COVERED Q8	token bucket
+rfc9000	section-6.2	1	MUST	CLIENT	
+rfc9000	section-6.2	2	MUST	CLIENT	
+rfc9000	section-6.2	3	MUST	CLIENT	
+rfc9000	section-6.3	1	MAY	COVERED Q8	"It includes a reserved version"
+rfc9000	section-6.3	2	MAY	MECHANICAL	not used by the server
+rfc9000	section-7	1	MUST	COVERED Q2, Q4	TLS 1.3 through the AWS-LC shim (D3)
+rfc9000	section-7	2	MUST	COVERED MD4	"No ALPN ... ends the handshake with an error"
+rfc9000	section-7.2	1	MUST	CLIENT	binds the client's choice; server's handling of a shorter DCID is not stated (Q5 hashes it)
+rfc9000	section-7.2	2	MUST	CLIENT	
+rfc9000	section-7.2	3	MUST	CLIENT	
+rfc9000	section-7.2	4	MUST	CLIENT	
+rfc9000	section-7.2	5	MUST	MECHANICAL	DCID = client's SCID from the first Initial
+rfc9000	section-7.2	6	MUST	MECHANICAL	later Initials with another SCID discarded
+rfc9000	section-7.3	1	MUST	COVERED MD1	"values matching the connection IDs actually used"
+rfc9000	section-7.3	2	MUST	COVERED MD1	same
+rfc9000	section-7.3	3	MUST	COVERED MD1	"required and forbidden parameters"
+rfc9000	section-7.3	4	MUST	COVERED MD1	same, "as TRANSPORT_PARAMETER_ERROR"
+rfc9000	section-7.4	1	MUST	COVERED MD1	"ranges ... as TRANSPORT_PARAMETER_ERROR"
+rfc9000	section-7.4	2	MUST	MECHANICAL	our encoder
+rfc9000	section-7.4	3	SHOULD	COVERED MD1	"duplicates refused"
+rfc9000	section-7.4.1	1	MUST	REGISTRATION	binds spec authors
+rfc9000	section-7.4.1	2	MUST	CLIENT	
+rfc9000	section-7.4.1	3	MUST	CLIENT	
+rfc9000	section-7.4.1	4	MUST	CLIENT	
+rfc9000	section-7.4.1	5	MUST	EXCLUDED-FEATURE	0-RTT
+rfc9000	section-7.4.1	6	MUST	EXCLUDED-FEATURE	0-RTT
+rfc9000	section-7.4.1	7	SHOULD	EXCLUDED-FEATURE	0-RTT
+rfc9000	section-7.4.1	8	MAY	EXCLUDED-FEATURE	0-RTT
+rfc9000	section-7.4.1	9	MUST	EXCLUDED-FEATURE	0-RTT
+rfc9000	section-7.4.1	10	MUST	CLIENT	(0-RTT)
+rfc9000	section-7.4.1	11	MAY	EXCLUDED-FEATURE	0-RTT
+rfc9000	section-7.4.2	1	MUST	MECHANICAL	unknown parameters ignored (also max_datagram_frame_size, since DATAGRAM is not negotiated)
+rfc9000	section-7.5	1	MUST	COVERED Q9	"16 KiB ... (RFC 9000 §7.5 requires at least 4096)"
+rfc9000	section-7.5	2	MAY	COVERED Q9	16 KiB
+rfc9000	section-7.5	3	MUST	COVERED Q9	"else CRYPTO_BUFFER_EXCEEDED"
+rfc9000	section-7.5	4	MAY	COVERED Q9	per level, including 1-RTT: close
+rfc9000	section-7.5	5	MUST	MECHANICAL	packet still acknowledged
+rfc9000	section-8	1	MUST	COVERED Q10	"three times what was received from the path"
+rfc9000	section-8.1	1	MAY	MECHANICAL	not available: Q5's IDs carry 56 bits (first octet fixed), below the 64 required; validation comes from the Handshake packet
+rfc9000	section-8.1	2	MUST	COVERED Q10	"Applies to: the handshake, and every new path until it is validated"
+rfc9000	section-8.1	3	MUST	COVERED Q10	"includes datagrams we could not decrypt, counted per datagram"
+rfc9000	section-8.1	4	MUST	CLIENT	
+rfc9000	section-8.1	5	MUST	CLIENT	
+rfc9000	section-8.1	6	MUST	CLIENT	
+rfc9000	section-8.1.1	1	MUST	GAP	see below (likely): Q7's token has no type marker; how a token we did not issue as Retry is treated is undecided
+rfc9000	section-8.1.2	1	MUST	CLIENT	
+rfc9000	section-8.1.2	2	SHOULD	COVERED Q7	"closes the connection at once with INVALID_TOKEN"
+rfc9000	section-8.1.3	1	MAY	EXCLUDED-FEATURE	NEW_TOKEN issuing
+rfc9000	section-8.1.3	2	MUST	CLIENT	
+rfc9000	section-8.1.3	3	MUST	CLIENT	
+rfc9000	section-8.1.3	4	MAY	COVERED Q2, Q7	`Incoming` "accept, refuse, retry or drop"; forced-Retry setting
+rfc9000	section-8.1.3	5	SHOULD	COVERED Q7	"binding ... the time. Valid for 10 s"
+rfc9000	section-8.1.3	6	MUST	EXCLUDED-FEATURE	NEW_TOKEN issuing
+rfc9000	section-8.1.3	7	MUST	EXCLUDED-FEATURE	NEW_TOKEN issuing
+rfc9000	section-8.1.3	8	MAY	MECHANICAL	permission only; see 8.1.1#1
+rfc9000	section-8.1.3	9	SHOULD	CLIENT	
+rfc9000	section-8.1.3	10	MUST	CLIENT	
+rfc9000	section-8.1.3	11	MAY	CLIENT	
+rfc9000	section-8.1.3	12	MUST	CLIENT	
+rfc9000	section-8.1.3	13	SHOULD	CLIENT	
+rfc9000	section-8.1.3	14	MUST	COVERED Q7	token opened with the AES-GCM key (current or previous)
+rfc9000	section-8.1.3	15	SHOULD	GAP	see below (likely), same decision as 8.1.1#1
+rfc9000	section-8.1.3	16	SHOULD	COVERED Q7	valid token: handshake proceeds
+rfc9000	section-8.1.3	17	MAY	CLIENT	
+rfc9000	section-8.1.4	1	MUST	COVERED Q7	"AES-128-GCM with a key from `RAND_bytes`"
+rfc9000	section-8.1.4	2	MUST	COVERED Q7	AEAD tag
+rfc9000	section-8.1.4	3	SHOULD	COVERED Q7	"binding the client's address and port"
+rfc9000	section-8.1.4	4	MUST	EXCLUDED-FEATURE	NEW_TOKEN issuing
+rfc9000	section-8.1.4	5	MUST	EXCLUDED-FEATURE	NEW_TOKEN issuing (address-changed case)
+rfc9000	section-8.1.4	6	MUST	COVERED Q7	replay limited by "Valid for 10 s" and address binding
+rfc9000	section-8.1.4	7	SHOULD	COVERED Q7	10 s
+rfc9000	section-8.1.4	8	SHOULD	EXCLUDED-FEATURE	NEW_TOKEN issuing
+rfc9000	section-8.1.4	9	MAY	COVERED Q7	address, port and ODCID bound
+rfc9000	section-8.2	1	MAY	MECHANICAL	packing choice
+rfc9000	section-8.2.1	1	MAY	MECHANICAL	retransmission count falls under the timer gap at 8.2.4
+rfc9000	section-8.2.1	2	SHOULD	MECHANICAL	one PATH_CHALLENGE per packet
+rfc9000	section-8.2.1	3	SHOULD	GAP	see below (likely): PATH_CHALLENGE retransmission interval undecided
+rfc9000	section-8.2.1	4	MUST	COVERED Q2	"PATH_CHALLENGE data come from a generator held in the connection", seeded from `RAND_bytes`
+rfc9000	section-8.2.1	5	MUST	MECHANICAL	pad to 1200 within the amplification limit (Q10)
+rfc9000	section-8.2.1	6	MUST	MECHANICAL	second validation at full size, fixed by the RFC
+rfc9000	section-8.2.1	7	MUST	MECHANICAL	small 1-RTT datagrams accepted
+rfc9000	section-8.2.2	1	MUST	DEVIATION	Q9: "We keep one response per path and a newer challenge replaces it"
+rfc9000	section-8.2.2	2	MUST	COVERED Q9	"is not delayed except by congestion control"
+rfc9000	section-8.2.2	3	MUST	COVERED Q9	"the response goes on the path the challenge came on"
+rfc9000	section-8.2.2	4	MUST	COVERED Q10	"validated only by a PATH_RESPONSE that matches data we sent" (no path condition)
+rfc9000	section-8.2.2	5	MUST	COVERED Q9	"expanded to at least 1200 octets unless the amplification limit forbids"
+rfc9000	section-8.2.2	6	MUST	COVERED Q9	same
+rfc9000	section-8.2.2	7	MUST	COVERED Q9	one response per path; PATH_RESPONSE never retransmitted
+rfc9000	section-8.2.3	1	MUST	MECHANICAL	as 8.2.1#6
+rfc9000	section-8.2.4	1	SHOULD	GAP	see below (likely): no path-validation timeout
+rfc9000	section-8.2.4	2	SHOULD	GAP	same: 3 x max(PTO, new path's PTO) not adopted or listed among Q2's timers
+rfc9000	section-8.2.4	3	MAY	MECHANICAL	optional error code
+rfc9000	section-9	1	MUST	CLIENT	"Clients are responsible for initiating all migrations"
+rfc9000	section-9	2	MUST	COVERED Q16	if a client sends disable_active_migration: "replies leave from the address the client used"
+rfc9000	section-9	3	MUST	COVERED Q13	binds the side that received disable_active_migration from its peer; we never send it
+rfc9000	section-9	4	MUST	COVERED Q14	"We validate the new path at once"
+rfc9000	section-9	5	MAY	MECHANICAL	optional
+rfc9000	section-9	6	MAY	MECHANICAL	optional
+rfc9000	section-9	7	MUST	CLIENT	
+rfc9000	section-9.1	1	MAY	CLIENT	server keeps its local address
+rfc9000	section-9.2	1	MAY	GAP	see below (unsure): what the server does on a probing-only packet from a new address
+rfc9000	section-9.3	1	MUST	COVERED Q14	"makes that address the path we send on at once ... We validate the new path at once"
+rfc9000	section-9.3	2	MUST	COVERED Q10, Q14	amplification limit per path; old path re-challenged
+rfc9000	section-9.3	3	MAY	COVERED Q14	not taken: validates at once
+rfc9000	section-9.3	4	SHOULD	EXCLUDED-FEATURE	NEW_TOKEN issuing (Q7: "NEW_TOKEN belongs with resumption and 0-RTT (later)")
+rfc9000	section-9.3.2	1	MUST	COVERED Q14	"go back to the old one if that fails"
+rfc9000	section-9.3.2	2	MUST	MECHANICAL	silent close when nothing to revert to
+rfc9000	section-9.3.2	3	MAY	COVERED Q6	stateless reset for unknown connections
+rfc9000	section-9.3.3	1	MUST	COVERED Q14	"endpoints MUST validate the previously active path"
+rfc9000	section-9.3.3	2	SHOULD	MECHANICAL	answer with a non-probing packet
+rfc9000	section-9.4	1	MUST	MECHANICAL	per-path accounting
+rfc9000	section-9.4	2	MUST	COVERED Q14	"reset when the IP address changed"
+rfc9000	section-9.4	3	MAY	COVERED Q14	"kept when only the port changed"
+rfc9000	section-9.4	4	MUST	GAP	see below (likely): the PATH_CHALLENGE timer is the one 8.2.4 lacks
+rfc9000	section-9.5	1	MAY	MECHANICAL	DCID choice on a new path
+rfc9000	section-9.5	2	MUST	MECHANICAL	server's local address is fixed per listener (Q16)
+rfc9000	section-9.5	3	MUST	MECHANICAL	use an unused client ID toward a new peer address, except as #4 allows
+rfc9000	section-9.5	4	MAY	MECHANICAL	NAT rebinding with the same DCID
+rfc9000	section-9.5	5	SHOULD	CLIENT	servers do not initiate migration
+rfc9000	section-9.5	6	SHOULD	CLIENT	
+rfc9000	section-9.5	7	SHOULD	COVERED Q5	"Issuing our IDs: once at the handshake's end"
+rfc9000	section-9.6	1	SHOULD	CLIENT	
+rfc9000	section-9.6.1	1	MAY	EXCLUDED-FEATURE	preferred_address
+rfc9000	section-9.6.1	2	SHOULD	CLIENT	
+rfc9000	section-9.6.1	3	SHOULD	CLIENT	
+rfc9000	section-9.6.1	4	MUST	CLIENT	
+rfc9000	section-9.6.2	1	MUST	CLIENT	
+rfc9000	section-9.6.2	2	MUST	EXCLUDED-FEATURE	preferred_address
+rfc9000	section-9.6.2	3	MUST	EXCLUDED-FEATURE	preferred_address
+rfc9000	section-9.6.2	4	SHOULD	EXCLUDED-FEATURE	preferred_address
+rfc9000	section-9.6.2	5	MAY	EXCLUDED-FEATURE	preferred_address
+rfc9000	section-9.6.2	6	MUST	CLIENT	
+rfc9000	section-9.6.3	1	SHOULD	CLIENT	
+rfc9000	section-9.6.3	2	MUST	CLIENT	
+rfc9000	section-9.6.3	3	MAY	CLIENT	
+rfc9000	section-9.6.3	4	MUST	EXCLUDED-FEATURE	preferred_address
+rfc9000	section-9.6.3	5	SHOULD	EXCLUDED-FEATURE	preferred_address (but see 9.2#1 for the general probe case)
+rfc9000	section-9.6.3	6	SHOULD	CLIENT	
+rfc9000	section-9.6.3	7	MAY	CLIENT	
+rfc9000	section-9.7	1	SHOULD	GAP	see below (unsure): IPv6 flow labels not mentioned
+rfc9000	section-9.7	2	MUST	GAP	same decision as 9.7#1
+rfc9000	section-10	1	MAY	GAP	no validated path left (Q14's revert also fails): discard state or not? See GAP-1
+rfc9000	section-10.1	1	MUST	COVERED Q13a	"at least three PTOs (§10.1)"
+rfc9000	section-10.1.2	1	SHOULD	REGISTRATION	binds application-protocol spec authors
+rfc9000	section-10.2	1	SHOULD	COVERED Q2	`Closing Time \| Draining Time -- RFC 9000 §10.2: keep the owner until then`; Q2 deadline includes "closing or draining"; duration (3 PTO) fixed by RFC
+rfc9000	section-10.2	2	MAY	COVERED Q2	server keeps the socket, so the owner is kept "until then" (does not end early)
+rfc9000	section-10.2	3	SHOULD	COVERED Q2, Q9	"keep the owner until then"; Q9 "A connection counts until `Closed`, through closing and draining"
+rfc9000	section-10.2	4	SHOULD	COVERED Q2	`Closed` output ends the owner; state discarded
+rfc9000	section-10.2	5	MAY	COVERED Q6	resets sent for "a connection we have forgotten"
+rfc9000	section-10.2.1	1	SHOULD	GAP	no rate limit for packets sent in the closing state; see GAP-2
+rfc9000	section-10.2.1	2	MAY	MECHANICAL	memory optimisation of closing state; either choice compliant (see GAP-2 for the related key-retention choice)
+rfc9000	section-10.2.1	3	MAY	GAP	keep read keys in closing (to see the peer's CONNECTION_CLOSE) or not; see GAP-2
+rfc9000	section-10.2.1	4	MAY	GAP	alternative to #3: drop keys, answer every datagram with CONNECTION_CLOSE; see GAP-2
+rfc9000	section-10.2.1	5	MUST	GAP	3x limit on closing-state replies if #4 is chosen; Q10's limit is stated only for "the handshake, and every new path"; see GAP-2
+rfc9000	section-10.2.1	6	MAY	MECHANICAL	optimisation (resend the same packet); either choice compliant
+rfc9000	section-10.2.1	7	MUST	COVERED Q10	amplification limit applies to "every new path until it is validated"
+rfc9000	section-10.2.2	1	MUST	MECHANICAL	draining sends nothing; state exists in the shape (`Draining Time`)
+rfc9000	section-10.2.2	2	MAY	MECHANICAL	optional single CONNECTION_CLOSE before draining; either choice compliant
+rfc9000	section-10.2.2	3	MUST	MECHANICAL	no further packets
+rfc9000	section-10.2.2	4	MAY	GAP	closing -> draining needs read keys kept in closing; depends on GAP-2
+rfc9000	section-10.2.3	1	MUST	MECHANICAL	after confirmation, CONNECTION_CLOSE in 1-RTT
+rfc9000	section-10.2.3	2	MAY	MECHANICAL	lower levels before confirmation
+rfc9000	section-10.2.3	3	SHOULD	MECHANICAL	Handshake + Initial when unsure; limited by key availability (Q4 discards Initial keys at first Handshake packet, per RFC 9001 §4.9.1)
+rfc9000	section-10.2.3	4	SHOULD	MECHANICAL	Handshake + 1-RTT before confirmation
+rfc9000	section-10.2.3	5	SHOULD	MECHANICAL	Initial too, while Initial keys exist (Q4: "no Initial packet is sent after that" is RFC 9001's own rule)
+rfc9000	section-10.2.3	6	MUST	MECHANICAL	0x1d -> 0x1c in Initial/Handshake (applies e.g. to Q9's H3_EXCESSIVE_LOAD before confirmation)
+rfc9000	section-10.2.3	7	MUST	MECHANICAL	clear reason phrase, APPLICATION_ERROR
+rfc9000	section-10.2.3	8	MAY	GAP	discard vs close on errors in unauthenticated packets; note decides only INVALID_TOKEN (Q7); see GAP-3
+rfc9000	section-10.3	1	MAY	COVERED Q6	"Whether: sent"
+rfc9000	section-10.3	2	MUST	MECHANICAL	CONNECTION_CLOSE when state exists
+rfc9000	section-10.3	3	SHOULD	MECHANICAL	random-looking bytes (from RAND_bytes; the endpoint has no per-connection generator)
+rfc9000	section-10.3	4	SHOULD	MECHANICAL	with Q5's 8-octet IDs: every packet we send is >= 30 octets, padded
+rfc9000	section-10.3	5	SHOULD	COVERED Q6	"For a trigger of 43 octets or fewer, the reset is one octet shorter"
+rfc9000	section-10.3	6	MUST	COVERED Q6	"smaller than the datagram that triggered it"
+rfc9000	section-10.3	7	MUST	MECHANICAL	discard too-small packets (Q6: "smallest trigger we answer is 22 octets")
+rfc9000	section-10.3	8	MUST	MECHANICAL	short-header format
+rfc9000	section-10.3	9	MUST	COVERED Q6	"its last 16 octets are compared with the tokens"; not restricted to short headers
+rfc9000	section-10.3	10	MAY	GAP	reset in reply to a long-header packet for an unknown connection (e.g. Handshake): not decided; see GAP-4
+rfc9000	section-10.3.1	1	MAY	COVERED Q6	check only when first packet unassociated/undecryptable
+rfc9000	section-10.3.1	2	MUST	COVERED Q6	"when the first packet of a datagram can't be associated with a connection or can't be decrypted"
+rfc9000	section-10.3.1	3	MUST	MECHANICAL	restrict to used, non-retired CIDs; Q6's "the tokens the client gave us" must be read narrowly
+rfc9000	section-10.3.1	4	MUST	COVERED Q6	"The comparison is in constant time"
+rfc9000	section-10.3.1	5	MUST	COVERED Q6	"A match moves the connection to draining"
+rfc9000	section-10.3.2	1	MUST	COVERED Q6	HMAC-SHA256 with a key from `RAND_bytes`
+rfc9000	section-10.3.2	2	MUST	COVERED Q5	"eight octets" for every connection
+rfc9000	section-10.3.2	3	MUST	CONFLICT	first CID is a keyed hash of the client's chosen ODCID only, so a client can make two connections share one CID (and token); see CONFLICT-1
+rfc9000	section-10.3.2	4	MUST	CONFLICT	same cause: a client reusing an ODCID after a reset gets the reset CID again; see CONFLICT-1
+rfc9000	section-10.3.2	5	MUST	COVERED Q6	token = HMAC(key, CID): distinct CIDs give distinct tokens
+rfc9000	section-10.3.2	6	MAY	GAP	whether duplicate tokens from the client are PROTOCOL_VIOLATION; see GAP-5
+rfc9000	section-10.3.3	1	MUST	COVERED Q6	reset smaller than trigger, prevents loops
+rfc9000	section-11	1	SHOULD	MECHANICAL	signal errors to the peer
+rfc9000	section-11	2	SHOULD	MECHANICAL	most specific code (Missing decisions 3's table)
+rfc9000	section-11	3	MAY	MECHANICAL	generic codes allowed
+rfc9000	section-11	4	MUST	MECHANICAL	no stateless reset while state exists (Q6 resets only forgotten/unknown connections)
+rfc9000	section-11.1	1	MUST	MECHANICAL	connection errors via CONNECTION_CLOSE
+rfc9000	section-11.1	2	SHOULD	MECHANICAL	resend CONNECTION_CLOSE in closing (its rate: GAP-2)
+rfc9000	section-11.1	3	MAY	GAP	discard vs close on invalid Initial; see GAP-3
+rfc9000	section-11.2	1	MUST	COVERED Q2	`StreamReset` input comes only from HTTP/3
+rfc9000	section-11.2	2	SHOULD	REGISTRATION	binds application-protocol spec authors
+rfc9000	section-12.2	1	MUST	MECHANICAL	process coalesced packets
+rfc9000	section-12.2	2	SHOULD	MECHANICAL	frames packed per level (Q4 seals one datagram per call)
+rfc9000	section-12.2	3	MAY	COVERED Q3	"It asks the endpoint where each datagram goes"
+rfc9000	section-12.2	4	MUST	MECHANICAL	no coalescing across CIDs
+rfc9000	section-12.2	5	SHOULD	MECHANICAL	ignore later packets with another DCID
+rfc9000	section-12.2	6	MUST	MECHANICAL	each packet processed and acknowledged separately
+rfc9000	section-12.2	7	MUST	COVERED Q9	"datagrams buffered for keys not yet ready: 10"; rest of datagram still processed
+rfc9000	section-12.3	1	MUST	MECHANICAL	increasing packet numbers (Q11 skips are increases)
+rfc9000	section-12.3	2	MUST	MECHANICAL	no reuse
+rfc9000	section-12.3	3	MUST	MECHANICAL	silent close at 2^62-1 (unreachable in practice)
+rfc9000	section-12.3	4	MUST	MECHANICAL	duplicate discard over Q11's ranges; once Q9's 64-range cap drops a range, everything at or below it is discarded
+rfc9000	section-12.3	5	MUST	MECHANICAL	after unprotection
+rfc9000	section-12.4	1	MUST	MECHANICAL	at least one frame
+rfc9000	section-12.4	2	MUST	MECHANICAL	empty payload is PROTOCOL_VIOLATION
+rfc9000	section-12.4	3	MUST	MECHANICAL	frame not allowed in packet type is PROTOCOL_VIOLATION
+rfc9000	section-12.4	4	MUST	MECHANICAL	unknown frame type is FRAME_ENCODING_ERROR
+rfc9000	section-12.4	5	MUST	MECHANICAL	shortest frame-type encoding when sending
+rfc9000	section-12.4	6	MAY	GAP	accept or refuse over-long frame-type encodings; see GAP-6
+rfc9000	section-12.5	1	MAY	MECHANICAL	PADDING/PING/CRYPTO in any space
+rfc9000	section-12.5	2	MAY	MECHANICAL	0x1c in any space
+rfc9000	section-12.5	3	MUST	MECHANICAL	0x1d only in application space
+rfc9000	section-12.5	4	MAY	MECHANICAL	ACK per space
+rfc9000	section-12.5	5	MUST	MECHANICAL	other frames only in application space
+rfc9000	section-12.5	6	MAY	EXCLUDED-FEATURE	0-RTT
+rfc9000	section-13	1	MAY	MECHANICAL	optional send batching; either choice compliant
+rfc9000	section-13	2	MAY	MECHANICAL	heuristics for #1; either choice compliant
+rfc9000	section-13.1	1	MUST	MECHANICAL	acknowledge only after unprotecting and processing
+rfc9000	section-13.1	2	SHOULD	COVERED Q11	"An ACK of a skipped number, or of one above the largest sent, is a PROTOCOL_VIOLATION"
+rfc9000	section-13.2	1	SHOULD	MECHANICAL	piggyback ACKs
+rfc9000	section-13.2.1	1	MUST	COVERED Q11	"otherwise within max_ack_delay, 25 ms"
+rfc9000	section-13.2.1	2	MUST	COVERED Q11	"Initial and Handshake packets at once (RFC 9000 §13.2.1)"
+rfc9000	section-13.2.1	3	MUST	MECHANICAL	at most one ACK-only packet per ack-eliciting packet
+rfc9000	section-13.2.1	4	MUST	MECHANICAL	no non-ack-eliciting reply to non-ack-eliciting
+rfc9000	section-13.2.1	5	SHOULD	MECHANICAL	ACK with other frames
+rfc9000	section-13.2.1	6	MAY	MECHANICAL	defer ACK of non-ack-eliciting; either choice compliant
+rfc9000	section-13.2.1	7	MUST	MECHANICAL	avoid ack loop
+rfc9000	section-13.2.1	8	SHOULD	COVERED Q11	"at once on reordering"
+rfc9000	section-13.2.1	9	SHOULD	EXCLUDED-FEATURE	ECN (CE marks not read)
+rfc9000	section-13.2.2	1	SHOULD	COVERED Q11	"after every second ack-eliciting packet"
+rfc9000	section-13.2.2	2	MAY	MECHANICAL	owner processes its inbox batch before deciding
+rfc9000	section-13.2.3	1	SHOULD	MECHANICAL	ACK the newest packets
+rfc9000	section-13.2.3	2	SHOULD	MECHANICAL	stop tracking ranges whose ACK was acknowledged
+rfc9000	section-13.2.3	3	MAY	COVERED Q9	"ACK ranges remembered: 64 per packet-number space"
+rfc9000	section-13.2.3	4	MUST	MECHANICAL	with Q9's 64-range cap, a dropped range implies a floor below which packets are refused (see 12.3#4)
+rfc9000	section-13.2.3	5	MUST	MECHANICAL	keep the largest processed number
+rfc9000	section-13.2.3	6	SHOULD	MECHANICAL	include the largest received
+rfc9000	section-13.2.5	1	MUST	MECHANICAL	ACK Delay only our own delay
+rfc9000	section-13.2.5	2	SHOULD	MECHANICAL	include key-unavailable buffering (Q9's buffered datagrams)
+rfc9000	section-13.2.5	3	SHOULD	MECHANICAL	report measured delay above max_ack_delay
+rfc9000	section-13.2.6	1	MUST	MECHANICAL	ACK in the same space
+rfc9000	section-13.2.6	2	MUST	MECHANICAL	1-RTT acked in 1-RTT
+rfc9000	section-13.2.6	3	MUST	EXCLUDED-FEATURE	0-RTT
+rfc9000	section-13.2.7	1	SHOULD	MECHANICAL	ack-eliciting frames with PADDING (Q12's probes are PING + PADDING)
+rfc9000	section-13.3	1	MUST	MECHANICAL	RESET_STREAM content unchanged
+rfc9000	section-13.3	2	SHOULD	MECHANICAL	stop MAX_STREAM_DATA in Size Known/Reset Recvd
+rfc9000	section-13.3	3	MUST	MECHANICAL	HANDSHAKE_DONE (Q4) retransmitted until acknowledged
+rfc9000	section-13.3	4	SHOULD	MECHANICAL	retransmissions first unless RFC 9218 priorities say otherwise (Q17's shared scheduler)
+rfc9000	section-13.3	5	MUST	MECHANICAL	accept outdated frames
+rfc9000	section-13.3	6	SHOULD	MECHANICAL	don't resend acknowledged information
+rfc9000	section-13.3	7	MUST	COVERED Q11	"RFC 9002 as written"; NewReno
+rfc9000	section-13.4.1	1	MUST	EXCLUDED-FEATURE	ECN; markings are not accessible since Q16's socket does not enable IP_RECVTOS (worth recording in the duvet exception)
+rfc9000	section-13.4.2	1	MAY	EXCLUDED-FEATURE	ECN
+rfc9000	section-13.4.2.1	1	MUST	EXCLUDED-FEATURE	ECN validation
+rfc9000	section-13.4.2.2	1	MUST	EXCLUDED-FEATURE	ECN validation
+rfc9000	section-13.4.2.2	2	MAY	EXCLUDED-FEATURE	ECN validation
+rfc9000	section-13.4.2.2	3	MAY	EXCLUDED-FEATURE	ECN validation
+rfc9000	section-13.4.2.2	4	MUST	EXCLUDED-FEATURE	ECN validation
+rfc9000	section-14	1	MUST	MECHANICAL	1200-octet minimum (Q12 "1200 octets until the handshake is confirmed")
+rfc9000	section-14	2	MUST	COVERED Q12	"The don't-fragment bit: set with `IP_PMTUDISC_PROBE`"
+rfc9000	section-14	3	MUST	COVERED Q12	`IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`
+rfc9000	section-14	4	MUST	MECHANICAL	never close on an undersized datagram; discard
+rfc9000	section-14.1	1	MUST	CLIENT	client padding of Initials (our test client must do it)
+rfc9000	section-14.1	2	MUST	MECHANICAL	pad ack-eliciting Initial datagrams to 1200
+rfc9000	section-14.1	3	MAY	COVERED Q12	not taken: "1200 octets until the handshake is confirmed"
+rfc9000	section-14.1	4	MUST	MECHANICAL	discard Initial in < 1200 datagram
+rfc9000	section-14.1	5	MAY	GAP	close with PROTOCOL_VIOLATION or only discard; see GAP-3
+rfc9000	section-14.1	6	MUST	COVERED Q10	"three times what was received from the path"
+rfc9000	section-14.2	1	SHOULD	COVERED Q12	DPLPMTUD: "probes of a fixed list, the largest first"
+rfc9000	section-14.2	2	SHOULD	COVERED Q12	1200 until probes succeed
+rfc9000	section-14.2	3	SHOULD	MECHANICAL	non-probe packets within the current size
+rfc9000	section-14.2	4	MUST	GAP	what happens when even 1200 cannot be sent (e.g. EMSGSIZE on a non-probe 1200 datagram); see GAP-7
+rfc9000	section-14.2	5	MAY	MECHANICAL	follows from GAP-7's answer; idle timeout ends it otherwise
+rfc9000	section-14.2	6	SHOULD	GAP	PMTU per local/remote address pair, and its fate on migration (Q14 resets congestion state but says nothing of datagram size); see GAP-8
+rfc9000	section-14.2	7	MAY	COVERED Q12	conservative fixed list, "up to Ethernet's maximum"
+rfc9000	section-14.2.1	1	MUST	COVERED Q12	ICMP ignored: "a forged ICMP message cannot shrink our size"
+rfc9000	section-14.2.1	2	SHOULD	COVERED Q12	ICMP-based PMTUD not used (`IP_PMTUDISC_PROBE`), so no ICMP to validate
+rfc9000	section-14.2.1	3	SHOULD	COVERED Q12	as #2
+rfc9000	section-14.2.1	4	MUST	COVERED Q12	as #2
+rfc9000	section-14.2.1	5	SHOULD	COVERED Q12	all ICMP is ignored
+rfc9000	section-14.2.1	6	MUST	COVERED Q12	ICMP never changes the size
+rfc9000	section-14.2.1	7	MAY	COVERED Q12	no ICMP-driven reduction
+rfc9000	section-14.3	1	SHOULD	COVERED Q12	base is 1200 ("1200 octets until the handshake is confirmed")
+rfc9000	section-14.4	1	SHOULD	MECHANICAL	lost probes don't touch congestion control (also RFC 9002)
+rfc9000	section-15	1	MAY	COVERED Q8	"It includes a reserved version" in Version Negotiation
+rfc9000	section-15	2	MAY	COVERED Q8	server advertises a reserved version in VN ("includes a reserved version")
+rfc9000	section-17.1	1	MUST	MECHANICAL	full packet number before first ACK in a space
+rfc9000	section-17.1	2	MUST	MECHANICAL	packet number length vs. largest acked (RFC 9000 A.2)
+rfc9000	section-17.1	3	SHOULD	MECHANICAL	follow A.2's encoding rule
+rfc9000	section-17.2	1	MUST	MECHANICAL	Fixed Bit 0 → discard
+rfc9000	section-17.2	2	MUST	MECHANICAL	DCID ≤ 20 in v1; ours are 8 (Q5)
+rfc9000	section-17.2	3	MUST	MECHANICAL	drop v1 long header with DCID length > 20
+rfc9000	section-17.2	4	SHOULD	MECHANICAL	parse per RFC 8999 invariants (up to 255) before the version check, so VN (Q8) can echo them
+rfc9000	section-17.2	5	MUST	MECHANICAL	SCID ≤ 20 in v1
+rfc9000	section-17.2	6	MUST	MECHANICAL	drop v1 long header with SCID length > 20
+rfc9000	section-17.2	7	SHOULD	MECHANICAL	as section-17.2#4
+rfc9000	section-17.2	8	MUST	MECHANICAL	reserved bits sent as 0
+rfc9000	section-17.2	9	MUST	MECHANICAL	non-zero reserved bits after unprotection → PROTOCOL_VIOLATION
+rfc9000	section-17.2.1	1	MUST	CLIENT	clients ignore VN Unused field
+rfc9000	section-17.2.1	2	SHOULD	MECHANICAL	set 0x40 in VN's first octet; note silent but nothing to choose (set it always)
+rfc9000	section-17.2.1	3	MUST	MECHANICAL	VN Version = 0
+rfc9000	section-17.2.1	4	MUST	MECHANICAL	VN DCID = received SCID
+rfc9000	section-17.2.1	5	MUST	MECHANICAL	VN SCID = received DCID
+rfc9000	section-17.2.1	6	MUST	MECHANICAL	VN decision ignores v1 CID rules (Q8's only tests: size ≥ 1200, unknown version, port rule, bucket)
+rfc9000	section-17.2.1	7	MUST	MECHANICAL	at most one VN per datagram; Q8's bucket limits further
+rfc9000	section-17.2.2	1	MUST	MECHANICAL	server Initials carry Token Length 0 (client half is CLIENT)
+rfc9000	section-17.2.2	2	MAY	MECHANICAL	multiple server Initials (ServerHello, retransmission)
+rfc9000	section-17.2.3	1	SHOULD	CLIENT	0-RTT resend by client
+rfc9000	section-17.2.3	2	MUST	MECHANICAL	packet numbers never reused; Q11 skips some at random
+rfc9000	section-17.2.3	3	MUST	CLIENT	client 0-RTT stops after 1-RTT
+rfc9000	section-17.2.3	4	MUST	MECHANICAL	ACK of 1-RTT only in 1-RTT
+rfc9000	section-17.2.3	5	SHOULD	EXCLUDED-FEATURE	remembered limits apply only to 0-RTT
+rfc9000	section-17.2.4	1	MAY	MECHANICAL	CONNECTION_CLOSE 0x1c in Handshake packets
+rfc9000	section-17.2.4	2	MUST	MECHANICAL	other frames in Handshake packets → PROTOCOL_VIOLATION (per §12.4 table)
+rfc9000	section-17.2.5	1	MUST	CLIENT	client ignores Retry Unused bits
+rfc9000	section-17.2.5.1	1	MUST	GAP	Retry's SCID must differ from client's DCID; the note never says how Retry's SCID is chosen or how it relates to Q5/Q3's keyed-hash first CID (see below)
+rfc9000	section-17.2.5.1	2	MUST	CLIENT	
+rfc9000	section-17.2.5.1	3	MUST	CLIENT	
+rfc9000	section-17.2.5.1	4	MAY	COVERED Q7	"When to send Retry: only under load" plus a forcing setting
+rfc9000	section-17.2.5.1	5	MUST	MECHANICAL	at most one Retry per datagram; Q8 bucket
+rfc9000	section-17.2.5.2	1	MUST	CLIENT	
+rfc9000	section-17.2.5.2	2	MUST	CLIENT	
+rfc9000	section-17.2.5.2	3	MUST	CLIENT	
+rfc9000	section-17.2.5.2	4	MUST	CLIENT	
+rfc9000	section-17.2.5.2	5	MUST	CLIENT	
+rfc9000	section-17.2.5.3	1	MUST	CLIENT	
+rfc9000	section-17.2.5.3	2	MAY	MECHANICAL	not taken: Retry is one of the endpoint's "stateless replies" (Q2/shape), so no ClientHello is kept to compare
+rfc9000	section-17.2.5.3	3	MAY	CLIENT	(0-RTT, also excluded)
+rfc9000	section-17.2.5.3	4	MUST	CLIENT	
+rfc9000	section-17.2.5.3	5	MAY	MECHANICAL	not taken: stateless Retry keeps no packet numbers to compare
+rfc9000	section-17.3.1	1	MUST	MECHANICAL	Fixed Bit 0 → discard
+rfc9000	section-17.3.1	2	MUST	MECHANICAL	reserved bits sent as 0
+rfc9000	section-17.3.1	3	MUST	MECHANICAL	non-zero reserved bits → PROTOCOL_VIOLATION
+rfc9000	section-17.4	1	MAY	COVERED MD12	spin bit "Recommended: disabled, as the RFC allows"
+rfc9000	section-17.4	2	MUST	COVERED MD12	disabled
+rfc9000	section-17.4	3	MUST	COVERED MD12	always disabled, so no knob needed now; one is needed if MD12's "later" enables it
+rfc9000	section-17.4	4	MUST	COVERED MD12	applies only if enabled later
+rfc9000	section-17.4	5	MUST	COVERED MD12	disabled; ignore incoming value (mechanical)
+rfc9000	section-17.4	6	SHOULD	GAP	value sent in a disabled spin bit (random per packet / per CID, from Q2's generator) not stated (see below)
+rfc9000	section-18.2	1	MUST	COVERED Q6	stateless_reset_token: server sends it, HMAC-SHA256(key, CID) cut to 16 octets
+rfc9000	section-18.2	2	SHOULD	GAP	max_ack_delay should include timer lateness; Q11/Q13 use 25 ms for both the ACK timer and the advertised value (see below)
+rfc9000	section-18.2	3	MUST	COVERED Q16	if a client sends disable_active_migration: we never change local address; "replies leave from the address the client used"
+rfc9000	section-18.2	4	MAY	EXCLUDED-FEATURE	preferred_address
+rfc9000	section-18.2	5	MUST	EXCLUDED-FEATURE	preferred_address (and Q5 CIDs are 8 octets)
+rfc9000	section-18.2	6	MUST	EXCLUDED-FEATURE	preferred_address
+rfc9000	section-18.2	7	MUST	CLIENT	
+rfc9000	section-18.2	8	MUST	COVERED Q5	"We offer active_connection_id_limit 4"
+rfc9000	section-18.2	9	MUST	COVERED MD1	ranges validated, TRANSPORT_PARAMETER_ERROR
+rfc9000	section-18.2	10	MUST	CLIENT	
+rfc9000	section-18.2	11	MUST	COVERED MD1	"required and forbidden parameters ... as TRANSPORT_PARAMETER_ERROR"
+rfc9000	section-19.3	1	MUST	MECHANICAL	parse both ACK (0x02) and ACK_ECN (0x03); the ECN-count use is EXCLUDED (ECN)
+rfc9000	section-19.3.1	1	MUST	MECHANICAL	negative computed packet number → FRAME_ENCODING_ERROR (beside Q11's checks)
+rfc9000	section-19.4	1	MUST	COVERED MD3	stream-state error table: STREAM_STATE_ERROR
+rfc9000	section-19.5	1	MUST	COVERED MD3	
+rfc9000	section-19.5	2	MUST	COVERED MD3	
+rfc9000	section-19.6	1	MUST	COVERED Q9	any such offset exceeds Q9's 16 KiB CRYPTO bound → CRYPTO_BUFFER_EXCEEDED (either code allowed)
+rfc9000	section-19.7	1	MUST	EXCLUDED-FEATURE	NEW_TOKEN issuing
+rfc9000	section-19.7	2	MUST	CLIENT	
+rfc9000	section-19.7	3	MUST	CLIENT	
+rfc9000	section-19.7	4	MUST	COVERED Q9	"Frames a server refuses outright, with PROTOCOL_VIOLATION: NEW_TOKEN"
+rfc9000	section-19.8	1	MUST	COVERED MD3	STREAM_STATE_ERROR table
+rfc9000	section-19.8	2	MUST	COVERED MD3	FRAME_ENCODING_ERROR / FLOW_CONTROL_ERROR in the table
+rfc9000	section-19.9	1	MUST	MECHANICAL	our sending side respects the client's MAX_DATA
+rfc9000	section-19.9	2	MUST	COVERED MD3, Q13	FLOW_CONTROL_ERROR; 1 MiB connection window
+rfc9000	section-19.10	1	MUST	COVERED MD3	
+rfc9000	section-19.10	2	MUST	COVERED MD3	
+rfc9000	section-19.10	3	MUST	MECHANICAL	our sending side respects MAX_STREAM_DATA
+rfc9000	section-19.10	4	MUST	COVERED MD3, Q13	FLOW_CONTROL_ERROR; per-stream windows
+rfc9000	section-19.11	1	MUST	MECHANICAL	MAX_STREAMS > 2^60 → FRAME_ENCODING_ERROR
+rfc9000	section-19.11	2	MUST	MECHANICAL	non-increasing MAX_STREAMS ignored
+rfc9000	section-19.11	3	MUST	MECHANICAL	we open only unidirectional streams (HTTP/3 control etc.), within the client's limit
+rfc9000	section-19.11	4	MUST	COVERED Q9, MD2	limits 100 bidi / 8 uni; STREAM_LIMIT_ERROR fixed by RFC
+rfc9000	section-19.12	1	SHOULD	MECHANICAL	send DATA_BLOCKED when blocked (once per limit, §4.1)
+rfc9000	section-19.13	1	SHOULD	MECHANICAL	send STREAM_DATA_BLOCKED when blocked
+rfc9000	section-19.13	2	MUST	COVERED MD3	STREAM_STATE_ERROR table
+rfc9000	section-19.14	1	SHOULD	MECHANICAL	send STREAMS_BLOCKED if our uni streams are blocked
+rfc9000	section-19.14	2	MUST	MECHANICAL	either code allowed
+rfc9000	section-19.15	1	MUST	MECHANICAL	CID length 1..20
+rfc9000	section-19.15	2	MUST	COVERED Q5	we never use zero-length CIDs ("eight octets")
+rfc9000	section-19.15	3	MUST	MECHANICAL	if the client's CIDs are zero-length, its NEW_CONNECTION_ID → PROTOCOL_VIOLATION
+rfc9000	section-19.15	4	MUST	MECHANICAL	a repeated frame must not count toward Q5's "one more is CONNECTION_ID_LIMIT_ERROR"
+rfc9000	section-19.15	5	MAY	GAP	whether a conflicting repeat (same CID, different token/sequence) is PROTOCOL_VIOLATION; note silent (see below)
+rfc9000	section-19.15	6	MUST	MECHANICAL	our Retire Prior To ≤ sequence number
+rfc9000	section-19.15	7	MUST	MECHANICAL	FRAME_ENCODING_ERROR
+rfc9000	section-19.15	8	MUST	MECHANICAL	ignore non-increasing Retire Prior To
+rfc9000	section-19.15	9	MUST	COVERED Q5	RETIRE_CONNECTION_ID queue, "At most 8 ... wait to be sent"
+rfc9000	section-19.16	1	MUST	MECHANICAL	sequence beyond any issued → PROTOCOL_VIOLATION
+rfc9000	section-19.16	2	MUST	MECHANICAL	our RETIRE_CONNECTION_ID never names the DCID of its own packet
+rfc9000	section-19.16	3	MAY	GAP	whether a client retiring the CID its packet was sent to is PROTOCOL_VIOLATION; note silent (see below)
+rfc9000	section-19.16	4	MUST	COVERED Q5	we never provide zero-length CIDs
+rfc9000	section-19.17	1	MUST	DEVIATION Q9	"We keep one response per path and a newer challenge replaces it"
+rfc9000	section-19.18	1	MAY	GAP	Q10 says only a matching PATH_RESPONSE validates; not whether a non-matching one is ignored or PROTOCOL_VIOLATION (see below)
+rfc9000	section-19.19	1	SHOULD	MECHANICAL	our reason phrases are UTF-8
+rfc9000	section-19.20	1	MUST	COVERED Q4	"We send HANDSHAKE_DONE as soon as the handshake completes"
+rfc9000	section-19.20	2	MUST	COVERED Q9	refused outright with PROTOCOL_VIOLATION: "HANDSHAKE_DONE (§19.20)"
+rfc9000	section-19.21	1	MUST	REGISTRATION	binds extension authors; we implement no extension frames
+rfc9000	section-19.21	2	SHOULD	REGISTRATION	
+rfc9000	section-19.21	3	MUST	REGISTRATION	binds extension definitions; none implemented (DATAGRAM excluded)
+rfc9000	section-21.3	1	SHOULD	COVERED Q7	Retry tokens "Valid for 10 s", key replaced every few minutes; NEW_TOKEN excluded
+rfc9000	section-21.4	1	MAY	COVERED Q11	"Packet numbers are skipped at random, exponentially spaced"
+rfc9000	section-21.5	1	SHOULD	GAP	deployment advice (ingress filtering); no deployment guidance in the note (see below)
+rfc9000	section-21.5	2	MUST	REGISTRATION	binds future extension authors
+rfc9000	section-21.5.3	1	MUST	CLIENT	preferred address (also EXCLUDED)
+rfc9000	section-21.5.6	1	MAY	GAP	Q14 silent on refusing migration to loopback/special addresses (see below)
+rfc9000	section-21.5.6	2	SHOULD	GAP	as 21.5.6#1 (see below)
+rfc9000	section-21.5.6	3	SHOULD	CONFLICT	Q8 drops every source port below 1024 "before any work", not only known reflectors (see below)
+rfc9000	section-21.5.6	4	MAY	CLIENT	NEW_TOKEN values in Initials are the client's; Q14's sending on an unvalidated path within 3× is allowed
+rfc9000	section-21.5.6	5	MAY	COVERED Q8	reflection ports dropped / throttled
+rfc9000	section-21.5.6	6	MAY	GAP	retiring client CIDs with problematic patterns; note silent (see below)
+rfc9000	section-21.6	1	SHOULD	COVERED Q13a, Q9	"a minimum rate per stream, the idle timer per stream", connection cap, handshake deadline
+rfc9000	section-21.7	1	SHOULD	COVERED Q9	"out-of-order stream data ... pieces: 1024 per stream, else close"
+rfc9000	section-21.9	1	SHOULD	COVERED Q9	"The nuisance budget: frames that cost us and do nothing"
+rfc9000	section-21.9	2	MAY	COVERED Q9	budget exhausted → PROTOCOL_VIOLATION / H3_EXCESSIVE_LOAD
+rfc9000	section-21.11	1	MUST	GAP	Q6 allows a configured key "for servers that must agree with each other" without stating the routing requirement (see below)
+rfc9000	section-21.11	2	MUST	GAP	as 21.11#1 (see below)
+rfc9000	section-21.12	1	MUST	REGISTRATION	future QUIC versions
+rfc9000	section-22.1.1	1	MAY	REGISTRATION	IANA
+rfc9000	section-22.1.2	1	SHOULD	REGISTRATION	
+rfc9000	section-22.1.2	2	MAY	REGISTRATION	
+rfc9000	section-22.1.2	3	SHOULD	REGISTRATION	
+rfc9000	section-22.1.2	4	MAY	REGISTRATION	
+rfc9000	section-22.1.2	5	MUST	REGISTRATION	
+rfc9000	section-22.1.3	1	SHOULD	REGISTRATION	
+rfc9000	section-22.1.3	2	MUST	REGISTRATION	
+rfc9000	section-22.1.3	3	MUST	REGISTRATION	
+rfc9000	section-22.1.3	4	MUST	REGISTRATION	
+rfc9000	section-22.1.3	5	MAY	REGISTRATION	
+rfc9000	section-22.1.4	1	MAY	REGISTRATION	
+rfc9000	section-22.1.4	2	MAY	REGISTRATION	
+rfc9000	section-22.1.4	3	MUST	REGISTRATION	
+rfc9000	section-22.2	1	MUST	REGISTRATION	
+rfc9000	section-22.3	1	MUST	REGISTRATION	
+rfc9000	section-22.3	2	MUST	REGISTRATION	
+rfc9000	section-22.4	1	MUST	REGISTRATION	
+rfc9000	section-22.4	2	SHOULD	REGISTRATION	
+rfc9000	section-22.5	1	MUST	REGISTRATION	
+rfc9000	section-22.5	2	MAY	REGISTRATION	
+rfc9001	section-4	1	MUST	MECHANICAL	retransmission uses the keys of the original level
+rfc9001	section-4	2	SHOULD	COVERED Q4	"Sealing: one call per datagram, covering all its coalesced packets"
+rfc9001	section-4.1.2	1	MUST	COVERED Q4	"We send HANDSHAKE_DONE as soon as the handshake completes"
+rfc9001	section-4.1.2	2	MAY	CLIENT	client's alternative confirmation
+rfc9001	section-4.1.3	1	MUST	MECHANICAL	CRYPTO from an older level may not extend past received data
+rfc9001	section-4.1.3	2	MUST	MECHANICAL	PROTOCOL_VIOLATION, fixed by RFC
+rfc9001	section-4.1.3	3	MUST	MECHANICAL	unconsumed data at a lower level when keys advance: PROTOCOL_VIOLATION
+rfc9001	section-4.1.4	1	SHOULD	COVERED Q9	"datagrams buffered for keys not yet ready: 10"
+rfc9001	section-4.1.4	2	SHOULD	MECHANICAL	keep processing what can be processed; TLS step is synchronous in `step` (Q2)
+rfc9001	section-4.2	1	MUST	CLIENT	(test client: shim sets TLS 1.3 minimum for QUIC, hd_tls.c:181)
+rfc9001	section-4.2	2	MUST	MECHANICAL	AWS-LC: hd_tls.c:181 min TLS1_3 for QUIC; AWS-LC ssl_versions.cc:195 forces 1.3 under QUIC regardless
+rfc9001	section-4.3	1	MAY	COVERED Q7	not taken: "ngtcp2's rule of always retrying when a ClientHello spans several Initials is not taken ... We buffer what we must instead, with a limit (Q9)"
+rfc9001	section-4.4	1	MUST	CLIENT	
+rfc9001	section-4.4	2	MAY	MECHANICAL	not taken: no client certificates (tls-design T7 "not yet: client certificates"; hd_tls.c:242 never calls SSL_CTX_set_verify)
+rfc9001	section-4.4	3	MAY	MECHANICAL	moot: no client authentication requested (as #2)
+rfc9001	section-4.4	4	MUST	MECHANICAL	AWS-LC: no CertificateRequest ever sent (hd_tls.c:242); AWS-LC has no post-handshake auth
+rfc9001	section-4.4	5	MUST	MECHANICAL	server half as #4 (AWS-LC); client half binds only the test client
+rfc9001	section-4.5	1	SHOULD	CLIENT	
+rfc9001	section-4.6.1	1	MUST	EXCLUDED-FEATURE	0-RTT/resumption: no tickets (Missing decisions 11, `SSL_OP_NO_TICKET`); AWS-LC also writes 0xffffffff under QUIC (tls13_server.cc:168)
+rfc9001	section-4.6.1	2	MUST	CLIENT	
+rfc9001	section-4.6.2	1	MUST	EXCLUDED-FEATURE	0-RTT: never accepted, so 0-RTT packets are never decrypted or processed
+rfc9001	section-4.6.2	2	SHOULD	CLIENT	
+rfc9001	section-4.6.2	3	MUST	CLIENT	
+rfc9001	section-4.6.2	4	MAY	CLIENT	
+rfc9001	section-4.7	1	SHOULD	COVERED Q7	address validation by Retry, "only under load" plus a forcing setting; HRR not used for it
+rfc9001	section-4.8	1	MUST	COVERED Missing-4	"TLS alerts map to 0x0100 + the alert"; every alert from the shim's `quic_send_alert` ends the connection
+rfc9001	section-4.8	2	MAY	COVERED Missing-4	not taken: the specific alert is sent (0x0100 + the alert)
+rfc9001	section-4.9	1	MUST	MECHANICAL	CRYPTO retransmitted at its own level
+rfc9001	section-4.9	2	MUST	MECHANICAL	new data at the highest available level
+rfc9001	section-4.9	3	MAY	MECHANICAL	PADDING allowed (Q12 padding of datagrams)
+rfc9001	section-4.9.1	1	MUST	COVERED Q4	"Initial keys are discarded when the first Handshake packet is processed"
+rfc9001	section-4.9.1	2	MUST	COVERED Q4	"no Initial packet is sent after that"
+rfc9001	section-4.9.2	1	MUST	COVERED Q4	"Handshake keys are discarded at confirmation"
+rfc9001	section-4.9.3	1	SHOULD	CLIENT	
+rfc9001	section-4.9.3	2	MAY	EXCLUDED-FEATURE	0-RTT
+rfc9001	section-4.9.3	3	MAY	EXCLUDED-FEATURE	0-RTT
+rfc9001	section-4.9.3	4	MUST	EXCLUDED-FEATURE	0-RTT: no 0-RTT keys are ever installed
+rfc9001	section-4.9.3	5	MAY	EXCLUDED-FEATURE	0-RTT
+rfc9001	section-5.1	1	MUST	REGISTRATION	binds future TLS versions
+rfc9001	section-5.2	1	SHOULD	REGISTRATION	binds future QUIC versions
+rfc9001	section-5.2	2	MUST	MECHANICAL	Initial secrets with TLS 1.3 HKDF-Expand-Label; checked against Appendix A (order of work 1)
+rfc9001	section-5.3	1	MUST	MECHANICAL	AWS-LC: TLS 1.3 suites are AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 only (no CCM_8); Q4 lists HP for all three
+rfc9001	section-5.3	2	MUST	MECHANICAL	AWS-LC ignores unknown offered suites
+rfc9001	section-5.3	3	MUST	COVERED Q4	"We start a key update before the confidentiality limit"; Missing decisions 6 (three quarters)
+rfc9001	section-5.4.1	1	MUST	REGISTRATION	binds cipher-suite specifications
+rfc9001	section-5.4.2	1	MUST	MECHANICAL	discard packets too short for the sample
+rfc9001	section-5.5	1	MUST	MECHANICAL	discard undecryptable higher-numbered packets
+rfc9001	section-5.5	2	MUST	COVERED Q4	"A key-phase flip on a forged packet counts as a failed decryption, not as an update"
+rfc9001	section-5.6	1	MUST	CLIENT	
+rfc9001	section-5.6	2	MUST	REGISTRATION	binds application-protocol specs (HTTP/3's profile)
+rfc9001	section-5.6	3	MAY	CLIENT	
+rfc9001	section-5.6	4	SHOULD	CLIENT	
+rfc9001	section-5.6	5	MUST	EXCLUDED-FEATURE	0-RTT: server never has 0-RTT keys
+rfc9001	section-5.6	6	MUST	CLIENT	
+rfc9001	section-5.6	7	MUST	CLIENT	
+rfc9001	section-5.7	1	MUST	MECHANICAL	1-RTT read key unused until handshake complete, although AWS-LC hands the secret over early
+rfc9001	section-5.7	2	MUST	MECHANICAL	as #1
+rfc9001	section-5.7	3	MAY	COVERED Q9	"datagrams buffered for keys not yet ready: 10"
+rfc9001	section-5.7	4	MAY	EXCLUDED-FEATURE	0-RTT
+rfc9001	section-5.7	5	MUST	CLIENT	
+rfc9001	section-6	1	MAY	COVERED Q4	"Key update (RFC 9001 §6), both directions"
+rfc9001	section-6	2	MUST	MECHANICAL	AWS-LC never sends KeyUpdate under QUIC (its QUIC method has no KeyUpdate path)
+rfc9001	section-6	3	MUST	MECHANICAL	AWS-LC: tls13_both.cc:700-705 sends unexpected_message for KeyUpdate under QUIC; Missing-4 maps it to 0x010a
+rfc9001	section-6.1	1	MUST	MECHANICAL	at a server, confirmation = completion (Q4); no update before
+rfc9001	section-6.1	2	MUST	COVERED Q4	"We start a second update only after the current phase is acknowledged"
+rfc9001	section-6.1	3	MUST	COVERED Q4	old read keys kept (for up to three PTOs)
+rfc9001	section-6.1	4	SHOULD	COVERED Q4	"Old read keys are kept for at most three PTOs"
+rfc9001	section-6.2	1	MUST	MECHANICAL	respond to the peer's update; Q4 "both directions"
+rfc9001	section-6.2	2	MUST	MECHANICAL	send keys updated before ACKing the triggering packet
+rfc9001	section-6.2	3	MAY	GAP	consecutive key updates as KEY_UPDATE_ERROR: no policy stated (see below)
+rfc9001	section-6.2	4	MAY	GAP	ACK under old keys acking newer-key packets as KEY_UPDATE_ERROR: no policy stated (see below)
+rfc9001	section-6.3	1	MUST	COVERED Q4	"The next generation is derived ahead of time", so no generation during packet processing
+rfc9001	section-6.3	2	MAY	COVERED Q4	not taken: keys derived ahead of time
+rfc9001	section-6.3	3	MAY	MECHANICAL	when "ahead of time" happens (up to a PTO later) is an implementation detail; nothing contradicts
+rfc9001	section-6.3	4	SHOULD	COVERED Q4	next keys survive forged flips: "counts as a failed decryption, not as an update"
+rfc9001	section-6.3	5	MUST	COVERED Q4	current + next held (next derived ahead; old kept up to three PTOs)
+rfc9001	section-6.4	1	MUST	MECHANICAL	
+rfc9001	section-6.4	2	MUST	MECHANICAL	KEY_UPDATE_ERROR fixed by RFC
+rfc9001	section-6.5	1	MAY	MECHANICAL	timing of derivation of the subsequent set; see 6.3#3
+rfc9001	section-6.5	2	MAY	MECHANICAL	as #1
+rfc9001	section-6.5	3	SHOULD	COVERED Q4	"wait three PTOs after that acknowledgement (§6.1, §6.5)"
+rfc9001	section-6.5	4	SHOULD	COVERED Q4	"Old read keys are kept for at most three PTOs (§6.5)"
+rfc9001	section-6.5	5	SHOULD	COVERED Q4	as #4; keys are C handles, freed in the shim
+rfc9001	section-6.6	1	MUST	COVERED Q4	"Each key generation counts the packets it seals"
+rfc9001	section-6.6	2	MUST	COVERED Q4	update started before the limit; the failure case is the GAP at #4
+rfc9001	section-6.6	3	MUST	COVERED Q4, Missing-6	"We start a key update before the confidentiality limit"; "at three quarters"
+rfc9001	section-6.6	4	MUST	GAP	what happens when a key update is not possible before the confidentiality limit (see below)
+rfc9001	section-6.6	5	SHOULD	GAP	RECOMMENDED early AEAD_LIMIT_REACHED close; same missing decision as #4
+rfc9001	section-6.6	6	MUST	COVERED Q4	"The connection counts packets that fail authentication"
+rfc9001	section-6.6	7	MUST	COVERED Q4	"Past the integrity limit it closes with AEAD_LIMIT_REACHED"
+rfc9001	section-6.6	8	MAY	COVERED Q4	not taken: 2^23 used for AES-GCM
+rfc9001	section-6.6	9	MAY	REGISTRATION	future analyses
+rfc9001	section-6.6	10	MUST	REGISTRATION	binds cipher-suite specs
+rfc9001	section-6.6	11	MUST	REGISTRATION	binds cipher-suite specs
+rfc9001	section-7	1	SHOULD	MECHANICAL	general caution; Q10 "An undecryptable datagram never changes anything" is in the same spirit
+rfc9001	section-8.1	1	MUST	COVERED Missing-4	ALPN via shim's `select_alpn`; "No ALPN ... ends the handshake with an error"
+rfc9001	section-8.1	2	MUST	COVERED Missing-4	AWS-LC extensions.cc:1513,1542 turns missing ALPN or NOACK into no_application_protocol under QUIC; Missing-4 maps to 0x0178
+rfc9001	section-8.1	3	MUST	CLIENT	
+rfc9001	section-8.1	4	MAY	REGISTRATION	binds application-protocol specs
+rfc9001	section-8.1	5	MUST	MECHANICAL	QUIC v1 only (Q8); listener's ALPN list is h3 (and hq-interop in tests)
+rfc9001	section-8.1	6	MUST	MECHANICAL	`select_alpn` returns ALERT_FATAL -> no_application_protocol -> 0x0178
+rfc9001	section-8.1	7	MUST	CLIENT	
+rfc9001	section-8.2	1	MUST	COVERED Missing-4	"a missing `quic_transport_parameters` extension, ends the handshake with an error"; AWS-LC sends missing_extension (extensions.cc ~2680) = 0x016d
+rfc9001	section-8.2	2	MUST	MECHANICAL	AWS-LC: transport parameters only set on QUIC connections (`hd_tls_quic_set_transport_params`); misconfiguration refused
+rfc9001	section-8.2	3	MUST	MECHANICAL	AWS-LC: unsupported_extension on the TCP listeners (extensions.cc ~2695)
+rfc9001	section-8.3	1	MUST	CLIENT	
+rfc9001	section-8.3	2	MUST	EXCLUDED-FEATURE	0-RTT: 0-RTT packets are never decrypted, so a CRYPTO frame in one is never seen
+rfc9001	section-8.4	1	MUST	CLIENT	(AWS-LC client never sends a session ID under QUIC, handshake_client.cc:517)
+rfc9001	section-8.4	2	SHOULD	CONFLICT	AWS-LC refuses with illegal_parameter, which Missing-4's mapping makes 0x012f, not PROTOCOL_VIOLATION (see below)
+rfc9001	section-9.2	1	MUST	EXCLUDED-FEATURE	0-RTT/resumption
+rfc9001	section-9.2	2	MUST	COVERED Q7	Retry token binds only address, port, original DCID and time; no tickets (Missing-11)
+rfc9001	section-9.2	3	MUST	REGISTRATION	binds application-protocol specs
+rfc9001	section-9.2	4	MUST	REGISTRATION	binds extension specs
+rfc9001	section-9.2	5	MUST	REGISTRATION	binds application-protocol specs
+rfc9001	section-9.3	1	MUST	CLIENT	ClientHello padding (test client pads to 1200)
+rfc9001	section-9.4	1	MUST	REGISTRATION	binds future HP variants
+rfc9001	section-9.5	1	MUST	COVERED Q4	"Opening: one `unsafe` call per packet ... removes header protection, decodes the packet number ... and decrypts"; duplicate check must follow decryption
+rfc9001	section-9.5	2	MUST	MECHANICAL	constant-time sealing in the shim
+rfc9001	section-9.5	3	SHOULD	COVERED Q4	"The next generation is derived ahead of time"
+rfc9001	section-9.6	1	SHOULD	REGISTRATION	binds new QUIC versions
+rfc9001	section-9.6	2	SHOULD	REGISTRATION	binds new QUIC versions
+rfc9002	section-5.1	1	SHOULD	COVERED Q11	"RFC 9002 as written"; Q18 checks recovery against the pseudocode
+rfc9002	section-5.1	2	MUST	MECHANICAL	
+rfc9002	section-5.2	1	MUST	MECHANICAL	
+rfc9002	section-5.2	2	MUST	MECHANICAL	
+rfc9002	section-5.2	3	SHOULD	COVERED Q11	persistent congestion implemented ("quiche and quic-go lack persistent congestion"); min_rtt reset per RFC
+rfc9002	section-5.2	4	MAY	COVERED Q11	not taken: "RFC 9002 as written"
+rfc9002	section-5.2	5	SHOULD	COVERED Q11	follows from #4 not taken
+rfc9002	section-5.3	1	SHOULD	COVERED Q11	as written (pseudocode)
+rfc9002	section-5.3	2	MAY	COVERED Q11	as written: pseudocode does not ignore such samples
+rfc9002	section-5.3	3	MAY	COVERED Q11	as written
+rfc9002	section-5.3	4	SHOULD	COVERED Q11	as written
+rfc9002	section-5.3	5	MUST	MECHANICAL	
+rfc9002	section-5.3	6	MUST	MECHANICAL	
+rfc9002	section-5.3	7	SHOULD	MECHANICAL	local delay of buffered packets (Q9's buffer for keys not yet ready) subtracted; `Datagram Time` gives arrival time
+rfc9002	section-6.1	1	MAY	COVERED Q11	not taken: no adaptive thresholds
+rfc9002	section-6.1.1	1	SHOULD	COVERED Q11	"packet threshold 3"
+rfc9002	section-6.1.1	2	SHOULD	COVERED Q11	"packet threshold 3"
+rfc9002	section-6.1.2	1	SHOULD	COVERED Q11	time threshold
+rfc9002	section-6.1.2	2	MUST	MECHANICAL	max(..., kGranularity)
+rfc9002	section-6.1.2	3	SHOULD	COVERED Q2	loss-detection timer folded into the one `Deadline` ("loss detection, PTO, ...")
+rfc9002	section-6.1.2	4	SHOULD	COVERED Q11	"time threshold 9/8"
+rfc9002	section-6.1.2	5	SHOULD	COVERED Q15	"recovery needs 1 ms"; deadlines with millisecond precision
+rfc9002	section-6.1.2	6	MAY	COVERED Q11	not taken: RFC constants
+rfc9002	section-6.2	1	MUST	MECHANICAL	
+rfc9002	section-6.2.1	1	MUST	MECHANICAL	
+rfc9002	section-6.2.1	2	MUST	MECHANICAL	
+rfc9002	section-6.2.1	3	MUST	MECHANICAL	server confirms at completion (Q4)
+rfc9002	section-6.2.1	4	SHOULD	MECHANICAL	pseudocode SetLossDetectionTimer
+rfc9002	section-6.2.1	5	MUST	COVERED Q11	"PTO backoff doubles on each expiry, with no cap"
+rfc9002	section-6.2.1	6	MUST	MECHANICAL	pseudocode
+rfc9002	section-6.2.2	1	MAY	EXCLUDED-FEATURE	resumption (left out with 0-RTT)
+rfc9002	section-6.2.2	2	SHOULD	COVERED Q11	"initial RTT 333 ms"
+rfc9002	section-6.2.2	3	SHOULD	MECHANICAL	path-validation delay not an RTT sample; Q14 resets congestion state on IP change, RTT estimator per path
+rfc9002	section-6.2.2	4	MUST	MECHANICAL	timers reset on key discard (Q4 discards)
+rfc9002	section-6.2.2.1	1	MUST	COVERED Q10, Q11	amplification limit (Q10) with pseudocode's PTO rule (Q11 as written)
+rfc9002	section-6.2.2.1	2	MUST	CLIENT	
+rfc9002	section-6.2.2.1	3	MUST	CLIENT	
+rfc9002	section-6.2.3	1	MAY	GAP	early retransmission of unacknowledged CRYPTO on duplicate Initial CRYPTO: not stated (see below)
+rfc9002	section-6.2.4	1	MUST	MECHANICAL	
+rfc9002	section-6.2.4	2	MAY	GAP	one or two probe datagrams per PTO: not stated (see below)
+rfc9002	section-6.2.4	3	MUST	MECHANICAL	
+rfc9002	section-6.2.4	4	SHOULD	MECHANICAL	coalesce probes across spaces (Q4 seals coalesced packets)
+rfc9002	section-6.2.4	5	SHOULD	COVERED Q11	as written
+rfc9002	section-6.2.4	6	MAY	COVERED Q11	as written
+rfc9002	section-6.2.4	7	MAY	COVERED Q11	not taken; RFC 9218 scheduler (Constraints) orders stream data anyway
+rfc9002	section-6.2.4	8	SHOULD	MECHANICAL	PING when nothing to send
+rfc9002	section-6.2.4	9	MAY	COVERED Q11	not taken: "RFC 9002 as written"
+rfc9002	section-6.3	1	MAY	CLIENT	
+rfc9002	section-6.3	2	MAY	CLIENT	
+rfc9002	section-6.4	1	MUST	MECHANICAL	with Q4's key discards
+rfc9002	section-7	1	MUST	COVERED Constraints	"NewReno first, then CUBIC behind an interface" (CUBIC, RFC 9438, conforms to RFC 8085 3.1)
+rfc9002	section-7	2	MAY	COVERED Q11	not taken: as written
+rfc9002	section-7	3	MUST	MECHANICAL	
+rfc9002	section-7.2	1	SHOULD	COVERED Q11	"the 14720-octet initial window rule"
+rfc9002	section-7.2	2	SHOULD	MECHANICAL	max datagram size rises after confirmation (Q12); recompute
+rfc9002	section-7.2	3	SHOULD	MECHANICAL	Q12 never decreases below 1200 during the handshake; rule as RFC
+rfc9002	section-7.2	4	SHOULD	COVERED Q11	"RFC's constants"; kMinimumWindow as written
+rfc9002	section-7.3.1	1	MUST	MECHANICAL	loss half; the ECN-CE half is EXCLUDED (ECN)
+rfc9002	section-7.3.2	1	MUST	MECHANICAL	NewReno (Constraints)
+rfc9002	section-7.3.2	2	MUST	MECHANICAL	
+rfc9002	section-7.3.2	3	MAY	COVERED Q11, Q18	immediate reduction, as the pseudocode "run beside it" does; no PRR
+rfc9002	section-7.3.3	1	MUST	MECHANICAL	
+rfc9002	section-7.4	1	MAY	COVERED Q11	not taken: as written
+rfc9002	section-7.4	2	MUST	MECHANICAL	
+rfc9002	section-7.5	1	MUST	MECHANICAL	
+rfc9002	section-7.5	2	MUST	MECHANICAL	
+rfc9002	section-7.6.1	1	SHOULD	COVERED Q11	"persistent congestion" with the RFC's constants
+rfc9002	section-7.6.2	1	MUST	MECHANICAL	
+rfc9002	section-7.6.2	2	SHOULD	MECHANICAL	pseudocode
+rfc9002	section-7.6.2	3	SHOULD	MECHANICAL	pseudocode considers all spaces
+rfc9002	section-7.6.2	4	MAY	MECHANICAL	not taken (#3 followed)
+rfc9002	section-7.6.2	5	MUST	MECHANICAL	
+rfc9002	section-7.7	1	SHOULD	COVERED Q11	"Pacing from the start, as a deadline the core computes"
+rfc9002	section-7.7	2	MUST	COVERED Q11	pacing used
+rfc9002	section-7.7	3	SHOULD	GAP	pacer burst size not stated; interacts with Q16's GSO batches (see below)
+rfc9002	section-7.7	4	MAY	MECHANICAL	not taken unless #3's decision says so
+rfc9002	section-7.7	5	SHOULD	MECHANICAL	ACK-only packets bypass the pacer
+rfc9002	section-7.8	1	SHOULD	MECHANICAL	app-limited check as pseudocode
+rfc9002	section-7.8	2	SHOULD	MECHANICAL	pacing delay is not app-limited
+rfc9002	section-7.8	3	MAY	COVERED Q11	not taken: as written
+rfc9114	section-3.1	1	MUST	CLIENT	certificate verification by client
+rfc9114	section-3.1	2	MUST	CLIENT	
+rfc9114	section-3.1	3	MAY	CLIENT	
+rfc9114	section-3.1	4	SHOULD	CLIENT	TCP fallback
+rfc9114	section-3.1	5	MAY	COVERED Missing decisions 10	"a setting on the TCP listeners naming the QUIC listener, sent as `Alt-Svc`"
+rfc9114	section-3.1.1	1	MAY	CLIENT	
+rfc9114	section-3.1.2	1	MUST	CLIENT	
+rfc9114	section-3.2	1	MAY	REGISTRATION	future specifications
+rfc9114	section-3.2	2	MUST	CLIENT	SNI
+rfc9114	section-3.2	3	MUST	CLIENT	SNI
+rfc9114	section-3.2	4	MAY	CLIENT	offering other ALPN tokens is the client's; no ALPN is Missing decisions 4
+rfc9114	section-3.2	5	MUST	COVERED Q17	"The control stream: exactly one; SETTINGS first and once"
+rfc9114	section-3.3	1	MAY	CLIENT	connection reuse across authorities is the client's choice
+rfc9114	section-3.3	2	MUST	CLIENT	
+rfc9114	section-3.3	3	MUST	CLIENT	
+rfc9114	section-3.3	4	SHOULD	CLIENT	
+rfc9114	section-3.3	5	SHOULD	CLIENT	
+rfc9114	section-3.3	6	SHOULD	CLIENT	
+rfc9114	section-3.3	7	SHOULD	COVERED Q17	"GOAWAY: two phases, as D10's HTTP/2 shutdown has"
+rfc9114	section-4.1	1	MUST	CLIENT	
+rfc9114	section-4.1	2	MUST	MECHANICAL	a second HEADERS is the trailer section; pseudo-header fields in it are malformed (D11), a third is H3_FRAME_UNEXPECTED
+rfc9114	section-4.1	3	MUST	MECHANICAL	frame-sequence check, code fixed
+rfc9114	section-4.1	4	MAY	EXCLUDED-FEATURE	server push (Missing decisions 8, D7)
+rfc9114	section-4.1	5	MUST	CLIENT	only a client receives pushed responses
+rfc9114	section-4.1	6	MAY	COVERED Q17	"Unknown and reserved frames are skipped"
+rfc9114	section-4.1	7	MUST	COVERED D11, M1	Transfer-Encoding is connection-specific: malformed on receipt (D11); `mkResponse` never carries protocol fields
+rfc9114	section-4.1	8	MAY	COVERED D13, M5	no interim responses until the 1xx API ("103 Early Hints ... for every version")
+rfc9114	section-4.1	9	MUST	CLIENT	
+rfc9114	section-4.1	10	MUST	CLIENT	
+rfc9114	section-4.1	11	MUST	MECHANICAL	fin after the final response (or its trailers)
+rfc9114	section-4.1	12	SHOULD	COVERED D5, D6	bodies streamed through `readChunk`, credit as the handler reads
+rfc9114	section-4.1	13	SHOULD	GAP	H3_REQUEST_INCOMPLETE not in Q17's error map; see below
+rfc9114	section-4.1	14	MAY	COVERED Q17	"A response complete before the request was read: `STOP_SENDING` with H3_NO_ERROR"
+rfc9114	section-4.1	15	SHOULD	COVERED Q17	same
+rfc9114	section-4.1	16	MUST	CLIENT	
+rfc9114	section-4.1	17	SHOULD	CLIENT	
+rfc9114	section-4.1.1	1	MAY	COVERED Q17	"Cancellation" list
+rfc9114	section-4.1.1	2	SHOULD	COVERED D10	case 4: handler fails "before its response starts, 500"
+rfc9114	section-4.1.1	3	SHOULD	GAP	Q17 names only RESET_STREAM; see below
+rfc9114	section-4.1.1	4	SHOULD	COVERED Q17	"A request refused before any processing: H3_REQUEST_REJECTED"
+rfc9114	section-4.1.1	5	MUST	COVERED Q17	"which RFC 9114 §4.1.1 forbids for requests partly processed"
+rfc9114	section-4.1.1	6	SHOULD	COVERED Q17	"`RESET_STREAM` with H3_REQUEST_CANCELLED"
+rfc9114	section-4.1.1	7	SHOULD	CLIENT	
+rfc9114	section-4.1.1	8	MAY	COVERED Q17	client's cancel "becomes `RequestAborted`"; the answering reset follows Q17's REJECTED/CANCELLED rule
+rfc9114	section-4.1.1	9	MUST	CLIENT	
+rfc9114	section-4.1.1	10	MAY	CLIENT	
+rfc9114	section-4.1.1	11	SHOULD	CLIENT	
+rfc9114	section-4.1.1	12	SHOULD	CLIENT	
+rfc9114	section-4.1.2	1	MUST	INTERMEDIARY	
+rfc9114	section-4.1.2	2	MUST	COVERED D10, D11	D10 case 2 (malformed: stream error alone); code H3_MESSAGE_ERROR per Missing decisions 7
+rfc9114	section-4.1.2	3	MAY	COVERED D10	case 2: the reset alone, no 400 first
+rfc9114	section-4.1.2	4	MUST	CLIENT	
+rfc9114	section-4.2	1	MUST	COVERED D11	reverse mapping: "names in lower case"
+rfc9114	section-4.2	2	MUST	COVERED D11	malformed: "has upper case"
+rfc9114	section-4.2	3	MUST	COVERED D11, M1	"connection-specific fields" malformed; responses carry no protocol fields
+rfc9114	section-4.2	4	MUST	COVERED D11	"`TE` other than `trailers`" malformed
+rfc9114	section-4.2	5	MUST	INTERMEDIARY	
+rfc9114	section-4.2.1	1	MAY	CLIENT	Cookie is a request field
+rfc9114	section-4.2.1	2	MUST	COVERED D11	"split `Cookie` fields joined"
+rfc9114	section-4.2.2	1	MAY	COVERED Q17	"we send `SETTINGS_MAX_FIELD_SECTION_SIZE` ... and enforce it on the decoded size"
+rfc9114	section-4.2.2	2	SHOULD	GAP	no policy for a response head over the client's limit; see below
+rfc9114	section-4.3	1	MUST	COVERED D11	reverse mapping emits only `:status`
+rfc9114	section-4.3	2	MUST	COVERED D11	unknown pseudo-header fields malformed; responses get `:status` only
+rfc9114	section-4.3	3	MUST	COVERED D11, M6	"in trailers, pseudo-header fields" malformed; sent trailers are `FieldName`s
+rfc9114	section-4.3	4	MUST	COVERED D11	"an unknown or repeated pseudo-header field"
+rfc9114	section-4.3	5	MUST	COVERED D11	"`:status` first"; "before regular fields"
+rfc9114	section-4.3	6	MUST	COVERED D11	"or one after a regular field"
+rfc9114	section-4.3.1	1	MUST	COVERED D11	`:authority` "not `uri-host [ ":" port ]`" malformed; `Host` with userinfo 400
+rfc9114	section-4.3.1	2	MUST	INTERMEDIARY	
+rfc9114	section-4.3.1	3	SHOULD	CLIENT	
+rfc9114	section-4.3.1	4	MUST	INTERMEDIARY	
+rfc9114	section-4.3.1	5	MUST	COVERED D11	`:path` "without a valid value" malformed
+rfc9114	section-4.3.1	6	MUST	COVERED D11	"a missing `:method`, `:scheme` or `:path`"
+rfc9114	section-4.3.1	7	MUST	COVERED D11	`Host` fallback; "no authority and no default" 400
+rfc9114	section-4.3.1	8	MUST	COVERED D11	invalid `:authority` malformed, invalid `Host` 400
+rfc9114	section-4.3.1	9	MUST	COVERED D11	"a `Host` that differs from `:authority`" malformed
+rfc9114	section-4.3.1	10	MUST	COVERED D11	schemes other than http/https get 421
+rfc9114	section-4.3.2	1	MUST	COVERED D11	reverse mapping: "`:status` first"
+rfc9114	section-4.4	1	MUST	COVERED D11	"CONNECT with `:scheme` or `:path`, or without `:authority`" malformed
+rfc9114	section-4.4	2	MAY	INTERMEDIARY	CONNECT tunnel
+rfc9114	section-4.4	3	MUST	INTERMEDIARY	a CONNECT never completes here: no 2xx to CONNECT (M2c)
+rfc9114	section-4.4	4	SHOULD	CLIENT	
+rfc9114	section-4.4	5	MUST	INTERMEDIARY	
+rfc9114	section-4.4	6	MUST	INTERMEDIARY	
+rfc9114	section-4.4	7	SHOULD	INTERMEDIARY	
+rfc9114	section-4.4	8	SHOULD	INTERMEDIARY	
+rfc9114	section-4.4	9	SHOULD	INTERMEDIARY	
+rfc9114	section-4.6	1	SHOULD	EXCLUDED-FEATURE	server push
+rfc9114	section-4.6	2	MUST	CLIENT	
+rfc9114	section-4.6	3	MUST	EXCLUDED-FEATURE	server push
+rfc9114	section-4.6	4	MAY	EXCLUDED-FEATURE	server push
+rfc9114	section-4.6	5	MUST	EXCLUDED-FEATURE	server push
+rfc9114	section-4.6	6	MUST	CLIENT	
+rfc9114	section-4.6	7	MUST	CLIENT	
+rfc9114	section-4.6	8	SHOULD	CLIENT	
+rfc9114	section-4.6	9	MUST	CLIENT	
+rfc9114	section-4.6	10	MAY	CLIENT	user agents
+rfc9114	section-4.6	11	SHOULD	EXCLUDED-FEATURE	server push
+rfc9114	section-4.6	12	SHOULD	CLIENT	
+rfc9114	section-4.6	13	MUST	CLIENT	caches receiving pushes
+rfc9114	section-4.6	14	MAY	CLIENT	
+rfc9114	section-5.1	1	SHOULD	CLIENT	opening new connections for requests
+rfc9114	section-5.1	2	MAY	INTERMEDIARY	gateways
+rfc9114	section-5.1	3	SHOULD	COVERED Q13, Q13a	idle timeout 30 s, "What restarts the idle timer"; nothing in the note keeps a connection alive
+rfc9114	section-5.2	1	MAY	COVERED Q17	"then, a round trip later, the first unprocessed stream"
+rfc9114	section-5.2	2	SHOULD	COVERED Q17, D10	streams above the final GOAWAY refused; refused before processing is H3_REQUEST_REJECTED
+rfc9114	section-5.2	3	SHOULD	COVERED Q17, D10	same, for later arrivals ("HEADERS above it get REFUSED_STREAM")
+rfc9114	section-5.2	4	MUST	EXCLUDED-FEATURE	server push (a server initiates no requests)
+rfc9114	section-5.2	5	MAY	CLIENT	
+rfc9114	section-5.2	6	MAY	COVERED Q17	H3_REQUEST_REJECTED for requests refused before processing
+rfc9114	section-5.2	7	SHOULD	COVERED Q17	two-phase GOAWAY
+rfc9114	section-5.2	8	MUST	COVERED Q17, D10	"every later GOAWAY carries the lower of the two, so the last stream never rises"
+rfc9114	section-5.2	9	MUST	MECHANICAL	client's GOAWAY carries push IDs; a rise is H3_ID_ERROR
+rfc9114	section-5.2	10	MAY	CLIENT	
+rfc9114	section-5.2	11	MAY	COVERED D10	"the connection closes when its streams are done"
+rfc9114	section-5.2	12	SHOULD	MECHANICAL	H3_NO_ERROR on the graceful close (see GAP 8.1#1 on greasing it)
+rfc9114	section-5.3	1	MAY	COVERED Q17	two-phase GOAWAY
+rfc9114	section-5.4	1	MUST	CLIENT	
+rfc9114	section-6.1	1	SHOULD	COVERED Q9, Q13	100 bidirectional streams; 1 MiB per request stream
+rfc9114	section-6.1	2	SHOULD	COVERED Q9	"100 bidirectional"; credit returns per Missing decisions 2
+rfc9114	section-6.1	3	MUST	CLIENT	
+rfc9114	section-6.2	1	MUST	COVERED Q9	"8 unidirectional ... (HTTP/3 needs 3 ...)"
+rfc9114	section-6.2	2	SHOULD	COVERED Q9, Q13	"a 4 KiB window each ... at least 1,024 octets of credit"
+rfc9114	section-6.2	3	SHOULD	COVERED Missing decisions 9	whether we open QPACK streams is "left to step 7"; control stream first is mechanical
+rfc9114	section-6.2	4	MUST	COVERED Q17	"unknown or reserved type gets `STOP_SENDING`"
+rfc9114	section-6.2	5	SHOULD	COVERED Q17	"with H3_STREAM_CREATION_ERROR"
+rfc9114	section-6.2	6	MUST	COVERED Q17	only a stream-level answer
+rfc9114	section-6.2	7	SHOULD	MECHANICAL	
+rfc9114	section-6.2	8	MAY	MECHANICAL	we send only control (and maybe QPACK) types
+rfc9114	section-6.2	9	MUST	MECHANICAL	
+rfc9114	section-6.2	10	MUST	MECHANICAL	
+rfc9114	section-6.2.1	1	MUST	COVERED Q17	"exactly one; SETTINGS first and once"
+rfc9114	section-6.2.1	2	MUST	COVERED Q17	SETTINGS first; code fixed (H3_MISSING_SETTINGS)
+rfc9114	section-6.2.1	3	MUST	COVERED Q17	"exactly one"
+rfc9114	section-6.2.1	4	MUST	MECHANICAL	never fin our control stream (also at shutdown); never STOP_SENDING the client's
+rfc9114	section-6.2.1	5	MUST	MECHANICAL	H3_CLOSED_CRITICAL_STREAM
+rfc9114	section-6.2.1	6	SHOULD	COVERED Q9, Q13	4 KiB per unidirectional stream, credit returned as read
+rfc9114	section-6.2.2	1	MUST	MECHANICAL	client push stream type is known, so a connection error, not Q17's STOP_SENDING
+rfc9114	section-6.2.2	2	SHOULD	CLIENT	
+rfc9114	section-6.2.2	3	MUST	EXCLUDED-FEATURE	server push
+rfc9114	section-6.2.2	4	MUST	CLIENT	
+rfc9114	section-6.2.3	1	MAY	MECHANICAL	sending reserved stream types: optional, not planned
+rfc9114	section-6.2.3	2	MUST	COVERED Q17, Q9	reserved streams stopped, "never charged"
+rfc9114	section-6.2.3	3	MAY	MECHANICAL	only if we send them
+rfc9114	section-6.2.3	4	SHOULD	MECHANICAL	only if we send them
+rfc9114	section-7.1	1	MUST	MECHANICAL	
+rfc9114	section-7.1	2	MUST	MECHANICAL	H3_FRAME_ERROR
+rfc9114	section-7.1	3	MUST	MECHANICAL	
+rfc9114	section-7.1	4	MUST	MECHANICAL	truncated last frame at a clean fin
+rfc9114	section-7.2.1	1	MUST	MECHANICAL	
+rfc9114	section-7.2.1	2	MUST	MECHANICAL	
+rfc9114	section-7.2.2	1	MUST	MECHANICAL	
+rfc9114	section-7.2.3	1	SHOULD	EXCLUDED-FEATURE	server push
+rfc9114	section-7.2.3	2	SHOULD	EXCLUDED-FEATURE	server push
+rfc9114	section-7.2.3	3	MAY	EXCLUDED-FEATURE	server push
+rfc9114	section-7.2.3	4	SHOULD	EXCLUDED-FEATURE	server push
+rfc9114	section-7.2.3	5	SHOULD	CLIENT	
+rfc9114	section-7.2.3	6	SHOULD	CLIENT	
+rfc9114	section-7.2.3	7	MUST	MECHANICAL	
+rfc9114	section-7.2.3	8	MUST	COVERED Missing decisions 8	"A CANCEL_PUSH beyond the push ID the client allowed is H3_ID_ERROR"
+rfc9114	section-7.2.3	9	MUST	CONFLICT	Missing decisions 8 implies a CANCEL_PUSH within the limit is accepted; see below
+rfc9114	section-7.2.4	1	MUST	COVERED Q17	"SETTINGS first and once"
+rfc9114	section-7.2.4	2	MUST	COVERED Q17	"once"
+rfc9114	section-7.2.4	3	MUST	MECHANICAL	
+rfc9114	section-7.2.4	4	MUST	MECHANICAL	
+rfc9114	section-7.2.4	5	MUST	MECHANICAL	our encoder
+rfc9114	section-7.2.4	6	MAY	GAP	duplicate setting identifiers from the client; see below
+rfc9114	section-7.2.4	7	MUST	MECHANICAL	
+rfc9114	section-7.2.4.1	1	SHOULD	GAP	sending a reserved (grease) setting; see below
+rfc9114	section-7.2.4.1	2	MUST	COVERED Q9	grease "never charged"; no meaning
+rfc9114	section-7.2.4.1	3	MUST	MECHANICAL	HTTP/2-only setting identifiers: H3_SETTINGS_ERROR
+rfc9114	section-7.2.4.2	1	MUST	MECHANICAL	we use no dynamic table; MAX_FIELD_SECTION_SIZE is advisory (4.2.2#2)
+rfc9114	section-7.2.4.2	2	SHOULD	MECHANICAL	client settings start at defaults
+rfc9114	section-7.2.4.2	3	MUST	MECHANICAL	SETTINGS in 0.5-RTT data, not after `HandshakeConfirmed`
+rfc9114	section-7.2.4.2	4	SHOULD	CLIENT	
+rfc9114	section-7.2.4.2	5	SHOULD	CLIENT	
+rfc9114	section-7.2.4.2	6	MUST	CLIENT	
+rfc9114	section-7.2.4.2	7	MUST	CLIENT	
+rfc9114	section-7.2.4.2	8	MUST	EXCLUDED-FEATURE	0-RTT
+rfc9114	section-7.2.4.2	9	MAY	EXCLUDED-FEATURE	0-RTT
+rfc9114	section-7.2.4.2	10	MUST	EXCLUDED-FEATURE	0-RTT
+rfc9114	section-7.2.4.2	11	MUST	MECHANICAL	send every non-default setting (always true for us)
+rfc9114	section-7.2.4.2	12	MUST	CLIENT	0-RTT, checked by the client
+rfc9114	section-7.2.4.2	13	MUST	CLIENT	0-RTT, checked by the client
+rfc9114	section-7.2.5	1	MUST	EXCLUDED-FEATURE	server push
+rfc9114	section-7.2.5	2	MUST	CLIENT	
+rfc9114	section-7.2.5	3	MAY	EXCLUDED-FEATURE	server push
+rfc9114	section-7.2.5	4	MUST	EXCLUDED-FEATURE	server push
+rfc9114	section-7.2.5	5	SHOULD	CLIENT	
+rfc9114	section-7.2.5	6	MUST	CLIENT	
+rfc9114	section-7.2.5	7	SHOULD	CLIENT	
+rfc9114	section-7.2.5	8	SHOULD	EXCLUDED-FEATURE	server push
+rfc9114	section-7.2.5	9	MUST	CLIENT	
+rfc9114	section-7.2.5	10	MUST	CLIENT	
+rfc9114	section-7.2.5	11	MUST	MECHANICAL	client's PUSH_PROMISE: H3_FRAME_UNEXPECTED (D7's HTTP/2 rule, same shape)
+rfc9114	section-7.2.6	1	MUST	CLIENT	
+rfc9114	section-7.2.6	2	MUST	CLIENT	
+rfc9114	section-7.2.7	1	MUST	MECHANICAL	
+rfc9114	section-7.2.7	2	MUST	MECHANICAL	
+rfc9114	section-7.2.7	3	MUST	CLIENT	
+rfc9114	section-7.2.7	4	MUST	CONFLICT	MAX_PUSH_ID "accepted and otherwise ignored"; see below
+rfc9114	section-7.2.8	1	MAY	MECHANICAL	sending reserved frames: optional, not planned
+rfc9114	section-7.2.8	2	MUST	COVERED Q17, Q9	"Unknown and reserved frames are skipped"; "never charged"
+rfc9114	section-7.2.8	3	MUST	MECHANICAL	HTTP/2-only frame types are errors, not skipped; see wording note below
+rfc9114	section-8	1	MAY	MECHANICAL	optional escalation
+rfc9114	section-8	2	MUST	MECHANICAL	client's reset "becomes `RequestAborted`" whatever the code (Q17)
+rfc9114	section-8.1	1	SHOULD	GAP	reserved error codes in place of H3_NO_ERROR; see below
+rfc9114	section-9	1	MUST	COVERED Q17	unknown frames skipped, unknown stream types stopped; unknown settings ignored (7.2.4#7)
+rfc9114	section-9	2	MUST	COVERED Q17	`STOP_SENDING` on unknown stream types
+rfc9114	section-9	3	SHOULD	COVERED Q17	"SETTINGS first" (H3_MISSING_SETTINGS)
+rfc9114	section-9	4	MUST	MECHANICAL	no semantics-changing extension used
+rfc9114	section-9	5	MUST	REGISTRATION	extension authors
+rfc9114	section-10.3	1	MUST	COVERED D11	"A field name that is not a token, has upper case or a colon"
+rfc9114	section-10.3	2	MUST	COVERED D11	"a value with NUL, CR, LF or another character outside field-value"
+rfc9114	section-10.4	1	MUST	EXCLUDED-FEATURE	server push
+rfc9114	section-10.5	1	SHOULD	CLIENT	
+rfc9114	section-10.5	2	SHOULD	COVERED Q9, Q17	nuisance budget; unknown/reserved elements "bounded by stream limits and by size"
+rfc9114	section-10.5	3	MAY	COVERED Q9	"H3_EXCESSIVE_LOAD once HTTP/3 is up"
+rfc9114	section-10.5.1	1	MAY	MECHANICAL	see GAP 4.2.2#2
+rfc9114	section-10.6	1	MUST	COVERED Q17	static-only QPACK: no compression context shared between sources
+rfc9114	section-10.6	2	MUST	COVERED Q17	same
+rfc9114	section-10.8	1	MUST	MECHANICAL	
+rfc9114	section-10.9	1	MUST	EXCLUDED-FEATURE	0-RTT
+rfc9114	section-11.2.1	1	SHOULD	REGISTRATION	
+rfc9114	section-11.2.1	2	MAY	REGISTRATION	
+rfc9114	section-11.2.1	3	MUST	REGISTRATION	
+rfc9114	section-11.2.1	4	MUST	REGISTRATION	
+rfc9114	section-11.2.1	5	MUST	REGISTRATION	
+rfc9114	section-11.2.2	1	SHOULD	REGISTRATION	
+rfc9114	section-11.2.2	2	MAY	REGISTRATION	
+rfc9114	section-11.2.2	3	MUST	REGISTRATION	
+rfc9114	section-11.2.2	4	SHOULD	REGISTRATION	
+rfc9114	section-11.2.2	5	MUST	REGISTRATION	
+rfc9114	section-11.2.3	1	MAY	REGISTRATION	
+rfc9114	section-11.2.3	2	MUST	REGISTRATION	
+rfc9114	section-11.2.3	3	MUST	REGISTRATION	
+rfc9114	section-11.2.4	1	MUST	REGISTRATION	
+rfc9114	section-11.2.4	2	MUST	REGISTRATION	
+rfc9114	section-11.2.4	3	MUST	REGISTRATION	
+rfc9204	section-2.1	1	MAY	EXCLUDED-FEATURE	QPACK dynamic table on our encoder side
+rfc9204	section-2.1	2	MUST	MECHANICAL	
+rfc9204	section-2.1.1	1	MUST	EXCLUDED-FEATURE	QPACK dynamic table on our encoder side
+rfc9204	section-2.1.2	1	MUST	EXCLUDED-FEATURE	QPACK dynamic table on our encoder side (trivially met: no dynamic references)
+rfc9204	section-2.1.2	2	MUST	COVERED Q17	`QPACK_BLOCKED_STREAMS` 0; "Required Insert Count other than 0 is QPACK_DECOMPRESSION_FAILED"
+rfc9204	section-2.1.3	1	SHOULD	EXCLUDED-FEATURE	QPACK dynamic table on our encoder side (no encoder instructions)
+rfc9204	section-2.2	1	MUST	MECHANICAL	
+rfc9204	section-2.2.1	1	SHOULD	COVERED Q17	no stream can block (blocked streams 0)
+rfc9204	section-2.2.1	2	MUST	COVERED Q17	Required Insert Count other than 0 is an error
+rfc9204	section-2.2.1	3	MAY	COVERED Q17	same
+rfc9204	section-2.2.2.1	1	MUST	COVERED Q17	capacity 0: no dynamic reference is ever decoded, so no Section Acknowledgment
+rfc9204	section-2.2.2.2	1	MAY	COVERED Q17, Missing decisions 9	capacity 0; decoder stream optional
+rfc9204	section-2.2.3	1	MUST	MECHANICAL	with Required Insert Count 0 every dynamic reference is ≥ it
+rfc9204	section-2.2.3	2	MUST	COVERED Q17	"any instruction on the client's encoder stream is QPACK_ENCODER_STREAM_ERROR"
+rfc9204	section-3.1	1	MUST	MECHANICAL	
+rfc9204	section-3.1	2	MUST	COVERED Q17	any encoder instruction is QPACK_ENCODER_STREAM_ERROR
+rfc9204	section-3.2	1	MUST	COVERED Q17	no insert accepted at capacity 0, so duplicates never arise
+rfc9204	section-3.2.2	1	MUST	EXCLUDED-FEATURE	QPACK dynamic table on our encoder side
+rfc9204	section-3.2.2	2	MUST	COVERED Q17	every entry exceeds capacity 0; QPACK_ENCODER_STREAM_ERROR
+rfc9204	section-3.2.3	1	MUST	EXCLUDED-FEATURE	QPACK dynamic table on our encoder side (we send no Set Capacity)
+rfc9204	section-3.2.3	2	MAY	EXCLUDED-FEATURE	0-RTT
+rfc9204	section-3.2.3	3	MUST	EXCLUDED-FEATURE	0-RTT
+rfc9204	section-3.2.3	4	MUST	COVERED Q17	our encoder "uses the static table and literals"; the client's violation is QPACK_ENCODER_STREAM_ERROR
+rfc9204	section-4.1.1	1	MUST	MECHANICAL	`Hyperdrive.HPACK.Integer` already decodes to 2^62-1 (Q1)
+rfc9204	section-4.2	1	MUST	MECHANICAL	whether we open them at all is Missing decisions 9
+rfc9204	section-4.2	2	MUST	MECHANICAL	H3_STREAM_CREATION_ERROR
+rfc9204	section-4.2	3	MUST	MECHANICAL	never STOP_SENDING the client's QPACK streams (unlike Q17's unknown types)
+rfc9204	section-4.2	4	MUST	MECHANICAL	H3_CLOSED_CRITICAL_STREAM
+rfc9204	section-4.2	5	MAY	COVERED Missing decisions 9	"Whether to open our own encoder and decoder streams at all is left to step 7"
+rfc9204	section-4.2	6	MAY	COVERED Missing decisions 9	same
+rfc9204	section-4.2	7	MUST	COVERED Q9, Q17	8 unidirectional streams; client's encoder stream accepted, instructions refused
+rfc9204	section-4.3.1	1	MUST	EXCLUDED-FEATURE	QPACK dynamic table on our encoder side
+rfc9204	section-4.3.1	2	MUST	COVERED Q17	any capacity above our 0 is an error (any instruction is)
+rfc9204	section-4.3.1	3	MUST	EXCLUDED-FEATURE	QPACK dynamic table on our encoder side
+rfc9204	section-4.4.1	1	MUST	MECHANICAL	we send no dynamic references, so every Section Acknowledgment is QPACK_DECODER_STREAM_ERROR
+rfc9204	section-4.4.3	1	MUST	MECHANICAL	we insert nothing, so every Insert Count Increment is an error
+rfc9204	section-4.5.1.1	1	MUST	COVERED Q17	with MaxEntries 0, only 0 is valid
+rfc9204	section-4.5.1.2	1	MUST	MECHANICAL	
+rfc9204	section-4.5.1.2	2	MUST	MECHANICAL	
+rfc9204	section-4.5.4	1	MUST	MECHANICAL	static-only encoder never indexes into a dynamic table
+rfc9204	section-4.5.4	2	MUST	INTERMEDIARY	forwarding
+rfc9204	section-7.1.3	1	MUST	INTERMEDIARY	
+rfc9204	section-7.1.3	2	MUST	INTERMEDIARY	
+rfc9204	section-7.1.3	3	MUST	INTERMEDIARY	
+rfc9204	section-7.4	1	SHOULD	COVERED Q17	the field-section limit is enforced "on the decoded size as we decode"
+rfc9204	section-7.4	2	MUST	GAP	which over-limit outcome is a 431 and which a QPACK_DECOMPRESSION_FAILED stream error; see below

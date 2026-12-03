@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Make duvet exceptions for the QUIC and HTTP/3 RFCs from
+docs/quic-requirements.tsv.
+
+The HTTP RFCs' exceptions are made by scripts/duvet-exceptions, which
+guesses each requirement's subject from its sentence. QUIC's need no
+guess: every requirement of RFC 8999, 9000, 9001, 9002, 9114 and 9204
+was classified by reading it against docs/quic-design.md (2026-12-02,
+with a blind re-check of a sample), and that classification is
+docs/quic-requirements.tsv. A requirement becomes an exception when it
+binds only clients, intermediaries or registries, belongs to a feature
+the design leaves out, or is a recorded deviation; everything else stays
+in scope and needs a citation in the code.
+
+Usage (from the repository root):
+
+  scripts/duvet-quic-exceptions
+
+This rewrites .duvet/exceptions/www.rfc-editor.org/rfc/rfcNNNN/ for the
+six RFCs. Review the diff, then run `duvet report` to update the
+snapshot.
+"""
+
+import sys
+import tomllib
+from pathlib import Path
+
+RFCS = ["rfc8999", "rfc9000", "rfc9001", "rfc9002", "rfc9114", "rfc9204"]
+REQS = Path(".duvet/requirements/www.rfc-editor.org/rfc")
+OUT = Path(".duvet/exceptions/www.rfc-editor.org/rfc")
+
+REASONS = {
+    "CLIENT": "Applies to clients; hyperdrive is a server (docs/quic-design.md, constraints).",
+    "INTERMEDIARY": "Applies to proxies, gateways and tunnels; hyperdrive is an origin server.",
+    "REGISTRATION": "Applies to IANA registrations or to the authors of new specifications, versions or extensions, not to implementations.",
+}
+
+# Excluded features, by a word in the classification's note.
+FEATURES = [
+    ("0-RTT", "Applies to 0-RTT, which hyperdrive does not offer; resumption and 0-RTT come later, as one decision for TCP and QUIC (docs/quic-design.md, constraints)."),
+    ("resumption", "Applies to session resumption, left out with 0-RTT (docs/quic-design.md, constraints; Missing decisions 11)."),
+    ("server push", "Applies to server push, which hyperdrive does not do (docs/http2-core-design.md, D7; docs/quic-design.md, Missing decisions 8)."),
+    ("preferred_address", "Applies to the preferred_address transport parameter, which hyperdrive does not offer (docs/quic-design.md, Q18)."),
+    ("NEW_TOKEN", "Applies to issuing NEW_TOKEN tokens, left out with resumption and 0-RTT (docs/quic-design.md, Q7)."),
+    ("QPACK dynamic table", "Applies to an encoder that uses QPACK's dynamic table; hyperdrive's encoder uses only the static table (docs/quic-design.md, Q17)."),
+    ("ECN", "Applies to ECN, which hyperdrive does not use in its first version: its socket neither reads nor sets ECN marks (docs/quic-design.md, constraints and Q16)."),
+    ("ACK_FREQUENCY", "Applies to the ACK frequency extension, which hyperdrive does not support (docs/quic-design.md, Q11)."),
+    ("DATAGRAM", "Applies to the DATAGRAM extension, which hyperdrive does not negotiate (docs/quic-design.md, constraints)."),
+]
+
+# Decided by reading each one (docs/quic-design.md).
+OVERRIDES = {
+    ("rfc9000", "section-8.2.2", 1): "Deliberately not followed: one PATH_RESPONSE is kept per path, and a newer PATH_CHALLENGE replaces an unanswered one, so a flood of challenges cannot queue responses without bound. picoquic, msquic and lsquic do the same; quic-go's CVE-2023-49295 and quiche's CVE-2023-6193 were unbounded queues here (docs/quic-design.md, Q9, decided 2026-12-02).",
+    ("rfc9000", "section-19.17", 1): "Deliberately not followed, as Section 8.2.2's same requirement: one PATH_RESPONSE is kept per path, and a newer PATH_CHALLENGE replaces an unanswered one (docs/quic-design.md, Q9, decided 2026-12-02).",
+    ("rfc9001", "section-8.4", 2): "Not followed, because AWS-LC refuses such a ClientHello itself, with an illegal_parameter alert (error 0x012f) rather than PROTOCOL_VIOLATION; the connection is refused either way (docs/quic-design.md, Q18).",
+}
+
+
+def reason_for(rfc, section, index, category, note):
+    if (rfc, section, index) in OVERRIDES:
+        return OVERRIDES[(rfc, section, index)]
+    if category in REASONS:
+        return REASONS[category]
+    if category == "EXCLUDED-FEATURE":
+        for word, reason in FEATURES:
+            if word.lower() in note.lower():
+                return reason
+        sys.exit(f"no reason for excluded feature: {rfc} {section}#{index}: {note}")
+    if category == "DEVIATION":
+        sys.exit(f"a deviation without a recorded reason: {rfc} {section}#{index}")
+    return None
+
+
+def toml_string(s):
+    if "'''" in s:
+        sys.exit("quote contains '''")
+    return "'''\n" + s.strip("\n") + "\n'''"
+
+
+def main():
+    rows = {}
+    for line in Path("docs/quic-requirements.tsv").read_text().splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        rfc, section, index, level, category, *note = line.split("\t")
+        rows[(rfc, section, int(index))] = (category.split()[0], note[0] if note else "")
+    written = 0
+    for rfc in RFCS:
+        out = OUT / rfc
+        if out.exists():
+            for old in out.glob("*.toml"):
+                old.unlink()
+        for req in sorted((REQS / rfc).glob("*.toml")):
+            spec = tomllib.loads(req.read_text())
+            exceptions = []
+            for i, s in enumerate(spec.get("spec", []), 1):
+                key = (rfc, req.stem, i)
+                if key not in rows:
+                    sys.exit(f"not classified in docs/quic-requirements.tsv: {rfc} {req.stem}#{i}")
+                category, note = rows[key]
+                reason = reason_for(rfc, req.stem, i, category, note)
+                if reason:
+                    exceptions.append((s["quote"], reason))
+            if exceptions:
+                out.mkdir(parents=True, exist_ok=True)
+                with open(out / req.name, "w") as f:
+                    f.write("# generated by scripts/duvet-quic-exceptions\n")
+                    f.write(f'target = "{spec["target"]}"\n')
+                    for quote, reason in exceptions:
+                        f.write(f"\n[[exception]]\nquote = {toml_string(quote)}\nreason = {toml_string(reason)}\n")
+                written += len(exceptions)
+    print(f"{written} exceptions written")
+
+
+if __name__ == "__main__":
+    main()

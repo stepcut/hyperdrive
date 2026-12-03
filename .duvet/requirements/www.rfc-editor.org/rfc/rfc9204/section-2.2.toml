@@ -1,0 +1,23 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-2.2"
+
+# Decoder
+#
+#    As in HPACK, the decoder processes a series of representations and
+#    emits the corresponding field sections.  It also processes
+#    instructions received on the encoder stream that modify the dynamic
+#    table.  Note that encoded field sections and encoder stream
+#    instructions arrive on separate streams.  This is unlike HPACK, where
+#    encoded field sections (header blocks) can contain instructions that
+#    modify the dynamic table, and there is no dedicated stream of HPACK
+#    instructions.
+# 
+#    The decoder MUST emit field lines in the order their representations
+#    appear in the encoded field section.
+
+[[spec]]
+level = "MUST"
+quote = '''
+The decoder MUST emit field lines in the order their representations
+appear in the encoded field section.
+'''
+

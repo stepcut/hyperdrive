@@ -1,0 +1,50 @@
+target = "https://www.rfc-editor.org/rfc/rfc9204#section-3.2.2"
+
+# Dynamic Table Capacity and Eviction
+#
+#    The encoder sets the capacity of the dynamic table, which serves as
+#    the upper limit on its size.  The initial capacity of the dynamic
+#    table is zero.  The encoder sends a Set Dynamic Table Capacity
+#    instruction (Section 4.3.1) with a non-zero capacity to begin using
+#    the dynamic table.
+# 
+#    Before a new entry is added to the dynamic table, entries are evicted
+#    from the end of the dynamic table until the size of the dynamic table
+#    is less than or equal to (table capacity - size of new entry).  The
+#    encoder MUST NOT cause a dynamic table entry to be evicted unless
+#    that entry is evictable; see Section 2.1.1.  The new entry is then
+#    added to the table.  It is an error if the encoder attempts to add an
+#    entry that is larger than the dynamic table capacity; the decoder
+#    MUST treat this as a connection error of type
+#    QPACK_ENCODER_STREAM_ERROR.
+# 
+#    A new entry can reference an entry in the dynamic table that will be
+#    evicted when adding this new entry into the dynamic table.
+#    Implementations are cautioned to avoid deleting the referenced name
+#    or value if the referenced entry is evicted from the dynamic table
+#    prior to inserting the new entry.
+# 
+#    Whenever the dynamic table capacity is reduced by the encoder
+#    (Section 4.3.1), entries are evicted from the end of the dynamic
+#    table until the size of the dynamic table is less than or equal to
+#    the new table capacity.  This mechanism can be used to completely
+#    clear entries from the dynamic table by setting a capacity of 0,
+#    which can subsequently be restored.
+
+[[spec]]
+level = "MUST"
+quote = '''
+The
+encoder MUST NOT cause a dynamic table entry to be evicted unless
+that entry is evictable; see Section 2.1.1.
+'''
+
+[[spec]]
+level = "MUST"
+quote = '''
+It is an error if the encoder attempts to add an
+entry that is larger than the dynamic table capacity; the decoder
+MUST treat this as a connection error of type
+QPACK_ENCODER_STREAM_ERROR.
+'''
+
