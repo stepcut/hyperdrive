@@ -329,13 +329,9 @@ permitted pt ty
 -- | A frame's encoding. A STREAM frame always carries its Length (and
 -- its Offset when not 0), so frames can follow it.
 --
--- = https://www.rfc-editor.org/rfc/rfc9000#section-19.19
--- # This SHOULD be a UTF-8 encoded
--- # string [RFC3629], though the frame does not carry information,
--- # such as language tags, that would aid comprehension by any entity
--- # other than the one that created the text.
---
--- (A reason phrase is given as octets; ours are ASCII.)
+-- A reason phrase is written as the octets given. RFC 9000 Section 19.19
+-- says it SHOULD be UTF-8; that is cited where the core makes phrases,
+-- not here, since this function checks nothing about them.
 encodeFrame :: Frame -> ByteString
 encodeFrame f = case f of
   Padding n -> B.replicate n 0

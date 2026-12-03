@@ -53,7 +53,8 @@ adopt p
   | otherwise = Just . PacketKeys <$> newForeignPtr Shim.p_quicKeysFree p
 
 -- | Keys from a traffic secret (RFC 9001, Section 5.1); Nothing if the
--- secret is not one the suite can use.
+-- secret is not as long as the suite's hash (48 octets for AES-256-GCM,
+-- 32 for the others).
 newPacketKeys :: Suite -> ByteString -> IO (Maybe PacketKeys)
 newPacketKeys suite secret = BU.unsafeUseAsCStringLen secret $ \(p, n) ->
   Shim.quicKeysNew (suiteCode suite) (castPtr p) (fromIntegral n) >>= adopt
@@ -62,34 +63,47 @@ newPacketKeys suite secret = BU.unsafeUseAsCStringLen secret $ \(p, n) ->
 nextPacketKeys :: PacketKeys -> IO (Maybe PacketKeys)
 nextPacketKeys (PacketKeys k) = withForeignPtr k Shim.quicKeysNext >>= adopt
 
--- | The five-octet header-protection mask from a 16-octet sample
--- (RFC 9001, Section 5.4), written at the second pointer.
-headerMask :: PacketKeys -> Ptr Word8 -> Ptr Word8 -> IO ()
-headerMask (PacketKeys k) sample mask = withForeignPtr k $ \kp -> Shim.quicHeaderMask kp sample mask
+-- | The five-octet header-protection mask from the 16-octet sample at an
+-- offset in a buffer of the given length (RFC 9001, Section 5.4),
+-- written at the last pointer. False, and nothing read, if the buffer
+-- does not hold the whole sample (Section 5.4.2).
+headerMask :: PacketKeys -> Ptr Word8 -> Int -> Int -> Ptr Word8 -> IO Bool
+headerMask (PacketKeys k) buf len sampleOffset mask
+  | len < 0 || sampleOffset < 0 = pure False
+  | otherwise = withForeignPtr k $ \kp ->
+      (== 0) <$> Shim.quicHeaderMask kp buf (fromIntegral len) (fromIntegral sampleOffset) mask
 {-# INLINE headerMask #-}
 
 -- | Opens a packet in place: the header (associated data) is the first
 -- octets, the protected payload the rest. The plaintext's length, or
 -- Nothing if it does not authenticate.
 openInPlace :: PacketKeys -> Word64 -> Ptr Word8 -> Int -> Int -> IO (Maybe Int)
-openInPlace (PacketKeys k) pn buf hdrLen len = withForeignPtr k $ \kp -> do
-  n <- Shim.quicOpen kp pn buf (fromIntegral hdrLen) (fromIntegral len)
-  pure (if n < 0 then Nothing else Just (fromIntegral n))
+openInPlace (PacketKeys k) pn buf hdrLen len
+  | hdrLen < 0 || len < 0 = pure Nothing
+  | otherwise = withForeignPtr k $ \kp -> do
+      n <- Shim.quicOpen kp pn buf (fromIntegral hdrLen) (fromIntegral len)
+      pure (if n < 0 then Nothing else Just (fromIntegral n))
 {-# INLINE openInPlace #-}
 
 -- | Seals the payload after the header in place; the buffer must have
 -- room for the 16-octet tag. The protected payload's length.
 sealInPlace :: PacketKeys -> Word64 -> Ptr Word8 -> Int -> Int -> Int -> IO (Maybe Int)
-sealInPlace (PacketKeys k) pn buf hdrLen payloadLen cap = withForeignPtr k $ \kp -> do
-  n <- Shim.quicSeal kp pn buf (fromIntegral hdrLen) (fromIntegral payloadLen) (fromIntegral cap)
-  pure (if n < 0 then Nothing else Just (fromIntegral n))
+sealInPlace (PacketKeys k) pn buf hdrLen payloadLen cap
+  | hdrLen < 0 || payloadLen < 0 || cap < 0 = pure Nothing
+  | otherwise = withForeignPtr k $ \kp -> do
+      n <- Shim.quicSeal kp pn buf (fromIntegral hdrLen) (fromIntegral payloadLen) (fromIntegral cap)
+      pure (if n < 0 then Nothing else Just (fromIntegral n))
 {-# INLINE sealInPlace #-}
 
--- | Header protection, applied after sealing, given where the packet
--- number starts (RFC 9001, Section 5.4.1).
-protectHeader :: PacketKeys -> Ptr Word8 -> Int -> IO ()
-protectHeader (PacketKeys k) buf pnOffset = withForeignPtr k $ \kp ->
-  Shim.quicProtectHeader kp buf (fromIntegral pnOffset)
+-- | Header protection, applied after sealing, given the packet's length
+-- and where its packet number starts (RFC 9001, Section 5.4.1). False,
+-- and nothing changed, if the packet is too short to sample (Section
+-- 5.4.2: 4 octets past the packet number's start, then 16).
+protectHeader :: PacketKeys -> Ptr Word8 -> Int -> Int -> IO Bool
+protectHeader (PacketKeys k) buf len pnOffset
+  | len < 0 || pnOffset < 0 = pure False
+  | otherwise = withForeignPtr k $ \kp ->
+      (== 0) <$> Shim.quicProtectHeader kp buf (fromIntegral len) (fromIntegral pnOffset)
 {-# INLINE protectHeader #-}
 
 -- | The client's and the server's Initial secrets from the client's

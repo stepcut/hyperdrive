@@ -359,3 +359,17 @@ why: retry_source_connection_id is present exactly when there was a Retry, and m
 why: parameters at their defaults are not written; others are
 - int pid f d = [ (pid, encodeVarint (f tp)) | f tp /= d ]
 + int pid f d = [ (pid, encodeVarint (f tp)) | f tp /= d, pid /= idMaxIdleTimeout ]
+
+file: src/Hyperdrive/QUIC/Packet.hs
+
+why: a short-header packet needs 20 octets from its packet number on (RFC 9001 Section 5.4.2)
+- | len - (i + 1 + shortDcidLength) < sampleNeeds = Discarded TooShortToSample
++ | len - (i + 1 + shortDcidLength) < sampleNeeds - 1 = Discarded TooShortToSample
+
+why: a long-header packet's Length must leave room for the sample (RFC 9001 Section 5.4.2)
+- | payloadLen < fromIntegral sampleNeeds -> Discarded TooShortToSample
++ | False -> Discarded TooShortToSample
+
+why: the sample is 16 octets, 4 past the packet number's start (RFC 9001 Section 5.4.2)
+- sampleNeeds = 20 :: Int
++ sampleNeeds = 19 :: Int

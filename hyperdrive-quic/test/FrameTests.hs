@@ -26,6 +26,7 @@ frameTests rfc = testGroup "Frame (RFC 9000 Sections 12.4, 19)"
   , testProperty "ACK ranges from any set of packet numbers" prop_ackRanges
   , testProperty "every truncation of a frame is FRAME_ENCODING_ERROR" prop_truncated
   , testProperty "a packet with no frames is PROTOCOL_VIOLATION" (once noFrames)
+  , testProperty "a bad frame after good ones fails the whole packet" prop_goodThenBad
   , testProperty "unknown frame types are FRAME_ENCODING_ERROR; DATAGRAM PROTOCOL_VIOLATION" prop_unknown
   , testProperty "a frame type not in its shortest encoding is PROTOCOL_VIOLATION" prop_longType
   , testProperty "an ACK range below 0 is FRAME_ENCODING_ERROR" (once negativeAck)
@@ -367,3 +368,14 @@ appClose = conjoin
       Right _ -> property (pt `elem` [ZeroRtt, OneRtt])
       Left (FrameError c _ _) -> property (pt `elem` [Initial, Handshake]) .&&. c === protocolViolation
   | pt <- [Initial, Handshake, ZeroRtt, OneRtt] ]
+
+-- | The payload is decoded whole before anything acts on it, so frames
+-- before a malformed one are not returned (docs/quic-design.md, second
+-- review CONCERN 12).
+prop_goodThenBad :: [F] -> Property
+prop_goodThenBad fs0 = not (null fs0) ==>
+  let good = encodeFrames [ f | F f <- fs0 ]
+      bad = encodeVarint 0x18 <> encodeVarint 1 <> encodeVarint 0 <> B.singleton 0   -- NEW_CONNECTION_ID, length 0
+  in case decodeFrames OneRtt (good <> bad) of
+       Left (FrameError code _ _) -> code === frameEncodingError
+       other -> counterexample (show other) False

@@ -30,6 +30,9 @@ packetProtectionTests rfc = testGroup "QUIC packet protection (RFC 9001 Section 
   , testProperty "sealed and opened again, for each suite" prop_roundTrip
   , testProperty "short headers sealed and opened again, five bits masked" prop_shortRoundTrip
   , testProperty "any change to a sealed packet fails to open" prop_tampered
+  , testProperty "a packet too short to sample is refused, not read past" (once tooShortToSample)
+  , testProperty "secrets not as long as the suite's hash are refused" (once secretLengths)
+  , testProperty "sealing without room for the tag is refused" (once sealRoom)
   , testProperty "the next generation: new key and IV, the same header key, opening only its own" prop_nextGeneration
   ]
 
@@ -91,27 +94,30 @@ openWith :: PacketKeys -> PacketKeys -> B.ByteString -> Int -> Word64 -> IO (May
 openWith maskKeys keys packet pnOffset pn = withPacket packet 2048 $ \p -> do
   fp <- mallocForeignPtrBytes 5
   withForeignPtr fp $ \mask -> do
-    headerMask maskKeys (p `plusPtr` (pnOffset + 4)) mask
-    b0 <- peekByteOff p 0 :: IO Word8
-    m0 <- peekByteOff mask 0 :: IO Word8
-    let first = b0 `xor` (m0 .&. (if testBit b0 7 then 0x0f else 0x1f))
-        pnLen = fromIntegral (first .&. 3) + 1
-    pokeByteOff p 0 first
-    mapM_ (\i -> do
-              b <- peekByteOff p (pnOffset + i) :: IO Word8
-              m <- peekByteOff mask (1 + i) :: IO Word8
-              pokeByteOff p (pnOffset + i) (b `xor` m)) [0 .. pnLen - 1]
-    let hdr = pnOffset + pnLen
-    r <- openInPlace keys pn p hdr (B.length packet)
-    case r of
-      Nothing -> pure Nothing
-      Just n -> Just <$> ((,) <$> B.packCStringLen (castPtr p, hdr) <*> B.packCStringLen (castPtr (p `plusPtr` hdr), n))
+    sampled <- headerMask maskKeys p (B.length packet) (pnOffset + 4) mask
+    if not sampled then pure Nothing else unmaskAndOpen p mask
+  where
+    unmaskAndOpen p mask = do
+      b0 <- peekByteOff p 0 :: IO Word8
+      m0 <- peekByteOff mask 0 :: IO Word8
+      let first = b0 `xor` (m0 .&. (if testBit b0 7 then 0x0f else 0x1f))
+          pnLen = fromIntegral (first .&. 3) + 1
+      pokeByteOff p 0 first
+      mapM_ (\i -> do
+                b <- peekByteOff p (pnOffset + i) :: IO Word8
+                m <- peekByteOff mask (1 + i) :: IO Word8
+                pokeByteOff p (pnOffset + i) (b `xor` m)) [0 .. pnLen - 1]
+      let hdr = pnOffset + pnLen
+      r <- openInPlace keys pn p hdr (B.length packet)
+      case r of
+        Nothing -> pure Nothing
+        Just n -> Just <$> ((,) <$> B.packCStringLen (castPtr p, hdr) <*> B.packCStringLen (castPtr (p `plusPtr` hdr), n))
 
 seal :: PacketKeys -> B.ByteString -> B.ByteString -> Int -> Word64 -> IO B.ByteString
 seal keys header payload pnOffset pn = withPacket (header <> payload) 2048 $ \p -> do
   n <- fromJust <$> sealInPlace keys pn p (B.length header) (B.length payload) 2048
-  protectHeader keys p pnOffset
-  B.packCStringLen (castPtr p, B.length header + n)
+  protected <- protectHeader keys p (B.length header + n) pnOffset
+  if protected then B.packCStringLen (castPtr p, B.length header + n) else pure B.empty
 
 ------------------------------------------------------------------------
 
@@ -264,3 +270,38 @@ prop_nextGeneration = forAll suiteSecret $ \(suite, secret) -> forAll packetPart
     -- "The header protection key is not updated." (Section 6.1)
     assert (key1 /= key2 && iv1 /= iv2 && hp1 == hp2)
     assert (byOld == Nothing && byNew == Just (withPn, payload) && unmaskedByOld == byNew)
+
+-- | The sample is 16 octets, 4 past the packet number's start: a buffer
+-- one octet short is refused by both the mask and header protection,
+-- and one long enough is not.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-5.4.2
+-- # An endpoint MUST discard packets that are not long enough to contain
+-- # a complete sample.
+tooShortToSample :: Property
+tooShortToSample = monadicIO $ do
+  k <- run (fromJust <$> newPacketKeys AES128GCM (B.replicate 32 7))
+  results <- run $ withPacket (B.replicate 64 0xc3) 64 $ \p -> do
+    fp <- mallocForeignPtrBytes 5
+    withForeignPtr fp $ \mask -> do
+      shortMask <- headerMask k p 23 8 mask        -- sample at 8 needs 24
+      fullMask <- headerMask k p 24 8 mask
+      shortProtect <- protectHeader k p 23 4       -- pn at 4 needs 24
+      fullProtect <- protectHeader k p 24 4
+      negative <- headerMask k p (-1) 0 mask
+      pure (shortMask, fullMask, shortProtect, fullProtect, negative)
+  assert (results == (False, True, False, True, False))
+
+secretLengths :: Property
+secretLengths = monadicIO $ do
+  ok <- run $ mapM (\(suite, n) -> (\r -> maybe False (const True) r) <$> newPacketKeys suite (B.replicate n 1))
+    [ (AES128GCM, 32), (AES128GCM, 31), (AES128GCM, 48), (AES256GCM, 48), (AES256GCM, 32)
+    , (ChaCha20Poly1305, 32), (ChaCha20Poly1305, 33) ]
+  assert (ok == [True, False, False, True, False, True, False])
+
+sealRoom :: Property
+sealRoom = monadicIO $ do
+  k <- run (fromJust <$> newPacketKeys AES128GCM (B.replicate 32 7))
+  results <- run $ withPacket (B.replicate 100 1) 100 $ \p ->
+    (,,) <$> sealInPlace k 0 p 20 60 95 <*> sealInPlace k 0 p 20 60 96 <*> sealInPlace k 0 p 20 60 (-1)
+  assert (results == (Nothing, Just 76, Nothing))

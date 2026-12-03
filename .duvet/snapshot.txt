@@ -2053,10 +2053,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    MAY generate a connection error of type PROTOCOL_VIOLATION.
 
   SECTION: [CONNECTION_CLOSE Frames](#section-19.19)
-    TEXT[!SHOULD,implementation]: This SHOULD be a UTF-8 encoded
-    TEXT[!SHOULD,implementation]:       string [RFC3629], though the frame does not carry information,
-    TEXT[!SHOULD,implementation]:       such as language tags, that would aid comprehension by any entity
-    TEXT[!SHOULD,implementation]:       other than the one that created the text.
+    TEXT[!SHOULD]: This SHOULD be a UTF-8 encoded
+    TEXT[!SHOULD]:       string [RFC3629], though the frame does not carry information,
+    TEXT[!SHOULD]:       such as language tags, that would aid comprehension by any entity
+    TEXT[!SHOULD]:       other than the one that created the text.
 
   SECTION: [HANDSHAKE_DONE Frames](#section-19.20)
     TEXT[!MUST]: Servers MUST
@@ -2380,8 +2380,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MUST,exception]:    algorithm MUST be specified for the AEAD used with that cipher suite.
 
   SECTION: [Header Protection Sample](#section-5.4.2)
-    TEXT[!MUST]:    An endpoint MUST discard packets that are not long enough to contain
-    TEXT[!MUST]:    a complete sample.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST discard packets that are not long enough to contain
+    TEXT[!MUST,implementation,test]:    a complete sample.
 
   SECTION: [Receiving Protected Packets](#section-5.5)
     TEXT[!MUST]:    Once an endpoint successfully receives a packet with a given packet

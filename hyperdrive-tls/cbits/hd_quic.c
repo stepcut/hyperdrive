@@ -59,7 +59,9 @@ static int expand_label(int suite, const uint8_t *secret, size_t secret_len,
 }
 
 hd_quic_keys *hd_quic_keys_new(int suite, const uint8_t *secret, size_t secret_len) {
-  if (secret_len > sizeof(((hd_quic_keys *)0)->secret)) return NULL;
+  /* a traffic secret is as long as the suite's hash: SHA-384 for
+   * AES-256-GCM, SHA-256 for the others */
+  if (secret_len != (suite == SUITE_AES256 ? 48 : 32)) return NULL;
   hd_quic_keys *k = calloc(1, sizeof *k);
   if (!k) return NULL;
   const EVP_AEAD *aead = suite == SUITE_AES128 ? EVP_aead_aes_128_gcm()
@@ -114,8 +116,11 @@ void hd_quic_keys_export(const hd_quic_keys *k, uint8_t *key, uint8_t *iv, uint8
   memcpy(hp, k->hp, k->suite == SUITE_AES128 ? 16 : 32);
 }
 
-/* RFC 9001 Section 5.4.3 (AES) and 5.4.4 (ChaCha20): five octets. */
-void hd_quic_hp_mask(const hd_quic_keys *k, const uint8_t *sample, uint8_t *mask) {
+/* RFC 9001 Section 5.4.3 (AES) and 5.4.4 (ChaCha20): five octets from
+ * the 16-octet sample at buf[sample_offset]. Refuses (-1) a buffer that
+ * does not hold the whole sample, so a short packet is never read past
+ * its end (Section 5.4.2; the pure core discards such packets first). */
+static void mask_from_sample(const hd_quic_keys *k, const uint8_t *sample, uint8_t *mask) {
   if (k->suite == SUITE_CHACHA) {
     static const uint8_t zeros[5] = {0};
     uint32_t counter = (uint32_t)sample[0] | (uint32_t)sample[1] << 8
@@ -126,6 +131,13 @@ void hd_quic_hp_mask(const hd_quic_keys *k, const uint8_t *sample, uint8_t *mask
     AES_encrypt(sample, block, &k->hp_aes);
     memcpy(mask, block, 5);
   }
+}
+
+int hd_quic_hp_mask(const hd_quic_keys *k, const uint8_t *buf, size_t len, size_t sample_offset,
+                    uint8_t *mask) {
+  if (sample_offset > len || len - sample_offset < 16) return -1;
+  mask_from_sample(k, buf + sample_offset, mask);
+  return 0;
 }
 
 static void nonce_for(const hd_quic_keys *k, uint64_t pn, uint8_t *nonce) {
@@ -139,7 +151,7 @@ static void nonce_for(const hd_quic_keys *k, uint64_t pn, uint8_t *nonce) {
 long hd_quic_open(const hd_quic_keys *k, uint64_t pn, uint8_t *buf, size_t hdr_len, size_t len) {
   uint8_t nonce[12];
   size_t out_len;
-  if (len < hdr_len + 16) return -1;
+  if (hdr_len > len || len - hdr_len < 16) return -1;
   nonce_for(k, pn, nonce);
   if (!EVP_AEAD_CTX_open(&k->aead, buf + hdr_len, &out_len, len - hdr_len, nonce, 12,
                          buf + hdr_len, len - hdr_len, buf, hdr_len)) return -1;
@@ -153,7 +165,7 @@ long hd_quic_seal(const hd_quic_keys *k, uint64_t pn, uint8_t *buf, size_t hdr_l
                   size_t payload_len, size_t cap) {
   uint8_t nonce[12];
   size_t out_len;
-  if (cap < hdr_len + payload_len + 16) return -1;
+  if (hdr_len > cap || payload_len > cap - hdr_len || cap - hdr_len - payload_len < 16) return -1;
   nonce_for(k, pn, nonce);
   if (!EVP_AEAD_CTX_seal(&k->aead, buf + hdr_len, &out_len, cap - hdr_len, nonce, 12,
                          buf + hdr_len, payload_len, buf, hdr_len)) return -1;
@@ -161,13 +173,17 @@ long hd_quic_seal(const hd_quic_keys *k, uint64_t pn, uint8_t *buf, size_t hdr_l
 }
 
 /* Header protection applied after sealing (Section 5.4.1). pn_offset is
- * where the packet number starts; its length is in the first octet. */
-void hd_quic_protect_header(const hd_quic_keys *k, uint8_t *buf, size_t pn_offset) {
+ * where the packet number starts; its length is in the first octet. The
+ * sample is 4 octets past pn_offset; refuses (-1) a packet too short for
+ * it (Section 5.4.2). */
+int hd_quic_protect_header(const hd_quic_keys *k, uint8_t *buf, size_t len, size_t pn_offset) {
   uint8_t mask[5];
+  if (len == 0 || pn_offset > len || len - pn_offset < 20) return -1;
   size_t pn_len = (buf[0] & 0x03) + 1;
-  hd_quic_hp_mask(k, buf + pn_offset + 4, mask);
+  mask_from_sample(k, buf + pn_offset + 4, mask);
   buf[0] ^= mask[0] & ((buf[0] & 0x80) ? 0x0f : 0x1f);
   for (size_t i = 0; i < pn_len; i++) buf[pn_offset + i] ^= mask[1 + i];
+  return 0;
 }
 
 /* Initial secrets from the client's Destination Connection ID (RFC 9001

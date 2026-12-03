@@ -301,7 +301,7 @@ rfc9000	section-12.4	2	MUST	MECHANICAL	empty payload is PROTOCOL_VIOLATION
 rfc9000	section-12.4	3	MUST	MECHANICAL	frame not allowed in packet type is PROTOCOL_VIOLATION
 rfc9000	section-12.4	4	MUST	MECHANICAL	unknown frame type is FRAME_ENCODING_ERROR
 rfc9000	section-12.4	5	MUST	MECHANICAL	shortest frame-type encoding when sending
-rfc9000	section-12.4	6	MAY	GAP	accept or refuse over-long frame-type encodings; see GAP-6
+rfc9000	section-12.4	6	MAY	GAP	accept or refuse over-long frame-type encodings; see GAP-6. Resolved: refused as PROTOCOL_VIOLATION (Frame.hs)
 rfc9000	section-12.5	1	MAY	MECHANICAL	PADDING/PING/CRYPTO in any space
 rfc9000	section-12.5	2	MAY	MECHANICAL	0x1c in any space
 rfc9000	section-12.5	3	MUST	MECHANICAL	0x1d only in application space
@@ -448,7 +448,7 @@ rfc9000	section-19.3.1	1	MUST	MECHANICAL	negative computed packet number → FRA
 rfc9000	section-19.4	1	MUST	COVERED MD3	stream-state error table: STREAM_STATE_ERROR
 rfc9000	section-19.5	1	MUST	COVERED MD3	
 rfc9000	section-19.5	2	MUST	COVERED MD3	
-rfc9000	section-19.6	1	MUST	COVERED Q9	any such offset exceeds Q9's 16 KiB CRYPTO bound → CRYPTO_BUFFER_EXCEEDED (either code allowed)
+rfc9000	section-19.6	1	MUST	COVERED Q9	the frame codec refuses an offset plus length past 2^62 - 1 as FRAME_ENCODING_ERROR (Frame.hs); Q9's 16 KiB CRYPTO bound, CRYPTO_BUFFER_EXCEEDED, is the core's (either code allowed)
 rfc9000	section-19.7	1	MUST	EXCLUDED-FEATURE	NEW_TOKEN issuing
 rfc9000	section-19.7	2	MUST	CLIENT	
 rfc9000	section-19.7	3	MUST	CLIENT	

@@ -383,8 +383,15 @@ and randomness given to it.**
   Only arithmetic is in C. Key choice and packet-number recovery are
   where duvet, mutants and the simulator reach them (second review
   CONCERN 17).
-- **Sealing:** one call per datagram, covering all its coalesced
-  packets.
+- **Sealing:** two calls per packet: the AEAD seal, then header
+  protection. A datagram's coalesced packets are sealed one by one and
+  joined (decided 2026-12-03, after Fable's review of step 1).
+  - This replaces "one call per datagram". A C call costs 2-5 ns against
+    about 280 ns to seal a 1200-octet packet (step 0's timing), and most
+    datagrams carry one packet; a batch call would add C logic that
+    mutants and duvet reach less easily.
+  - If GSO's measurements show the calls matter, a batch call can be
+    added then, without changing the core.
 - **Keys** are handles to C state; Haskell never sees the secrets.
   - Today the shim copies the secrets out to Haskell
     (`hd_tls_quic_secret`, `hyperdrive-tls/cbits/hd_tls.h:51`; `data
@@ -1340,7 +1347,7 @@ first.
 | a new connection (Q2, Q7) | dispatcher: `EDatagram` → `endpointStep` (`admit` with `AdmissionSettings` and `AdmissionState`) → `EMakeIds` → `EndpointShell.makeIds` → `EIdsMade` → `EAccepted NewConn` → driver forks the owner: `newConn`, `Shell.setTransportParameters (ourTransportParameters c)`, then `receive` of the first datagram |
 | a datagram for a connection (Q3) | `EDatagram` → `ERoute` → owner's inbox → `receive`: `DatagramArrived PathInfo`, `headerMask`, `planOpen c PathInfo`, `aeadOpen`, then `PacketOpened` or `PacketUndecryptable` |
 | amplification credit (Q10) | `DatagramArrived PathInfo size` counts for a path the core already has; a new address gets a path only after an authenticated packet (`PathNew`) |
-| sealing, coalescing, GSO batches (Q4, Q16) | `Transmit PathId [OutDatagram]` → `perform` → `Shell.sealDatagram` (one call per datagram) → driver `sendmsg` → `Sent` or `SendFailed` |
+| sealing, coalescing, GSO batches (Q4, Q16) | `Transmit PathId [OutDatagram]` → `perform` → `Shell.sealPacket` for each packet, joined in order → driver `sendmsg` → `Sent` or `SendFailed` |
 | the TLS handshake (Q2) | `TlsProvide` → `perform` → `Shell.tlsProvide` → `Tls [TlsEvent]` (send octets, keys as `KeyHandle`s, ALPN and the client's parameters, alerts) |
 | key update and limits (Q4) | `DeriveNextKeys h` → `perform` → `Shell.nextKeys` → `KeysDerived old new`; `KeysDiscard` → `Shell.discardKeys`; `PacketUndecryptable` counts toward the integrity limit; the core chooses handles in `planOpen` and `OutPacket.outKey` |
 | HANDSHAKE_DONE, confirmation (Q4) | `HandshakeConfirmed` → `perform` → `Shell.tlsFree`; `ToEndpoint HandshakeDone` → handshake count |

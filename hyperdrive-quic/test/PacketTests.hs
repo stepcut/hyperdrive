@@ -43,6 +43,7 @@ packetTests rfc9000 rfc9001 = testGroup "Packet (RFC 9000 Section 17)"
     , testProperty "an Initial's token is read, and a token past the end is Truncated" prop_initialToken
     , testProperty "a Retry too short for its tag is Truncated" prop_retryShort
     , testProperty "a short header's spin and key phase bits are written" prop_shortBits
+    , testProperty "a packet too short to sample is discarded, at 19 octets and not 20" (once tooShortToSample)
     ]
   ]
 
@@ -205,7 +206,9 @@ data Long = Long PacketType B.ByteString B.ByteString Int Word64 Int
 instance Arbitrary Long where
   arbitrary = do
     ty <- elements [Initial, ZeroRtt, Handshake]
-    Long ty <$> cid <*> cid <*> choose (1, 4) <*> (fromIntegral <$> choose (0, 1000 :: Int)) <*> choose (0, 300)
+    n <- choose (1, 4)
+    -- at least 20 octets from the packet number on (RFC 9001 Section 5.4.2)
+    Long ty <$> cid <*> cid <*> pure n <*> (fromIntegral <$> choose (0, 1000 :: Int)) <*> choose (20 - n, 300)
     where cid = B.pack <$> (choose (0, 20) >>= vector)
 
 encodeLong :: Long -> B.ByteString
@@ -241,7 +244,7 @@ rawLong :: Word32 -> Word8 -> Int -> Int -> B.ByteString
 rawLong v first dl sl = B.concat
   [ B.singleton first, B.pack [fromIntegral (v `shiftR` s) | s <- [24, 16, 8, 0]]
   , B.singleton (fromIntegral dl), B.replicate dl 1, B.singleton (fromIntegral sl), B.replicate sl 2
-  , B.pack [0, 0x40, 0x10], B.replicate 16 0 ]
+  , B.pack [0, 0x40, 0x14], B.replicate 20 0 ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2
 -- # Endpoints that receive a version 1 long header with a
@@ -362,7 +365,7 @@ rawInitial token payload = B.concat
       | otherwise = B.pack [0x40 .|. fromIntegral (n `shiftR` 8), fromIntegral n]
 
 prop_initialToken :: Property
-prop_initialToken = forAll (choose (0, 200)) $ \n -> forAll (choose (1, 100)) $ \payload ->
+prop_initialToken = forAll (choose (0, 200)) $ \n -> forAll (choose (20, 100)) $ \payload ->
   let token = B.replicate n 0x5a
       bs = rawInitial token payload
   in (case parsePacket 8 bs 0 of
@@ -407,3 +410,18 @@ pnLengthEdges = conjoin
   [ packetNumberLengthFor (half - 2) Nothing === n .&&. packetNumberLengthFor (half - 1) Nothing === min 4 (n + 1)
   | n <- [1, 2, 3]
   , let half = 1 `shiftL` (8 * n - 1) :: Word64 ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-5.4.2
+-- # An endpoint MUST discard packets that are not long enough to contain
+-- # a complete sample.
+tooShortToSample :: Property
+tooShortToSample = conjoin
+  [ parsePacket 8 (longOf 19) 0 === Discarded TooShortToSample
+  , isParsed (parsePacket 8 (longOf 20) 0)
+  , parsePacket 8 (shortOf 19) 0 === Discarded TooShortToSample
+  , isParsed (parsePacket 8 (shortOf 20) 0) ]
+  where
+    longOf n = longHeader Handshake (B.replicate 8 1) (B.replicate 8 2) 1 0 (n - 1) <> B.replicate (n - 1) 0
+    shortOf n = B.pack (0x40 : replicate 8 1) <> B.replicate n 0
+    isParsed (Parsed _) = property True
+    isParsed other = counterexample (show other) False

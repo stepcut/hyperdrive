@@ -2,9 +2,10 @@
 #
 # Not mutated, since AWS-LC makes the same check itself (each tried: it
 # survived): SSL_CTX_check_private_key (SSL_CTX_use_PrivateKey refuses a
-# key that is not the certificate's) and the QUIC flight bound
-# (SSL_provide_quic_data refuses more). Both kept, as checks that do not
-# depend on the library's.
+# key that is not the certificate's), the QUIC flight bound
+# (SSL_provide_quic_data refuses more), and hd_quic_seal's room for the
+# tag (EVP_AEAD_CTX_seal refuses a max_out_len too small). All kept, as
+# checks that do not depend on the library's.
 
 file: cbits/hd_tls.c
 why: our order of ciphers and groups, not the client's (T2)
@@ -189,3 +190,21 @@ why: the Retry key and nonce are derived from the RFC's secret (RFC 9001 Section
 why: an AES-256 suite's header key is 32 octets (RFC 9001 Section 5.4.3)
 - size_t hp_len = suite == SUITE_AES128 ? 16 : 32;
 + size_t hp_len = 16;
+
+why: the header mask needs all 16 octets of the sample in the buffer (RFC 9001 Section 5.4.2)
+- if (sample_offset > len || len - sample_offset < 16) return -1;
++ if (sample_offset > len || len - sample_offset < 15) return -1;
+
+why: header protection needs 20 octets from the packet number on (RFC 9001 Section 5.4.2)
+- if (len == 0 || pn_offset > len || len - pn_offset < 20) return -1;
++ if (len == 0 || pn_offset > len || len - pn_offset < 19) return -1;
+
+why: a traffic secret is as long as the suite's hash
+- if (secret_len != (suite == SUITE_AES256 ? 48 : 32)) return NULL;
++ if (secret_len > 48) return NULL;
+
+file: src/Hyperdrive/TLS/QUIC.hs
+
+why: a negative length is refused before it becomes a huge size_t
+- | len < 0 || sampleOffset < 0 = pure False
++ | sampleOffset < 0 = pure False

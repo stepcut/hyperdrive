@@ -77,6 +77,7 @@ data Discard
   = Truncated              -- ^ the header or the Length runs past the datagram
   | FixedBitZero
   | ConnectionIdTooLong
+  | TooShortToSample       -- ^ fewer than 20 octets from the packet number on (RFC 9001 Section 5.4.2)
   deriving (Eq, Show)
 
 -- | The packet at an offset. A short header's Destination Connection
@@ -103,6 +104,7 @@ parsePacket shortDcidLength bs i
     short
       | not fixedBit = Discarded FixedBitZero
       | i + 1 + shortDcidLength > len = Discarded Truncated
+      | len - (i + 1 + shortDcidLength) < sampleNeeds = Discarded TooShortToSample
       | otherwise = Parsed Packet
           { packetType = OneRtt
           , packetDcid = slice (i + 1) shortDcidLength
@@ -161,9 +163,18 @@ parsePacket shortDcidLength bs i
       Incomplete -> Discarded Truncated
       Decoded payloadLen pnAt
         | payloadLen > fromIntegral (len - pnAt) -> Discarded Truncated
+        | payloadLen < fromIntegral sampleNeeds -> Discarded TooShortToSample
         | otherwise -> Parsed Packet
             { packetType = ty, packetDcid = dcid, packetScid = scid, packetToken = token
             , packetNumberOffset = pnAt, packetEnd = pnAt + fromIntegral payloadLen }
+    -- Header protection samples 16 octets, 4 past the packet number's
+    -- start (RFC 9001 Section 5.4.2), so a packet must have 20 octets
+    -- from there. Senders pad to make it so.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9001#section-5.4.2
+    -- # An endpoint MUST discard packets that are not long enough to contain
+    -- # a complete sample.
+    sampleNeeds = 20 :: Int
     slice at n = BU.unsafeTake n (BU.unsafeDrop at bs)
     word32At at = foldl (\acc k -> acc `shiftL` 8 .|. fromIntegral (BU.unsafeIndex bs (at + k))) 0 [0 .. 3]
 
@@ -245,6 +256,12 @@ decodePacketNumber largest truncated nbits
 -- # use a large enough packet number encoding to allow the packet number
 -- # to be recovered even if the packet arrives after packets that are
 -- # sent afterwards.
+--
+-- This follows Section 17.1's normative text ("more than twice as large
+-- a range"), and Appendix A.2's pseudocode only approximately: at an
+-- exact power of two, A.2's "log(num_unacked, 2) + 1" bits is one bit
+-- short of more than twice the range, and this picks the next length.
+-- The longer choice is the safe one.
 packetNumberLengthFor :: Word64 -> Maybe Word64 -> Int
 packetNumberLengthFor pn largestAcked = go 1
   where

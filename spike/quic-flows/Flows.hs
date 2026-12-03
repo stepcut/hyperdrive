@@ -127,7 +127,7 @@ connShell :: World -> Shell IO
 connShell w = Shell
   { headerMask   = \_ _ -> pure (B.replicate 5 '\0')
   , aeadOpen     = \_ _ _ ct -> pure (if B.take 1 ct == B.pack "U" then Nothing else Just ct)
-  , sealDatagram = \ps -> do note w "sealDatagram"; pure (B.concat [outHeader p <> outPayload p | p <- ps])
+  , sealPacket   = \p -> do note w "sealPacket"; pure (outHeader p <> outPayload p)
   , nextKeys     = \(KeyHandle k) -> do note w "nextKeys"; pure (KeyHandle (k + 1))
   , discardKeys  = \_ -> note w "discardKeys"
   , setTransportParameters = \tp -> note w ("setTransportParameters " ++ B.unpack tp)
@@ -203,7 +203,7 @@ output w h o = \case
     case M.lookup pid paths of
       Nothing -> note w ("Transmit on unknown path " ++ show pid)
       Just p -> do
-        sent <- mapM (\(OutDatagram ps) -> sealDatagram (connShell w) ps) ds
+        sent <- mapM (\(OutDatagram ps) -> B.concat <$> mapM (sealPacket (connShell w)) ps) ds
         let (ok, rest) = span ((<= wSendMax w) . B.length) sent
         modifyIORef' (wSocket w) (++ map ((,) p) ok)
         deliver w h (Sent pid (length ok))

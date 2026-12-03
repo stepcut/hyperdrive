@@ -86,9 +86,12 @@ data Shell m = Shell
   { headerMask   :: KeyHandle -> ByteString -> m ByteString          -- 5-octet mask from the 16-octet sample
   , aeadOpen     :: KeyHandle -> PacketNumber -> ByteString -> ByteString -> m (Maybe ByteString)
       -- header (AAD), ciphertext; opened in place
-  , sealDatagram :: [OutPacket] -> m ByteString
-      -- one C call per datagram: seals and header-protects each packet
-      -- with its own handle, coalesced in order (Q4; third review CONCERN 7)
+  , sealPacket   :: OutPacket -> m ByteString
+      -- one packet: the AEAD seal, then header protection, two C calls;
+      -- the glue joins a datagram's packets in order (Q4, decided
+      -- 2026-12-03 after Fable's review of step 1: a C call costs 2-5 ns
+      -- against about 280 ns of sealing, so a batch call is not worth
+      -- its C logic until GSO measurements say otherwise)
   , nextKeys     :: KeyHandle -> m KeyHandle                          -- RFC 9001 §6, "quic ku"
   , discardKeys  :: KeyHandle -> m ()
   , setTransportParameters :: ByteString -> m ()
@@ -108,7 +111,7 @@ data TlsEvent
   | TlsAlert Word8                             -- becomes 0x0100 + alert (RFC 9001 §4.8)
   deriving (Show)
 
--- | A plaintext packet the core built; `sealDatagram` protects it.
+-- | A plaintext packet the core built; `sealPacket` protects it.
 data OutPacket = OutPacket
   { outKey     :: KeyHandle
   , outNumber  :: PacketNumber

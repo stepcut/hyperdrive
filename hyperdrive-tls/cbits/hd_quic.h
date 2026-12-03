@@ -14,11 +14,12 @@ hd_quic_keys *hd_quic_keys_new(int suite, const uint8_t *secret, size_t secret_l
 hd_quic_keys *hd_quic_keys_next(const hd_quic_keys *k);
 void hd_quic_keys_free(hd_quic_keys *k);
 
-void hd_quic_hp_mask(const hd_quic_keys *k, const uint8_t *sample, uint8_t *mask);
+int hd_quic_hp_mask(const hd_quic_keys *k, const uint8_t *buf, size_t len, size_t sample_offset,
+                    uint8_t *mask);
 long hd_quic_open(const hd_quic_keys *k, uint64_t pn, uint8_t *buf, size_t hdr_len, size_t len);
 long hd_quic_seal(const hd_quic_keys *k, uint64_t pn, uint8_t *buf, size_t hdr_len,
                   size_t payload_len, size_t cap);
-void hd_quic_protect_header(const hd_quic_keys *k, uint8_t *buf, size_t pn_offset);
+int hd_quic_protect_header(const hd_quic_keys *k, uint8_t *buf, size_t len, size_t pn_offset);
 
 int hd_quic_initial_secrets(const uint8_t *dcid, size_t dcid_len, uint8_t *client32, uint8_t *server32);
 int hd_quic_retry_tag(const uint8_t *pseudo, size_t len, uint8_t *tag16);
