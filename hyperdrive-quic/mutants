@@ -53,3 +53,105 @@ why: a four-octet integer starts with 10
 why: the octets are written most significant first
 - byte k = fromIntegral (v `shiftR` (8 * (n - 1 - k))) :: Word8
 + byte k = fromIntegral (v `shiftR` (8 * k)) :: Word8
+
+file: src/Hyperdrive/QUIC/Packet.hs
+
+why: the Fixed Bit is the second most significant bit (RFC 9000 Sections 17.2, 17.3.1)
+- fixedBit = testBit b0 6
++ fixedBit = testBit b0 5
+
+why: a short header with a zero Fixed Bit is discarded (Section 17.3.1)
+- | not fixedBit = Discarded FixedBitZero
++ | False = Discarded FixedBitZero
+
+why: a version 1 long header with a zero Fixed Bit is discarded (Section 17.2)
+- else if not fixedBit then Discarded FixedBitZero
++ else if False then Discarded FixedBitZero
+
+why: version 0 is Version Negotiation, which a server never answers (RFC 8999 Section 6)
+- else if version == 0 then VersionNegotiationReceived
++ else if False then VersionNegotiationReceived
+
+why: a version we do not speak is read by the invariants only, so that it can be answered (Section 17.2)
+- else if version /= version1 then OtherVersion version dcid scid
++ else if False then OtherVersion version dcid scid
+
+why: a version 1 Source Connection ID over 20 octets is dropped too (Section 17.2)
+- else if dcidLen > maxConnectionIdLength || scidLen > maxConnectionIdLength
++ else if dcidLen > maxConnectionIdLength
+
+why: version 1's connection IDs are at most 20 octets (Section 17.2)
+- maxConnectionIdLength = 20
++ maxConnectionIdLength = 21
+
+why: a Length cannot run past the datagram
+- | payloadLen > fromIntegral (len - pnAt) -> Discarded Truncated
++ | False -> Discarded Truncated
+
+why: a Retry ends in a 16-octet integrity tag (Section 17.2.5)
+- | len - at < 16 -> Discarded Truncated
++ | len - at < 15 -> Discarded Truncated
+
+why: the Long Packet Type is the two bits after the Fixed Bit (Section 17.2)
+- v1 (toEnum (fromIntegral ((b0 `shiftR` 4) .&. 0x03))) dcid scid rest
++ v1 (toEnum (fromIntegral ((b0 `shiftR` 3) .&. 0x03))) dcid scid rest
+
+why: a long header's Reserved Bits are 0x0c (Section 17.2)
+- | testBit b 7 = b .&. 0x0c == 0   -- long header
++ | testBit b 7 = b .&. 0x08 == 0   -- long header
+
+why: a short header's Reserved Bits are 0x18 (Section 17.3.1)
+- | otherwise = b .&. 0x18 == 0     -- short header
++ | otherwise = b .&. 0x10 == 0     -- short header
+
+why: the Key Phase bit is 0x04 (Section 17.3.1)
+- keyPhase b = testBit b 2
++ keyPhase b = testBit b 3
+
+why: the Packet Number Length is two bits (Section 17.2)
+- packetNumberLength b = fromIntegral (b .&. 0x03) + 1
++ packetNumberLength b = fromIntegral (b .&. 0x07) + 1
+
+why: a candidate a half window below the expected number moves up a window (Appendix A.3)
+- | candidate + hwin <= expected && candidate < (1 `shiftL` 62) - win = candidate + win
++ | candidate + hwin < expected && candidate < (1 `shiftL` 62) - win = candidate + win
+
+why: a candidate more than a half window above the expected number moves down a window (Appendix A.3)
+- | candidate > expected + hwin && candidate >= win = candidate - win
++ | candidate >= expected + hwin && candidate >= win = candidate - win
+
+why: the expected packet number is one past the largest (Appendix A.3)
+- expected = maybe 0 (+ 1) largest
++ expected = maybe 0 id largest
+
+why: the encoding represents more than twice the unacknowledged range (Section 17.1)
+- | 2 * unacked < 1 `shiftL` (8 * n) = n
++ | unacked < 1 `shiftL` (8 * n) = n
+
+why: with nothing acknowledged, every packet number so far is unacknowledged (Appendix A.2)
+- unacked = maybe (pn + 1) (pn -) largestAcked
++ unacked = maybe pn (pn -) largestAcked
+
+why: a long header starts with the Header Form and Fixed Bits (Section 17.2)
+- [ B.singleton (0xc0 .|. typeBits `shiftL` 4 .|. fromIntegral (pnLen - 1))
++ [ B.singleton (0x80 .|. typeBits `shiftL` 4 .|. fromIntegral (pnLen - 1))
+
+why: only an Initial has a token field (Section 17.2.2)
+- , if ty == Initial then encodeVarint 0 else B.empty
++ , encodeVarint 0
+
+why: a Handshake packet's type is 2 (Section 17.2.4)
+- Handshake -> 2
++ Handshake -> 3
+
+why: a short header has the Fixed Bit (Section 17.3.1)
+- [ B.singleton (0x40 .|. bit spin 0x20 .|. bit phase 0x04 .|. fromIntegral (pnLen - 1))
++ [ B.singleton (0x00 .|. bit spin 0x20 .|. bit phase 0x04 .|. fromIntegral (pnLen - 1))
+
+why: Version Negotiation sets 0x40, as if it had the Fixed Bit (Section 17.2.1)
+- [ B.singleton (0xc0 .|. (random .&. 0x3f))
++ [ B.singleton (0x80 .|. (random .&. 0x3f))
+
+why: Version Negotiation's Destination Connection ID is the client's Source Connection ID (RFC 8999 Section 6)
+- , B.singleton (fromIntegral (B.length theirScid)), theirScid
++ , B.singleton (fromIntegral (B.length theirDcid)), theirDcid

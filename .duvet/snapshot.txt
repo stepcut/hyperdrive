@@ -440,12 +440,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8999
     TEXT[!MUST]: An endpoint MUST ignore
     TEXT[!MUST]:    a packet that contains no Supported Version fields or contains a
     TEXT[!MUST]:    truncated Supported Version value.
-    TEXT[!MUST]:    An endpoint MUST include the value from the Source Connection ID
-    TEXT[!MUST]:    field of the packet it receives in the Destination Connection ID
-    TEXT[!MUST]:    field.
-    TEXT[!MUST]: The value for the Source Connection ID field MUST be copied
-    TEXT[!MUST]:    from the Destination Connection ID field of the received packet,
-    TEXT[!MUST]:    which is initially randomly selected by a client.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST include the value from the Source Connection ID
+    TEXT[!MUST,implementation,test]:    field of the packet it receives in the Destination Connection ID
+    TEXT[!MUST,implementation,test]:    field.
+    TEXT[!MUST,implementation,test]: The value for the Source Connection ID field MUST be copied
+    TEXT[!MUST,implementation,test]:    from the Destination Connection ID field of the received packet,
+    TEXT[!MUST,implementation,test]:    which is initially randomly selected by a client.
 
   SECTION: [Security and Privacy Considerations](#section-7)
     TEXT[!MUST,exception]: An endpoint MUST authenticate the semantic content of
@@ -1393,8 +1393,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD,exception]:    are prematurely canceled by either endpoint.
 
   SECTION: [Coalescing Packets](#section-12.2)
-    TEXT[!MUST]: Receivers MUST be able to
-    TEXT[!MUST]:    process coalesced packets.
+    TEXT[!MUST,implementation,test]: Receivers MUST be able to
+    TEXT[!MUST,implementation,test]:    process coalesced packets.
     TEXT[!SHOULD]:    An endpoint SHOULD include multiple frames in a single packet if they
     TEXT[!SHOULD]:    are to be sent at the same encryption level, instead of coalescing
     TEXT[!SHOULD]:    multiple packets at the same encryption level.
@@ -1712,41 +1712,41 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    Prior to receiving an acknowledgment for a packet number space, the
     TEXT[!MUST]:    full packet number MUST be included; it is not to be truncated, as
     TEXT[!MUST]:    described below.
-    TEXT[!MUST]:    After an acknowledgment is received for a packet number space, the
-    TEXT[!MUST]:    sender MUST use a packet number size able to represent more than
-    TEXT[!MUST]:    twice as large a range as the difference between the largest
-    TEXT[!MUST]:    acknowledged packet number and the packet number being sent.
-    TEXT[!SHOULD]: An endpoint SHOULD
-    TEXT[!SHOULD]:    use a large enough packet number encoding to allow the packet number
-    TEXT[!SHOULD]:    to be recovered even if the packet arrives after packets that are
-    TEXT[!SHOULD]:    sent afterwards.
+    TEXT[!MUST,implementation,test]:    After an acknowledgment is received for a packet number space, the
+    TEXT[!MUST,implementation,test]:    sender MUST use a packet number size able to represent more than
+    TEXT[!MUST,implementation,test]:    twice as large a range as the difference between the largest
+    TEXT[!MUST,implementation,test]:    acknowledged packet number and the packet number being sent.
+    TEXT[!SHOULD,implementation,test]: An endpoint SHOULD
+    TEXT[!SHOULD,implementation,test]:    use a large enough packet number encoding to allow the packet number
+    TEXT[!SHOULD,implementation,test]:    to be recovered even if the packet arrives after packets that are
+    TEXT[!SHOULD,implementation,test]:    sent afterwards.
 
   SECTION: [Long Header Packets](#section-17.2)
-    TEXT[!MUST]: Packets containing a zero
-    TEXT[!MUST]:       value for this bit are not valid packets in this version and MUST
-    TEXT[!MUST]:       be discarded.
+    TEXT[!MUST,implementation,test]: Packets containing a zero
+    TEXT[!MUST,implementation,test]:       value for this bit are not valid packets in this version and MUST
+    TEXT[!MUST,implementation,test]:       be discarded.
     TEXT[!MUST]: In QUIC version 1, this value MUST NOT exceed
     TEXT[!MUST]:       20 bytes.
-    TEXT[!MUST]: Endpoints that receive a version 1 long header with a
-    TEXT[!MUST]:       value larger than 20 MUST drop the packet.
-    TEXT[!SHOULD]: In order to properly
-    TEXT[!SHOULD]:       form a Version Negotiation packet, servers SHOULD be able to read
-    TEXT[!SHOULD]:       longer connection IDs from other QUIC versions.
-    TEXT[!MUST]: The value
-    TEXT[!MUST]:       included prior to protection MUST be set to 0.
-    TEXT[!MUST]: An endpoint MUST
-    TEXT[!MUST]:       treat receipt of a packet that has a non-zero value for these bits
-    TEXT[!MUST]:       after removing both packet and header protection as a connection
-    TEXT[!MUST]:       error of type PROTOCOL_VIOLATION.
+    TEXT[!MUST,implementation,test]: Endpoints that receive a version 1 long header with a
+    TEXT[!MUST,implementation,test]:       value larger than 20 MUST drop the packet.
+    TEXT[!SHOULD,implementation,test]: In order to properly
+    TEXT[!SHOULD,implementation,test]:       form a Version Negotiation packet, servers SHOULD be able to read
+    TEXT[!SHOULD,implementation,test]:       longer connection IDs from other QUIC versions.
+    TEXT[!MUST,implementation,test]: The value
+    TEXT[!MUST,implementation,test]:       included prior to protection MUST be set to 0.
+    TEXT[!MUST,implementation,test]: An endpoint MUST
+    TEXT[!MUST,implementation,test]:       treat receipt of a packet that has a non-zero value for these bits
+    TEXT[!MUST,implementation,test]:       after removing both packet and header protection as a connection
+    TEXT[!MUST,implementation,test]:       error of type PROTOCOL_VIOLATION.
 
   SECTION: [Version Negotiation Packet](#section-17.2.1)
     TEXT[!MUST,exception]: Clients MUST ignore the value of this field.
-    TEXT[!SHOULD]: Where QUIC
-    TEXT[!SHOULD]:    might be multiplexed with other protocols (see [RFC7983]), servers
-    TEXT[!SHOULD]:    SHOULD set the most significant bit of this field (0x40) to 1 so that
-    TEXT[!SHOULD]:    Version Negotiation packets appear to have the Fixed Bit field.
-    TEXT[!MUST]:    The Version field of a Version Negotiation packet MUST be set to
-    TEXT[!MUST]:    0x00000000.
+    TEXT[!SHOULD,implementation,test]: Where QUIC
+    TEXT[!SHOULD,implementation,test]:    might be multiplexed with other protocols (see [RFC7983]), servers
+    TEXT[!SHOULD,implementation,test]:    SHOULD set the most significant bit of this field (0x40) to 1 so that
+    TEXT[!SHOULD,implementation,test]:    Version Negotiation packets appear to have the Fixed Bit field.
+    TEXT[!MUST,implementation,test]:    The Version field of a Version Negotiation packet MUST be set to
+    TEXT[!MUST,implementation,test]:    0x00000000.
     TEXT[!MUST]:    The server MUST include the value from the Source Connection ID field
     TEXT[!MUST]:    of the packet it receives in the Destination Connection ID field.
     TEXT[!MUST]:    The value for Source Connection ID MUST be copied from the
@@ -1759,10 +1759,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    response to a single UDP datagram.
 
   SECTION: [Initial Packet](#section-17.2.2)
-    TEXT[!MUST]:       Initial packets sent by the server MUST set the Token Length field
-    TEXT[!MUST]:       to 0; clients that receive an Initial packet with a non-zero Token
-    TEXT[!MUST]:       Length field MUST either discard the packet or generate a
-    TEXT[!MUST]:       connection error of type PROTOCOL_VIOLATION.
+    TEXT[!MUST,implementation,test]:       Initial packets sent by the server MUST set the Token Length field
+    TEXT[!MUST,implementation,test]:       to 0; clients that receive an Initial packet with a non-zero Token
+    TEXT[!MUST,implementation,test]:       Length field MUST either discard the packet or generate a
+    TEXT[!MUST,implementation,test]:       connection error of type PROTOCOL_VIOLATION.
     TEXT[!MAY]: A server MAY send multiple Initial packets.
 
   SECTION: [0-RTT](#section-17.2.3)
@@ -1835,15 +1835,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    detects that the client reset the packet number.
 
   SECTION: [1-RTT Packet](#section-17.3.1)
-    TEXT[!MUST]: Packets
-    TEXT[!MUST]:       containing a zero value for this bit are not valid packets in this
-    TEXT[!MUST]:       version and MUST be discarded.
-    TEXT[!MUST]: The value included prior to
-    TEXT[!MUST]:       protection MUST be set to 0.
-    TEXT[!MUST]: An endpoint MUST treat receipt of a
-    TEXT[!MUST]:       packet that has a non-zero value for these bits, after removing
-    TEXT[!MUST]:       both packet and header protection, as a connection error of type
-    TEXT[!MUST]:       PROTOCOL_VIOLATION.
+    TEXT[!MUST,implementation,test]: Packets
+    TEXT[!MUST,implementation,test]:       containing a zero value for this bit are not valid packets in this
+    TEXT[!MUST,implementation,test]:       version and MUST be discarded.
+    TEXT[!MUST,implementation,test]: The value included prior to
+    TEXT[!MUST,implementation,test]:       protection MUST be set to 0.
+    TEXT[!MUST,implementation,test]: An endpoint MUST treat receipt of a
+    TEXT[!MUST,implementation,test]:       packet that has a non-zero value for these bits, after removing
+    TEXT[!MUST,implementation,test]:       both packet and header protection, as a connection error of type
+    TEXT[!MUST,implementation,test]:       PROTOCOL_VIOLATION.
 
   SECTION: [Latency Spin Bit](#section-17.4)
     TEXT[!MAY]:    The spin bit is an OPTIONAL feature of this version of QUIC.

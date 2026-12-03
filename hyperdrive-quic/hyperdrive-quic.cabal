@@ -23,7 +23,8 @@ library
   hs-source-dirs:   src
   default-language: GHC2021
   ghc-options:      -O2
-  exposed-modules:  Hyperdrive.QUIC.Varint
+  exposed-modules:  Hyperdrive.QUIC.Packet
+                    Hyperdrive.QUIC.Varint
   build-depends:    base                 >= 4.18 && < 5
                   , bytestring           >= 0.11 && < 0.13
 
@@ -32,7 +33,8 @@ test-suite hyperdrive-quic-tests
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    VarintTests
+  other-modules:    PacketTests
+                    VarintTests
   default-language: GHC2021
   build-depends:    base
                   , bytestring
