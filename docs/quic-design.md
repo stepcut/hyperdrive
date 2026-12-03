@@ -1422,6 +1422,20 @@ first.
    - transport parameters, with their validation;
    - packet protection through the shim (Q4), checked against RFC
      9001's Appendix A examples.
+
+   Done (2026-12-03), in six commits:
+   - the QUIC RFCs in duvet, with exceptions made from
+     `docs/quic-requirements.tsv` by `scripts/duvet-quic-exceptions`;
+   - `Hyperdrive.QUIC.Varint`, `.Packet`, `.Frame`, `.Error` and
+     `.TransportParameters` in `hyperdrive-quic`: 53 tests, 87 of 87
+     mutants caught;
+   - `Hyperdrive.TLS.QUIC` and `cbits/hd_quic.c` in `hyperdrive-tls`: 9
+     tests, 14 of 14 C mutants caught.
+
+   The RFCs' samples (RFC 9000 Appendix A, RFC 9001 Appendix A, Table
+   3, Section 20.1's codes, Section 22.3's identifiers) are read from
+   copies of their text. Building it found one bug in the spike: a key
+   update kept no header-protection key.
 2. **The handshake:**
    - Initial and Handshake spaces, CRYPTO, the shim's QUIC half;
    - HANDSHAKE_DONE and discarding keys;
