@@ -19,6 +19,7 @@ module Hyperdrive.TLS.QUIC
   , protectHeader
   , initialSecrets
   , retryIntegrityTag
+  , adoptPacketKeys
     -- * For tests
   , packetKeysSecret
   , packetKeysExport
@@ -46,6 +47,11 @@ suiteCode s = case s of
 -- | One direction's packet-protection key, IV and header-protection
 -- key, derived from a traffic secret.
 newtype PacketKeys = PacketKeys (ForeignPtr Shim.PacketKeys)
+
+-- | Keys the shim made (for 'Hyperdrive.TLS.quicTakeKeys'), freed by a
+-- finalizer.
+adoptPacketKeys :: Ptr Shim.PacketKeys -> IO (Maybe PacketKeys)
+adoptPacketKeys = adopt
 
 adopt :: Ptr Shim.PacketKeys -> IO (Maybe PacketKeys)
 adopt p

@@ -48,7 +48,9 @@ int hd_tls_resumable(hd_tls *t);
 int hd_tls_quic_set_transport_params(hd_tls *t, const uint8_t *params, size_t len);
 int hd_tls_quic_provide(hd_tls *t, int level, const uint8_t *in, size_t len);
 long hd_tls_quic_take(hd_tls *t, int *level, uint8_t *out, size_t cap);
-long hd_tls_quic_secret(hd_tls *t, int *level, int *direction, uint8_t *out, size_t cap);
+/* *keys is an hd_quic_keys * (hd_quic.h); void ** as Haskell's capi passes it */
+int hd_tls_quic_take_keys(hd_tls *t, int *level, int *write, void **keys);
+int hd_tls_quic_taken_wiped(const hd_tls *t);   /* for the tests only */
 int hd_tls_quic_alert(hd_tls *t);
 
 #endif

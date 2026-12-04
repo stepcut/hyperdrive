@@ -41,7 +41,8 @@ module Hyperdrive.TLS.Shim
   , quicSetTransportParams
   , quicProvide
   , quicTake
-  , quicSecret
+  , quicTakeKeys
+  , quicTakenWiped
   , quicAlert
     -- * QUIC packet protection (cbits/hd_quic.c)
   , PacketKeys
@@ -131,8 +132,10 @@ foreign import capi unsafe "hd_tls.h hd_tls_quic_provide"
   quicProvide :: Ptr Session -> CInt -> Ptr Word8 -> CSize -> IO CInt
 foreign import capi unsafe "hd_tls.h hd_tls_quic_take"
   quicTake :: Ptr Session -> Ptr CInt -> Ptr Word8 -> CSize -> IO CLong
-foreign import capi unsafe "hd_tls.h hd_tls_quic_secret"
-  quicSecret :: Ptr Session -> Ptr CInt -> Ptr CInt -> Ptr Word8 -> CSize -> IO CLong
+foreign import capi unsafe "hd_tls.h hd_tls_quic_take_keys"
+  quicTakeKeys :: Ptr Session -> Ptr CInt -> Ptr CInt -> Ptr (Ptr PacketKeys) -> IO CInt
+foreign import capi unsafe "hd_tls.h hd_tls_quic_taken_wiped"
+  quicTakenWiped :: Ptr Session -> IO CInt
 foreign import capi unsafe "hd_tls.h hd_tls_quic_alert"
   quicAlert :: Ptr Session -> IO CInt
 

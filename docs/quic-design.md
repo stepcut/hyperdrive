@@ -1567,6 +1567,9 @@ without a dependency cycle. Instead:
 AWS-LC's callbacks were checked by the review against its source
 (5.12.0). They fire in the order Handshake write, Handshake read, 1-RTT
 write (before the client's Finished arrives), then 1-RTT read.
+(Corrected in part 2: at the server, the order observed is Handshake
+write, 1-RTT write, Handshake read, 1-RTT read. Nothing depends on it,
+since each key comes labelled with its level and direction.)
 - `add_secret` records the cipher suite
   (`SSL_CIPHER_get_protocol_id`: 0x1301, 0x1302, 0x1303).
 - **Levels are mapped explicitly** with a `switch` in C, from AWS-LC's
@@ -1798,9 +1801,23 @@ it implements and tests, and has a mutant for every check.
    - ACK ranges, the 64-range cap, and duplicates below it;
    - ACK-only packets not acknowledged;
    - CRYPTO reassembly, its cap, and §4.1.3's two PROTOCOL_VIOLATIONs.
-2. **The C handoff:** a packet sealed with one side's write keys opens
+2. **The C handoff** (done): a packet sealed with one side's write keys opens
    with the other's read keys, at every level; the level mapping;
    secrets zeroed after `take_keys` and on free.
+   - As built: `hd_tls_quic_take_keys`, `quicTakeKeys :: Session -> IO
+     (Either TLSError [(Int, Bool, PacketKeys)])` (an error if keys
+     cannot be made); `hd_tls_quic_provide` and `_take` use QUIC's
+     levels (0, 1, 2), mapped case by case; the suite from
+     `SSL_CIPHER_get_protocol_id`. Every wipe is `OPENSSL_cleanse`: the
+     `memset` before `free` in `hd_quic_keys_free` could be dropped by
+     the compiler, and the error path of `hd_quic_keys_new` freed
+     without wiping; both fixed.
+   - Tested: each write key opens the peer's packets at its own level
+     and not the other; the keys' suite is the one agreed (keys made in
+     Haskell from the same secret seal the same octets); no level 3;
+     every secret taken is wiped (`hd_tls_quic_taken_wiped`, for tests).
+     The wipe on `hd_tls_free` and in `hd_quic_keys_free` cannot be
+     observed after the memory is freed, so it has no mutant.
 3. **A complete handshake,** our server core against our client core
    over an in-memory lossless link, with real AWS-LC:
    - ALPN and parameters agreed and checked;

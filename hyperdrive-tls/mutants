@@ -57,11 +57,11 @@ why: a failed read is an error, not "wait for more"
 + default: return 0;
 
 why: each secret is reported with its direction (QUIC)
-- return add_secret(ssl, level, 1, secret, len);
-+ return add_secret(ssl, level, 0, secret, len);
+- return add_secret(ssl, level, cipher, 1, secret, len);
++ return add_secret(ssl, level, cipher, 0, secret, len);
 
 why: QUIC handshake octets go out at their own level
-- return buf_append(&of(ssl)->out[level], data, len);
+- return buf_append(&of(ssl)->out[l], data, len);
 + return buf_append(&of(ssl)->out[0], data, len);
 
 why: an empty read BIO means wait for more, not the end
@@ -208,3 +208,43 @@ file: src/Hyperdrive/TLS/QUIC.hs
 why: a negative length is refused before it becomes a huge size_t
 - | len < 0 || sampleOffset < 0 = pure False
 + | sampleOffset < 0 = pure False
+
+file: cbits/hd_tls.c
+
+why: AWS-LC's handshake level is QUIC's Handshake (1), named, not cast
+- case ssl_encryption_handshake: return 1;
++ case ssl_encryption_handshake: return 2;
+
+why: AWS-LC's application level is QUIC's 1-RTT (2)
+- case ssl_encryption_application: return 2;
++ case ssl_encryption_application: return 1;
+
+why: QUIC's Handshake level is AWS-LC's handshake level
+- case 1: *out = ssl_encryption_handshake; return 1;
++ case 1: *out = ssl_encryption_initial; return 1;
+
+why: no QUIC level past 1-RTT
+- default: return 0;  /* no other QUIC level */
++ default: *out = ssl_encryption_application; return 1;
+
+why: TLS_AES_128_GCM_SHA256 keys are AES-128-GCM's (RFC 9001 Section 5.3)
+- case 0x1301: return SUITE_AES128;
++ case 0x1301: return SUITE_CHACHA;
+
+why: a secret is wiped as it is taken (step 2, choice C)
+- OPENSSL_cleanse(s->secret, sizeof s->secret);
++ (void)0;
+
+why: each key is labelled with its direction
+- *level = s->level; *write = s->direction; *keys = k;
++ *level = s->level; *write = 1; *keys = k;
+
+why: only secrets the handshake gave are taken
+- if (t->next_secret == t->nsecrets) return 0;
++ if (t->next_secret > t->nsecrets) return 0;
+
+file: src/Hyperdrive/TLS.hs
+
+why: the shim's 1 is a write key
+- Just k -> loop ((fromIntegral l, w == 1, k) : acc)
++ Just k -> loop ((fromIntegral l, w == 0, k) : acc)

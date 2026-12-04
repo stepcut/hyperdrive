@@ -7,9 +7,11 @@ import Data.ByteString (ByteString)
 import Data.Maybe (isJust)
 import Data.Word (Word16, Word8)
 import qualified Data.ByteString as B
-import qualified Data.Map.Strict as M
+import Data.IORef (modifyIORef, newIORef, readIORef)
+import Data.List (sort)
+import Hyperdrive.TLS.QUIC (Suite(..), newPacketKeys, packetKeysSecret)
 import Hyperdrive.TLS
-import PacketProtectionTests (packetProtectionTests)
+import PacketProtectionTests (open, packetProtectionTests, seal)
 import Test.QuickCheck
 import Test.QuickCheck.Monadic (assert, monadicIO, run)
 import Test.Tasty
@@ -39,7 +41,7 @@ main = do
   , testProperty "no compression: DEFLATE alone refused, null chosen" (once prop_noCompression)
   , testProperty "TLS 1.2 with ECDHE-RSA-AES128-GCM-SHA256 over P-256 (RFC 9113 9.2.2)" (once prop_h2Mandatory)
   , testProperty "no SHA-1 signatures: a TLS 1.2 client offering only ECDSA+SHA1 is refused (RFC 9155)" (once prop_noSha1)
-  , testProperty "QUIC: the handshake by level, secrets agreeing" (once prop_quic)
+  , testProperty "QUIC: the handshake by level, keys agreeing, secrets wiped" (once prop_quic)
   ]
 
 ------------------------------------------------------------------------------
@@ -449,7 +451,9 @@ prop_quic = ioProperty $ do
   _ <- quicSetTransportParams s "\x01\x02\x40\x64"
   _ <- quicSetTransportParams c "\x01\x02\x40\x64"
   -- each level's octets handed over, the receiver stepped after each
+  levels <- newIORef []
   let passQ from to = quicTake from >>= mapM_ (\(l, b) -> do
+        modifyIORef levels (l :)
         quicProvide to l b >>= either (fail . show) pure
         _ <- handshake to
         pure ())
@@ -467,12 +471,52 @@ prop_quic = ioProperty $ do
   big <- newSession sc Nothing 65536
   flood <- quicProvide big 0 (B.replicate 1000000 0x01)
   a <- agreed s
-  ss <- quicSecrets s
-  cs <- quicSecrets c
-  let key sec = (secretLevel sec, secretWrite sec)
-      cm = M.fromList [ (key x, secretBytes x) | x <- cs ]
-      agree = [ M.lookup (secretLevel x, not (secretWrite x)) cm == Just (secretBytes x) | x <- ss ]
+  -- after the handshake, 1-RTT takes data (none here); there is no level 3
+  level2 <- quicProvide s 2 B.empty
+  noLevel3 <- quicProvide s 3 B.empty
+  ss <- quicTakeKeys s >>= either (fail . show) pure
+  cs <- quicTakeKeys c >>= either (fail . show) pure
+  more <- (,) <$> quicTakeKeys s <*> quicTakeKeys c
+  wiped <- (&&) <$> quicTakenWiped s <*> quicTakenWiped c
+  used <- readIORef levels
+  -- a packet sealed with one side's write keys opens with the other's
+  -- read keys at the same level, and not at the other level
+  let header = B.pack (0x40 : replicate 8 0xaa ++ [7])
+      payload = B.pack [1 .. 40]
+      opens w r = do
+        sealed <- seal w header payload 9 7
+        fmap snd <$> open r sealed 9 7
+      peer side l write = [ k | (l', w', k) <- side, l' == l, w' == write ]
+  crossed <- sequence
+    [ (\same other -> (l, True, same, other)) <$> opens k r <*> opens k o
+    | (side, otherSide) <- [(ss, cs), (cs, ss)]
+    , (l, True, k) <- side
+    , r <- peer otherSide l False
+    , o <- peer otherSide (3 - l) False ]
+  -- the suite is the one agreed: keys made in Haskell from the same
+  -- secret, with AES-128-GCM, seal the same octets
+  sameSuite <- case [ k | (1, True, k) <- ss ] of
+    k : _ -> do
+      secret <- packetKeysSecret k
+      Just k' <- newPacketKeys AES128GCM secret
+      (==) <$> seal k header payload 9 7 <*> seal k' header payload 9 7
+    [] -> pure False
+  let shape side = [ (l, w) | (l, w, _) <- side ]
   pure $ agreedALPN a === Just "h3"
     .&&. counterexample "a flood at one level" (either (const True) (const False) flood)
+    .&&. counterexample "level 2 after the handshake" (level2 === Right ())
+    .&&. counterexample "no level 3" (either (const True) (const False) noLevel3)
     .&&. agreedVersion a === TLS13
-    .&&. counterexample (show (map key ss, map key cs)) (length ss === 4 .&&. property (and agree))
+    .&&. agreedCipher a === "TLS_AES_128_GCM_SHA256"
+    .&&. counterexample "the levels handed over" (all (`elem` [0, 1]) used .&&. 0 `elem` used .&&. 1 `elem` used)
+    -- each level and direction once; the order is AWS-LC's (for the
+    -- server: Handshake write, 1-RTT write, Handshake read, 1-RTT read)
+    -- which is write: the server needs its Handshake write key first,
+    -- for its flight after ServerHello, and AWS-LC installs it first
+    .&&. counterexample "the server's first key" (take 1 (shape ss) === [(1, True)])
+    .&&. counterexample "the server's keys" (sort (shape ss) === [(1, False), (1, True), (2, False), (2, True)])
+    .&&. counterexample "the client's keys" (sort (shape cs) === [(1, False), (1, True), (2, False), (2, True)])
+    .&&. counterexample "each write key opens at its level only" (conjoin [ counterexample (show (l, w)) (same === Just payload .&&. other === Nothing) | (l, w, same, other) <- crossed ] .&&. length crossed === 4)
+    .&&. counterexample "nothing left to take" (fmap (map (\(l, w, _) -> (l, w))) (fst more) === Right [] .&&. fmap length (snd more) === Right 0)
+    .&&. counterexample "the secrets taken are wiped" wiped
+    .&&. counterexample "the suite agreed" sameSuite

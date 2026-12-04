@@ -22,9 +22,11 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/bio.h>
+#include <openssl/mem.h>
 #include "hd_tls.h"
+#include "hd_quic.h"
 
-#define HD_LEVELS 4
+#define HD_LEVELS 3          /* QUIC's: 0 Initial, 1 Handshake, 2 1-RTT */
 #define HD_MAX_SECRETS 8
 #define HD_ERROR_LEN 256
 
@@ -38,7 +40,7 @@ struct hd_tls_config {
 
 struct hd_buf { uint8_t *data; size_t len, cap; };
 
-struct hd_secret { int level, direction; size_t len; uint8_t secret[64]; };
+struct hd_secret { int level, direction, suite; size_t len; uint8_t secret[64]; };
 
 struct hd_tls {
   SSL *ssl;
@@ -118,30 +120,64 @@ static int select_alpn(SSL *ssl, const uint8_t **out, uint8_t *out_len,
 
 /* ---- QUIC hooks ----------------------------------------------------- */
 
-static int add_secret(SSL *ssl, enum ssl_encryption_level_t level, int direction,
-                      const uint8_t *secret, size_t len) {
+/* AWS-LC's encryption levels to QUIC's (0 Initial, 1 Handshake, 2
+   1-RTT), and back; -1 for early data, which a server without session
+   tickets never has (docs/quic-design.md, Missing decisions 11). Named
+   case by case, not cast, so a change in AWS-LC's numbering is an
+   error, not a wrong level. */
+static int our_level(enum ssl_encryption_level_t level) {
+  switch (level) {
+    case ssl_encryption_initial: return 0;
+    case ssl_encryption_handshake: return 1;
+    case ssl_encryption_application: return 2;
+    default: return -1;
+  }
+}
+
+static int their_level(int level, enum ssl_encryption_level_t *out) {
+  switch (level) {
+    case 0: *out = ssl_encryption_initial; return 1;
+    case 1: *out = ssl_encryption_handshake; return 1;
+    case 2: *out = ssl_encryption_application; return 1;
+    default: return 0;  /* no other QUIC level */
+  }
+}
+
+/* RFC 9001 Section 5.3: the suite's AEAD and header protection */
+static int our_suite(const SSL_CIPHER *cipher) {
+  switch (SSL_CIPHER_get_protocol_id(cipher)) {
+    case 0x1301: return SUITE_AES128;
+    case 0x1302: return SUITE_AES256;
+    case 0x1303: return SUITE_CHACHA;
+    default: return -1;
+  }
+}
+
+static int add_secret(SSL *ssl, enum ssl_encryption_level_t level, const SSL_CIPHER *cipher,
+                      int direction, const uint8_t *secret, size_t len) {
   hd_tls *t = of(ssl);
-  if (t->nsecrets == HD_MAX_SECRETS || len > 64) return 0;
+  int l = our_level(level), suite = our_suite(cipher);
+  if (l < 0 || suite < 0 || t->nsecrets == HD_MAX_SECRETS || len > 64) return 0;
   struct hd_secret *s = &t->secrets[t->nsecrets++];
-  s->level = level; s->direction = direction; s->len = len;
+  s->level = l; s->direction = direction; s->suite = suite; s->len = len;
   memcpy(s->secret, secret, len);
   return 1;
 }
 
 static int quic_read_secret(SSL *ssl, enum ssl_encryption_level_t level, const SSL_CIPHER *cipher,
                             const uint8_t *secret, size_t len) {
-  (void)cipher;
-  return add_secret(ssl, level, 0, secret, len);
+  return add_secret(ssl, level, cipher, 0, secret, len);
 }
 
 static int quic_write_secret(SSL *ssl, enum ssl_encryption_level_t level, const SSL_CIPHER *cipher,
                              const uint8_t *secret, size_t len) {
-  (void)cipher;
-  return add_secret(ssl, level, 1, secret, len);
+  return add_secret(ssl, level, cipher, 1, secret, len);
 }
 
 static int quic_add_handshake_data(SSL *ssl, enum ssl_encryption_level_t level, const uint8_t *data, size_t len) {
-  return buf_append(&of(ssl)->out[level], data, len);
+  int l = our_level(level);
+  if (l < 0) return 0;
+  return buf_append(&of(ssl)->out[l], data, len);
 }
 
 static int quic_flush_flight(SSL *ssl) { (void)ssl; return 1; }
@@ -371,6 +407,9 @@ void hd_tls_free(hd_tls *t) {
   if (!t) return;
   SSL_free(t->ssl);
   for (int i = 0; i < HD_LEVELS; i++) free(t->out[i].data);
+  /* secrets not taken: wiped, not left in freed memory (step 2, review
+     C, S4); OPENSSL_cleanse, which the compiler may not drop */
+  OPENSSL_cleanse(t->secrets, sizeof t->secrets);
   free(t);
 }
 
@@ -531,18 +570,25 @@ int hd_tls_quic_set_transport_params(hd_tls *t, const uint8_t *params, size_t le
   return HD_ERROR;
 }
 
+/* handshake octets received at a QUIC level (0 Initial, 1 Handshake,
+   2 1-RTT) */
 int hd_tls_quic_provide(hd_tls *t, int level, const uint8_t *in, size_t len) {
+  enum ssl_encryption_level_t l;
   ERR_clear_error();
-  if (len > SSL_quic_max_handshake_flight_len(t->ssl, (enum ssl_encryption_level_t)level)) {
+  if (!their_level(level, &l)) {
+    snprintf(t->error, sizeof t->error, "no QUIC level %d", level);
+    return HD_ERROR;
+  }
+  if (len > SSL_quic_max_handshake_flight_len(t->ssl, l)) {
     snprintf(t->error, sizeof t->error, "a handshake flight over the limit at level %d", level);
     return HD_ERROR;
   }
-  if (SSL_provide_quic_data(t->ssl, (enum ssl_encryption_level_t)level, in, len)) return 0;
+  if (SSL_provide_quic_data(t->ssl, l, in, len)) return 0;
   take_error(t->error, sizeof t->error, "provide");
   return HD_ERROR;
 }
 
-/* the handshake octets waiting at the lowest level that has any:
+/* the handshake octets waiting at the lowest QUIC level that has any:
    >0 octets (and *level), 0 none, HD_ERROR if cap is too small */
 long hd_tls_quic_take(hd_tls *t, int *level, uint8_t *out, size_t cap) {
   for (int l = 0; l < HD_LEVELS; l++) {
@@ -558,14 +604,29 @@ long hd_tls_quic_take(hd_tls *t, int *level, uint8_t *out, size_t cap) {
   return 0;
 }
 
-/* the next secret not yet taken: its length, 0 if none */
-long hd_tls_quic_secret(hd_tls *t, int *level, int *direction, uint8_t *out, size_t cap) {
+/* The oldest secret not yet taken, made into packet keys here so the
+   secret never leaves C (docs/quic-design.md, step 2, choice C), then
+   wiped: 1 with *level (QUIC's), *write and *keys; 0 if none; HD_ERROR
+   if the keys could not be made (the secret is wiped all the same). */
+int hd_tls_quic_take_keys(hd_tls *t, int *level, int *write, void **keys) {
   if (t->next_secret == t->nsecrets) return 0;
   struct hd_secret *s = &t->secrets[t->next_secret++];
-  if (s->len > cap) return HD_ERROR;
-  *level = s->level; *direction = s->direction;
-  memcpy(out, s->secret, s->len);
-  return (long)s->len;
+  hd_quic_keys *k = hd_quic_keys_new(s->suite, s->secret, s->len);
+  OPENSSL_cleanse(s->secret, sizeof s->secret);
+  if (!k) {
+    snprintf(t->error, sizeof t->error, "packet keys at level %d", s->level);
+    return HD_ERROR;
+  }
+  *level = s->level; *write = s->direction; *keys = k;
+  return 1;
+}
+
+/* For the tests only: whether every secret taken is wiped. */
+int hd_tls_quic_taken_wiped(const hd_tls *t) {
+  for (int i = 0; i < t->next_secret; i++)
+    for (size_t j = 0; j < sizeof t->secrets[i].secret; j++)
+      if (t->secrets[i].secret[j]) return 0;
+  return 1;
 }
 
 int hd_tls_quic_alert(hd_tls *t) { return t->alert; }

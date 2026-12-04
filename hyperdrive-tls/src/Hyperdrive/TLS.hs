@@ -34,8 +34,8 @@ module Hyperdrive.TLS
   , quicSetTransportParams
   , quicProvide
   , quicTake
-  , Secret(..)
-  , quicSecrets
+  , quicTakeKeys
+  , quicTakenWiped
   , quicAlert
   ) where
 
@@ -54,6 +54,7 @@ import Foreign.Marshal.Array (allocaArray)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (peek, pokeElemOff)
 import qualified Hyperdrive.TLS.Shim as C
+import Hyperdrive.TLS.QUIC (PacketKeys, adoptPacketKeys)
 
 data Role = Server | Client
   deriving (Eq, Show)
@@ -317,8 +318,8 @@ quicSetTransportParams sess bs = withSession sess $ \s -> BU.unsafeUseAsCStringL
   r <- C.quicSetTransportParams s (castPtr p) (fromIntegral n)
   if r == 0 then pure (Right ()) else Left <$> lastError s
 
--- | Handshake octets received at an encryption level (0 initial, 1 early
--- data, 2 handshake, 3 application). Step the handshake after each.
+-- | Handshake octets received at a QUIC encryption level (0 Initial, 1
+-- Handshake, 2 1-RTT). Step the handshake after each.
 quicProvide :: Session -> Int -> ByteString -> IO (Either TLSError ())
 quicProvide sess level bs = withSession sess $ \s -> BU.unsafeUseAsCStringLen bs $ \(p, n) -> do
   r <- C.quicProvide s (fromIntegral level) (castPtr p) (fromIntegral n)
@@ -335,20 +336,28 @@ quicTake sess = withSession sess $ \s -> alloca $ \lp -> allocaBytes 65536 $ \bu
           loop ((fromIntegral l, b) : acc)
   loop []
 
-data Secret = Secret { secretLevel :: !Int, secretWrite :: !Bool, secretBytes :: !ByteString }
-  deriving (Eq, Show)
-
--- | The secrets the handshake has made since last asked.
-quicSecrets :: Session -> IO [Secret]
-quicSecrets sess = withSession sess $ \s -> alloca $ \lp -> alloca $ \dp -> allocaBytes 64 $ \buf -> do
+-- | The packet keys made from the secrets the handshake has given since
+-- last asked, oldest first: the QUIC level (0 Initial, 1 Handshake, 2
+-- 1-RTT), whether for writing, and the keys. The secrets stay in C and
+-- are wiped as they are taken (docs/quic-design.md, step 2, choice C).
+quicTakeKeys :: Session -> IO (Either TLSError [(Int, Bool, PacketKeys)])
+quicTakeKeys sess = withSession sess $ \s -> alloca $ \lp -> alloca $ \wp -> alloca $ \kp -> do
   let loop acc = do
-        n <- C.quicSecret s lp dp buf 64
-        if n <= 0 then pure (reverse acc) else do
+        r <- C.quicTakeKeys s lp wp kp
+        if r == 0 then pure (Right (reverse acc))
+        else if r < 0 then Left <$> lastError s
+        else do
           l <- peek lp
-          d <- peek dp
-          b <- B.packCStringLen (castPtr buf, fromIntegral n)
-          loop (Secret (fromIntegral l) (d == 1) b : acc)
+          w <- peek wp
+          mk <- peek kp >>= adoptPacketKeys
+          case mk of
+            Just k -> loop ((fromIntegral l, w == 1, k) : acc)
+            Nothing -> Left <$> lastError s
   loop []
+
+-- | For the tests only: whether every secret taken has been wiped.
+quicTakenWiped :: Session -> IO Bool
+quicTakenWiped sess = withSession sess $ fmap (/= 0) . C.quicTakenWiped
 
 quicAlert :: Session -> IO Int
 quicAlert sess = withSession sess $ fmap fromIntegral . C.quicAlert

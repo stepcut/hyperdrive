@@ -27,6 +27,7 @@
 #include <openssl/chacha.h>
 #include <openssl/digest.h>
 #include <openssl/hkdf.h>
+#include <openssl/mem.h>
 
 
 struct hd_quic_keys {
@@ -75,7 +76,7 @@ hd_quic_keys *hd_quic_keys_new(int suite, const uint8_t *secret, size_t secret_l
       || !expand_label(suite, secret, secret_len, "quic iv", k->iv, 12)
       || !expand_label(suite, secret, secret_len, "quic hp", k->hp, hp_len)
       || !EVP_AEAD_CTX_init(&k->aead, aead, k->key, key_len, 16, NULL)) {
-    free(k); return NULL;
+    OPENSSL_cleanse(k, sizeof *k); free(k); return NULL;
   }
   if (suite == SUITE_CHACHA) memcpy(k->hp_chacha, k->hp, 32);
   else AES_set_encrypt_key(k->hp, (unsigned)(hp_len * 8), &k->hp_aes);
@@ -85,7 +86,9 @@ hd_quic_keys *hd_quic_keys_new(int suite, const uint8_t *secret, size_t secret_l
 void hd_quic_keys_free(hd_quic_keys *k) {
   if (!k) return;
   EVP_AEAD_CTX_cleanup(&k->aead);
-  memset(k, 0, sizeof *k);
+  /* OPENSSL_cleanse, which the compiler may not drop as a store before
+     free (step 2, review C, S4) */
+  OPENSSL_cleanse(k, sizeof *k);
   free(k);
 }
 
@@ -96,7 +99,7 @@ hd_quic_keys *hd_quic_keys_next(const hd_quic_keys *k) {
   uint8_t next[48];
   if (!expand_label(k->suite, k->secret, k->secret_len, "quic ku", next, k->secret_len)) return NULL;
   hd_quic_keys *n = hd_quic_keys_new(k->suite, next, k->secret_len);
-  memset(next, 0, sizeof next);
+  OPENSSL_cleanse(next, sizeof next);
   if (!n) return NULL;
   memcpy(n->hp, k->hp, sizeof n->hp);
   memcpy(n->hp_chacha, k->hp_chacha, sizeof n->hp_chacha);

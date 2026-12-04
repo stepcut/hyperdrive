@@ -1,6 +1,6 @@
 -- | QUIC packet protection (RFC 9001, Section 5) against Appendix A,
 -- read from a copy of the RFC, and properties.
-module PacketProtectionTests (packetProtectionTests) where
+module PacketProtectionTests (packetProtectionTests, seal, open) where
 
 import Data.Bits (shiftL, testBit, xor, (.&.), (.|.))
 import qualified Data.ByteString as B
