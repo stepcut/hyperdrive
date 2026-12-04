@@ -1905,7 +1905,13 @@ would pass. Two differentials close that, the user agreed:
   stack, by completing a handshake with ngtcp2's or quiche's client.
   That is part 3's closing test.
 
-## Step 2, part 3: a complete handshake (plan, 2026-12-04)
+## Step 2, part 3: a complete handshake (plan, 2026-12-04; revised after Fable's review)
+
+Fable reviewed this plan (`~/src/quic-survey/fable-step2-part3-review.md`):
+5 errors, 6 concerns, 11 gaps, 6 suggestions, each checked against the
+RFC text and the code before being taken in. The plan below is as first
+written; "Changes after Fable's review" at its end overrides it where
+they differ.
 
 Decided by the user on 2026-12-04, as recommended:
 - **D1, the peer that is not AWS-LC: aioquic 1.3.0** (nixpkgs), whose
@@ -2091,3 +2097,127 @@ suite wrong on both of our sides would fail here.
 Loss recovery and retransmission (step 4), CONNECTION_CLOSE and the
 closing and draining states (part 4), the failure codes beyond the
 precedence (part 5), key update (part 6), streams (step 3).
+
+### Changes after Fable's review (2026-12-04)
+
+Errors:
+- **E1, TLS runs between the packets of a datagram.** As planned, the
+  client would drop the server's Handshake packet coalesced with its
+  Initial (no Handshake key until TLS reads the ServerHello), and with no
+  retransmission the handshake would never finish. `receive` now
+  performs a packet's `TlsProvide` (TLS, then the core stepped with the
+  `Tls` events) before the next packet's `maskKey`, as ngtcp2 and quinn
+  do. Test: the server's Initial and first Handshake packet in one
+  datagram, and the client completes.
+- **E2, a level's CRYPTO closes on the next level's *read* key.** AWS-LC
+  gives the server its 1-RTT write key before the client's Finished
+  arrives; closing the Handshake level on it would make every Finished a
+  PROTOCOL_VIOLATION. Initial closes on the Handshake read key, Handshake
+  on the 1-RTT read key (RFC 9001 §4.1.3: "Once TLS moves to receiving
+  from this encryption level"). A mutant closes on the write key.
+- **E3, every packet carries at least 4 - pnLen octets of frames**
+  (PADDING after the frames; RFC 9001 §5.4.2). Without it the server's
+  first 1-RTT packet, HANDSHAKE_DONE alone, is 18 octets from its packet
+  number, too short to sample: the shim refuses to protect it. Test: that
+  packet opens at the client; a mutant removes the rule.
+- **E4, a step that outputs `TlsProvide` outputs no `Transmit`.** Sending
+  happens in the step that takes the `Tls` answer, where keys are also
+  installed and discarded. So the dropped Handshake ACK is exactly the
+  survey's decision, a client's Initial ACK of the ServerHello leaves in
+  the datagram with its first Handshake packet before its Initial keys
+  go, and no `OutPacket` names a discarded key. `perform` steps the core
+  with `Tls` events before sealing anything; the key table asserts that
+  no `OutPacket` names a discarded `KeyId`.
+- **E5, Retry at the client.** RFC 9000 §17.2.5.3: "A client MUST use the
+  same cryptographic handshake message". AWS-LC gives the ClientHello
+  once, so the client keeps the Initial CRYPTO it has sent until its
+  Initial keys go (the start of step 4's retransmission state). On a
+  Retry it outputs `KeysDiscard` for the two old Initial keys (G3) and
+  `InitialKeys` for the Retry's Source Connection ID, re-queues the
+  ClientHello at offset 0 without resetting the packet numbers
+  (§17.2.5.3), takes the Retry's ID as its Destination Connection ID,
+  keeps its own Source Connection ID (§17.2.5.2), and sends the token.
+  It discards: a second Retry, or one after any server Initial
+  (§17.2.5.2); a Retry with an empty token (§17.2.5.2); one whose Source
+  Connection ID equals its Initial's Destination Connection ID
+  (§17.2.5.1); and, after a Retry, a server Initial sealed with the old
+  keys (S6). A mutant for each.
+
+Concerns:
+- **C1, `replay` is its own entry point.** It does not output
+  `DatagramArrived` (the octets were counted on arrival), and
+  `PacketBuffered` carries the arrival time, which `PacketOpened` uses
+  for the ACK delay. What is buffered is one packet's octets.
+- **C2, the TLS-freed rule is the server's.** A server may send
+  NewSessionTicket in 1-RTT CRYPTO (RFC 9001 §4.1.3). Our client keeps
+  its TLS session after confirmation and gives it 1-RTT CRYPTO; only if
+  TLS refuses a KeyUpdate does it close with 0x010a. The server keeps
+  the rule (it frees TLS; CRYPTO in 1-RTT is 0x010a). The aioquic server
+  script sets no ticket handler, so 3.4 stays about the handshake.
+- **C3, an ACK of an unsent packet in an Initial drops the packet**
+  (`Dropped`), as a malformed Initial does: Initials are not
+  authenticated (RFC 9001 §4.9.1). In Handshake and 1-RTT it closes with
+  PROTOCOL_VIOLATION. A mutant.
+- **C4, NEW_TOKEN at the client:** an empty token is FRAME_ENCODING_ERROR
+  (RFC 9000 §19.7); otherwise acknowledged and ignored until step 5.
+- **C5, the stopped flight:** the test's `ConnSettings` cap is at least
+  1200, so the ServerHello datagram goes; the client's padded Initial ACK
+  of it supplies the allowance for the rest. An ACK-only Initial, which
+  §14.1 does not pad, may be sent within the allowance when an
+  ack-eliciting one cannot.
+- **C6, the interop run pins the key-exchange group** (`csGroups`) to the
+  one aioquic offers first, so no HelloRetryRequest; the script reports
+  whether one happened.
+
+Gaps:
+- **G1, the shim gains the peer's transport parameters:**
+  `hd_tls_quic_peer_transport_params` (`SSL_get_peer_quic_transport_params`)
+  and `quicPeerTransportParams`, read when the handshake is done, for
+  `TlsDone`.
+- **G2, the client starts TLS:** `newClient` outputs `TlsProvide Initial
+  ""` (an empty provide is accepted), and the shell's session takes the
+  server name and ALPN list from `ClientStart`. At both roles
+  `setTransportParameters` comes before the first `handshake`.
+- **G4, a seventh interface change:** the shell reads `connRole`,
+  `connOriginalDcid` (for the Retry's pseudo-packet) and
+  `connOurIdLength` (to split a datagram whose first packet is a short
+  header) from `Conn`.
+- **G5, `planOpen` takes the parsed `Packet`** (type, both connection IDs,
+  token) with the first octet and the truncated number. Its first
+  checks, each a `DropReason` and a mutant: a packet whose Destination
+  Connection ID differs from the datagram's first (RFC 9000 §12.2); at a
+  client, a packet whose Source Connection ID differs from the server's
+  first Initial's (§7.2); at a server, an Initial whose Source
+  Connection ID differs from the client's first (§7.2); at a client, a
+  server Initial with a token (§17.2.2, discarded).
+- **G6, the 1200-octet discard is the server's** (RFC 9000 §14.1); a
+  client accepts the server's short ACK-only Initial datagrams.
+- **G7, every live key is discarded before `Closed`** (`Keys.discardAll`);
+  the tests end both cores with `Shutdown`.
+- **G8, the tests make the cases a lossless link does not:** eleven
+  early 1-RTT packets are PINGs the test seals with the client's 1-RTT
+  write key through the key table, delivered while the datagram with the
+  Finished is held back; the retransmitted Finished is the recorded
+  datagram delivered again after confirmation (its Initial ACK dropped as
+  `KeysDiscarded` too).
+- **G9, `newClient` refuses a Destination Connection ID under 8 octets**
+  (RFC 9000 §7.2).
+- **G10, the client stores the server's `stateless_reset_token`;**
+  nothing checks it until step 5.
+- **G11, D4 supersedes the step 2 section's "Connection IDs in step 2"**
+  (validating the client's NEW_CONNECTION_ID and RETIRE_CONNECTION_ID).
+  That work, with §19.16's RETIRE_CONNECTION_ID for the packet's own ID,
+  moves to step 3, where connection IDs are issued.
+
+Suggestions taken:
+- **S1:** `cryptoNextFrame` is given the payload room less the frame's
+  own octets (type, offset, length) and the tag, so no datagram passes
+  1200.
+- **S2:** the shim's "no alert" becomes -1, since close_notify is 0.
+- **S3:** the no-key decision (`NoKeysYet`, `BufferUntilKeys`,
+  `KeysDiscarded`) comes from `maskKey`'s answer, before any unmasking.
+- **S4:** 3.4 also runs as a flake check, if binding loopback works in
+  the build sandbox; `scripts/interop-aioquic` stays for development.
+- **S5:** the aioquic client trusts the test CA rather than turning
+  verification off, so the chain we send is checked too.
+- **S6:** in E5's list.
