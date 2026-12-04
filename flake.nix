@@ -69,6 +69,13 @@
         bench-ntex-polling = benchNtex pkgs "polling";
         duvet = pkgs.callPackage ./nix/duvet.nix { };
         ngtcp2-internal = pkgs.callPackage ./nix/ngtcp2-internal.nix { };
+        # ngtcp2's QUIC key derivation as a program (nix/ngtcp2-derive.c)
+        ngtcp2-derive = let n = self.packages.${pkgs.stdenv.hostPlatform.system}.ngtcp2-internal; in
+          pkgs.runCommandCC "ngtcp2-derive" { buildInputs = [ n.dev n pkgs.openssl ]; } ''
+            mkdir -p $out/bin
+            $CC -O1 -Wall -Werror ${./nix/ngtcp2-derive.c} -o $out/bin/ngtcp2-derive \
+              -lngtcp2_crypto_ossl -lngtcp2 -lssl -lcrypto
+          '';
         hyperdrive-semantics = (haskellPackages pkgs).hyperdrive-semantics;
         hyperdrive-abnf = (haskellPackages pkgs).hyperdrive-abnf;
         hyperdrive-schedule = (haskellPackages pkgs).hyperdrive-schedule;
@@ -149,9 +156,10 @@
         });
         # the default shell with ngtcp2's library and internal headers, for
         # the differential tests of the QUIC codecs: scripts/differential-ngtcp2
-        ngtcp2 = let n = self.packages.${pkgs.stdenv.hostPlatform.system}.ngtcp2-internal; in
+        ngtcp2 = let p = self.packages.${pkgs.stdenv.hostPlatform.system}; n = p.ngtcp2-internal; in
           self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
             buildInputs = old.buildInputs ++ [ n.dev n ];
+            NGTCP2_DERIVE = "${p.ngtcp2-derive}/bin/ngtcp2-derive";
           });
         # the default shell with h2spec, for conformance over h2c:
         # nix develop .#h2spec -c scripts/h2spec

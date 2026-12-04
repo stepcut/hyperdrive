@@ -1879,3 +1879,28 @@ part 2): `scripts/differential-ngtcp2`, test suite
 - `NGTCP2_SURVEY=N scripts/differential-ngtcp2` lists every kind of
   disagreement in N inputs of each codec, known or not, with an example.
   At 30,000 inputs: none unexplained.
+
+## Key derivation against ngtcp2 (2026-12-04)
+
+Part 2's own test runs AWS-LC on both sides, so a mistake both share
+would pass. Two differentials close that, the user agreed:
+
+- **The derivation, now:** `hd_quic.c`'s key, IV and header-protection
+  key from a secret, and each generation of key update ("quic ku"),
+  against ngtcp2 1.23.0's OpenSSL crypto backend
+  (`ngtcp2_crypto_derive_packet_protection_key`,
+  `ngtcp2_crypto_update_traffic_secret`). OpenSSL and AWS-LC cannot
+  share a process, so ngtcp2's side is a program
+  (`nix/ngtcp2-derive.c`, package `ngtcp2-derive`, `NGTCP2_DERIVE` in
+  the `.#ngtcp2` shell) the test talks to over a pipe; suite
+  `hyperdrive-tls-ngtcp2` behind the flag `ngtcp2`, run by
+  `scripts/differential-ngtcp2`. 3,000 random secrets across the three
+  suites, up to five updates each, plus RFC 9001 A.1 through both: no
+  difference. RFC 9001 Appendix A had checked AES-128-GCM and
+  ChaCha20-Poly1305 only; this is the first independent check of
+  AES-256-GCM and of key update with the AES suites. A planted bug (the
+  "quic ku" label changed) fails it on the first input.
+- **The handoff, after part 3:** which level, direction and suite each
+  key belongs to can only be checked against a peer with another TLS
+  stack, by completing a handshake with ngtcp2's or quiche's client.
+  That is part 3's closing test.

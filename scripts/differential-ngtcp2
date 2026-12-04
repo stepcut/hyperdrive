@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
-# Differential tests of hyperdrive-quic's codecs against ngtcp2's: frame
-# payloads, transport parameters and packet headers (docs/quic-design.md,
-# "The codecs against ngtcp2"). They need ngtcp2 built static with its
-# internal headers, so they are behind a flag and have a shell of their
-# own:
+# Differential tests against ngtcp2 (docs/quic-design.md, "The codecs
+# against ngtcp2" and "Key derivation against ngtcp2"): hyperdrive-quic's
+# frame payloads, transport parameters and packet headers, and
+# hyperdrive-tls's QUIC key derivation. They need ngtcp2 built static
+# with its internal headers, and a helper program, so they are behind
+# flags and have a shell of their own:
 #
 #   scripts/differential-ngtcp2                       the tests
 #   NGTCP2_SURVEY=100000 scripts/differential-ngtcp2  every kind of disagreement in
 #                                                     that many inputs of each codec,
 #                                                     known or not, with an example
+#                                                     (the derivation test is not run)
 #
 # Arguments are passed to the tests (tasty's).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 args=()
 for a in "$@"; do args+=("--test-option=$a"); done
+suites=(hyperdrive-quic:hyperdrive-quic-ngtcp2)
+if [ -z "${NGTCP2_SURVEY:-}" ]; then suites+=(hyperdrive-tls:hyperdrive-tls-ngtcp2); fi
 exec nix develop .#ngtcp2 -c cabal test --offline --builddir=dist-ngtcp2 \
-  --constraint='hyperdrive-quic +ngtcp2' --test-show-details=streaming \
-  hyperdrive-quic:hyperdrive-quic-ngtcp2 "${args[@]}"
+  --constraint='hyperdrive-quic +ngtcp2' --constraint='hyperdrive-tls +ngtcp2' \
+  --test-show-details=streaming "${suites[@]}" "${args[@]}"
