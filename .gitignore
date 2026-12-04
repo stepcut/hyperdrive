@@ -3,4 +3,5 @@ dist-bench/
 dist-prof/
 dist-llhttp/
 dist-nghttp2/
+dist-ngtcp2/
 __pycache__/

@@ -32,16 +32,6 @@ Applies to the preferred_address transport parameter, which hyperdrive does not 
 
 [[exception]]
 quote = '''
-A client MUST
-treat a violation of these requirements as a connection error of
-type TRANSPORT_PARAMETER_ERROR.
-'''
-reason = '''
-Applies to clients; hyperdrive is a server (docs/quic-design.md, constraints).
-'''
-
-[[exception]]
-quote = '''
 A client MUST NOT include any server-only transport parameter:
 original_destination_connection_id, preferred_address,
 retry_source_connection_id, or stateless_reset_token.

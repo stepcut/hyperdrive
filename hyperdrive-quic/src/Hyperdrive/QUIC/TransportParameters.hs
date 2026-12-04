@@ -169,7 +169,7 @@ decodeTransportParameters sender bs = go 0 S.empty defaultTransportParameters >>
       | pid == idDisableActiveMigration =
           if B.null value then pure tp { tpDisableActiveMigration = True }
           else invalid "disable_active_migration with a value"
-      | pid == idPreferredAddress = pure tp { tpPreferredAddress = Just value }
+      | pid == idPreferredAddress = preferredAddress >> pure tp { tpPreferredAddress = Just value }
       -- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
       -- # An
       -- # endpoint that receives a value less than 2 MUST close the
@@ -187,6 +187,21 @@ decodeTransportParameters sender bs = go 0 S.empty defaultTransportParameters >>
         int = case decodeVarint value 0 of
           Decoded v k | k == B.length value -> Right v
           _ -> invalid ("parameter " ++ show pid ++ " is not one integer")
+        -- IPv4 address and port (6 octets), IPv6 address and port (18),
+        -- the Connection ID Length, the Connection ID, the reset token (16);
+        -- found missing by the differential test against ngtcp2
+        --
+        -- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
+        -- # A client MUST
+        -- # treat a violation of these requirements as a connection error of
+        -- # type TRANSPORT_PARAMETER_ERROR.
+        preferredAddress
+          | B.length value < 25 = invalid "a preferred_address cut short"
+          | n == 0 = invalid "a preferred_address with a zero-length connection ID"
+          | n > 20 = invalid "a preferred_address with a connection ID over 20 octets"
+          | B.length value /= 41 + n = invalid "a preferred_address of the wrong length"
+          | otherwise = Right ()
+          where n = fromIntegral (B.index value 24) :: Int
         cid
           | B.length value > 20 = invalid ("parameter " ++ show pid ++ ": a connection ID over 20 octets")
           | otherwise = Right value
@@ -200,6 +215,10 @@ decodeTransportParameters sender bs = go 0 S.empty defaultTransportParameters >>
     present tp
       | tpInitialSourceConnectionId tp == Nothing = invalid "no initial_source_connection_id"
       | sender == Server && tpOriginalDestinationConnectionId tp == Nothing = invalid "no original_destination_connection_id from a server"
+      -- a server with a zero-length connection ID must not send one
+      -- (Section 18.2; the client's check is cited at preferredAddress)
+      | tpPreferredAddress tp /= Nothing && tpInitialSourceConnectionId tp == Just B.empty =
+          invalid "a preferred_address from a server with a zero-length connection ID"
       | otherwise = Right tp
 
 maxStreams :: Word64

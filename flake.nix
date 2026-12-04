@@ -68,6 +68,7 @@
         bench-ntex-uring = benchNtex pkgs "uring";
         bench-ntex-polling = benchNtex pkgs "polling";
         duvet = pkgs.callPackage ./nix/duvet.nix { };
+        ngtcp2-internal = pkgs.callPackage ./nix/ngtcp2-internal.nix { };
         hyperdrive-semantics = (haskellPackages pkgs).hyperdrive-semantics;
         hyperdrive-abnf = (haskellPackages pkgs).hyperdrive-abnf;
         hyperdrive-schedule = (haskellPackages pkgs).hyperdrive-schedule;
@@ -146,6 +147,12 @@
         nghttp2 = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
           buildInputs = old.buildInputs ++ [ pkgs.nghttp2.dev pkgs.nghttp2.lib ];
         });
+        # the default shell with ngtcp2's library and internal headers, for
+        # the differential tests of the QUIC codecs: scripts/differential-ngtcp2
+        ngtcp2 = let n = self.packages.${pkgs.stdenv.hostPlatform.system}.ngtcp2-internal; in
+          self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
+            buildInputs = old.buildInputs ++ [ n.dev n ];
+          });
         # the default shell with h2spec, for conformance over h2c:
         # nix develop .#h2spec -c scripts/h2spec
         h2spec = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {

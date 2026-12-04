@@ -280,6 +280,26 @@ why: a STREAM frame with an offset sets OFF
 
 file: src/Hyperdrive/QUIC/TransportParameters.hs
 
+why: a preferred_address's structure is checked (RFC 9000 Section 18.2; found by the ngtcp2 differential)
+- | pid == idPreferredAddress = preferredAddress >> pure tp { tpPreferredAddress = Just value }
++ | pid == idPreferredAddress = pure tp { tpPreferredAddress = Just value }
+
+why: a preferred_address's connection ID is not empty
+- | n == 0 = invalid "a preferred_address with a zero-length connection ID"
++ | False = invalid "a preferred_address with a zero-length connection ID"
+
+why: a preferred_address's connection ID is at most 20 octets
+- | n > 20 = invalid "a preferred_address with a connection ID over 20 octets"
++ | n > 21 = invalid "a preferred_address with a connection ID over 20 octets"
+
+why: a preferred_address is exactly its fields' length, not longer
+- | B.length value /= 41 + n = invalid "a preferred_address of the wrong length"
++ | B.length value < 41 + n = invalid "a preferred_address of the wrong length"
+
+why: a server with a zero-length connection ID sends no preferred_address
+- | tpPreferredAddress tp /= Nothing && tpInitialSourceConnectionId tp == Just B.empty =
++ | False =
+
 why: a duplicate parameter is refused (RFC 9000 Section 7.4)
 - if pid `S.member` seen then invalid ("a duplicate parameter " ++ show pid) else do
 + if False then invalid ("a duplicate parameter " ++ show pid) else do

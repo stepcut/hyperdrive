@@ -438,7 +438,7 @@ rfc9000	section-18.2	3	MUST	COVERED Q16	if a client sends disable_active_migrati
 rfc9000	section-18.2	4	MAY	EXCLUDED-FEATURE	preferred_address
 rfc9000	section-18.2	5	MUST	EXCLUDED-FEATURE	preferred_address (and Q5 CIDs are 8 octets)
 rfc9000	section-18.2	6	MUST	EXCLUDED-FEATURE	preferred_address
-rfc9000	section-18.2	7	MUST	CLIENT	
+rfc9000	section-18.2	7	MUST	MECHANICAL	preferred_address checked in decodeTransportParameters for the test client role; found by the ngtcp2 differential
 rfc9000	section-18.2	8	MUST	COVERED Q5	"We offer active_connection_id_limit 4"
 rfc9000	section-18.2	9	MUST	COVERED MD1	ranges validated, TRANSPORT_PARAMETER_ERROR
 rfc9000	section-18.2	10	MUST	CLIENT	

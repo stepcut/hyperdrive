@@ -1821,3 +1821,44 @@ it implements and tests, and has a mutant for every check.
    three KEY_UPDATE_ERROR cases. The two §6.2 MAYs are raised by few
    servers (survey Q2), so they get tests for false positives under
    reordering as well as for the error.
+
+## The codecs against ngtcp2 (2026-12-04)
+
+A differential test of step 1's codecs (the user's choice, before step 2
+part 2): `scripts/differential-ngtcp2`, test suite
+`hyperdrive-quic-ngtcp2` behind the flag `ngtcp2`, shell `.#ngtcp2`.
+
+- **The reference:** ngtcp2 1.23.0 from the pinned nixpkgs, built static
+  with its internal headers (`nix/ngtcp2-internal.nix`; its shared
+  library hides the frame decoder, a static archive still links to it).
+  Nothing is built from the survey's source trees.
+- **What is compared** (`test-ngtcp2/shim.c` writes ngtcp2's results as
+  flat records; `Ours.hs` writes ours the same way):
+  - frame payloads: `decodeFrames OneRtt` against
+    `ngtcp2_frame_decoder_decode` frame by frame, each ACK through
+    `ngtcp2_pkt_validate_ack`, as ngtcp2 does when a packet arrives;
+  - transport parameters: `decodeTransportParameters Server` against
+    `ngtcp2_transport_params_decode`;
+  - packet headers: `parsePacket` against `ngtcp2_pkt_decode_hd_long`
+    and `_short`.
+- **Inputs:** well-formed ones from our encoders (and, for ACKs, 25-40
+  ranges written by hand), the same damaged (octets changed, cut,
+  inserted, removed, integers in longer encodings), and random octets.
+- **Every disagreement must be a known difference** (`Known.hs`), each
+  checked in ngtcp2 1.23.0's source and named there. All found are
+  checks ngtcp2 makes outside its decoders (in its connection: DATAGRAM
+  not negotiated, stream counts above 2^60, Retire Prior To, required
+  parameters and lower limits, the Length past the datagram, the
+  header-protection sample, the Fixed Bit), extensions it implements
+  and we ignore (RFC 9368, 9221, 9287), duplicates it keeps (RFC 9000
+  §7.4's SHOULD, which we follow), `max_idle_timeout` held in saturating
+  nanoseconds, and its cap of 33 ACK ranges, past which it skips ranges
+  unchecked.
+- **One bug of ours found:** `preferred_address` was kept unchecked. It
+  is now refused when cut short, of the wrong length, or with a
+  connection ID empty or over 20 octets, and from a server whose own
+  connection ID is empty (RFC 9000 §18.2; the client role is for tests).
+  §18.2#7 is reclassified from CLIENT to MECHANICAL; 5 mutants.
+- `NGTCP2_SURVEY=N scripts/differential-ngtcp2` lists every kind of
+  disagreement in N inputs of each codec, known or not, with an example.
+  At 30,000 inputs: none unexplained.

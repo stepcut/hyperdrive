@@ -26,6 +26,7 @@ transportParametersTests rfc = testGroup "Transport parameters (RFC 9000 Section
   , testProperty "server-only parameters from a client" (once serverOnly)
   , testProperty "the required connection IDs" (once required)
   , testProperty "each value's limits, on both sides" (once limits)
+  , testProperty "preferred_address: its length and connection ID" (once preferredAddress)
   , testProperty "connection IDs checked as Figures 7 and 8 show" (once figures)
   ]
 
@@ -156,7 +157,7 @@ serverOnly = conjoin
   [ counterexample (show pid) $
       isError (decodeTransportParameters Client (base <> one pid value))
       .&&. not (isError (decodeTransportParameters Server (base <> one idOriginalDestinationConnectionId B.empty <> (if pid == 0x00 then B.empty else one pid value))))
-  | (pid, value) <- [(0x00, B.pack [1]), (0x02, B.replicate 16 7), (0x0d, B.replicate 41 0), (0x10, B.pack [2])] ]
+  | (pid, value) <- [(0x00, B.pack [1]), (0x02, B.replicate 16 7), (0x0d, B.replicate 24 0 <> B.singleton 1 <> B.replicate 17 0), (0x10, B.pack [2])] ]
   where base = one idInitialSourceConnectionId (B.pack [1])
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-7.3
@@ -209,6 +210,24 @@ limits = conjoin
   where
     decode pid value = decodeTransportParameters Server
       (one idInitialSourceConnectionId B.empty <> (if pid == idOriginalDestinationConnectionId then B.empty else one idOriginalDestinationConnectionId B.empty) <> one pid value)
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
+-- # A client MUST
+-- # treat a violation of these requirements as a connection error of
+-- # type TRANSPORT_PARAMETER_ERROR.
+preferredAddress :: Property
+preferredAddress = conjoin $
+  [ counterexample (show (B.length value, n, scid, ok)) (isError (decode scid value) === not ok)
+  | (scid, n, extra, ok) <-
+      [ (B.pack [1], 4 :: Int, 0, True), (B.pack [1], 1, 0, True), (B.pack [1], 20, 0, True)
+      , (B.pack [1], 0, 0, False), (B.pack [1], 21, 0, False)
+      , (B.pack [1], 4, 1, False), (B.pack [1], 4, -1, False)
+      , (B.empty, 4, 0, False) ]
+  , let value = B.replicate 24 0 <> B.singleton (fromIntegral n) <> B.replicate (n + 16 + extra) 7 ]
+  ++ [ counterexample "cut short" (isError (decode (B.pack [1]) (B.replicate 24 0))) ]
+  where
+    decode scid value = decodeTransportParameters Server
+      (one idInitialSourceConnectionId scid <> one idOriginalDestinationConnectionId B.empty <> one idPreferredAddress value)
 
 -- | Figure 7: the client's Initial DCID=S1, SCID=C1; the server's
 -- SCID=S3. Figure 8 adds a Retry with SCID=S2.

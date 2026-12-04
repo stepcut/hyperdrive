@@ -1,7 +1,7 @@
 -- | Frames (RFC 9000, Sections 12.4, 12.5, 19): Table 3's packet types
 -- and Section 20.1's error codes, read from the RFC's text, and
 -- properties.
-module FrameTests (frameTests) where
+module FrameTests (frameTests, F(..)) where
 
 import Data.Bits (shiftL, testBit)
 import qualified Data.ByteString as B

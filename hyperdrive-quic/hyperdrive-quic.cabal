@@ -15,6 +15,14 @@ build-type:         Simple
 extra-source-files: test/data/README.md
                     test/data/*.txt
 
+-- The differential tests against ngtcp2's codecs need its library,
+-- built static with its internal headers: scripts/differential-ngtcp2
+-- runs them.
+flag ngtcp2
+  description: Build the differential tests against ngtcp2
+  default:     False
+  manual:      True
+
 common warnings
   ghc-options: -Wall
 
@@ -47,6 +55,30 @@ test-suite hyperdrive-quic-tests
                     TransportParametersTests
                     VarintTests
   default-language: GHC2021
+  build-depends:    base
+                  , bytestring
+                  , containers
+                  , hyperdrive-quic
+                  , QuickCheck       >= 2.14 && < 2.18
+                  , tasty            >= 1.4  && < 1.6
+                  , tasty-quickcheck >= 0.10 && < 0.12
+
+test-suite hyperdrive-quic-ngtcp2
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test-ngtcp2 test
+  main-is:          Main.hs
+  other-modules:    FrameTests
+                    Gen
+                    Known
+                    Ours
+                    Shim
+  default-language: GHC2021
+  if flag(ngtcp2)
+    c-sources:       test-ngtcp2/shim.c
+    extra-libraries: ngtcp2
+  else
+    buildable: False
   build-depends:    base
                   , bytestring
                   , containers

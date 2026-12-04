@@ -1882,9 +1882,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]:       preferred address.
     TEXT[!MUST,exception]: Similarly, a server MUST NOT include a zero-
     TEXT[!MUST,exception]:       length connection ID in this transport parameter.
-    TEXT[!MUST,exception]: A client MUST
-    TEXT[!MUST,exception]:       treat a violation of these requirements as a connection error of
-    TEXT[!MUST,exception]:       type TRANSPORT_PARAMETER_ERROR.
+    TEXT[!MUST,implementation,test]: A client MUST
+    TEXT[!MUST,implementation,test]:       treat a violation of these requirements as a connection error of
+    TEXT[!MUST,implementation,test]:       type TRANSPORT_PARAMETER_ERROR.
     TEXT[!MUST]: The value of the
     TEXT[!MUST]:       active_connection_id_limit parameter MUST be at least 2.
     TEXT[!MUST,implementation,test]: An
