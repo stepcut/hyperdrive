@@ -1904,3 +1904,190 @@ would pass. Two differentials close that, the user agreed:
   key belongs to can only be checked against a peer with another TLS
   stack, by completing a handshake with ngtcp2's or quiche's client.
   That is part 3's closing test.
+
+## Step 2, part 3: a complete handshake (plan, 2026-12-04)
+
+Decided by the user on 2026-12-04, as recommended:
+- **D1, the peer that is not AWS-LC: aioquic 1.3.0** (nixpkgs), whose
+  TLS 1.3 is its own. A ngtcp2 client in C may follow as a second peer.
+- **D2, the UDP driver for that test lives in test code:** one
+  connection, no endpoint. Step 3 designs the real dispatcher.
+- **D3, a package `hyperdrive-quic-shell`** holds the IO shell and
+  depends on `hyperdrive-tls`. `hyperdrive-quic` stays pure, with no C,
+  so its tests and mutants build without AWS-LC and the core cannot
+  reach IO. This departs from Q2's "two thin shells in
+  `hyperdrive-quic`"; the endpoint's shell will go to the same package.
+- **D4, frames that later steps handle** (STREAM, RESET_STREAM,
+  STOP_SENDING, the flow-control frames, NEW_CONNECTION_ID,
+  RETIRE_CONNECTION_ID, PATH_CHALLENGE, PATH_RESPONSE), arriving in 1-RTT
+  packets during step 2: decoded and checked as step 1 does, then
+  acknowledged and otherwise ignored, each marked with the step that
+  implements it. Nothing ships before step 3, so no client meets this.
+
+### Changes to the interface found while planning
+
+`docs/quic-interface.hs` and `spike/quic-flows/Flows.hs` change with
+the sub-part that needs each:
+
+1. **Initial keys have no producer.** The core cannot derive them (the
+   HKDF is in C), and `newConn` has no handle to give. New output
+   `InitialKeys ConnectionId`, answered by the shell with `Tls
+   [TlsKeys Initial Read k, TlsKeys Initial Write k]` for the role. Used
+   at `newConn`, and by a client after a Retry, with the Retry's Source
+   Connection ID (RFC 9001 §5.2).
+2. **Who allocates `KeyId`s: the shell**, a counter in its key table.
+   It reports each in `TlsKeys` and `KeysDerived`, as the interface
+   already has it; the step 2 plan's "a number [the core] allocates" is
+   corrected. The core only holds and names them.
+3. **Early 1-RTT packets need somewhere to wait** (Q9: at most 10).
+   `planOpen` gains `BufferUntilKeys`. The shell then gives the core
+   `PacketBuffered PathInfo ByteString` (a copy, still protected), and
+   when the 1-RTT read key is in and the handshake complete the core
+   outputs `Replay [(PathInfo, ByteString)]`, which the shell feeds back
+   through `receive`. The eleventh is dropped as `BufferedKeysFull`.
+4. **Removing header protection needs a key before `planOpen`.**
+   New `maskKey :: Conn -> Level -> Maybe KeyId`: the level's read key
+   (for 1-RTT any generation's, since the header-protection key never
+   changes). `planOpen` then takes the unmasked first octet and the
+   truncated packet number, and recovers the full one (Appendix A.3)
+   from the space's largest received.
+5. **A client role** for tests: `newClient :: ConnSettings -> Time ->
+   ClientStart -> Conn`, with the random Destination Connection ID, our
+   Source Connection ID, the server name and the ALPN list.
+6. **A Retry is checked by the shell**, since its integrity tag (RFC
+   9001 §5.8) is crypto: `receive` passes only a Retry whose tag is
+   right, as `RetryReceived ConnectionId ByteString` (the server's new
+   Source Connection ID and the token).
+
+### Sub-parts, each committed when its tests and mutants pass
+
+**3.1, `Connection`: state and receiving** (`hyperdrive-quic`, pure).
+- `Conn`: role, state (`Handshaking`, `Complete` for a client,
+  `Confirmed`; closing is part 4), the three `Space`s, `Keys`, the
+  connection IDs used (ours, theirs, the original, the Retry's), the
+  amplification counters, the buffered packets, the peer's transport
+  parameters once checked, and the TLS-is-freed flag.
+- `newConn` (server, from `NewConn`) and `newClient`; both output
+  `InitialKeys`. A client's first CRYPTO comes from TLS through the
+  shell, as the server's does.
+- `ourTransportParameters`: server: `original_destination_connection_id`,
+  `initial_source_connection_id`, `stateless_reset_token`,
+  `retry_source_connection_id` after a Retry, and Q13's values; client:
+  `initial_source_connection_id` and Q13's.
+- `maskKey` and `planOpen`: no key yet (`NoKeysYet`, or
+  `BufferUntilKeys` for 1-RTT), keys discarded (`KeysDiscarded`), the
+  packet number recovered, the key chosen by `Keys.chooseRead`.
+- `PacketOpened`, in this order: reserved bits (PROTOCOL_VIOLATION);
+  duplicate (`Space.receivePacket`, dropped before any frame); frames
+  (`decodeFrames`, the whole payload first); then each frame:
+  - CRYPTO through `Space.cryptoReceived` to `TlsProvide`, in order;
+  - ACK through `Space.ackReceived` (an ACK of a packet never sent is
+    PROTOCOL_VIOLATION);
+  - HANDSHAKE_DONE: a client confirms; at a server PROTOCOL_VIOLATION,
+    and NEW_TOKEN likewise;
+  - CONNECTION_CLOSE: part 4 (until then, `Closed` with the peer's
+    reason);
+  - PADDING and PING: nothing beyond the ACK owed;
+  - the rest as D4.
+- Errors in the precedence fixed by the step 2 plan: an Initial that
+  fails to open or is malformed is dropped (anyone can forge one); TLS's
+  verdict closes; Handshake and 1-RTT errors close with their code.
+  Closing in part 3 is only `Closed` with the reason (part 4 adds the
+  CONNECTION_CLOSE and its states).
+- `Tls` events: `TlsSend` queues CRYPTO in its level's space; `TlsKeys`
+  goes into `Keys` (asking for the next 1-RTT generation); `TlsDone`
+  checks the ALPN (one we offered) and the peer's parameters
+  (`decodeTransportParameters` and `checkConnectionIds`, any failure
+  TRANSPORT_PARAMETER_ERROR); `TlsAlert a` closes with 0x0100 + a.
+  When TLS gives keys for a higher level, unconsumed CRYPTO at the lower
+  one is PROTOCOL_VIOLATION (`Space.cryptoClose`).
+- Discarding keys (RFC 9001 §4.9, with the survey's decision): Initial
+  when the server has processed a Handshake packet from the client, or
+  the client has sent one; later Initials, including the rest of the
+  same datagram, dropped as `KeysDiscarded`. Handshake at confirmation,
+  while the packet that completed the handshake is processed, its owed
+  ACK dropped. Each discard is `KeysDiscard` for both keys.
+- Confirmation (server: TLS complete, RFC 9001 §4.1.2): HANDSHAKE_DONE
+  queued, `HandshakeConfirmed` (the shell frees TLS), `ToEndpoint
+  HandshakeDone`, buffered 1-RTT packets replayed. After TLS is freed,
+  CRYPTO in 1-RTT closes with 0x010a.
+- Address validation (Q10): the server counts every datagram's octets
+  (`DatagramArrived`, undecryptable ones too) and validates on the first
+  Handshake packet it processes, or from the start with `ncValidated`
+  (a valid Retry token).
+
+**3.2, `Connection`: sending.**
+- One `Transmit` per step with something to send: datagrams of at most
+  1200 octets, packets coalesced Initial, Handshake, 1-RTT, each level
+  with write keys and something owed: an ACK (`Space.ackOwed`,
+  `ackFrame`), CRYPTO (`cryptoNextFrame` to fill the room), and in 1-RTT
+  HANDSHAKE_DONE once.
+- Headers from `Packet.longHeader` (gaining the token a client's Initial
+  carries) and `shortHeader`; the Length counts the 16-octet tag; packet
+  numbers from `Space.nextPacketNumber`, their length from
+  `packetNumberLengthFor` and the largest acknowledged; a 1-RTT packet's
+  key phase from `Keys.writeKey`. Each packet recorded with
+  `Space.packetSent`.
+- Padding: any datagram holding an ack-eliciting Initial padded to 1200
+  (RFC 9000 §14.1); a client pads every datagram with an Initial.
+  Padding goes in the last packet of the datagram, so the earlier ones'
+  Length fields need not change.
+- The 3× limit at a server before validation: never more than three
+  times the octets received, by any part of a datagram. When an
+  ack-eliciting Initial waits and less than 1200 octets of allowance
+  remain, nothing is sent; a Handshake-only datagram may be shorter.
+  What is not sent stays queued in its space; the client's next datagram
+  adds allowance.
+- `Deadline`: the 1-RTT ACK delay only (20 ms, Q11). Loss timers are
+  step 4's; the link in these tests is lossless (choice B).
+
+**3.3, `hyperdrive-quic-shell`: the shell, and the handshake tests.**
+- `receive`: split the datagram (`parseDatagram`; the first packet's
+  Destination Connection ID length for short headers); for each
+  packet, `maskKey`, the mask (`headerMask`), unmask, `planOpen`, open
+  in place, then `PacketOpened` or `PacketUndecryptable`; Retries
+  checked as above; `DatagramArrived` first, with the size.
+- `perform`: `InitialKeys` (`initialSecrets` then `newPacketKeys`),
+  `TlsProvide` (then `handshake`, `quicTake`, `quicTakeKeys`, the
+  outcome as `Tls` events), `DeriveNextKeys`, `KeysDiscard` (the handle
+  freed at once), `HandshakeConfirmed` (TLS freed), `Transmit` (sealed
+  per packet, `sealInPlace` then `protectHeader`), `Replay`.
+- The key table: `KeyId` to `PacketKeys`, counting live keys so a test
+  can check none leak.
+- Tests, our server core against our client core over an in-memory
+  lossless link, real AWS-LC on both sides (choice A), every datagram
+  recorded:
+  - both sides confirmed; ALPN `hq-interop`; each side's parameters
+    as the other sent them;
+  - every datagram with an Initial at least 1200 octets; a short one
+    dropped but its size credited;
+  - before validation, the server never past three times what it
+    received, at every point of the transcript;
+  - a flight the limit stops (a certificate chain large enough, or a
+    small `ConnSettings` cap), sent in full after the client's next
+    datagram;
+  - keys discarded when §4.9 says, nothing sent at a level after, a
+    retransmitted Finished dropped as `KeysDiscarded`;
+  - 1-RTT packets from the client before the server's handshake
+    completes, buffered and processed after; the eleventh dropped;
+  - a Retry (built in the test with `retryPacket` and its tag): the
+    client's new Initial keys from the Retry's ID, its token sent back,
+    the server's `retry_source_connection_id` checked;
+  - the key table empty after both close.
+
+**3.4, the handshake against aioquic.** A test-only driver binds a
+loopback UDP socket and runs one server connection through the shell.
+An aioquic client (a short Python script in `scripts/`, run with
+nixpkgs' aioquic) connects with ALPN `hq-interop` and reports the
+handshake's completion, the ALPN, our transport parameters as it
+decoded them, and whether HANDSHAKE_DONE arrived; then the reverse,
+our client core against an aioquic server. Run by
+`scripts/interop-aioquic`, not a flake check (it needs a socket).
+This is the differential of part 2's handoff: a level, direction or
+suite wrong on both of our sides would fail here.
+
+### What part 3 does not do
+
+Loss recovery and retransmission (step 4), CONNECTION_CLOSE and the
+closing and draining states (part 4), the failure codes beyond the
+precedence (part 5), key update (part 6), streams (step 3).
