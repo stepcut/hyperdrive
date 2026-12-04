@@ -1470,3 +1470,323 @@ first.
    - sockets per core;
    - QPACK's dynamic table;
    - flow-control auto-tuning.
+
+## Step 2: the handshake (plan, 2026-12-03; revised after Fable's review)
+
+Fable reviewed the first draft of this plan
+(`~/src/quic-survey/fable-step2-plan-review.md`): 6 errors, 9 concerns,
+21 gaps, 11 suggestions. The errors were checked against the RFC text
+and are fixed below, marked "(review E…)"; the concerns and gaps are
+taken in as marked "(review C…/G…)".
+
+The user agreed three choices on 2026-12-03:
+- **(A) Real TLS in the tests:** real AWS-LC on both sides, in one
+  process. The scripted null TLS is for step 4's lossy simulator.
+- **(B) No loss recovery yet:** a lossless test link; retransmission and
+  the loss timers are step 4's.
+- **(C) Secrets never reach Haskell:** the shim turns each TLS secret
+  into packet keys in C.
+
+### Keys are named by number (review C, M4)
+
+The first draft made the connection `Conn k`, over the shell's
+key-handle type. The review found `k` would spread into `Input`,
+`Output`, `TlsEvent`, `OutPacket` and `OpenPlan`; the shim's handle has
+no `Show` or `Eq`; and the shim can't name `hyperdrive-quic`'s `Level`
+without a dependency cycle. Instead:
+- **The core names keys by a `KeyId`**, a number it allocates, as the
+  interface's `KeyHandle` already is.
+- **The shell keeps a table from `KeyId` to the shim's handle.** It adds
+  to the table on `TlsKeys` and `KeysDerived`, and frees the handle on
+  `KeysDiscard` at once, rather than when the garbage collector runs
+  (review C, S4).
+- Tests use the same table with null keys.
+
+### Modules
+
+- **`Hyperdrive.QUIC.Keys` (pure): which key is used for what.**
+  - Per level, the read and write `KeyId`.
+  - For 1-RTT: the key phase, the read generations previous, current
+    and next, and the write generations current and next.
+  - Chosen by packet number, not by the phase bit alone (review E, K1;
+    RFC 9001 §6.5): "A recovered packet number that is lower than any
+    packet number from the current key phase uses the previous packet
+    protection keys; a recovered packet number that is higher than any
+    packet number from the current key phase requires the use of the
+    next packet protection keys." So `Keys` keeps the lowest packet
+    number received in the current phase.
+  - The first next generations, read and write, are derived when the
+    1-RTT keys are installed. Next keys are kept even when a packet
+    tried with them fails (RFC 9001 §6.3; review G, K3).
+  - The usage counters: packets sealed per write generation, failed
+    decryptions per connection.
+- **`Hyperdrive.QUIC.Space` (pure): one per packet-number space.**
+  - **Packet numbers:**
+    - the next to send, and the largest received;
+    - received ones kept as at most 64 ranges (Q9). When the cap drops
+      the oldest range, every packet at or below it is treated as a
+      duplicate (RFC 9000 §12.3: a duplicate is discarded, MUST);
+    - a duplicate packet is discarded before its frames are looked at
+      (review G, M1).
+  - **Ack-eliciting** means any frame but ACK, PADDING and
+    CONNECTION_CLOSE (RFC 9002 §2; review G, M1).
+  - **ACKs owed:**
+    - in Initial and Handshake: at once, for ack-eliciting packets only;
+      a packet holding only ACKs is never acknowledged, or the two ends
+      would acknowledge each other for ever (RFC 9000 §13.2.1; review
+      G, H9);
+    - in application data: after two ack-eliciting packets, on
+      reordering, or after 20 ms (Q11).
+  - **Sent packets:** packet number, time, whether ack-eliciting, key
+    phase. Used to process ACKs: an ACK of a packet never sent, or above
+    the largest sent, is PROTOCOL_VIOLATION (review G, F3); and for key
+    update's rules. Step 4 adds what retransmission needs.
+  - **CRYPTO** (RFC 9001 §4.1.3; review G, M2):
+    - received data goes to TLS in order, once (AWS-LC refuses data at a
+      level it has left), with out-of-order data held up to 16 KiB;
+      past that, CRYPTO_BUFFER_EXCEEDED (Q9);
+    - data at an old level that reaches past what was already received
+      there is PROTOCOL_VIOLATION;
+    - data left unconsumed at a lower level when keys change is
+      PROTOCOL_VIOLATION;
+    - to send: what TLS gave, per level, and the offset reached.
+- **`Hyperdrive.QUIC.Connection` (pure): `newConn`, `step`, `planOpen`,
+  `ourTransportParameters`, `entropyWanted`** (`docs/quic-interface.hs`).
+  - **States** (review G, M3):
+    - `Handshaking`;
+    - `Complete`, the client's state between finishing TLS and
+      receiving HANDSHAKE_DONE (client role only);
+    - `Confirmed`;
+    - `Closing until` / `Draining until`;
+    - `Closed`.
+- **`Hyperdrive.QUIC.Shell` (IO): `receive`, `perform`, and the key
+  table.** The only module that calls `hyperdrive-tls`.
+
+### The shim's handoff of secrets (C)
+
+AWS-LC's callbacks were checked by the review against its source
+(5.12.0). They fire in the order Handshake write, Handshake read, 1-RTT
+write (before the client's Finished arrives), then 1-RTT read.
+- `add_secret` records the cipher suite
+  (`SSL_CIPHER_get_protocol_id`: 0x1301, 0x1302, 0x1303).
+- **Levels are mapped explicitly** with a `switch` in C, from AWS-LC's
+  `ssl_encryption_level_t` (initial 0, early_data 1, handshake 2,
+  application 3) to ours (Initial, Handshake, 1-RTT). Today
+  `hd_tls_quic_provide` casts a raw integer; that changes too (review
+  C, S3).
+- `hd_tls_quic_take_keys(t, &level, &direction)` makes packet keys from
+  the oldest stored secret with its suite, and zeroes the stored copy.
+- **Secrets wiped:** `hd_tls_free` zeroes the session's secret store,
+  and `hd_quic_keys_free` zeroes the keys (review C, S4). The keys'
+  test-only copies are kept, since the AEAD context holds the same key
+  while the keys live; they are zeroed with the rest.
+- In Haskell, `quicTakeKeys :: Session -> IO [(Int, Bool, PacketKeys)]`
+  returns our level number, whether for writing, and the keys. The shell
+  maps level numbers to `Level`, avoiding the cycle. It replaces
+  `quicSecrets`, whose test becomes "sealed with one side's write keys,
+  opened with the other's read keys".
+- **Initial keys** come from `initialSecrets`, from the client's first
+  Destination Connection ID, or from the Retry's Source Connection ID
+  after a Retry (review E, H1; RFC 9001 §5.2). These secrets are public
+  by design, so they may pass through Haskell.
+
+### The server's handshake
+
+1. **`newConn`** (from `EAccepted`):
+   - Initial keys from the client's original ID, or from
+     `ncRetryScid` after a Retry;
+   - our transport parameters: `original_destination_connection_id`,
+     `initial_source_connection_id` (our first ID),
+     `stateless_reset_token` (its token), `retry_source_connection_id`
+     after a Retry, and Q13's values. The shell gives them to TLS.
+2. **Receiving:**
+   - a datagram carrying an Initial under 1200 octets is discarded, but
+     its size still counts toward the amplification allowance (RFC 9000
+     §14.1, §8.1; review G, H2);
+   - a packet too short for the header-protection sample is discarded
+     (step 1's `TooShortToSample`; review G, H5);
+   - in a datagram, packets with a different Destination Connection ID
+     from the first are ignored (RFC 9000 §12.2); later Initials with a
+     different Source Connection ID from the client's first are
+     discarded (§7.2; review G, H4);
+   - 1-RTT packets before the handshake completes are buffered (Q9: at
+     most 10) and processed after it; 0-RTT packets are dropped (RFC
+     9001 §5.7; review G, H3).
+3. **Errors, in this order of precedence** (review C, F2):
+   - an Initial packet that fails to open, or whose frames are
+     malformed, is discarded: anyone can forge one;
+   - TLS's own verdict on CRYPTO data closes the connection (it can't be
+     reverted);
+   - errors in Handshake and 1-RTT packets, which are authenticated,
+     close the connection with their code.
+4. **Sending:**
+   - packets coalesced Initial, Handshake, 1-RTT, in datagrams of at
+     most 1200 octets until step 4's path MTU probing;
+   - a datagram carrying an ack-eliciting Initial padded to 1200 (RFC
+     9000 §14.1);
+   - until the client's address is validated (its first Handshake
+     packet, RFC 9000 §8.1), at most three times what it has sent,
+     undecryptable datagrams included (Q10).
+   - **When the limit stops the first flight** (review C, H6): the rest
+     waits for the client's next datagram. The test certificates are
+     small enough that a flight fits. A test with a large chain has the
+     test client send one padded Initial, as step 4's probe would, and
+     checks that the server then sends the rest within the new allowance.
+5. **Keys discarded** (RFC 9001 §4.9; review G, H8):
+   - Initial keys, when the first Handshake packet from the client is
+     processed. The Initial space goes with them: its owed ACK, its sent
+     packets and its timers. Later Initial packets are dropped as
+     `KeysDiscarded`.
+   - Handshake keys at confirmation. The Handshake ACK of the client's
+     Finished is sent coalesced with HANDSHAKE_DONE, and the keys are
+     discarded after that datagram is built, so the client's Finished
+     is acknowledged (review C, H7).
+6. **`TlsDone alpn params`:**
+   - the client's parameters are decoded and checked against the IDs
+     used (`checkConnectionIds`); any failure is
+     TRANSPORT_PARAMETER_ERROR;
+   - the ALPN is one we offered: the tests use `"hq-interop"`, the
+     interop runner's;
+   - HANDSHAKE_DONE queued, `HandshakeConfirmed`, `ToEndpoint
+     HandshakeDone`;
+   - the buffered 1-RTT packets are processed.
+7. **The client role, for tests** (review G, H10):
+   - every datagram carrying an Initial padded to 1200;
+   - its Initial's token as given (needs a token-writing `longHeader`, a
+     small step 1 change);
+   - the server's Source Connection ID from its first Initial used for
+     the rest (§7.2);
+   - Initial keys discarded when it first sends a Handshake packet;
+   - `Complete` when TLS finishes, `Confirmed` on HANDSHAKE_DONE;
+   - the server's parameters checked with `checkConnectionIds Server`.
+
+### Closing, draining, idle (RFC 9000 §10)
+
+- **The probe timeout before step 4** (review E, C1): RFC 9002 §6.2's
+  formula with no RTT sample: smoothed RTT 333 ms, RTT variance
+  166.5 ms, so 333 + 4 × 166.5 = 999 ms. The `max_ack_delay` term is 0 in
+  Initial and Handshake and is the client's once confirmed. Each "three
+  PTOs" below is about 3 s.
+- **Idle timeout** (review G, C2): the smaller of ours and the client's;
+  if only one is non-zero, that one; if neither, none (RFC 9000 §10.1).
+  At least three PTOs. Restarted by any processed packet, and by sending
+  an ack-eliciting packet when none has been sent since the last one
+  received. On expiry, `Closed` with `Idle`, silently.
+- **CONNECTION_CLOSE is sent** (review E, C3; RFC 9000 §10.2.3):
+  - after confirmation, in a 1-RTT packet only;
+  - before it, at every level we have write keys for: Initial (while it
+    has keys), Handshake, and 1-RTT. "A server SHOULD also send a
+    CONNECTION_CLOSE frame in an Initial packet."
+  - **In Initial and Handshake packets, an application close (0x1d)
+    becomes 0x1c with APPLICATION_ERROR and an empty reason phrase**
+    (review E, C4: "Endpoints MUST clear the value of the Reason Phrase
+    field").
+- **Closing** lasts three PTOs:
+  - read keys are kept; only CONNECTION_CLOSE frames are processed in
+    incoming packets, and each packet is answered with our
+    CONNECTION_CLOSE at a falling rate (after 1, 2, 4, ...), within the
+    3× limit on an unvalidated path (review G, C5);
+  - no key updates are started;
+  - a CONNECTION_CLOSE from the client moves us to draining.
+- **Draining** lasts three PTOs and sends nothing. It can be entered
+  from `Handshaking` (review G, C8). A CONNECTION_CLOSE in an Initial
+  packet, which anyone could forge, is honoured as the RFC intends, but
+  only once the Initial has opened with the connection's keys.
+- **Every end of the connection** (idle, draining's end, the handshake
+  deadline) outputs `Closed` with its reason and posts `ConnClosed` to
+  the endpoint (review G, C9).
+- **Recognising a client's stateless reset moves to step 5** (review C,
+  C7). In step 2 the server only sends to the client's first connection
+  ID, which carries no reset token. RFC 9000 §10.3.1 forbids checking
+  tokens of IDs not yet used ("MUST NOT check for any stateless reset
+  tokens associated with connection IDs it has not used"). The
+  comparison, when built, is constant-time.
+- **Connection IDs in step 2:** the client's NEW_CONNECTION_ID and
+  RETIRE_CONNECTION_ID frames are validated and stored under Q5's limits
+  and G21's violations, including a RETIRE_CONNECTION_ID for the ID its
+  own packet used (review G, F6). Issuing our own IDs beyond the first is
+  step 5's.
+
+### The failure paths
+
+- **TLS alert `a`:** CONNECTION_CLOSE with 0x0100 + a (RFC 9001 §4.8).
+  The review confirmed in AWS-LC's source that no ALPN in common gives
+  alert 120 (0x0178), and a ClientHello without
+  `quic_transport_parameters` gives missing_extension (0x016d).
+- **A TLS failure without an alert** (a flight too large, an internal
+  error): 0x0128, handshake_failure (review G, S7, F4).
+- **Testing 0x016d:** AWS-LC as the test client always sends the
+  extension, so the alert-to-code mapping is tested directly, and
+  through the scripted TLS in step 4 (review C, F5).
+- **CRYPTO in 1-RTT packets after TLS is freed:** we send no session
+  tickets, so the only TLS message a client could send there is a
+  KeyUpdate, which RFC 9001 §6 makes 0x010a (review G, F1).
+- **The client's parameters,** invalid or not matching the IDs used:
+  TRANSPORT_PARAMETER_ERROR.
+- **Frames a server refuses** (review G, F6): what `decodeFrames`'
+  packet-type rules already refuse (step 1), plus NEW_TOKEN and
+  HANDSHAKE_DONE from a client (PROTOCOL_VIOLATION).
+- **Reserved bits not zero** after unprotection: PROTOCOL_VIOLATION.
+- **The handshake deadline** (T4, 10 s from acceptance): closed
+  silently, `Closed` with its reason.
+
+### Key update (RFC 9001 §6; Q4)
+
+- **Receiving:** a packet whose recovered number is above every packet
+  of the current phase, and whose phase bit is the other, is tried with
+  the next read keys (review E, K1).
+  - If it opens, the phases advance: the next write keys become current
+    before any packet acknowledging it is sent (RFC 9001 §6.2), a new
+    next generation is derived (`DeriveNextKeys`), and the previous read
+    keys are kept for three PTOs.
+  - If it fails, it counts as a failed decryption, nothing changes, and
+    the next keys are kept.
+- **KEY_UPDATE_ERROR** when:
+  - a packet opens with older keys while a lower-numbered packet used
+    newer ones (RFC 9001 §6.4, MUST; review E, K2);
+  - the client updates again before we have sent, under the newest
+    keys, an acknowledgement of a packet in its phase (§6.2's
+    consecutive updates; review G, K4);
+  - an acknowledgement under old keys covers packets sent with new ones
+    (§6.2).
+- **Starting one:** only after confirmation, when a packet of the
+  current phase has been acknowledged, and three PTOs after that
+  acknowledgement (RFC 9001 §6.1, §6.5). We start at 3/4 of the
+  confidentiality limit; if none has completed by 7/8, we close with
+  AEAD_LIMIT_REACHED; we never seal past the limit.
+- **Limits** (RFC 9001 §6.6, checked by the review): AES-GCM 2^23
+  confidentiality and 2^52 integrity; ChaCha20-Poly1305 2^36 integrity
+  and no practical confidentiality limit. Tests use small limits
+  through `ConnSettings`.
+
+### Tests, in parts, each committed when it passes
+
+Each part changes `docs/quic-interface.hs` and `spike/quic-flows/Flows.hs`
+in the same commit when the interface changes (review C, T7), cites what
+it implements and tests, and has a mutant for every check.
+
+1. **`Keys` and `Space` alone:**
+   - key choice by packet number and phase, including the §6.5 cases;
+   - ACK ranges, the 64-range cap, and duplicates below it;
+   - ACK-only packets not acknowledged;
+   - CRYPTO reassembly, its cap, and §4.1.3's two PROTOCOL_VIOLATIONs.
+2. **The C handoff:** a packet sealed with one side's write keys opens
+   with the other's read keys, at every level; the level mapping;
+   secrets zeroed after `take_keys` and on free.
+3. **A complete handshake,** our server core against our client core
+   over an in-memory lossless link, with real AWS-LC:
+   - ALPN and parameters agreed and checked;
+   - both sides confirmed, and the client's Finished acknowledged;
+   - each key discarded when RFC 9001 §4.9 says, and nothing sent at a
+     level after its keys are gone;
+   - Initial datagrams of at least 1200 octets, and short ones
+     discarded but credited;
+   - the amplification limit held, including a flight it stops;
+   - early 1-RTT packets buffered and processed after;
+   - after a Retry, Initial keys from the Retry's ID.
+4. **Closing, draining and idle:** the levels CONNECTION_CLOSE goes in,
+   0x1d made 0x1c with an empty phrase, the closing state's answers, the
+   idle timeout's rules, `ConnClosed` on every end.
+5. **The failure paths,** each with its code; the precedence of errors.
+6. **Key update both ways:** §6.5's key choice, the limits, and the
+   three KEY_UPDATE_ERROR cases.
