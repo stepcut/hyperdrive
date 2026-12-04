@@ -1625,22 +1625,40 @@ write (before the client's Finished arrives), then 1-RTT read.
    - a datagram carrying an ack-eliciting Initial padded to 1200 (RFC
      9000 §14.1);
    - until the client's address is validated (its first Handshake
-     packet, RFC 9000 §8.1), at most three times what it has sent,
-     undecryptable datagrams included (Q10).
+     packet, or from the start after a Retry or with a valid token; RFC
+     9000 §8.1), at most three times the octets received from it,
+     undecryptable datagrams included (Q10). Never more, even by part of
+     a datagram: if an ack-eliciting Initial waits and less than 1200
+     octets of allowance is left, nothing is sent, since that datagram
+     must be padded to 1200 (survey Q1, as ngtcp2); a trailing
+     Handshake-only datagram may be short.
    - **When the limit stops the first flight** (review C, H6): the rest
      waits for the client's next datagram. The test certificates are
      small enough that a flight fits. A test with a large chain has the
      test client send one padded Initial, as step 4's probe would, and
      checks that the server then sends the rest within the new allowance.
+     For step 4: while the limit blocks us, the probe timer is off; each
+     datagram received turns it back on, firing at once if already past
+     (RFC 9002 §6.2.2.1; survey Q1, as ngtcp2, quinn, quic-go, msquic).
+   - No certificate compression in step 2 (none of the six servers turns
+     it on by default). AWS-LC 5.12.0 has the hook,
+     `SSL_CTX_add_cert_compression_alg`, with no algorithm built in.
 5. **Keys discarded** (RFC 9001 §4.9; review G, H8):
-   - Initial keys, when the first Handshake packet from the client is
-     processed. The Initial space goes with them: its owed ACK, its sent
-     packets and its timers. Later Initial packets are dropped as
+   - Initial keys, when the first Handshake packet from the client has
+     been processed successfully. The Initial space goes with them: its
+     owed ACK, its sent packets and its timers. Later Initial packets,
+     including any later in the same datagram, are dropped as
      `KeysDiscarded`.
-   - Handshake keys at confirmation. The Handshake ACK of the client's
-     Finished is sent coalesced with HANDSHAKE_DONE, and the keys are
-     discarded after that datagram is built, so the client's Finished
-     is acknowledged (review C, H7).
+   - Handshake keys, with the Handshake space, at confirmation, while
+     the packet that completed the handshake is processed and before
+     anything is sent. The ACK owed for the client's Finished is dropped;
+     HANDSHAKE_DONE does its work, and the client discards its own
+     Handshake keys on receiving it (RFC 9001 §4.9.2). This replaces the
+     first draft's ACK coalesced with HANDSHAKE_DONE (review C, H7): all
+     six servers surveyed discard at once (`~/src/quic-survey/notes/
+     step2-survey.md`, Q3), and the user chose to do the same
+     (2026-12-03). A retransmitted Finished afterwards is dropped as
+     `KeysDiscarded`.
 6. **`TlsDone alpn params`:**
    - the client's parameters are decoded and checked against the IDs
      used (`checkConnectionIds`); any failure is
@@ -1738,15 +1756,25 @@ write (before the client's Finished arrives), then 1-RTT read.
   - If it opens, the phases advance: the next write keys become current
     before any packet acknowledging it is sent (RFC 9001 §6.2), a new
     next generation is derived (`DeriveNextKeys`), and the previous read
-    keys are kept for three PTOs.
+    keys are kept for three PTOs from the first packet opened with the
+    new keys. For an update we start, that is the client's first packet
+    in the new phase, not our switch (survey Q2).
   - If it fails, it counts as a failed decryption, nothing changes, and
-    the next keys are kept.
+    the next keys are kept. A packet dropped because no key exists for
+    it (no next keys yet, a discarded level) was never tried, so it does
+    not count (as picoquic; ngtcp2 counts it).
 - **KEY_UPDATE_ERROR** when:
   - a packet opens with older keys while a lower-numbered packet used
-    newer ones (RFC 9001 §6.4, MUST; review E, K2);
-  - the client updates again before we have sent, under the newest
-    keys, an acknowledgement of a packet in its phase (§6.2's
-    consecutive updates; review G, K4);
+    newer ones (RFC 9001 §6.4, MUST; review E, K2). Choosing keys by
+    packet number does not prevent it (survey Q2): the current phase's
+    lowest number can fall below one opened with the previous keys, and
+    the next keys can open a packet below the current phase's highest.
+    `Keys` tracks the highest opened with the previous keys and the
+    highest of the current phase (built in part 1);
+  - the client starts a second update before we have sent an ACK in the
+    phase of its first (§6.2's consecutive updates; review G, K4). Not
+    raised when the client is answering an update we started (built in
+    part 1);
   - an acknowledgement under old keys covers packets sent with new ones
     (§6.2).
 - **Starting one:** only after confirmation, when a packet of the
@@ -1765,7 +1793,7 @@ Each part changes `docs/quic-interface.hs` and `spike/quic-flows/Flows.hs`
 in the same commit when the interface changes (review C, T7), cites what
 it implements and tests, and has a mutant for every check.
 
-1. **`Keys` and `Space` alone:**
+1. **`Keys` and `Space` alone** (done, 4879fa8):
    - key choice by packet number and phase, including the §6.5 cases;
    - ACK ranges, the 64-range cap, and duplicates below it;
    - ACK-only packets not acknowledged;
@@ -1776,7 +1804,8 @@ it implements and tests, and has a mutant for every check.
 3. **A complete handshake,** our server core against our client core
    over an in-memory lossless link, with real AWS-LC:
    - ALPN and parameters agreed and checked;
-   - both sides confirmed, and the client's Finished acknowledged;
+   - both sides confirmed; a retransmitted Finished after confirmation
+     dropped as `KeysDiscarded`;
    - each key discarded when RFC 9001 §4.9 says, and nothing sent at a
      level after its keys are gone;
    - Initial datagrams of at least 1200 octets, and short ones
@@ -1789,4 +1818,6 @@ it implements and tests, and has a mutant for every check.
    idle timeout's rules, `ConnClosed` on every end.
 5. **The failure paths,** each with its code; the precedence of errors.
 6. **Key update both ways:** §6.5's key choice, the limits, and the
-   three KEY_UPDATE_ERROR cases.
+   three KEY_UPDATE_ERROR cases. The two §6.2 MAYs are raised by few
+   servers (survey Q2), so they get tests for false positives under
+   reordering as well as for the error.
