@@ -746,24 +746,25 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    Endpoints MUST explicitly negotiate an application protocol.
 
   SECTION: [Negotiating Connection IDs](#section-7.2)
-    TEXT[!MUST,exception]: This Destination Connection ID MUST be at least 8 bytes in
-    TEXT[!MUST,exception]:    length.
+    TEXT[!MUST,implementation,test]: This Destination Connection ID MUST be at least 8 bytes in
+    TEXT[!MUST,implementation,test]:    length.
     TEXT[!MUST,exception]: Until a packet is received from the server, the client MUST
     TEXT[!MUST,exception]:    use the same Destination Connection ID value on all packets in this
     TEXT[!MUST,exception]:    connection.
-    TEXT[!MUST,exception]: Once a
-    TEXT[!MUST,exception]:    client has received a valid Initial packet from the server, it MUST
-    TEXT[!MUST,exception]:    discard any subsequent packet it receives on that connection with a
-    TEXT[!MUST,exception]:    different Source Connection ID.
+    TEXT[!MUST,implementation,test]: Once a
+    TEXT[!MUST,implementation,test]:    client has received a valid Initial packet from the server, it MUST
+    TEXT[!MUST,implementation,test]:    discard any subsequent packet it receives on that connection with a
+    TEXT[!MUST,implementation,test]:    different Source Connection ID.
     TEXT[!MUST,exception]:    A client MUST change the Destination Connection ID it uses for
     TEXT[!MUST,exception]:    sending packets in response to only the first received Initial or
     TEXT[!MUST,exception]:    Retry packet.
     TEXT[!MUST]: A server MUST set the Destination Connection ID it
     TEXT[!MUST]:    uses for sending packets based on the first received Initial packet.
     TEXT[!MUST]:    Any further changes to the Destination Connection ID are only
-    TEXT[!MUST]:    permitted if the values are taken from NEW_CONNECTION_ID frames; if
-    TEXT[!MUST]:    subsequent Initial packets include a different Source Connection ID,
-    TEXT[!MUST]:    they MUST be discarded.
+    TEXT[!MUST]:    permitted if the values are taken from NEW_CONNECTION_ID frames;
+    TEXT[!MUST,implementation,test]: if
+    TEXT[!MUST,implementation,test]:    subsequent Initial packets include a different Source Connection ID,
+    TEXT[!MUST,implementation,test]:    they MUST be discarded.
 
   SECTION: [Authenticating Connection IDs](#section-7.3)
     TEXT[!MUST,implementation,test]:    The values provided by a peer for these transport parameters MUST
@@ -1402,9 +1403,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    contained in a UDP datagram.
     TEXT[!MUST]: Senders MUST NOT coalesce QUIC packets
     TEXT[!MUST]:    with different connection IDs into a single UDP datagram.
-    TEXT[!SHOULD]: Receivers
-    TEXT[!SHOULD]:    SHOULD ignore any subsequent packets with a different Destination
-    TEXT[!SHOULD]:    Connection ID than the first packet in the datagram.
+    TEXT[!SHOULD,implementation,test]: Receivers
+    TEXT[!SHOULD,implementation,test]:    SHOULD ignore any subsequent packets with a different Destination
+    TEXT[!SHOULD,implementation,test]:    Connection ID than the first packet in the datagram.
     TEXT[!MUST]: The receiver of coalesced QUIC packets MUST
     TEXT[!MUST]:    individually process each QUIC packet and separately acknowledge
     TEXT[!MUST]:    them, as if they were received as the payload of different UDP
@@ -1477,9 +1478,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    A packet MUST NOT be acknowledged until packet protection has been
     TEXT[!MUST]:    successfully removed and all frames contained in the packet have been
     TEXT[!MUST]:    processed.
-    TEXT[!SHOULD]:    An endpoint SHOULD treat receipt of an acknowledgment for a packet it
-    TEXT[!SHOULD]:    did not send as a connection error of type PROTOCOL_VIOLATION, if it
-    TEXT[!SHOULD]:    is able to detect the condition.
+    TEXT[!SHOULD,implementation,test]:    An endpoint SHOULD treat receipt of an acknowledgment for a packet it
+    TEXT[!SHOULD,implementation,test]:    did not send as a connection error of type PROTOCOL_VIOLATION, if it
+    TEXT[!SHOULD,implementation,test]:    is able to detect the condition.
 
   SECTION: [Generating Acknowledgments](#section-13.2)
     TEXT[!SHOULD]:    When sending a packet for any reason, an endpoint SHOULD attempt to
@@ -1633,9 +1634,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    Datagrams containing Initial packets MAY exceed 1200 bytes if the
     TEXT[!MAY]:    sender believes that the network path and peer both support the size
     TEXT[!MAY]:    that it chooses.
-    TEXT[!MUST]:    A server MUST discard an Initial packet that is carried in a UDP
-    TEXT[!MUST]:    datagram with a payload that is smaller than the smallest allowed
-    TEXT[!MUST]:    maximum datagram size of 1200 bytes.
+    TEXT[!MUST,implementation,test]:    A server MUST discard an Initial packet that is carried in a UDP
+    TEXT[!MUST,implementation,test]:    datagram with a payload that is smaller than the smallest allowed
+    TEXT[!MUST,implementation,test]:    maximum datagram size of 1200 bytes.
     TEXT[!MAY]: A server MAY also immediately
     TEXT[!MAY]:    close the connection by sending a CONNECTION_CLOSE frame with an
     TEXT[!MAY]:    error code of PROTOCOL_VIOLATION; see Section 10.2.3.
@@ -1794,10 +1795,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
   SECTION: [Sending a Retry Packet](#section-17.2.5.1)
     TEXT[!MUST]: This value MUST NOT be equal to the Destination
     TEXT[!MUST]:    Connection ID field of the packet sent by the client.
-    TEXT[!MUST,exception]: A client MUST
-    TEXT[!MUST,exception]:    discard a Retry packet that contains a Source Connection ID field
-    TEXT[!MUST,exception]:    that is identical to the Destination Connection ID field of its
-    TEXT[!MUST,exception]:    Initial packet.
+    TEXT[!MUST,implementation,test]: A client MUST
+    TEXT[!MUST,implementation,test]:    discard a Retry packet that contains a Source Connection ID field
+    TEXT[!MUST,implementation,test]:    that is identical to the Destination Connection ID field of its
+    TEXT[!MUST,implementation,test]:    Initial packet.
     TEXT[!MUST,exception]: The client MUST use the value from the Source
     TEXT[!MUST,exception]:    Connection ID field of the Retry packet in the Destination Connection
     TEXT[!MUST,exception]:    ID field of subsequent packets that it sends.
@@ -1807,15 +1808,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    packet in response to a single UDP datagram.
 
   SECTION: [Handling a Retry Packet](#section-17.2.5.2)
-    TEXT[!MUST,exception]:    A client MUST accept and process at most one Retry packet for each
-    TEXT[!MUST,exception]:    connection attempt.
-    TEXT[!MUST,exception]: After the client has received and processed an
-    TEXT[!MUST,exception]:    Initial or Retry packet from the server, it MUST discard any
-    TEXT[!MUST,exception]:    subsequent Retry packets that it receives.
+    TEXT[!MUST,implementation,test]:    A client MUST accept and process at most one Retry packet for each
+    TEXT[!MUST,implementation,test]:    connection attempt.
+    TEXT[!MUST,implementation,test]: After the client has received and processed an
+    TEXT[!MUST,implementation,test]:    Initial or Retry packet from the server, it MUST discard any
+    TEXT[!MUST,implementation,test]:    subsequent Retry packets that it receives.
     TEXT[!MUST,exception]:    Clients MUST discard Retry packets that have a Retry Integrity Tag
     TEXT[!MUST,exception]:    that cannot be validated; see Section 5.8 of [QUIC-TLS].
-    TEXT[!MUST,exception]: A client
-    TEXT[!MUST,exception]:    MUST discard a Retry packet with a zero-length Retry Token field.
+    TEXT[!MUST,implementation,test]: A client
+    TEXT[!MUST,implementation,test]:    MUST discard a Retry packet with a zero-length Retry Token field.
     TEXT[!MUST,exception]: The
     TEXT[!MUST,exception]:    client MUST NOT change the Source Connection ID because the server
     TEXT[!MUST,exception]:    could include the connection ID as part of its token validation
@@ -1829,8 +1830,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    message as a connection error or discard it.
     TEXT[!MAY,exception]:    A client MAY attempt 0-RTT after receiving a Retry packet by sending
     TEXT[!MAY,exception]:    0-RTT packets to the connection ID provided by the server.
-    TEXT[!MUST,exception]:    A client MUST NOT reset the packet number for any packet number space
-    TEXT[!MUST,exception]:    after processing a Retry packet.
+    TEXT[!MUST,implementation,test]:    A client MUST NOT reset the packet number for any packet number space
+    TEXT[!MUST,implementation,test]:    after processing a Retry packet.
     TEXT[!MAY]: A server MAY abort the connection if it
     TEXT[!MAY]:    detects that the client reset the packet number.
 
@@ -1926,13 +1927,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
 
   SECTION: [NEW_TOKEN Frames](#section-19.7)
     TEXT[!MUST,exception]: The token MUST NOT be empty.
-    TEXT[!MUST,exception]: A client MUST treat receipt
-    TEXT[!MUST,exception]:       of a NEW_TOKEN frame with an empty Token field as a connection
-    TEXT[!MUST,exception]:       error of type FRAME_ENCODING_ERROR.
+    TEXT[!MUST,implementation,test]: A client MUST treat receipt
+    TEXT[!MUST,implementation,test]:       of a NEW_TOKEN frame with an empty Token field as a connection
+    TEXT[!MUST,implementation,test]:       error of type FRAME_ENCODING_ERROR.
     TEXT[!MUST,exception]:    Clients MUST NOT send NEW_TOKEN frames.
-    TEXT[!MUST]: A server MUST treat receipt
-    TEXT[!MUST]:    of a NEW_TOKEN frame as a connection error of type
-    TEXT[!MUST]:    PROTOCOL_VIOLATION.
+    TEXT[!MUST,implementation,test]: A server MUST treat receipt
+    TEXT[!MUST,implementation,test]:    of a NEW_TOKEN frame as a connection error of type
+    TEXT[!MUST,implementation,test]:    PROTOCOL_VIOLATION.
 
   SECTION: [STREAM Frames](#section-19.8)
     TEXT[!MUST]:    An endpoint MUST terminate the connection with error
@@ -2061,8 +2062,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
   SECTION: [HANDSHAKE_DONE Frames](#section-19.20)
     TEXT[!MUST]: Servers MUST
     TEXT[!MUST]:    NOT send a HANDSHAKE_DONE frame before completing the handshake.
-    TEXT[!MUST]:    server MUST treat receipt of a HANDSHAKE_DONE frame as a connection
-    TEXT[!MUST]:    error of type PROTOCOL_VIOLATION.
+    TEXT[!MUST,implementation,test]:    server MUST treat receipt of a HANDSHAKE_DONE frame as a connection
+    TEXT[!MUST,implementation,test]:    error of type PROTOCOL_VIOLATION.
 
   SECTION: [Extension Frames](#section-19.21)
     TEXT[!MUST,exception]:    An extension to QUIC that wishes to use a new type of frame MUST
@@ -2327,15 +2328,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MAY]: These packets MAY also include PADDING frames.
 
   SECTION: [Discarding Initial Keys](#section-4.9.1)
-    TEXT[!MUST]:    Thus, a client MUST discard Initial keys when it first sends a
-    TEXT[!MUST]:    Handshake packet and a server MUST discard Initial keys when it first
-    TEXT[!MUST]:    successfully processes a Handshake packet.
+    TEXT[!MUST,implementation,test]:    Thus, a client MUST discard Initial keys when it first sends a
+    TEXT[!MUST,implementation,test]:    Handshake packet and a server MUST discard Initial keys when it first
+    TEXT[!MUST,implementation,test]:    successfully processes a Handshake packet.
     TEXT[!MUST]: Endpoints MUST NOT send
     TEXT[!MUST]:    Initial packets after this point.
 
   SECTION: [Discarding Handshake Keys](#section-4.9.2)
-    TEXT[!MUST]:    An endpoint MUST discard its Handshake keys when the TLS handshake is
-    TEXT[!MUST]:    confirmed (Section 4.1.2).
+    TEXT[!MUST,implementation,test]:    An endpoint MUST discard its Handshake keys when the TLS handshake is
+    TEXT[!MUST,implementation,test]:    confirmed (Section 4.1.2).
 
   SECTION: [Discarding 0-RTT Keys](#section-4.9.3)
     TEXT[!SHOULD,exception]:    Therefore, a client SHOULD discard 0-RTT keys as soon as it installs
@@ -2423,19 +2424,19 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MAY]:    and used once the handshake is complete.
     TEXT[!MAY,exception]: The server MAY retain these packets for
     TEXT[!MAY,exception]:    later decryption in anticipation of receiving a ClientHello.
-    TEXT[!MUST,exception]: Even if it has 1-RTT secrets, a client MUST NOT
-    TEXT[!MUST,exception]:    process incoming 1-RTT protected packets before the TLS handshake is
-    TEXT[!MUST,exception]:    complete.
+    TEXT[!MUST,implementation,test]: Even if it has 1-RTT secrets, a client MUST NOT
+    TEXT[!MUST,implementation,test]:    process incoming 1-RTT protected packets before the TLS handshake is
+    TEXT[!MUST,implementation,test]:    complete.
 
   SECTION: [Key Update](#section-6)
     TEXT[!MAY]:    Once the handshake is confirmed (see Section 4.1.2), an endpoint MAY
     TEXT[!MAY]:    initiate a key update.
     TEXT[!MUST]: Endpoints
     TEXT[!MUST]:    MUST NOT send a TLS KeyUpdate message.
-    TEXT[!MUST]: Endpoints MUST treat the
-    TEXT[!MUST]:    receipt of a TLS KeyUpdate message as a connection error of type
-    TEXT[!MUST]:    0x010a, equivalent to a fatal TLS alert of unexpected_message; see
-    TEXT[!MUST]:    Section 4.8.
+    TEXT[!MUST,implementation,test]: Endpoints MUST treat the
+    TEXT[!MUST,implementation,test]:    receipt of a TLS KeyUpdate message as a connection error of type
+    TEXT[!MUST,implementation,test]:    0x010a, equivalent to a fatal TLS alert of unexpected_message; see
+    TEXT[!MUST,implementation,test]:    Section 4.8.
 
   SECTION: [Initiating a Key Update](#section-6.1)
     TEXT[!MUST]:    An endpoint MUST NOT initiate a key update prior to having confirmed
@@ -2557,10 +2558,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MUST]: Unless another
     TEXT[!MUST]:    mechanism is used for agreeing on an application protocol, endpoints
     TEXT[!MUST]:    MUST use ALPN for this purpose.
-    TEXT[!MUST]:    When using ALPN, endpoints MUST immediately close a connection (see
-    TEXT[!MUST]:    Section 10.2 of [QUIC-TRANSPORT]) with a no_application_protocol TLS
-    TEXT[!MUST]:    alert (QUIC error code 0x0178; see Section 4.8) if an application
-    TEXT[!MUST]:    protocol is not negotiated.
+    TEXT[!MUST,implementation,test]:    When using ALPN, endpoints MUST immediately close a connection (see
+    TEXT[!MUST,implementation,test]:    Section 10.2 of [QUIC-TRANSPORT]) with a no_application_protocol TLS
+    TEXT[!MUST,implementation,test]:    alert (QUIC error code 0x0178; see Section 4.8) if an application
+    TEXT[!MUST,implementation,test]:    protocol is not negotiated.
     TEXT[!MUST,exception]: While [ALPN] only specifies that servers
     TEXT[!MUST,exception]:    use this alert, QUIC clients MUST use error 0x0178 to terminate a
     TEXT[!MUST,exception]:    connection when ALPN negotiation fails.

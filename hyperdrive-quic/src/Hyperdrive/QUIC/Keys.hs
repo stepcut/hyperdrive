@@ -16,6 +16,8 @@ module Hyperdrive.QUIC.Keys
   , keysDerived
   , discardLevel
   , discardPrevious
+  , discardAll
+  , maskKey
     -- * Reading
   , Generation(..)
   , ReadChoice(..)
@@ -121,8 +123,27 @@ discardPrevious ks = case rPrevious (kOneRtt ks) of
   Nothing -> (ks, [])
   Just k -> (ks { kOneRtt = (kOneRtt ks) { rPrevious = Nothing } }, [Discard k])
 
+-- | Every key still held, when the connection ends.
+discardAll :: Keys -> (Keys, [KeyAction])
+discardAll ks = (noKeys { kFailed = kFailed ks }, map Discard (initial ++ handshake ++ oneRtt))
+  where
+    pair (r, w) = maybe [] pure r ++ maybe [] pure w
+    initial = pair (kInitial ks)
+    handshake = pair (kHandshake ks)
+    o = kOneRtt ks
+    oneRtt = concatMap (maybe [] pure) [rPrevious o, rCurrent o, rNext o, wCurrent o, wNext o]
+
 ------------------------------------------------------------------------
 -- Reading
+
+-- | The key whose header-protection key removes a packet's header
+-- protection at a level: its read key, for 1-RTT the current one, since
+-- "The header protection key is not updated" (RFC 9001 Section 6.1).
+maskKey :: SpaceKind -> Keys -> Maybe KeyId
+maskKey lvl ks = case lvl of
+  InitialSpace -> fst (kInitial ks)
+  HandshakeSpace -> fst (kHandshake ks)
+  ApplicationSpace -> rCurrent (kOneRtt ks)
 
 data Generation = Previous | Current | Next
   deriving (Eq, Show)

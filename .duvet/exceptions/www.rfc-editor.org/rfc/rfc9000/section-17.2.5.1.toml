@@ -3,17 +3,6 @@ target = "https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.1"
 
 [[exception]]
 quote = '''
-A client MUST
-discard a Retry packet that contains a Source Connection ID field
-that is identical to the Destination Connection ID field of its
-Initial packet.
-'''
-reason = '''
-Applies to clients; hyperdrive is a server (docs/quic-design.md, constraints).
-'''
-
-[[exception]]
-quote = '''
 The client MUST use the value from the Source
 Connection ID field of the Retry packet in the Destination Connection
 ID field of subsequent packets that it sends.

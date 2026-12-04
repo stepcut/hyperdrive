@@ -3,29 +3,9 @@ target = "https://www.rfc-editor.org/rfc/rfc9000#section-7.2"
 
 [[exception]]
 quote = '''
-This Destination Connection ID MUST be at least 8 bytes in
-length.
-'''
-reason = '''
-Applies to clients; hyperdrive is a server (docs/quic-design.md, constraints).
-'''
-
-[[exception]]
-quote = '''
 Until a packet is received from the server, the client MUST
 use the same Destination Connection ID value on all packets in this
 connection.
-'''
-reason = '''
-Applies to clients; hyperdrive is a server (docs/quic-design.md, constraints).
-'''
-
-[[exception]]
-quote = '''
-Once a
-client has received a valid Initial packet from the server, it MUST
-discard any subsequent packet it receives on that connection with a
-different Source Connection ID.
 '''
 reason = '''
 Applies to clients; hyperdrive is a server (docs/quic-design.md, constraints).

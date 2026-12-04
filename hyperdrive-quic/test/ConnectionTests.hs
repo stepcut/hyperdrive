@@ -1,0 +1,564 @@
+{-# LANGUAGE OverloadedStrings #-}
+-- | The connection core's receiving side (step 2, part 3.1), driven
+-- with packets and TLS events built in the test: what is admitted, how
+-- each frame is handled, the order errors take, keys discarded, the
+-- handshake confirmed, early 1-RTT packets buffered, a client's Retry.
+module ConnectionTests (connectionTests) where
+
+import qualified Data.ByteString as B
+import Data.ByteString (ByteString)
+import Data.Word (Word64, Word8)
+import Hyperdrive.QUIC.Connection
+import Hyperdrive.QUIC.Connection.Types
+import Hyperdrive.QUIC.Error
+import Hyperdrive.QUIC.Frame (Frame(..), encodeFrames)
+import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..))
+import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..))
+import qualified Hyperdrive.QUIC.Space as S
+import Hyperdrive.QUIC.Space (SpaceKind(..))
+import Hyperdrive.QUIC.Time
+import Hyperdrive.QUIC.TransportParameters
+import Test.QuickCheck
+import Test.Tasty
+import Test.Tasty.QuickCheck (testProperty)
+
+connectionTests :: TestTree
+connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
+  [ testGroup "starting"
+    [ testProperty "a server asks for Initial keys from the client's ID, or the Retry's" (once serverStart)
+    , testProperty "a client asks for Initial keys and starts TLS; refuses a short ID" (once clientStart)
+    , testProperty "our transport parameters, by role" (once ourParameters)
+    ]
+  , testGroup "admitted, before header protection"
+    [ testProperty "a packet not for the datagram's first ID, or not ours, is refused" (once wrongIds)
+    , testProperty "a server's Initial in a datagram under 1200 octets is refused" (once shortInitial)
+    , testProperty "a server's Initial with a token is refused at a client" (once serverToken)
+    , testProperty "a peer's Source Connection ID is held to its first" (once sourceHeld)
+    , testProperty "no keys, keys discarded, 0-RTT" (once noKeys)
+    , testProperty "1-RTT before the handshake completes is buffered, up to the limit" (once buffered)
+    ]
+  , testGroup "opened"
+    [ testProperty "the packet number recovered from the largest received" (once packetNumber)
+    , testProperty "reserved bits: an Initial dropped, a Handshake packet closes" (once reservedBits)
+    , testProperty "a duplicate is dropped before its frames" (once duplicate)
+    , testProperty "CRYPTO goes to TLS in order, once" (once crypto)
+    , testProperty "an ACK of a packet never sent: an Initial dropped whole, a Handshake packet closes" (once ackUnsent)
+    , testProperty "frames a server refuses, and NEW_TOKEN at a client" (once refused)
+    , testProperty "the peer's CONNECTION_CLOSE ends the connection, every key freed" (once peerClose)
+    , testProperty "a key update error in 1-RTT closes" (once keyUpdate)
+    , testProperty "after the end, packets are dropped" (once afterEnd)
+    ]
+  , testGroup "keys and the handshake"
+    [ testProperty "a server's first Handshake packet validates and discards Initial keys" (once firstHandshake)
+    , testProperty "a level's CRYPTO closes on the next read key, not the write key" (once cryptoCloses)
+    , testProperty "TLS done: the ALPN and the peer's parameters checked" (once tlsChecks)
+    , testProperty "a server confirms when TLS completes; Handshake keys go" (once serverConfirms)
+    , testProperty "a client completes, then confirms on HANDSHAKE_DONE" (once clientConfirms)
+    , testProperty "TLS alerts and failures close with 0x0100 + alert" (once alerts)
+    , testProperty "CRYPTO in 1-RTT: 0x010a at a server, to TLS at a client" (once oneRttCrypto)
+    , testProperty "buffered 1-RTT packets replayed in order once the handshake completes" (once replayed)
+    , testProperty "datagram octets counted" (once counted)
+    ]
+  , testGroup "Retry, at a client (RFC 9000 Section 17.2.5)"
+    [ testProperty "acted on: new Initial keys, the same ClientHello, the Retry's ID" (once retryActed)
+    , testProperty "discarded: a second, after a server Initial, an empty token, its ID ours, at a server" (once retryDiscarded)
+    ]
+  ]
+
+------------------------------------------------------------------------
+-- Building
+
+t0 :: Time
+t0 = Time 1000000000
+
+cid :: Word8 -> ConnectionId
+cid n = ConnectionId (B.replicate 8 n)
+
+bytesOf :: ConnectionId -> ByteString
+bytesOf (ConnectionId b) = b
+
+path :: PathInfo
+path = PathInfo (Address (IPv4 0x7f000001) 4433) (Address (IPv4 0x7f000001) 50000)
+
+ours, original, clientScid, retryId :: ConnectionId
+ours = cid 0x11
+original = cid 0x22
+clientScid = cid 0x33
+retryId = cid 0x44
+
+token :: ResetToken
+token = ResetToken (B.replicate 16 0x55)
+
+newConnInfo :: NewConn
+newConnInfo = NewConn path (ours, token) original Nothing clientScid False
+
+feed :: [Input] -> Conn -> (Conn, [Output])
+feed ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t0 i c in (c', outs ++ o)) (c0, []) ins
+
+-- | A server with Initial keys 1 (read) and 2 (write).
+server :: Conn
+server = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
+                   (fst (newConn defaultConnSettings t0 newConnInfo)))
+
+-- | The server with Handshake keys 3 and 4 too.
+serverHs :: Conn
+serverHs = fst (feed [Tls [TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3)]] server)
+
+client :: Conn
+client = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
+                   (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost"))))
+
+packet :: PacketType -> ConnectionId -> ConnectionId -> ByteString -> Packet
+packet ty dcid scid tok = Packet ty (bytesOf dcid) (if ty == OneRtt then B.empty else bytesOf scid) tok 0 0
+
+-- | A packet the server receives from the client.
+fromClient :: PacketType -> Packet
+fromClient ty = packet ty ours clientScid B.empty
+
+first :: PacketType -> Word8
+first ty = case ty of
+  Initial -> 0xc0
+  Handshake -> 0xe0
+  _ -> 0x40
+
+opening :: Level -> Word64 -> Opening
+opening lvl pn = Opening lvl pn Current (first (case lvl of InitialSpace -> Initial; HandshakeSpace -> Handshake; _ -> OneRtt)) clientScid
+
+opened :: Level -> Word64 -> [Frame] -> Input
+opened lvl pn fs = PacketOpened path (opening lvl pn) (encodeFrames fs)
+
+closedWith :: [Output] -> Maybe (Side, TransportError)
+closedWith outs = case [ (closedBy r, closeCode r) | Closed r <- outs ] of
+  x : _ -> Just x
+  [] -> Nothing
+
+dropped :: [Output] -> [DropReason]
+dropped outs = [ r | Dropped r <- outs ]
+
+provided :: [Output] -> [(Level, ByteString)]
+provided outs = [ (l, b) | TlsProvide l b <- outs ]
+
+discarded :: [Output] -> [KeyId]
+discarded outs = [ k | KeysDiscard k <- outs ]
+
+paramsOf :: Role -> ByteString
+paramsOf role = encodeTransportParameters tp []
+  where
+    tp = case role of
+      Client -> defaultTransportParameters { tpInitialSourceConnectionId = Just (bytesOf clientScid) }
+      Server -> defaultTransportParameters
+        { tpInitialSourceConnectionId = Just (bytesOf ours)
+        , tpOriginalDestinationConnectionId = Just (bytesOf original) }
+
+hq :: ByteString
+hq = B.pack (map (fromIntegral . fromEnum) "hq-interop")
+
+------------------------------------------------------------------------
+-- Starting
+
+serverStart :: Property
+serverStart = conjoin
+  [ snd (newConn defaultConnSettings t0 newConnInfo) === [InitialKeys original]
+  , snd (newConn defaultConnSettings t0 newConnInfo { ncRetryScid = Just retryId }) === [InitialKeys retryId]
+  , connValidated (fst (newConn defaultConnSettings t0 newConnInfo { ncValidated = True })) === True
+  , connValidated server === False ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-7.2
+-- # This Destination Connection ID MUST be at least 8 bytes in length.
+clientStart :: Property
+clientStart = conjoin
+  [ fmap snd (newClient defaultConnSettings t0 (ClientStart path original clientScid "x"))
+      === Right [InitialKeys original, TlsProvide InitialSpace B.empty]
+  , either (const True) (const False) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 7 1)) clientScid "x"))
+      === True
+  , either (const False) (const True) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 8 1)) clientScid "x"))
+      === True ]
+
+ourParameters :: Property
+ourParameters =
+  let s = decodeTransportParameters Server (ourTransportParameters (fst (newConn defaultConnSettings t0 newConnInfo { ncRetryScid = Just retryId })))
+      c = decodeTransportParameters Client (ourTransportParameters client)
+  in conjoin
+       [ fmap tpOriginalDestinationConnectionId s === Right (Just (bytesOf original))
+       , fmap tpInitialSourceConnectionId s === Right (Just (bytesOf ours))
+       , fmap tpStatelessResetToken s === Right (Just (B.replicate 16 0x55))
+       , fmap tpRetrySourceConnectionId s === Right (Just (bytesOf retryId))
+       , fmap tpInitialSourceConnectionId c === Right (Just (bytesOf clientScid)) ]
+
+------------------------------------------------------------------------
+-- Admitted
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-12.2
+-- # Receivers
+-- # SHOULD ignore any subsequent packets with a different Destination
+-- # Connection ID than the first packet in the datagram.
+wrongIds :: Property
+wrongIds = conjoin
+  [ admitPacket server 1200 (bytesOf ours) (fromClient Initial) === Unmask (KeyId 1)
+  , admitPacket server 1200 (bytesOf original) (fromClient Initial) === Refuse WrongConnectionId
+  , admitPacket server 1200 (bytesOf (cid 9)) (packet Initial (cid 9) clientScid B.empty) === Refuse WrongConnectionId
+  , admitPacket server 1200 (bytesOf original) (packet Initial original clientScid B.empty) === Unmask (KeyId 1)
+  , admitPacket retried 1200 (bytesOf retryId) (packet Initial retryId clientScid B.empty) === Unmask (KeyId 1)
+  , admitPacket serverHs 1200 (bytesOf original) (packet Handshake original clientScid B.empty) === Refuse WrongConnectionId
+  , admitPacket client 50 (bytesOf clientScid) (packet Initial clientScid ours B.empty) === Unmask (KeyId 1)
+  , admitPacket client 50 (bytesOf original) (packet Initial original ours B.empty) === Refuse WrongConnectionId ]
+  where retried = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1)]] (fst (newConn defaultConnSettings t0 newConnInfo { ncRetryScid = Just retryId })))
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-14.1
+-- # A server MUST discard an Initial packet that is carried in a UDP
+-- # datagram with a payload that is smaller than the smallest allowed
+-- # maximum datagram size of 1200 bytes.
+shortInitial :: Property
+shortInitial = conjoin
+  [ admitPacket server 1199 (bytesOf ours) (fromClient Initial) === Refuse ShortInitialDatagram
+  , admitPacket server 1200 (bytesOf ours) (fromClient Initial) === Unmask (KeyId 1)
+  , admitPacket serverHs 100 (bytesOf ours) (fromClient Handshake) === Unmask (KeyId 3)
+    -- a client takes a server's short Initial datagram (review G6)
+  , admitPacket client 100 (bytesOf clientScid) (packet Initial clientScid ours B.empty) === Unmask (KeyId 1) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2.2
+-- # Initial packets sent by the server MUST set the Token Length field
+-- # to 0; clients that receive an Initial packet with a non-zero Token
+-- # Length field MUST either discard the packet or generate a
+-- # connection error of type PROTOCOL_VIOLATION.
+serverToken :: Property
+serverToken = conjoin
+  [ admitPacket client 1200 (bytesOf clientScid) (packet Initial clientScid ours (B.pack [1])) === Refuse TokenFromServer
+  , admitPacket server 1200 (bytesOf ours) (packet Initial ours clientScid (B.pack [1])) === Unmask (KeyId 1) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-7.2
+-- # Once a
+-- # client has received a valid Initial packet from the server, it MUST
+-- # discard any subsequent packet it receives on that connection with a
+-- # different Source Connection ID.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-7.2
+-- # if
+-- # subsequent Initial packets include a different Source Connection ID,
+-- # they MUST be discarded.
+sourceHeld :: Property
+sourceHeld =
+  let -- the client has opened the server's first Initial, from ours
+      c = fst (feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])] client)
+      cHs = fst (feed [Tls [TlsKeys HandshakeSpace Read (KeyId 3)]] c)
+  in conjoin
+       [ connPeerId c === ours
+       , admitPacket c 1200 (bytesOf clientScid) (packet Initial clientScid ours B.empty) === Unmask (KeyId 1)
+       , admitPacket c 1200 (bytesOf clientScid) (packet Initial clientScid (cid 9) B.empty) === Refuse WrongConnectionId
+       , admitPacket cHs 1200 (bytesOf clientScid) (packet Handshake clientScid (cid 9) B.empty) === Refuse WrongConnectionId
+       , admitPacket client 1200 (bytesOf clientScid) (packet Initial clientScid (cid 9) B.empty) === Unmask (KeyId 1)
+       , admitPacket server 1200 (bytesOf ours) (packet Initial ours (cid 9) B.empty) === Refuse WrongConnectionId
+         -- the server's rule is for Initials
+       , admitPacket serverHs 1200 (bytesOf ours) (packet Handshake ours (cid 9) B.empty) === Unmask (KeyId 3) ]
+
+noKeys :: Property
+noKeys = conjoin
+  [ admitPacket server 1200 (bytesOf ours) (fromClient Handshake) === Refuse NoKeysYet
+  , admitPacket server 1200 (bytesOf ours) (fromClient ZeroRtt) === Refuse NoKeysYet
+  , admitPacket afterHs 1200 (bytesOf ours) (fromClient Initial) === Refuse KeysDiscarded ]
+  where afterHs = fst (feed [opened HandshakeSpace 0 [Ping]] serverHs)
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-5.7
+-- # Even if it has 1-RTT secrets, a client MUST NOT
+-- # process incoming 1-RTT protected packets before the TLS handshake is
+-- # complete.
+buffered :: Property
+buffered =
+  let full = fst (feed (replicate 10 (PacketBuffered path t0 (B.pack [1]))) serverHs)
+      (over, outs) = feed [PacketBuffered path t0 (B.pack [2])] full
+  in conjoin
+       [ admitPacket serverHs 1200 (bytesOf ours) (fromClient OneRtt) === Buffer
+         -- the 1-RTT read key alone is not enough (RFC 9001 Section 5.7)
+       , admitPacket (fst (feed [Tls [TlsKeys ApplicationSpace Read (KeyId 5)]] serverHs)) 1200 (bytesOf ours) (fromClient OneRtt) === Buffer
+       , admitPacket serverDone 1200 (bytesOf ours) (fromClient OneRtt) === Unmask (KeyId 5)
+       , connBuffered full === 10
+       , admitPacket full 1200 (bytesOf ours) (fromClient OneRtt) === Refuse BufferedKeysFull
+       , dropped outs === [BufferedKeysFull]
+       , connBuffered over === 10 ]
+
+------------------------------------------------------------------------
+-- Opened
+
+packetNumber :: Property
+packetNumber =
+  let later = fst (feed [opened InitialSpace 300 [Ping]] server)
+  in conjoin
+       [ planOpen server (fromClient Initial) 0xc0 5 1 === OpenWith (KeyId 1) (Opening InitialSpace 5 Current 0xc0 clientScid)
+         -- 0x2d near 300 with one octet: 301 (RFC 9000 Appendix A.3)
+       , planOpen later (fromClient Initial) 0xc0 0x2d 1 === OpenWith (KeyId 1) (Opening InitialSpace 301 Current 0xc0 clientScid)
+       , planOpen server (fromClient Handshake) 0xe0 0 1 === DropPacket NoKeysYet ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2
+-- # An endpoint MUST treat receipt of a packet that has a non-zero value
+-- # for these bits after removing both packet and header protection as
+-- # a connection error of type PROTOCOL_VIOLATION.
+reservedBits :: Property
+reservedBits =
+  let (sI, outI) = feed [PacketOpened path (opening InitialSpace 0) { opFirst = 0xc4 } (encodeFrames [Crypto 0 (B.pack [1])])] server
+      (_, outH) = feed [PacketOpened path (opening HandshakeSpace 0) { opFirst = 0xe8 } (encodeFrames [Ping])] serverHs
+  in conjoin
+       [ dropped outI === [ForgeableInitial]
+       , provided outI === []
+       , S.largestReceived (connSpace InitialSpace sI) === Nothing
+       , closedWith outH === Just (Us, protocolViolation) ]
+
+duplicate :: Property
+duplicate =
+  let (_, outs) = feed [ opened InitialSpace 0 [Crypto 0 (B.pack [1])], opened InitialSpace 0 [Crypto 1 (B.pack [2])] ] server
+  in conjoin [ provided outs === [(InitialSpace, B.pack [1])], dropped outs === [DuplicatePacket] ]
+
+crypto :: Property
+crypto =
+  let (_, outs) = feed [ opened InitialSpace 0 [Crypto 3 (B.pack [4, 5])]
+                       , opened InitialSpace 1 [Crypto 0 (B.pack [1, 2, 3])]
+                       , opened InitialSpace 2 [Crypto 0 (B.pack [1, 2, 3, 4])] ] server
+  in provided outs === [(InitialSpace, B.pack [1, 2, 3, 4, 5])]
+       .&&. closedWith (snd (feed [opened HandshakeSpace 0 [Crypto 20000 (B.pack [1])]] serverHs)) === Just (Us, cryptoBufferExceeded)
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.1
+-- # An endpoint SHOULD treat receipt of an acknowledgment for a packet it
+-- # did not send as a connection error of type PROTOCOL_VIOLATION, if it
+-- # is able to detect the condition.
+ackUnsent :: Property
+ackUnsent =
+  let (sI, outI) = feed [opened InitialSpace 0 [Crypto 0 (B.pack [1]), Ack 0 0 [(0, 0)] Nothing]] server
+      (_, outH) = feed [opened HandshakeSpace 0 [Ack 0 0 [(0, 0)] Nothing]] serverHs
+  in conjoin
+       [ dropped outI === [ForgeableInitial], provided outI === []
+       , closedWith outI === Nothing, connState sI === Handshaking
+       , closedWith outH === Just (Us, protocolViolation) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.20
+-- # A
+-- # server MUST treat receipt of a HANDSHAKE_DONE frame as a connection
+-- # error of type PROTOCOL_VIOLATION.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.7
+-- # A server MUST treat receipt
+-- # of a NEW_TOKEN frame as a connection error of type
+-- # PROTOCOL_VIOLATION.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.7
+-- # A client MUST treat receipt
+-- # of a NEW_TOKEN frame with an empty Token field as a connection
+-- # error of type FRAME_ENCODING_ERROR.
+refused :: Property
+refused = conjoin
+  [ -- not permitted in a Handshake packet: the decoder refuses it
+    closedWith (snd (feed [opened HandshakeSpace 0 [HandshakeDone]] serverHs)) === Just (Us, protocolViolation)
+  , closedWith (snd (feed [onConfirmed [HandshakeDone]] serverDone)) === Just (Us, protocolViolation)
+  , closedWith (snd (feed [onConfirmed [NewToken (B.pack [1])]] serverDone)) === Just (Us, protocolViolation)
+  , closedWith (snd (feed [onConfirmedC [NewToken B.empty]] clientDone)) === Just (Us, frameEncodingError)
+  , closedWith (snd (feed [onConfirmedC [NewToken (B.pack [1])]] clientDone)) === Nothing ]
+
+peerClose :: Property
+peerClose =
+  let (c, outs) = feed [opened HandshakeSpace 0 [ConnectionClose 0x0a (Just 0) (B.pack [7])]] serverHs
+  in conjoin
+       [ [ r | Closed r <- outs ] === [CloseReason Peer protocolViolation (Just 0) (B.pack [7])]
+       , connState c === Ended
+       , discarded outs === [KeyId 1, KeyId 2, KeyId 3, KeyId 4]
+       , [ () | ToEndpoint ConnClosed <- outs ] === [()] ]
+
+keyUpdate :: Property
+keyUpdate =
+  -- the next keys open 10, below the highest of the current phase (RFC 9001 Section 6.4)
+  let s = fst (feed [onConfirmed [Ping] ] serverDone)
+      s2 = fst (feed [PacketOpened path (Opening ApplicationSpace 20 Current 0x40 (ConnectionId B.empty)) (encodeFrames [Ping])] s)
+      (_, outs) = feed [PacketOpened path (Opening ApplicationSpace 10 Next 0x44 (ConnectionId B.empty)) (encodeFrames [Ping])] s2
+  in closedWith outs === Just (Us, keyUpdateError)
+
+afterEnd :: Property
+afterEnd =
+  let ended = fst (feed [Shutdown noError] serverHs)
+  in conjoin
+       [ dropped (snd (feed [opened HandshakeSpace 0 [Ping]] ended)) === [AfterClose]
+       , admitPacket ended 1200 (bytesOf ours) (fromClient Handshake) === Refuse AfterClose
+       , [ r | Closed r <- snd (feed [Shutdown noError] serverHs) ] === [CloseReason Us noError Nothing B.empty]
+         -- after confirmation: the Initial keys and both 1-RTT keys
+       , discarded (snd (feed [Shutdown noError] serverDone)) === [KeyId 1, KeyId 2, KeyId 5, KeyId 6] ]
+
+------------------------------------------------------------------------
+-- Keys and the handshake
+
+-- | The server after TLS completes: 1-RTT read 5, write 6.
+serverDone :: Conn
+serverDone = fst (feed [Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+                            , TlsDone hq (paramsOf Client) ]] serverHs)
+
+onConfirmed :: [Frame] -> Input
+onConfirmed fs = PacketOpened path (Opening ApplicationSpace 0 Current 0x40 (ConnectionId B.empty)) (encodeFrames fs)
+
+-- | A client that has the server's first Initial (from ours), its
+-- Handshake keys, and TLS complete.
+clientDone :: Conn
+clientDone = fst (feed
+  [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])
+  , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
+  , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
+        , TlsDone hq (paramsOf Server) ] ] client)
+
+onConfirmedC :: [Frame] -> Input
+onConfirmedC = onConfirmed
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-4.9.1
+-- # Thus, a client MUST discard Initial keys when it first sends a
+-- # Handshake packet and a server MUST discard Initial keys when it first
+-- # successfully processes a Handshake packet.
+firstHandshake :: Property
+firstHandshake =
+  let (s, outs) = feed [opened HandshakeSpace 0 [Ping]] serverHs
+      (_, failed) = feed [opened HandshakeSpace 0 [Ack 5 0 [(5, 5)] Nothing]] serverHs
+  in conjoin
+       [ connValidated s === True
+       , discarded outs === [KeyId 1, KeyId 2]
+       , connDiscarded s === [InitialSpace]
+       , dropped (snd (feed [opened InitialSpace 0 [Ping]] s)) === [KeysDiscarded]
+         -- not if the Handshake packet fails
+       , discarded failed === [KeyId 1, KeyId 2, KeyId 3, KeyId 4]   -- the close's, not the Initial discard's
+       , counterexample "a client does not discard on receiving one"
+           (InitialSpace `notElem` connDiscarded (fst (feed [opened HandshakeSpace 0 [Ping]] (fst (feed [Tls [TlsKeys HandshakeSpace Read (KeyId 3)]] client))))) ]
+
+cryptoCloses :: Property
+cryptoCloses =
+  let held = fst (feed [opened InitialSpace 0 [Crypto 5 (B.pack [1])]] server)
+  in conjoin
+       [ closedWith (snd (feed [Tls [TlsKeys HandshakeSpace Read (KeyId 3)]] held)) === Just (Us, protocolViolation)
+       , closedWith (snd (feed [Tls [TlsKeys HandshakeSpace Write (KeyId 4)]] held)) === Nothing
+         -- the 1-RTT write key comes before the client's Finished: the
+         -- Finished still goes to TLS (review E2)
+       , provided (snd (feed [ Tls [TlsKeys ApplicationSpace Write (KeyId 6)]
+                             , opened HandshakeSpace 0 [Crypto 0 (B.pack [9])] ] serverHs))
+           === [(HandshakeSpace, B.pack [9])]
+       , closedWith (snd (feed [ Tls [TlsKeys ApplicationSpace Read (KeyId 5)]
+                               , opened HandshakeSpace 0 [Crypto 0 (B.pack [9])] ] serverHs))
+           === Just (Us, protocolViolation) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-8.1
+-- # When using ALPN, endpoints MUST immediately close a connection (see
+-- # Section 10.2 of [QUIC-TRANSPORT]) with a no_application_protocol TLS
+-- # alert (QUIC error code 0x0178; see Section 4.8) if an application
+-- # protocol is not negotiated.
+tlsChecks :: Property
+tlsChecks =
+  let done alpn raw = snd (feed [Tls [TlsDone alpn raw]] serverHs)
+      badIds = encodeTransportParameters defaultTransportParameters { tpInitialSourceConnectionId = Just (B.pack [1]) } []
+      clientBadIds = snd (feed [Tls [TlsDone hq (encodeTransportParameters defaultTransportParameters
+                         { tpInitialSourceConnectionId = Just (bytesOf ours), tpOriginalDestinationConnectionId = Just (bytesOf (cid 9)) } [])]]
+                         (fst (feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])] client)))
+  in conjoin
+       [ closedWith (done (B.pack [1, 2]) (paramsOf Client)) === Just (Us, cryptoError 120)
+       , closedWith (done hq (B.pack [0x01])) === Just (Us, transportParameterError)
+       , closedWith (done hq badIds) === Just (Us, transportParameterError)
+       , closedWith (done hq (paramsOf Server)) === Just (Us, transportParameterError)   -- server-only parameters from a client
+       , closedWith clientBadIds === Just (Us, transportParameterError)
+       , closedWith (done hq (paramsOf Client)) === Nothing
+       , fmap tpInitialSourceConnectionId (connPeerParameters serverDone) === Just (Just (bytesOf clientScid)) ]
+
+serverConfirms :: Property
+serverConfirms =
+  let (s, outs) = feed [Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+                            , TlsDone hq (paramsOf Client) ]] serverHs
+  in conjoin
+       [ connState s === Confirmed
+       , [ () | HandshakeConfirmed <- outs ] === [()]
+       , [ () | ToEndpoint HandshakeCompleted <- outs ] === [()]
+       , discarded outs === [KeyId 3, KeyId 4]
+       , (HandshakeSpace `elem` connDiscarded s) === True ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-4.9.2
+-- # An endpoint MUST discard its Handshake keys when the TLS handshake is
+-- # confirmed (Section 4.1.2).
+clientConfirms :: Property
+clientConfirms =
+  let (c, outs) = feed [onConfirmedC [HandshakeDone]] clientDone
+  in conjoin
+       [ connState clientDone === Complete
+       , connState c === Confirmed
+       , discarded outs === [KeyId 3, KeyId 4]
+       , connState (fst (feed [onConfirmedC [Ping]] clientDone)) === Complete ]
+
+alerts :: Property
+alerts = conjoin
+  [ closedWith (snd (feed [Tls [TlsAlert 40]] serverHs)) === Just (Us, TransportError 0x0128)
+  , closedWith (snd (feed [Tls [TlsAlert 47]] serverHs)) === Just (Us, TransportError 0x012f)
+  , closedWith (snd (feed [Tls [TlsFailed]] serverHs)) === Just (Us, TransportError 0x0128) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6
+-- # Endpoints MUST treat the
+-- # receipt of a TLS KeyUpdate message as a connection error of type
+-- # 0x010a, equivalent to a fatal TLS alert of unexpected_message; see
+-- # Section 4.8.
+oneRttCrypto :: Property
+oneRttCrypto = conjoin
+  [ closedWith (snd (feed [onConfirmed [Crypto 0 (B.pack [1])]] serverDone)) === Just (Us, cryptoError 0x0a)
+  , provided (snd (feed [onConfirmedC [Crypto 0 (B.pack [1])]] clientDone)) === [(ApplicationSpace, B.pack [1])] ]
+
+replayed :: Property
+replayed =
+  let pending = fst (feed [ PacketBuffered path (Time 1) (B.pack [1]), PacketBuffered path (Time 2) (B.pack [2]) ] serverHs)
+      (s, outs) = feed [Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+                            , TlsDone hq (paramsOf Client) ]] pending
+      (_, notYet) = feed [Tls [TlsKeys ApplicationSpace Read (KeyId 5)]] pending
+  in conjoin
+       [ [ r | Replay r <- outs ] === [[(path, Time 1, B.pack [1]), (path, Time 2, B.pack [2])]]
+       , connBuffered s === 0
+       , [ r | Replay r <- notYet ] === [] ]
+
+counted :: Property
+counted = connReceived (fst (feed [DatagramArrived path 1200, DatagramArrived path 37] server)) === 1237
+
+------------------------------------------------------------------------
+-- Retry
+
+-- | The client after TLS has written its ClientHello.
+hello :: ByteString
+hello = B.pack [1 .. 200]
+
+clientHello :: Conn
+clientHello = fst (feed [Tls [TlsSend InitialSpace hello]] client)
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.3
+-- # A client MUST NOT reset the packet number for any packet number space
+-- # after processing a Retry packet.
+retryActed :: Property
+retryActed =
+  -- that the whole ClientHello goes again after part was sent is
+  -- part 3.2's test, which sends
+  let (c, outs) = feed [RetryReceived retryId (B.pack [9, 9])] clientHello
+  in conjoin
+       [ discarded outs === [KeyId 1, KeyId 2]
+       , [ i | InitialKeys i <- outs ] === [retryId]
+       , connPeerId c === retryId
+       , connOriginalDcid c === original
+       , connOurId c === clientScid
+       , fmap fst (S.cryptoNextFrame 1000 (connSpace InitialSpace c)) === Just (Crypto 0 hello)
+       , property (InitialSpace `notElem` connDiscarded c) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.2
+-- # A client MUST accept and process at most one Retry packet for each
+-- # connection attempt.  After the client has received and processed an
+-- # Initial or Retry packet from the server, it MUST discard any
+-- # subsequent Retry packets that it receives.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.2
+-- # A client
+-- # MUST discard a Retry packet with a zero-length Retry Token field.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.1
+-- # A client MUST
+-- # discard a Retry packet that contains a Source Connection ID field
+-- # that is identical to the Destination Connection ID field of its
+-- # Initial packet.
+retryDiscarded :: Property
+retryDiscarded =
+  let once1 = fst (feed [RetryReceived retryId (B.pack [9])] clientHello)
+      afterInitial = fst (feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])] clientHello)
+      d c tok scid = dropped (snd (feed [RetryReceived scid tok] c))
+  in conjoin
+       [ d once1 (B.pack [9]) (cid 0x45) === [RetryDiscarded]
+       , d afterInitial (B.pack [9]) retryId === [RetryDiscarded]
+       , d clientHello B.empty retryId === [RetryDiscarded]
+       , d clientHello (B.pack [9]) original === [RetryDiscarded]
+       , d server (B.pack [9]) retryId === [RetryDiscarded]
+       , d clientHello (B.pack [9]) retryId === [] ]

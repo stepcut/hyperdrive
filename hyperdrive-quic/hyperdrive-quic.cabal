@@ -31,7 +31,9 @@ library
   hs-source-dirs:   src
   default-language: GHC2021
   ghc-options:      -O2
-  exposed-modules:  Hyperdrive.QUIC.Error
+  exposed-modules:  Hyperdrive.QUIC.Connection
+                    Hyperdrive.QUIC.Connection.Types
+                    Hyperdrive.QUIC.Error
                     Hyperdrive.QUIC.Frame
                     Hyperdrive.QUIC.Keys
                     Hyperdrive.QUIC.Packet
@@ -48,7 +50,8 @@ test-suite hyperdrive-quic-tests
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    FrameTests
+  other-modules:    ConnectionTests
+                    FrameTests
                     KeysTests
                     PacketTests
                     SpaceTests

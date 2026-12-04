@@ -30,6 +30,7 @@ module Hyperdrive.QUIC.Space
   , cryptoReceived
   , cryptoClose
   , cryptoQueue
+  , cryptoResend
   , cryptoNextFrame
   , cryptoUnsent
   ) where
@@ -286,6 +287,12 @@ cryptoClose sp
 -- | Queues handshake octets from TLS to send.
 cryptoQueue :: ByteString -> Space -> Space
 cryptoQueue d sp = sp { spCryptoOut = spCryptoOut sp <> d }
+
+-- | A client's ClientHello again from offset 0, after a Retry: "A client
+-- MUST use the same cryptographic handshake message it included in this
+-- packet" (RFC 9000 Section 17.2.5.3). Packet numbers go on.
+cryptoResend :: ByteString -> Space -> Space
+cryptoResend d sp = sp { spCryptoOut = d, spCryptoOutOffset = 0 }
 
 -- | The next CRYPTO frame to send, of at most the given payload length,
 -- if any data waits.

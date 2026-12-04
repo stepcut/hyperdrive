@@ -11,16 +11,6 @@ Applies to issuing NEW_TOKEN tokens, left out with resumption and 0-RTT (docs/qu
 
 [[exception]]
 quote = '''
-A client MUST treat receipt
-of a NEW_TOKEN frame with an empty Token field as a connection
-error of type FRAME_ENCODING_ERROR.
-'''
-reason = '''
-Applies to clients; hyperdrive is a server (docs/quic-design.md, constraints).
-'''
-
-[[exception]]
-quote = '''
 Clients MUST NOT send NEW_TOKEN frames.
 '''
 reason = '''

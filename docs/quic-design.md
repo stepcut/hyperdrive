@@ -2221,3 +2221,37 @@ Suggestions taken:
 - **S5:** the aioquic client trusts the test CA rather than turning
   verification off, so the chain we send is checked too.
 - **S6:** in E5's list.
+
+### As built: part 3.1 (2026-12-04)
+
+`Hyperdrive.QUIC.Connection.Types` and `Hyperdrive.QUIC.Connection`:
+state and receiving, 33 tests (`test/ConnectionTests.hs`), 52 mutants.
+Where the code differs from the plan's words:
+- `maskKey` became **`admitPacket :: Conn -> Int -> ByteString -> Packet
+  -> Admit`** (`Unmask KeyId`, `Buffer`, `Refuse DropReason`): the
+  datagram's size and first Destination Connection ID with the parsed
+  packet, so the connection-ID checks (G5), the server's 1200-octet rule
+  and the no-key decision (S3) come before any unmasking.
+  `planOpen` takes the packet, the unmasked first octet, the truncated
+  number and its length, and gives `OpenWith KeyId Opening`; the shell
+  hands the `Opening` back with `PacketOpened`.
+- The endpoint event `HandshakeDone` is **`HandshakeCompleted`**: the
+  frame has that name.
+- New: `TlsFailed` (a failure without an alert, 0x0128); `PacketDropped`
+  (the shell's own drops, counted); `Opening` carries a long header's
+  Source Connection ID, which a client takes from the server's first
+  Initial.
+- An Initial whose processing fails for any reason (reserved bits,
+  frames, an ACK of an unsent packet, CRYPTO) is dropped whole, with
+  nothing it did kept: the packet's effect is computed purely and kept
+  only if it succeeds.
+- `docs/quic-interface.hs` and `spike/quic-flows/Flows.hs` change in
+  3.3, with the shell that consumes these outputs, so the flow test
+  checks the new producers and consumers together.
+- Nine requirements classified CLIENT are now MECHANICAL, since the
+  test client implements them (RFC 9000 §7.2#1, #3; §17.2.5.1#2;
+  §17.2.5.2#1, #2, #4; §17.2.5.3#4; §19.7#2; RFC 9001 §5.7#5).
+- The mutant for re-sending the ClientHello after a Retry from offset 0
+  waits for 3.2: it shows only once part of the ClientHello has been
+  sent. A server's guard against Retry packets has no mutant: a server
+  already holds its peer's ID, so the next guard drops the Retry too.

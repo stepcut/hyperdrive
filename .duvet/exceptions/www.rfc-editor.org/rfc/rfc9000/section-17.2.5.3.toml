@@ -18,12 +18,3 @@ A client MAY attempt 0-RTT after receiving a Retry packet by sending
 reason = '''
 Applies to clients; hyperdrive is a server (docs/quic-design.md, constraints).
 '''
-
-[[exception]]
-quote = '''
-A client MUST NOT reset the packet number for any packet number space
-after processing a Retry packet.
-'''
-reason = '''
-Applies to clients; hyperdrive is a server (docs/quic-design.md, constraints).
-'''

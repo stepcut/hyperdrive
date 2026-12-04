@@ -506,6 +506,18 @@ why: each frame's offset follows the last
 
 file: src/Hyperdrive/QUIC/Keys.hs
 
+why: a level's header-protection key is its own read key
+- HandshakeSpace -> fst (kHandshake ks)
++ HandshakeSpace -> fst (kInitial ks)
+
+why: the end frees the 1-RTT keys too
+- oneRtt = concatMap (maybe [] pure) [rPrevious o, rCurrent o, rNext o, wCurrent o, wNext o]
++ oneRtt = concatMap (maybe [] pure) [rPrevious o, rNext o, wCurrent o, wNext o]
+
+why: the end frees the Handshake keys too
+- where both (r, w) = map Discard (maybe [] pure r ++ maybe [] pure w)
++ where both (r, w) = map Discard (maybe [] pure w)
+
 why: 1-RTT read keys ask for the next generation at once (RFC 9001 Section 6.3)
 - ApplicationSpace -> (ks { kOneRtt = (kOneRtt ks) { rCurrent = Just k } }, [DeriveNext k])
 + ApplicationSpace -> (ks { kOneRtt = (kOneRtt ks) { rCurrent = Just k } }, [])
@@ -597,3 +609,213 @@ why: the count restarts with each write generation
 why: the old write key is freed at once (RFC 9001 Section 6.4)
 - , maybe [] (pure . Discard) (wCurrent o) ++ maybe [] (pure . DeriveNext) (wNext o) )
 + , maybe [] (pure . DeriveNext) (wNext o) )
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a client's Destination Connection ID is at least 8 octets (RFC 9000 Section 7.2)
+- | let ConnectionId d = clDcid cs, B.length d < 8 = Left "a Destination Connection ID under 8 octets"
++ | let ConnectionId d = clDcid cs, B.length d < 7 = Left "a Destination Connection ID under 8 octets"
+
+why: a client starts TLS with an empty provide (review G2)
+- , [InitialKeys (clDcid cs), TlsProvide InitialSpace B.empty] )
++ , [InitialKeys (clDcid cs)] )
+
+why: after a Retry, a server's Initial keys come from the Retry's ID (RFC 9001 Section 5.2)
+- in (c, [InitialKeys (maybe (ncOriginalDcid nc) id (ncRetryScid nc))])
++ in (c, [InitialKeys (ncOriginalDcid nc)])
+
+why: a server's parameters carry the Retry's ID after a Retry (RFC 9000 Section 7.3)
+- , tpRetrySourceConnectionId = fmap (\(ConnectionId r) -> r) (cRetryScid c) }
++ , tpRetrySourceConnectionId = Nothing }
+
+why: packets in a datagram share its first Destination Connection ID (RFC 9000 Section 12.2)
+- | packetDcid p /= firstDcid = Refuse WrongConnectionId
++ | False = Refuse WrongConnectionId
+
+why: a packet not sent to one of our IDs is not ours
+- | not ours = Refuse WrongConnectionId
++ | False = Refuse WrongConnectionId
+
+why: a server takes Initials to the client's original ID
+- && (dcid == original || Just (ConnectionId dcid) == cRetryScid c))
++ && (Just (ConnectionId dcid) == cRetryScid c))
+
+why: a server takes Initials only to the original or Retry ID, not Handshake packets
+- || (cRole c == Server && packetType p == Initial
++ || (cRole c == Server
+
+why: a level whose keys are gone admits nothing (RFC 9001 Section 4.9)
+- | lvl `elem` cDiscarded c -> Refuse KeysDiscarded
++ | False -> Refuse KeysDiscarded
+
+why: a server discards an Initial in a datagram under 1200 octets (RFC 9000 Section 14.1)
+- | cRole c == Server, lvl == InitialSpace, size < 1200 -> Refuse ShortInitialDatagram
++ | cRole c == Server, lvl == InitialSpace, size < 1199 -> Refuse ShortInitialDatagram
+
+why: the 1200-octet rule is a server's; a client takes short server datagrams (review G6)
+- | cRole c == Server, lvl == InitialSpace, size < 1200 -> Refuse ShortInitialDatagram
++ | lvl == InitialSpace, size < 1200 -> Refuse ShortInitialDatagram
+
+why: a client discards a server Initial with a token (RFC 9000 Section 17.2.2)
+- | cRole c == Client, lvl == InitialSpace, not (B.null (packetToken p)) -> Refuse TokenFromServer
++ | False -> Refuse TokenFromServer
+
+why: a peer's Source Connection ID is held to its first (RFC 9000 Section 7.2)
+- wrongSource lvl = lvl /= ApplicationSpace && cPeerKnown c && packetScid p /= peer
++ wrongSource lvl = lvl /= ApplicationSpace && cPeerKnown c && False
+
+why: at a server, the Source Connection ID rule is for Initials only
+- && (cRole c == Client || lvl == InitialSpace)
++ && True
+
+why: 1-RTT before the handshake completes waits (RFC 9001 Section 5.7)
+- | lvl == ApplicationSpace, cState c < Complete || K.maskKey ApplicationSpace (cKeys c) == Nothing ->
++ | lvl == ApplicationSpace, K.maskKey ApplicationSpace (cKeys c) == Nothing ->
+
+why: at most csBufferedMax early packets are admitted to wait (Q9)
+- if length (cBuffered c) >= csBufferedMax (cSettings c) then Refuse BufferedKeysFull else Buffer
++ if length (cBuffered c) > csBufferedMax (cSettings c) then Refuse BufferedKeysFull else Buffer
+
+why: at most csBufferedMax early packets are held (Q9)
+- then emit (Dropped BufferedKeysFull)
++ then modify id
+
+why: the packet number is recovered from the largest received (RFC 9000 Appendix A.3)
+- let pn = decodePacketNumber (S.largestReceived (spaceOf lvl c)) truncated (8 * pnLen)
++ let pn = decodePacketNumber Nothing truncated (8 * pnLen)
+
+why: reserved bits set after protection is removed are PROTOCOL_VIOLATION (RFC 9000 Section 17.2)
+- unless (reservedBitsClear (opFirst op)) $ Left (Fail protocolViolation Nothing "reserved bits set")
++ unless True $ Left (Fail protocolViolation Nothing "reserved bits set")
+
+why: an Initial with an error is dropped, not closed on (review C3)
+- | lvl == InitialSpace -> emit (Dropped ForgeableInitial)
++ | False -> emit (Dropped ForgeableInitial)
+
+why: a duplicate is dropped before its frames act (RFC 9000 Section 12.3)
+- Duplicate -> Right Nothing
++ Duplicate -> Right (Just (c, []))
+
+why: a key update error in 1-RTT closes (RFC 9001 Sections 6.2, 6.4)
+- Left _ -> Left (Fail keyUpdateError Nothing "key update")
++ Left _ -> Right (c, [])
+
+why: a client takes the server's Source Connection ID from its first Initial (RFC 9000 Section 7.2)
+- c' { cPeerId = opScid op, cPeerKnown = True }
++ c' { cPeerKnown = True }
+
+why: an ACK of a packet never sent is PROTOCOL_VIOLATION (RFC 9000 Section 13.1)
+- Left _ -> Left (Fail protocolViolation (Just 0x02) "an ACK of a packet never sent")
++ Left _ -> Right (c, [])
+
+why: CRYPTO beyond what is held is CRYPTO_BUFFER_EXCEEDED, not PROTOCOL_VIOLATION
+- Left S.CryptoBufferExceeded -> Left (Fail cryptoBufferExceeded (Just 0x06) "CRYPTO past 16 KiB held")
++ Left S.CryptoBufferExceeded -> Left (Fail protocolViolation (Just 0x06) "CRYPTO past 16 KiB held")
+
+why: CRYPTO already given to TLS is not given again
+- | B.null new -> Right (setSpace lvl sp c, [])
++ | False -> Right (setSpace lvl sp c, [])
+
+why: a server that freed TLS refuses CRYPTO in 1-RTT with 0x010a (RFC 9001 Section 6)
+- | lvl == ApplicationSpace && cTlsFreed c -> Left (Fail (cryptoError 0x0a) (Just 0x06) "TLS after the handshake")
++ | False -> Left (Fail (cryptoError 0x0a) (Just 0x06) "TLS after the handshake")
+
+why: a server refuses HANDSHAKE_DONE (RFC 9000 Section 19.20)
+- | cRole c == Server -> Left (Fail protocolViolation (Just 0x1e) "HANDSHAKE_DONE from a client")
++ | False -> Left (Fail protocolViolation (Just 0x1e) "HANDSHAKE_DONE from a client")
+
+why: a server refuses NEW_TOKEN (RFC 9000 Section 19.7)
+- | cRole c == Server -> Left (Fail protocolViolation (Just 0x07) "NEW_TOKEN from a client")
++ | False -> Left (Fail protocolViolation (Just 0x07) "NEW_TOKEN from a client")
+
+why: an empty NEW_TOKEN is FRAME_ENCODING_ERROR at a client (RFC 9000 Section 19.7)
+- | B.null t -> Left (Fail frameEncodingError (Just 0x07) "an empty NEW_TOKEN")
++ | False -> Left (Fail frameEncodingError (Just 0x07) "an empty NEW_TOKEN")
+
+why: the peer's CONNECTION_CLOSE ends the connection
+- F.ConnectionClose e ft why -> Left (PeerClosed (CloseReason Peer (TransportError e) ft why))
++ F.ConnectionClose _ _ _ -> Right (c, [])
+
+why: a server validates the address on a client's Handshake packet (RFC 9000 Section 8.1)
+- modify (\c'' -> c'' { cValidated = True })
++ modify id
+
+why: a server discards Initial keys on processing a Handshake packet (RFC 9001 Section 4.9.1)
+- when (cRole c == Server && lvl == HandshakeSpace) $ do
++ when (lvl == HandshakeSpace) $ do
+
+why: a client confirms only once complete, on HANDSHAKE_DONE (RFC 9001 Section 4.1.2)
+- when (cRole c == Client && cHandshakeDone c && cState c == Complete) $ do
++ when (cRole c == Client && cState c == Complete) $ do
+
+why: a client discards Handshake keys at confirmation (RFC 9001 Section 4.9.2)
+- discardLevel HandshakeSpace   -- the client's, at confirmation
++ pure ()
+
+why: a level's CRYPTO closes when TLS reads from the next (review E2)
+- when (dir == Read) $ forM_ (below lvl) $ \lower ->
++ when True $ forM_ (below lvl) $ \lower ->
+
+why: unread CRYPTO when TLS moves on is PROTOCOL_VIOLATION (RFC 9001 Section 4.1.3)
+- Left _ -> closeUs protocolViolation (Just 0x06) "CRYPTO left unread when TLS moved on"
++ Left _ -> pure ()
+
+why: an ALPN we did not offer closes with 0x0178 (RFC 9001 Section 8.1)
+- | alpn `notElem` csAlpn (cSettings c) -> closeUs (cryptoError 120) Nothing "no application protocol"
++ | False -> closeUs (cryptoError 120) Nothing "no application protocol"
+
+why: the peer's parameters are checked against the connection IDs used (RFC 9000 Section 7.3)
+- | otherwise -> case decodeTransportParameters peerRole raw >>= \tp -> tp <$ checkConnectionIds peerRole ids tp of
++ | otherwise -> case decodeTransportParameters peerRole raw of
+
+why: a client checks the server's original_destination_connection_id (RFC 9000 Section 7.3)
+- , cidOriginalDestination = if cRole c == Client then Just original else Nothing
++ , cidOriginalDestination = Nothing
+
+why: a server confirms when TLS completes (RFC 9001 Section 4.1.2)
+- when (cRole c == Server) $ do
++ when False $ do
+
+why: a TLS alert closes with 0x0100 + alert (RFC 9001 Section 4.8)
+- TlsAlert a -> closeUs (cryptoError a) Nothing "TLS alert"
++ TlsAlert a -> closeUs (cryptoError (a + 1)) Nothing "TLS alert"
+
+why: a TLS failure without an alert is handshake_failure, 0x0128
+- TlsFailed -> closeUs (cryptoError 0x28) Nothing "TLS failed"
++ TlsFailed -> pure ()
+
+why: buffered packets wait until the handshake completes (RFC 9001 Section 5.7)
+- when (cState c >= Complete && cState c /= Ended && not (null (cBuffered c))
++ when (cState c /= Ended && not (null (cBuffered c))
+
+why: buffered packets are replayed in the order they came
+- emit (Replay (reverse (cBuffered c)))
++ emit (Replay (cBuffered c))
+
+why: a client acts on one Retry only, and none after a server Initial (RFC 9000 Section 17.2.5.2)
+- | cRetrySeen c || cPeerKnown c -> emit (Dropped RetryDiscarded)
++ | cRetrySeen c -> emit (Dropped RetryDiscarded)
+
+why: a client acts on at most one Retry (RFC 9000 Section 17.2.5.2)
+- | cRetrySeen c || cPeerKnown c -> emit (Dropped RetryDiscarded)
++ | cPeerKnown c -> emit (Dropped RetryDiscarded)
+
+why: a Retry with an empty token is discarded (RFC 9000 Section 17.2.5.2)
+- | B.null token -> emit (Dropped RetryDiscarded)
++ | False -> emit (Dropped RetryDiscarded)
+
+why: a Retry from our own Destination Connection ID is discarded (RFC 9000 Section 17.2.5.1)
+- | scid == cPeerId c -> emit (Dropped RetryDiscarded)
++ | False -> emit (Dropped RetryDiscarded)
+
+why: after a Retry, new Initial keys from its Source Connection ID (RFC 9001 Section 5.2)
+- emit (InitialKeys scid)
++ pure ()
+
+why: closing frees every key (review G7)
+- mapM_ keyAction actions   -- every key freed
++ pure ()
+
+why: datagram octets are counted for the amplification limit (RFC 9000 Section 8.1)
+- DatagramArrived _ n -> modify (\c -> c { cReceived = cReceived c + n })
++ DatagramArrived _ _ -> pure ()

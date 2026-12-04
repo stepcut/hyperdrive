@@ -9,13 +9,3 @@ later decryption in anticipation of receiving a ClientHello.
 reason = '''
 Applies to 0-RTT, which hyperdrive does not offer; resumption and 0-RTT come later, as one decision for TCP and QUIC (docs/quic-design.md, constraints).
 '''
-
-[[exception]]
-quote = '''
-Even if it has 1-RTT secrets, a client MUST NOT
-process incoming 1-RTT protected packets before the TLS handshake is
-complete.
-'''
-reason = '''
-Applies to clients; hyperdrive is a server (docs/quic-design.md, constraints).
-'''

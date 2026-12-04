@@ -92,9 +92,9 @@ rfc9000	section-6.3	1	MAY	COVERED Q8	"It includes a reserved version"
 rfc9000	section-6.3	2	MAY	MECHANICAL	not used by the server
 rfc9000	section-7	1	MUST	COVERED Q2, Q4	TLS 1.3 through the AWS-LC shim (D3)
 rfc9000	section-7	2	MUST	COVERED MD4	"No ALPN ... ends the handshake with an error"
-rfc9000	section-7.2	1	MUST	CLIENT	binds the client's choice; server's handling of a shorter DCID is not stated (Q5 hashes it)
+rfc9000	section-7.2	1	MUST	MECHANICAL	the test client role, step 2 part 3.1; binds the client's choice; server's handling of a shorter DCID is not stated (Q5 hashes it)
 rfc9000	section-7.2	2	MUST	CLIENT	
-rfc9000	section-7.2	3	MUST	CLIENT	
+rfc9000	section-7.2	3	MUST	MECHANICAL	the test client role, step 2 part 3.1
 rfc9000	section-7.2	4	MUST	CLIENT	
 rfc9000	section-7.2	5	MUST	MECHANICAL	DCID = client's SCID from the first Initial
 rfc9000	section-7.2	6	MUST	MECHANICAL	later Initials with another SCID discarded
@@ -409,19 +409,19 @@ rfc9000	section-17.2.4	1	MAY	MECHANICAL	CONNECTION_CLOSE 0x1c in Handshake packe
 rfc9000	section-17.2.4	2	MUST	MECHANICAL	other frames in Handshake packets → PROTOCOL_VIOLATION (per §12.4 table)
 rfc9000	section-17.2.5	1	MUST	CLIENT	client ignores Retry Unused bits
 rfc9000	section-17.2.5.1	1	MUST	GAP	Retry's SCID must differ from client's DCID; the note never says how Retry's SCID is chosen or how it relates to Q5/Q3's keyed-hash first CID (see below)
-rfc9000	section-17.2.5.1	2	MUST	CLIENT	
+rfc9000	section-17.2.5.1	2	MUST	MECHANICAL	the test client role, step 2 part 3.1
 rfc9000	section-17.2.5.1	3	MUST	CLIENT	
 rfc9000	section-17.2.5.1	4	MAY	COVERED Q7	"When to send Retry: only under load" plus a forcing setting
 rfc9000	section-17.2.5.1	5	MUST	MECHANICAL	at most one Retry per datagram; Q8 bucket
-rfc9000	section-17.2.5.2	1	MUST	CLIENT	
-rfc9000	section-17.2.5.2	2	MUST	CLIENT	
+rfc9000	section-17.2.5.2	1	MUST	MECHANICAL	the test client role, step 2 part 3.1
+rfc9000	section-17.2.5.2	2	MUST	MECHANICAL	the test client role, step 2 part 3.1
 rfc9000	section-17.2.5.2	3	MUST	CLIENT	
-rfc9000	section-17.2.5.2	4	MUST	CLIENT	
+rfc9000	section-17.2.5.2	4	MUST	MECHANICAL	the test client role, step 2 part 3.1
 rfc9000	section-17.2.5.2	5	MUST	CLIENT	
 rfc9000	section-17.2.5.3	1	MUST	CLIENT	
 rfc9000	section-17.2.5.3	2	MAY	MECHANICAL	not taken: Retry is one of the endpoint's "stateless replies" (Q2/shape), so no ClientHello is kept to compare
 rfc9000	section-17.2.5.3	3	MAY	CLIENT	(0-RTT, also excluded)
-rfc9000	section-17.2.5.3	4	MUST	CLIENT	
+rfc9000	section-17.2.5.3	4	MUST	MECHANICAL	the test client role, step 2 part 3.1
 rfc9000	section-17.2.5.3	5	MAY	MECHANICAL	not taken: stateless Retry keeps no packet numbers to compare
 rfc9000	section-17.3.1	1	MUST	MECHANICAL	Fixed Bit 0 → discard
 rfc9000	section-17.3.1	2	MUST	MECHANICAL	reserved bits sent as 0
@@ -450,7 +450,7 @@ rfc9000	section-19.5	1	MUST	COVERED MD3
 rfc9000	section-19.5	2	MUST	COVERED MD3	
 rfc9000	section-19.6	1	MUST	COVERED Q9	the frame codec refuses an offset plus length past 2^62 - 1 as FRAME_ENCODING_ERROR (Frame.hs); Q9's 16 KiB CRYPTO bound, CRYPTO_BUFFER_EXCEEDED, is the core's (either code allowed)
 rfc9000	section-19.7	1	MUST	EXCLUDED-FEATURE	NEW_TOKEN issuing
-rfc9000	section-19.7	2	MUST	CLIENT	
+rfc9000	section-19.7	2	MUST	MECHANICAL	the test client role, step 2 part 3.1
 rfc9000	section-19.7	3	MUST	CLIENT	
 rfc9000	section-19.7	4	MUST	COVERED Q9	"Frames a server refuses outright, with PROTOCOL_VIOLATION: NEW_TOKEN"
 rfc9000	section-19.8	1	MUST	COVERED MD3	STREAM_STATE_ERROR table
@@ -589,7 +589,7 @@ rfc9001	section-5.7	1	MUST	MECHANICAL	1-RTT read key unused until handshake comp
 rfc9001	section-5.7	2	MUST	MECHANICAL	as #1
 rfc9001	section-5.7	3	MAY	COVERED Q9	"datagrams buffered for keys not yet ready: 10"
 rfc9001	section-5.7	4	MAY	EXCLUDED-FEATURE	0-RTT
-rfc9001	section-5.7	5	MUST	CLIENT	
+rfc9001	section-5.7	5	MUST	MECHANICAL	the test client role, step 2 part 3.1
 rfc9001	section-6	1	MAY	COVERED Q4	"Key update (RFC 9001 §6), both directions"
 rfc9001	section-6	2	MUST	MECHANICAL	AWS-LC never sends KeyUpdate under QUIC (its QUIC method has no KeyUpdate path)
 rfc9001	section-6	3	MUST	MECHANICAL	AWS-LC: tls13_both.cc:700-705 sends unexpected_message for KeyUpdate under QUIC; Missing-4 maps it to 0x010a
