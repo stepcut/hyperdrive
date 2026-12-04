@@ -25,7 +25,10 @@ library
   ghc-options:      -O2
   exposed-modules:  Hyperdrive.QUIC.Error
                     Hyperdrive.QUIC.Frame
+                    Hyperdrive.QUIC.Keys
                     Hyperdrive.QUIC.Packet
+                    Hyperdrive.QUIC.Space
+                    Hyperdrive.QUIC.Time
                     Hyperdrive.QUIC.TransportParameters
                     Hyperdrive.QUIC.Varint
   build-depends:    base                 >= 4.18 && < 5
@@ -38,7 +41,9 @@ test-suite hyperdrive-quic-tests
   hs-source-dirs:   test
   main-is:          Main.hs
   other-modules:    FrameTests
+                    KeysTests
                     PacketTests
+                    SpaceTests
                     TransportParametersTests
                     VarintTests
   default-language: GHC2021

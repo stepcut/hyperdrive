@@ -829,8 +829,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]:    not support.
 
   SECTION: [Cryptographic Message Buffering](#section-7.5)
-    TEXT[!MUST]:    Implementations MUST support buffering at least 4096 bytes of data
-    TEXT[!MUST]:    received in out-of-order CRYPTO frames.
+    TEXT[!MUST,implementation,test]:    Implementations MUST support buffering at least 4096 bytes of data
+    TEXT[!MUST,implementation,test]:    received in out-of-order CRYPTO frames.
     TEXT[!MAY]: Endpoints MAY choose to
     TEXT[!MAY]:    allow more data to be buffered during the handshake.
     TEXT[!MUST]: If an endpoint does not expand its buffer, it MUST close
@@ -1424,9 +1424,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    a CONNECTION_CLOSE frame or any further packets; an endpoint MAY send
     TEXT[!MUST]:    a Stateless Reset (Section 10.3) in response to further packets that
     TEXT[!MUST]:    it receives.
-    TEXT[!MUST]:    A receiver MUST discard a newly unprotected packet unless it is
-    TEXT[!MUST]:    certain that it has not processed another packet with the same packet
-    TEXT[!MUST]:    number from the same packet number space.
+    TEXT[!MUST,implementation,test]:    A receiver MUST discard a newly unprotected packet unless it is
+    TEXT[!MUST,implementation,test]:    certain that it has not processed another packet with the same packet
+    TEXT[!MUST,implementation,test]:    number from the same packet number space.
     TEXT[!MUST]: Duplicate suppression MUST
     TEXT[!MUST]:    happen after removing packet protection for the reasons described in
     TEXT[!MUST]:    Section 9.5 of [QUIC-TLS].
@@ -1490,9 +1490,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    packets MUST be acknowledged at least once within the maximum delay
     TEXT[!MUST]:    an endpoint communicated using the max_ack_delay transport parameter;
     TEXT[!MUST]:    see Section 18.2.
-    TEXT[!MUST]:    An endpoint MUST acknowledge all ack-eliciting Initial and Handshake
-    TEXT[!MUST]:    packets immediately and all ack-eliciting 0-RTT and 1-RTT packets
-    TEXT[!MUST]:    within its advertised max_ack_delay, with the following exception.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST acknowledge all ack-eliciting Initial and Handshake
+    TEXT[!MUST,implementation,test]:    packets immediately and all ack-eliciting 0-RTT and 1-RTT packets
+    TEXT[!MUST,implementation,test]:    within its advertised max_ack_delay, with the following exception.
     TEXT[!MUST]:    Since packets containing only ACK frames are not congestion
     TEXT[!MUST]:    controlled, an endpoint MUST NOT send more than one such packet in
     TEXT[!MUST]:    response to receiving an ack-eliciting packet.
@@ -2235,16 +2235,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MAY,exception]:    when it receives an acknowledgment for a 1-RTT packet.
 
   SECTION: [Sending and Receiving Handshake Messages](#section-4.1.3)
-    TEXT[!MUST]:    *  If the packet is from a previously installed encryption level, it
-    TEXT[!MUST]:       MUST NOT contain data that extends past the end of previously
-    TEXT[!MUST]:       received data in that flow.
-    TEXT[!MUST]: Implementations MUST treat any
-    TEXT[!MUST]:       violations of this requirement as a connection error of type
-    TEXT[!MUST]:       PROTOCOL_VIOLATION.
-    TEXT[!MUST]: When TLS
-    TEXT[!MUST]:       provides keys for a higher encryption level, if there is data from
-    TEXT[!MUST]:       a previous encryption level that TLS has not consumed, this MUST
-    TEXT[!MUST]:       be treated as a connection error of type PROTOCOL_VIOLATION.
+    TEXT[!MUST,implementation,test]:    *  If the packet is from a previously installed encryption level, it
+    TEXT[!MUST,implementation,test]:       MUST NOT contain data that extends past the end of previously
+    TEXT[!MUST,implementation,test]:       received data in that flow.
+    TEXT[!MUST,implementation,test]: Implementations MUST treat any
+    TEXT[!MUST,implementation,test]:       violations of this requirement as a connection error of type
+    TEXT[!MUST,implementation,test]:       PROTOCOL_VIOLATION.
+    TEXT[!MUST,implementation,test]: When TLS
+    TEXT[!MUST,implementation,test]:       provides keys for a higher encryption level, if there is data from
+    TEXT[!MUST,implementation,test]:       a previous encryption level that TLS has not consumed, this MUST
+    TEXT[!MUST,implementation,test]:       be treated as a connection error of type PROTOCOL_VIOLATION.
 
   SECTION: [Encryption Level Changes](#section-4.1.4)
     TEXT[!SHOULD]: While waiting for TLS processing to
@@ -2455,9 +2455,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MUST]:    Section 6.1.
     TEXT[!MUST]: Sending keys MUST be updated before sending an
     TEXT[!MUST]:    acknowledgment for the packet that was received with updated keys.
-    TEXT[!MAY]: An endpoint
-    TEXT[!MAY]:    MAY treat such consecutive key updates as a connection error of type
-    TEXT[!MAY]:    KEY_UPDATE_ERROR.
+    TEXT[implementation,test]: If an endpoint detects a second update before it has
+    TEXT[implementation,test]:    sent any packets with updated keys containing an acknowledgment for
+    TEXT[implementation,test]:    the packet that initiated the key update, it indicates that its peer
+    TEXT[implementation,test]:    has updated keys twice without awaiting confirmation.
+    TEXT[!MAY,implementation,test]: An endpoint
+    TEXT[!MAY,implementation,test]:    MAY treat such consecutive key updates as a connection error of type
+    TEXT[!MAY,implementation,test]:    KEY_UPDATE_ERROR.
     TEXT[!MAY]:    An endpoint that receives an acknowledgment that is carried in a
     TEXT[!MAY]:    packet protected with old keys where any acknowledged packet was
     TEXT[!MAY]:    protected with newer keys MAY treat that as a connection error of
@@ -2484,11 +2488,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MUST]:    Packets with higher packet numbers MUST be protected with either the
     TEXT[!MUST]:    same or newer packet protection keys than packets with lower packet
     TEXT[!MUST]:    numbers.
-    TEXT[!MUST]: An endpoint that successfully removes protection with old
-    TEXT[!MUST]:    keys when newer keys were used for packets with lower packet numbers
-    TEXT[!MUST]:    MUST treat this as a connection error of type KEY_UPDATE_ERROR.
+    TEXT[!MUST,implementation,test]: An endpoint that successfully removes protection with old
+    TEXT[!MUST,implementation,test]:    keys when newer keys were used for packets with lower packet numbers
+    TEXT[!MUST,implementation,test]:    MUST treat this as a connection error of type KEY_UPDATE_ERROR.
 
   SECTION: [Receiving with Different Keys](#section-6.5)
+    TEXT[implementation,test]: A recovered packet number that is lower than any
+    TEXT[implementation,test]:    packet number from the current key phase uses the previous packet
+    TEXT[implementation,test]:    protection keys; a recovered packet number that is higher than any
+    TEXT[implementation,test]:    packet number from the current key phase requires the use of the next
+    TEXT[implementation,test]:    packet protection keys.
     TEXT[!MAY]:    An endpoint MAY allow a period of approximately the Probe Timeout
     TEXT[!MAY]:    (PTO; see [QUIC-RECOVERY]) after promoting the next set of receive
     TEXT[!MAY]:    keys to be current before it creates the subsequent set of packet

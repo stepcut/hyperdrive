@@ -1,0 +1,298 @@
+-- | One packet-number space (RFC 9000 Sections 12.3, 13.1, 13.2; RFC
+-- 9001 Section 4.1.3): received ranges and duplicates, the ACKs owed,
+-- sent packets acknowledged, and CRYPTO reassembly.
+module SpaceTests (spaceTests) where
+
+import qualified Data.ByteString as B
+import Data.List (nub, sortOn)
+import qualified Data.Set as S
+import Data.Word (Word64)
+import Hyperdrive.QUIC.Frame (Frame(..))
+import Hyperdrive.QUIC.Space
+import Hyperdrive.QUIC.Time
+import Test.QuickCheck
+import Test.Tasty
+import Test.Tasty.QuickCheck (testProperty)
+
+spaceTests :: TestTree
+spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
+  [ testGroup "received packets"
+    [ testProperty "the ranges are the packet numbers received, merged, highest first" prop_ranges
+    , testProperty "every packet number seen before is a duplicate" prop_duplicates
+    , testProperty "at 64 ranges the oldest is dropped, and everything up to it is a duplicate" (once rangeCap)
+    ]
+  , testGroup "acknowledgements owed"
+    [ testProperty "every frame but ACK, PADDING and CONNECTION_CLOSE elicits an ACK" (once eliciting)
+    , testProperty "a packet of only ACKs is never acknowledged, in any space" (once ackOnlyNotAcked)
+    , testProperty "Initial and Handshake acknowledge at once" (once handshakeAckNow)
+    , testProperty "application data: one packet waits for the delay from its arrival" (once oneWaits)
+    , testProperty "application data: two packets, or reordering, are acknowledged at once" (once twoOrReordered)
+    , testProperty "nothing is owed after an ACK is sent" (once nothingAfterAck)
+    , testProperty "the ACK frame: largest, ranges, and the delay in its units" (once ackFrameFields)
+    ]
+  , testGroup "sent packets"
+    [ testProperty "an ACK returns the packets it newly covers, highest first" prop_ackReceived
+    , testProperty "an ACK of a packet never sent is refused, the largest sent is not" (once ackUnsent)
+    , testProperty "packet numbers are sent in order from 0" (once sentInOrder)
+    ]
+  , testGroup "CRYPTO"
+    [ testProperty "pieces in any order are delivered in order, once" prop_cryptoReassembled
+    , testProperty "a shorter piece at an offset already held does not replace it" (once cryptoShorterRepeat)
+    , testProperty "16 KiB past what was delivered is held, one octet more is CRYPTO_BUFFER_EXCEEDED" (once cryptoCap)
+    , testProperty "data at a closed level past what was received is PROTOCOL_VIOLATION" (once cryptoClosed)
+    , testProperty "closing a level with data not delivered is PROTOCOL_VIOLATION" (once cryptoUnconsumed)
+    , testProperty "data to send is cut into frames at increasing offsets" prop_cryptoSend
+    ]
+  ]
+
+t0 :: Time
+t0 = Time 1000000000
+
+ms :: Word64 -> Time
+ms n = addDuration t0 (milliseconds n)
+
+recv :: Word64 -> Bool -> Space -> Space
+recv = recvAt t0
+
+recvAt :: Time -> Word64 -> Bool -> Space -> Space
+recvAt t pn e sp = case receivePacket t pn e sp of
+  Fresh sp' -> sp'
+  Duplicate -> sp
+
+fresh :: Received -> Bool
+fresh (Fresh _) = True
+fresh Duplicate = False
+
+-- | The ranges a set of packet numbers makes.
+rangesOf :: [Word64] -> [(Word64, Word64)]
+rangesOf = foldl' add [] . S.toAscList . S.fromList
+  where
+    add ((lo, hi) : rs) pn | pn == hi + 1 = (lo, pn) : rs
+    add rs pn = (pn, pn) : rs
+
+-- Packet numbers below 120, so at most 60 ranges.
+smallPns :: Gen [Word64]
+smallPns = listOf (choose (0, 119))
+
+------------------------------------------------------------------------
+-- Received packets
+
+prop_ranges :: Property
+prop_ranges = forAll smallPns $ \pns ->
+  receivedRanges (foldl' (\sp pn -> recv pn True sp) (newSpace ApplicationSpace) pns) === rangesOf pns
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-12.3
+-- # A receiver MUST discard a newly unprotected packet unless it is
+-- # certain that it has not processed another packet with the same
+-- # packet number from the same packet number space.
+prop_duplicates :: Property
+prop_duplicates = forAll smallPns $ \pns -> forAll (choose (0, 119)) $ \pn ->
+  let sp = foldl' (\s p -> recv p True s) (newSpace ApplicationSpace) pns
+  in fresh (receivePacket t0 pn True sp) === (pn `notElem` pns)
+
+rangeCap :: Property
+rangeCap =
+  let -- 0, 2, 4, ..., 140: 71 ranges, so the seven lowest (0 to 12) go
+      sp = foldl' (\s p -> recv p True s) (newSpace ApplicationSpace) [0, 2 .. 140]
+  in conjoin
+       [ length (receivedRanges sp) === maxAckRanges
+       , last (receivedRanges sp) === (14, 14)
+       , counterexample "12 was received and dropped" (not (fresh (receivePacket t0 12 True sp)))
+       , counterexample "11 was never received but is below the dropped" (not (fresh (receivePacket t0 11 True sp)))
+       , counterexample "13 is above every dropped range" (fresh (receivePacket t0 13 True sp))
+       , counterexample "a dropped range's top is the floor, not its bottom"
+           (let sp2 = foldl' (\s p -> recv p True s) (newSpace ApplicationSpace) ([0, 1] ++ [3, 5 .. 129])
+            in conjoin [ length (receivedRanges sp2) === 64
+                       , counterexample "1" (not (fresh (receivePacket t0 1 True sp2)))
+                       , counterexample "2" (fresh (receivePacket t0 2 True sp2)) ])
+       , counterexample "64 ranges are all kept"
+           (length (receivedRanges (foldl' (\s p -> recv p True s) (newSpace ApplicationSpace) [0, 2 .. 126])) === 64)
+       , counterexample "at 64 ranges nothing is dropped, so 0 is still new"
+           (fresh (receivePacket t0 0 True (foldl' (\s p -> recv p True s) (newSpace ApplicationSpace) [1, 3 .. 127])))
+       ]
+
+------------------------------------------------------------------------
+-- Acknowledgements owed
+
+delay :: Duration
+delay = milliseconds 20
+
+eliciting :: Property
+eliciting = conjoin
+  [ map isAckEliciting [Ack 0 0 [(0, 0)] Nothing, Padding 3, ConnectionClose 0 Nothing B.empty, ConnectionClose 0 (Just 6) B.empty]
+      === replicate 4 False
+  , map isAckEliciting [Ping, Crypto 0 B.empty, HandshakeDone, MaxData 1, PathChallenge (B.replicate 8 0)]
+      === replicate 5 True ]
+
+ackOnlyNotAcked :: Property
+ackOnlyNotAcked = conjoin
+  [ counterexample (show k) (ackOwed delay (recv 1 False (recv 0 False (newSpace k))) === NoAckOwed)
+  | k <- [minBound .. maxBound] ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.1
+-- # An endpoint MUST acknowledge all ack-eliciting Initial and Handshake
+-- # packets immediately and all ack-eliciting 0-RTT and 1-RTT packets
+-- # within its advertised max_ack_delay, with the following exception.
+handshakeAckNow :: Property
+handshakeAckNow = conjoin
+  [ counterexample (show k) (ackOwed delay (recv 0 True (newSpace k)) === AckNow)
+  | k <- [InitialSpace, HandshakeSpace] ]
+
+oneWaits :: Property
+oneWaits =
+  let sp = recvAt (ms 5) 1 True (recvAt (ms 3) 0 False (newSpace ApplicationSpace))
+  in conjoin
+       [ ackOwed delay sp === AckAt (ms 25)
+         -- a later ACK-only packet does not move the time
+       , ackOwed delay (recvAt (ms 9) 2 False sp) === AckAt (ms 25) ]
+
+twoOrReordered :: Property
+twoOrReordered = conjoin
+  [ counterexample "two in order" (ackOwed delay (recv 1 True (recv 0 True app)) === AckNow)
+  , counterexample "one after the next" (ackOwed delay (recv 1 True (recv 0 False app)) =/= AckNow)
+  , counterexample "one skipped" (ackOwed delay (recv 2 True (recv 0 False app)) === AckNow)
+  , counterexample "one below" (ackOwed delay (recv 1 True (recv 2 False app)) === AckNow)
+  , counterexample "the first, at any number" (ackOwed delay (recv 7 True app) =/= AckNow)
+  , counterexample "an ACK-only packet out of order" (ackOwed delay (recv 5 False (recv 0 False app)) === NoAckOwed)
+  , counterexample "an ACK-only packet out of order, then one in order"
+      (ackOwed delay (recv 6 True (recv 5 False (recv 0 False app))) =/= AckNow)
+  ]
+  where app = newSpace ApplicationSpace
+
+nothingAfterAck :: Property
+nothingAfterAck = conjoin
+  [ ackOwed delay (ackSent (recv 2 True (recv 0 True (newSpace ApplicationSpace)))) === NoAckOwed
+  , ackOwed delay (recv 3 True (ackSent (recv 2 True (recv 0 True (newSpace ApplicationSpace))))) =/= AckNow
+  ]
+
+ackFrameFields :: Property
+ackFrameFields =
+  let sp k = recvAt (ms 2) 4 True (recvAt (ms 1) 0 True (recvAt (ms 1) 1 True (newSpace k)))
+  in conjoin
+       [ ackFrame (ms 10) 3 (sp ApplicationSpace) === Just (Ack 4 1000 [(4, 4), (0, 1)] Nothing)
+       , ackFrame (ms 10) 0 (sp ApplicationSpace) === Just (Ack 4 8000 [(4, 4), (0, 1)] Nothing)
+       , ackFrame (ms 10) 3 (sp HandshakeSpace) === Just (Ack 4 0 [(4, 4), (0, 1)] Nothing)
+       , ackFrame (ms 10) 3 (newSpace ApplicationSpace) === Nothing ]
+
+------------------------------------------------------------------------
+-- Sent packets
+
+sendN :: Int -> Space
+sendN n = iterate (packetSent t0 True Nothing) (newSpace ApplicationSpace) !! n
+
+prop_ackReceived :: Property
+prop_ackReceived = forAll (choose (1, 40)) $ \n ->
+  forAll (sublistOf [0 .. fromIntegral n - 1]) $ \acked ->
+  forAll (sublistOf [0 .. fromIntegral n - 1]) $ \acked2 ->
+    let sp = sendN n
+        ranges = rangesOf acked
+        ranges2 = rangesOf acked2
+    in not (null acked) && not (null acked2) ==>
+       case ackReceived ranges sp of
+         Left e -> counterexample (show e) False
+         Right (ps, sp') -> conjoin
+           [ map sentNumber ps === reverse (nub (sortOn id acked))
+           , case ackReceived ranges2 sp' of
+               Left e -> counterexample (show e) False
+               Right (ps2, _) -> map sentNumber ps2 === reverse (S.toAscList (S.fromList acked2 S.\\ S.fromList acked)) ]
+
+ackUnsent :: Property
+ackUnsent = conjoin
+  [ fmap (map sentNumber . fst) (ackReceived [(5, 5)] (sendN 5)) === Left (AcknowledgedUnsent 5)
+  , fmap (map sentNumber . fst) (ackReceived [(4, 4)] (sendN 5)) === Right [4]
+  , fmap (map sentNumber . fst) (ackReceived [(0, 0)] (newSpace InitialSpace)) === Left (AcknowledgedUnsent 0) ]
+
+sentInOrder :: Property
+sentInOrder = conjoin
+  [ nextPacketNumber (newSpace HandshakeSpace) === 0
+  , nextPacketNumber (sendN 3) === 3
+  , fmap fst (ackReceived [(0, 2)] (packetSent (ms 7) False (Just True) (sendN 2)))
+      === Right [SentPacket 2 (ms 7) False (Just True), SentPacket 1 t0 True Nothing, SentPacket 0 t0 True Nothing] ]
+
+------------------------------------------------------------------------
+-- CRYPTO
+
+-- | A stream cut into pieces (overlapping, some repeated), in any order.
+pieces :: Gen (B.ByteString, [(Word64, B.ByteString)])
+pieces = do
+  n <- choose (0, 3000)
+  let stream = B.pack (take n (cycle [0 .. 250]))
+  cuts <- listOf (choose (0, n))
+  let bounds = S.toAscList (S.fromList (0 : n : cuts))
+      exact = zipWith (\a b -> (fromIntegral a, B.take (b - a) (B.drop a stream))) bounds (drop 1 bounds)
+  extra <- listOf $ do
+    a <- choose (0, n)
+    b <- choose (a, n)
+    pure (fromIntegral a, B.take (b - a) (B.drop a stream))
+  order <- shuffle (exact ++ extra)
+  pure (stream, order)
+
+prop_cryptoReassembled :: Property
+prop_cryptoReassembled = forAll pieces $ \(stream, ps) ->
+  case foldl' step (Right (B.empty, newSpace HandshakeSpace)) ps of
+    Left e -> counterexample (show e) False
+    Right (out, sp) -> out === stream .&&. counterexample "nothing left held" (isRight (cryptoClose sp))
+  where
+    step acc (o, d) = acc >>= \(out, sp) -> fmap (\(got, sp') -> (out <> got, sp')) (cryptoReceived o d sp)
+    isRight = either (const False) (const True)
+
+cryptoShorterRepeat :: Property
+cryptoShorterRepeat =
+  let stream = B.pack [0 .. 14]
+      sp = snd (unwrap (cryptoReceived 10 (B.take 2 (B.drop 10 stream))
+                 (snd (unwrap (cryptoReceived 10 (B.drop 10 stream) (newSpace HandshakeSpace))))))
+  in fmap fst (cryptoReceived 0 (B.take 10 stream) sp) === Right stream
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-7.5
+-- # Implementations MUST support buffering at least 4096 bytes of data
+-- # received in out-of-order CRYPTO frames.
+cryptoCap :: Property
+cryptoCap =
+  let sp = snd (unwrap (cryptoReceived 0 (B.replicate 100 1) (newSpace InitialSpace)))
+  in conjoin
+       [ fmap fst (cryptoReceived 101 (B.replicate 16383 2) sp) === Right B.empty
+       , fmap fst (cryptoReceived 101 (B.replicate 16384 2) sp) === Left CryptoBufferExceeded
+       , fmap fst (cryptoReceived 100 (B.replicate 16384 2) sp) === Right (B.replicate 16384 2)
+       , fmap fst (cryptoReceived 0 (B.replicate 100 1) sp) === Right B.empty ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-4.1.3
+-- # *  If the packet is from a previously installed encryption level, it
+-- #    MUST NOT contain data that extends past the end of previously
+-- #    received data in that flow.  Implementations MUST treat any
+-- #    violations of this requirement as a connection error of type
+-- #    PROTOCOL_VIOLATION.
+cryptoClosed :: Property
+cryptoClosed =
+  let sp = unwrap (cryptoClose (snd (unwrap (cryptoReceived 0 (B.replicate 100 1) (newSpace InitialSpace)))))
+  in conjoin
+       [ fmap fst (cryptoReceived 40 (B.replicate 60 1) sp) === Right B.empty
+       , fmap fst (cryptoReceived 40 (B.replicate 61 1) sp) === Left CryptoPastOldLevel
+       , fmap fst (cryptoReceived 100 (B.replicate 1 1) sp) === Left CryptoPastOldLevel ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-4.1.3
+-- # When TLS
+-- #    provides keys for a higher encryption level, if there is data from
+-- #    a previous encryption level that TLS has not consumed, this MUST
+-- #    be treated as a connection error of type PROTOCOL_VIOLATION.
+cryptoUnconsumed :: Property
+cryptoUnconsumed =
+  let sp = snd (unwrap (cryptoReceived 10 (B.replicate 5 1) (newSpace HandshakeSpace)))
+  in conjoin
+       [ fmap (const ()) (cryptoClose sp) === Left CryptoUnconsumed
+       , fmap (const ()) (cryptoClose (newSpace HandshakeSpace)) === Right () ]
+
+prop_cryptoSend :: Property
+prop_cryptoSend = forAll (listOf (B.pack <$> listOf arbitrary)) $ \chunks -> forAll (choose (1, 50)) $ \room ->
+  let sp = foldl' (flip cryptoQueue) (newSpace InitialSpace) chunks
+      frames = drain sp
+      drain s = maybe [] (\(f, s') -> f : drain s') (cryptoNextFrame room s)
+      offsets = scanl (+) 0 [ fromIntegral (B.length d) | Crypto _ d <- frames ]
+  in conjoin
+       [ B.concat [ d | Crypto _ d <- frames ] === B.concat chunks
+       , [ o | Crypto o _ <- frames ] === init offsets
+       , counterexample "no frame over the room" (all (\f -> case f of Crypto _ d -> B.length d <= room && not (B.null d); _ -> False) frames)
+       , cryptoNextFrame 0 (cryptoQueue (B.pack [1]) sp) === Nothing
+       , cryptoUnsent (cryptoQueue (B.pack [1, 2]) sp) === B.length (B.concat chunks) + 2 ]
+
+unwrap :: Show e => Either e a -> a
+unwrap = either (error . show) id

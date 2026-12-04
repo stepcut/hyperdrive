@@ -1,0 +1,301 @@
+-- | One packet-number space (RFC 9000, Section 12.3): the packet
+-- numbers received and the acknowledgements owed for them, the packets
+-- sent and what the peer acknowledges, and the CRYPTO data each way
+-- (docs/quic-design.md, "Step 2: the handshake", Modules). Pure.
+module Hyperdrive.QUIC.Space
+  ( SpaceKind(..)
+  , Space
+  , newSpace
+    -- * Received packets
+  , Received(..)
+  , receivePacket
+  , isAckEliciting
+  , largestReceived
+  , receivedRanges
+  , maxAckRanges
+    -- * Acknowledgements owed
+  , AckOwed(..)
+  , ackOwed
+  , ackFrame
+  , ackSent
+    -- * Sent packets
+  , SentPacket(..)
+  , nextPacketNumber
+  , packetSent
+  , ackReceived
+  , AckError(..)
+    -- * CRYPTO
+  , maxCryptoBuffer
+  , CryptoError(..)
+  , cryptoReceived
+  , cryptoClose
+  , cryptoQueue
+  , cryptoNextFrame
+  , cryptoUnsent
+  ) where
+
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as B
+import qualified Data.Map.Strict as M
+import Data.Word (Word64)
+import Hyperdrive.QUIC.Frame (AckRange, Frame(..))
+import Hyperdrive.QUIC.Time
+
+data SpaceKind = InitialSpace | HandshakeSpace | ApplicationSpace
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+data Space = Space
+  { spKind            :: !SpaceKind
+    -- received
+  , spRanges          :: ![AckRange]       -- ^ highest first, at most 'maxAckRanges'
+  , spFloor           :: !(Maybe Word64)    -- ^ every packet number up to this is a duplicate
+  , spUnacked         :: !Int               -- ^ ack-eliciting packets received since our last ACK
+  , spReordered       :: !Bool              -- ^ one arrived out of order since our last ACK
+  , spFirstUnackedAt  :: !(Maybe Time)      -- ^ when the oldest of those arrived
+  , spLargestAt       :: !(Maybe Time)      -- ^ when the largest arrived, for the ACK delay
+    -- sent
+  , spNext            :: !Word64
+  , spSent            :: !(M.Map Word64 SentPacket)
+    -- CRYPTO
+  , spCryptoIn        :: !Word64                     -- ^ delivered to TLS up to here
+  , spCryptoPieces    :: !(M.Map Word64 ByteString)  -- ^ out of order, by offset
+  , spCryptoOut       :: !ByteString                 -- ^ from TLS, not yet sent
+  , spCryptoOutOffset :: !Word64                     -- ^ the offset of its first octet
+  , spCryptoClosed    :: !Bool                       -- ^ TLS has moved past this level
+  } deriving (Eq, Show)
+
+newSpace :: SpaceKind -> Space
+newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty 0 M.empty B.empty 0 False
+
+------------------------------------------------------------------------
+-- Received packets
+
+-- | Q9: at most 64 ranges of packet numbers remembered per space.
+maxAckRanges :: Int
+maxAckRanges = 64
+
+data Received
+  = Duplicate             -- ^ seen before, or below what is remembered: discard
+  | Fresh !Space
+  deriving (Eq, Show)
+
+-- | Frames other than ACK, PADDING and CONNECTION_CLOSE are
+-- ack-eliciting (RFC 9002, Section 2).
+isAckEliciting :: Frame -> Bool
+isAckEliciting f = case f of
+  Ack {} -> False
+  Padding _ -> False
+  ConnectionClose {} -> False
+  _ -> True
+
+-- | A packet number that opened, with whether it held an ack-eliciting
+-- frame, at a time.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-12.3
+-- # A receiver MUST discard a newly unprotected packet unless it is
+-- # certain that it has not processed another packet with the same
+-- # packet number from the same packet number space.
+receivePacket :: Time -> Word64 -> Bool -> Space -> Received
+receivePacket now pn eliciting sp
+  | maybe False (pn <=) (spFloor sp) = Duplicate
+  | any (\(lo, hi) -> lo <= pn && pn <= hi) (spRanges sp) = Duplicate
+  | otherwise = Fresh sp
+      { spRanges = ranges'
+      , spFloor = floor'
+      , spUnacked = spUnacked sp + (if eliciting then 1 else 0)
+      , spReordered = spReordered sp || (eliciting && outOfOrder)
+      , spFirstUnackedAt = if eliciting then Just (maybe now id (spFirstUnackedAt sp)) else spFirstUnackedAt sp
+      , spLargestAt = if isLargest then Just now else spLargestAt sp }
+  where
+    isLargest = maybe True (pn >) (largestReceived sp)
+    -- out of order: below the largest, or more than one above it
+    outOfOrder = case largestReceived sp of
+      Nothing -> False
+      Just l -> pn < l || pn > l + 1
+    (ranges', floor') = cap (insertRange pn (spRanges sp))
+    -- When the oldest range is dropped to keep 64, everything up to its
+    -- top is treated as already seen, so the discard above stays certain.
+    cap rs
+      | length rs <= maxAckRanges = (rs, spFloor sp)
+      | otherwise = let (keep, dropped) = splitAt maxAckRanges rs
+                    in (keep, Just (maximum (maybe 0 id (spFloor sp) : map snd dropped)))
+
+-- | Adds a packet number to ranges kept highest first, merging
+-- neighbours.
+insertRange :: Word64 -> [AckRange] -> [AckRange]
+insertRange pn [] = [(pn, pn)]
+insertRange pn rs@((lo, hi) : rest)
+  | pn == hi + 1 = merge ((lo, pn) : rest)
+  | pn > hi + 1 = (pn, pn) : rs
+  | pn + 1 == lo = merge ((pn, hi) : rest)
+  | pn >= lo = rs
+  | otherwise = (lo, hi) : insertRange pn rest
+  where
+    merge ((l1, h1) : (l2, h2) : more) | l1 == h2 + 1 = (l2, h1) : more
+    merge xs = xs
+
+largestReceived :: Space -> Maybe Word64
+largestReceived sp = case spRanges sp of
+  (_, hi) : _ -> Just hi
+  [] -> Nothing
+
+receivedRanges :: Space -> [AckRange]
+receivedRanges = spRanges
+
+------------------------------------------------------------------------
+-- Acknowledgements owed
+
+data AckOwed = NoAckOwed | AckNow | AckAt !Time
+  deriving (Eq, Show)
+
+-- | Whether an ACK is owed in this space, and when.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.1
+-- # An endpoint MUST acknowledge all ack-eliciting Initial and Handshake
+-- # packets immediately and all ack-eliciting 0-RTT and 1-RTT packets
+-- # within its advertised max_ack_delay, with the following exception.
+--
+-- In the application data space, after two ack-eliciting packets, on
+-- reordering, or after the delay given, which is under our
+-- max_ack_delay (docs/quic-design.md, Q11: a 20 ms timer). A packet holding only ACKs is never acknowledged on its
+-- own (RFC 9000 Section 13.2.1), or two endpoints would acknowledge
+-- each other without end.
+ackOwed :: Duration -> Space -> AckOwed
+ackOwed delay sp
+  | spUnacked sp == 0 = NoAckOwed
+  | spKind sp /= ApplicationSpace = AckNow
+  | spUnacked sp >= 2 || spReordered sp = AckNow
+  | otherwise = maybe AckNow (\t -> AckAt (addDuration t delay)) (spFirstUnackedAt sp)
+
+-- | The ACK frame for what has been received, with the delay since the
+-- largest arrived (in microseconds, before the exponent), if anything
+-- has been.
+ackFrame :: Time -> Int -> Space -> Maybe Frame
+ackFrame now ackExponent sp = case spRanges sp of
+  [] -> Nothing
+  rs@((_, largest) : _) ->
+    let Duration ns = maybe (Duration 0) (since now) (spLargestAt sp)
+        delay = (ns `div` 1000) `div` (2 ^ ackExponent)
+    in Just (Ack largest (if spKind sp == ApplicationSpace then delay else 0) rs Nothing)
+
+-- | An ACK was sent: nothing is owed until more ack-eliciting packets
+-- arrive.
+ackSent :: Space -> Space
+ackSent sp = sp { spUnacked = 0, spReordered = False, spFirstUnackedAt = Nothing }
+
+------------------------------------------------------------------------
+-- Sent packets
+
+data SentPacket = SentPacket
+  { sentNumber      :: !Word64
+  , sentAt          :: !Time
+  , sentAckEliciting :: !Bool
+  , sentKeyPhase    :: !(Maybe Bool)   -- ^ 1-RTT packets' key phase
+  } deriving (Eq, Show)
+
+nextPacketNumber :: Space -> Word64
+nextPacketNumber = spNext
+
+-- | A packet was sent with the next packet number.
+packetSent :: Time -> Bool -> Maybe Bool -> Space -> Space
+packetSent now eliciting phase sp = sp
+  { spNext = spNext sp + 1
+  , spSent = M.insert (spNext sp) (SentPacket (spNext sp) now eliciting phase) (spSent sp) }
+
+data AckError = AcknowledgedUnsent !Word64
+  deriving (Eq, Show)
+
+-- | The peer's ACK ranges: the packets they newly acknowledge, highest
+-- first, and the space without them. A range reaching a packet number
+-- never sent is a PROTOCOL_VIOLATION (docs/quic-design.md, step 2,
+-- review F3; RFC 9000 Section 13.1).
+ackReceived :: [AckRange] -> Space -> Either AckError ([SentPacket], Space)
+ackReceived ranges sp = case ranges of
+  (_, largest) : _ | largest >= spNext sp -> Left (AcknowledgedUnsent largest)
+  _ ->
+    let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (< lo)
+        acked = M.unions [ inRange r (spSent sp) | r <- ranges ]
+    in Right (reverse (M.elems acked), sp { spSent = spSent sp `M.difference` acked })
+
+------------------------------------------------------------------------
+-- CRYPTO
+
+-- | Q9: at most 16 KiB of CRYPTO data held out of order per level.
+maxCryptoBuffer :: Word64
+maxCryptoBuffer = 16384
+
+data CryptoError
+  = CryptoBufferExceeded   -- ^ CRYPTO_BUFFER_EXCEEDED
+  | CryptoPastOldLevel     -- ^ PROTOCOL_VIOLATION
+  | CryptoUnconsumed       -- ^ PROTOCOL_VIOLATION
+  deriving (Eq, Show)
+
+-- | CRYPTO data at an offset: the octets now contiguous with what was
+-- delivered (for TLS, in order, once), and the space. Data below what
+-- was delivered is a duplicate and gives nothing.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-4.1.3
+-- # *  If the packet is from a previously installed encryption level, it
+-- #    MUST NOT contain data that extends past the end of previously
+-- #    received data in that flow.  Implementations MUST treat any
+-- #    violations of this requirement as a connection error of type
+-- #    PROTOCOL_VIOLATION.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-7.5
+-- # Implementations MUST support buffering at least 4096 bytes of data
+-- # received in out-of-order CRYPTO frames.
+cryptoReceived :: Word64 -> ByteString -> Space -> Either CryptoError (ByteString, Space)
+cryptoReceived off d sp
+  | end <= delivered = Right (B.empty, sp)
+  | spCryptoClosed sp = Left CryptoPastOldLevel
+  | end - delivered > maxCryptoBuffer = Left CryptoBufferExceeded
+  | otherwise =
+      let -- trim what was already delivered
+          d' = if off < delivered then B.drop (fromIntegral (delivered - off)) d else d
+          off' = max off delivered
+          pieces = M.insertWith longer off' d' (spCryptoPieces sp)
+          (out, rest, newDelivered) = drain delivered pieces []
+      in Right (B.concat (reverse out), sp { spCryptoIn = newDelivered, spCryptoPieces = rest })
+  where
+    delivered = spCryptoIn sp
+    end = off + fromIntegral (B.length d)
+    longer new old = if B.length new >= B.length old then new else old
+    drain at ps acc = case M.lookupMin ps of
+      Just (o, piece) | o <= at ->
+        let skip = fromIntegral (at - o)
+            usable = B.drop skip piece
+            ps' = M.delete o ps
+        in if B.null usable then drain at ps' acc
+           else drain (at + fromIntegral (B.length usable)) ps' (usable : acc)
+      _ -> (acc, ps, at)
+
+-- | TLS gave keys for a higher level: no more CRYPTO data is taken at
+-- this one. Everything received was delivered, so data past it is now
+-- past the end of what was received.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-4.1.3
+-- # When TLS
+-- #    provides keys for a higher encryption level, if there is data from
+-- #    a previous encryption level that TLS has not consumed, this MUST
+-- #    be treated as a connection error of type PROTOCOL_VIOLATION.
+cryptoClose :: Space -> Either CryptoError Space
+cryptoClose sp
+  | not (M.null (spCryptoPieces sp)) = Left CryptoUnconsumed
+  | otherwise = Right sp { spCryptoClosed = True }
+
+-- | Queues handshake octets from TLS to send.
+cryptoQueue :: ByteString -> Space -> Space
+cryptoQueue d sp = sp { spCryptoOut = spCryptoOut sp <> d }
+
+-- | The next CRYPTO frame to send, of at most the given payload length,
+-- if any data waits.
+cryptoNextFrame :: Int -> Space -> Maybe (Frame, Space)
+cryptoNextFrame room sp
+  | B.null (spCryptoOut sp) || room <= 0 = Nothing
+  | otherwise =
+      let (now', later) = B.splitAt room (spCryptoOut sp)
+      in Just ( Crypto (spCryptoOutOffset sp) now'
+              , sp { spCryptoOut = later, spCryptoOutOffset = spCryptoOutOffset sp + fromIntegral (B.length now') } )
+
+cryptoUnsent :: Space -> Int
+cryptoUnsent = B.length . spCryptoOut

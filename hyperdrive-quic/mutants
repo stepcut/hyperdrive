@@ -373,3 +373,207 @@ why: a long-header packet's Length must leave room for the sample (RFC 9001 Sect
 why: the sample is 16 octets, 4 past the packet number's start (RFC 9001 Section 5.4.2)
 - sampleNeeds = 20 :: Int
 + sampleNeeds = 19 :: Int
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: everything up to the floor is a duplicate, the floor included
+- | maybe False (pn <=) (spFloor sp) = Duplicate
++ | maybe False (pn <) (spFloor sp) = Duplicate
+
+why: a range's lowest packet number was received
+- any (\(lo, hi) -> lo <= pn && pn <= hi) (spRanges sp) = Duplicate
++ any (\(lo, hi) -> lo < pn && pn <= hi) (spRanges sp) = Duplicate
+
+why: a packet of only ACKs is not acknowledged (RFC 9000 Section 13.2.1)
+- , spUnacked = spUnacked sp + (if eliciting then 1 else 0)
++ , spUnacked = spUnacked sp + 1
+
+why: an ACK-only packet out of order does not hurry the next ACK
+- , spReordered = spReordered sp || (eliciting && outOfOrder)
++ , spReordered = spReordered sp || outOfOrder
+
+why: the ACK delay counts from the first ack-eliciting packet, not an ACK-only one
+- , spFirstUnackedAt = if eliciting then Just (maybe now id (spFirstUnackedAt sp)) else spFirstUnackedAt sp
++ , spFirstUnackedAt = Just (maybe now id (spFirstUnackedAt sp))
+
+why: the ACK delay is measured from the largest packet's arrival
+- isLargest = maybe True (pn >) (largestReceived sp)
++ isLargest = maybe True (pn <) (largestReceived sp)
+
+why: the next packet number is in order; one more is a gap
+- Just l -> pn < l || pn > l + 1
++ Just l -> pn < l || pn > l + 2
+
+why: 64 ranges are kept, not 63
+- | length rs <= maxAckRanges = (rs, spFloor sp)
++ | length rs < maxAckRanges = (rs, spFloor sp)
+
+why: a dropped range's top was received, so the floor is there
+- in (keep, Just (maximum (maybe 0 id (spFloor sp) : map snd dropped)))
++ in (keep, Just (maximum (maybe 0 id (spFloor sp) : map fst dropped)))
+
+why: a packet joining two ranges merges them
+- merge ((l1, h1) : (l2, h2) : more) | l1 == h2 + 1 = (l2, h1) : more
++ merge ((l1, h1) : (l2, h2) : more) | l1 == h2 + 2 = (l2, h1) : more
+
+why: a packet just below a range extends it
+- | pn + 1 == lo = merge ((pn, hi) : rest)
++ | pn + 1 == lo = (pn, pn) : rs
+
+why: Handshake as well as Initial acknowledges at once (RFC 9000 Section 13.2.1)
+- | spKind sp /= ApplicationSpace = AckNow
++ | spKind sp == InitialSpace = AckNow
+
+why: two ack-eliciting packets are acknowledged at once
+- | spUnacked sp >= 2 || spReordered sp = AckNow
++ | spUnacked sp >= 3 || spReordered sp = AckNow
+
+why: the ACK Delay field is in microseconds, scaled by the exponent
+- delay = (ns `div` 1000) `div` (2 ^ ackExponent)
++ delay = ns `div` (2 ^ ackExponent)
+
+why: Initial and Handshake ACKs carry no delay
+- in Just (Ack largest (if spKind sp == ApplicationSpace then delay else 0) rs Nothing)
++ in Just (Ack largest delay rs Nothing)
+
+why: an ACK of the largest packet sent is fine; one above it is not
+- (_, largest) : _ | largest >= spNext sp -> Left (AcknowledgedUnsent largest)
++ (_, largest) : _ | largest > spNext sp -> Left (AcknowledgedUnsent largest)
+
+why: a range includes its lowest packet number
+- let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (< lo)
++ let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (<= lo)
+
+why: acknowledged packets are forgotten, so a second ACK does not return them
+- in Right (reverse (M.elems acked), sp { spSent = spSent sp `M.difference` acked })
++ in Right (reverse (M.elems acked), sp)
+
+why: data ending exactly where delivery reached is a duplicate, even at a closed level
+- | end <= delivered = Right (B.empty, sp)
++ | end < delivered = Right (B.empty, sp)
+
+why: a closed level takes no new data (RFC 9001 Section 4.1.3)
+- | spCryptoClosed sp = Left CryptoPastOldLevel
++ | False = Left CryptoPastOldLevel
+
+why: exactly 16 KiB past delivery is held (Q9)
+- | end - delivered > maxCryptoBuffer = Left CryptoBufferExceeded
++ | end - delivered >= maxCryptoBuffer = Left CryptoBufferExceeded
+
+why: a piece starting before delivery is trimmed to where delivery reached
+- off' = max off delivered
++ off' = off
+
+why: a piece at an offset already held keeps the longer
+- longer new old = if B.length new >= B.length old then new else old
++ longer new old = new
+
+why: a piece starting exactly where delivery reached is delivered
+- Just (o, piece) | o <= at ->
++ Just (o, piece) | o < at ->
+
+why: data held out of order when keys change is PROTOCOL_VIOLATION (RFC 9001 Section 4.1.3)
+- | not (M.null (spCryptoPieces sp)) = Left CryptoUnconsumed
++ | False = Left CryptoUnconsumed
+
+why: no frame without room for data
+- | B.null (spCryptoOut sp) || room <= 0 = Nothing
++ | B.null (spCryptoOut sp) || room < 0 = Nothing
+
+why: each frame's offset follows the last
+- , sp { spCryptoOut = later, spCryptoOutOffset = spCryptoOutOffset sp + fromIntegral (B.length now') } )
++ , sp { spCryptoOut = later, spCryptoOutOffset = spCryptoOutOffset sp } )
+
+file: src/Hyperdrive/QUIC/Keys.hs
+
+why: 1-RTT read keys ask for the next generation at once (RFC 9001 Section 6.3)
+- ApplicationSpace -> (ks { kOneRtt = (kOneRtt ks) { rCurrent = Just k } }, [DeriveNext k])
++ ApplicationSpace -> (ks { kOneRtt = (kOneRtt ks) { rCurrent = Just k } }, [])
+
+why: a key derived from the read key is the next read key
+- | rCurrent o == Just old = ks { kOneRtt = o { rNext = Just new } }
++ | rCurrent o == Just old = ks { kOneRtt = o { wNext = Just new } }
+
+why: discarding a level frees both its keys
+- where both (r, w) = map Discard (maybe [] pure r ++ maybe [] pure w)
++ where both (r, w) = map Discard (maybe [] pure w)
+
+why: the current phase's bit uses the current keys
+- | phase == rPhase o -> current (rCurrent o)
++ | phase /= rPhase o -> current (rCurrent o)
+
+why: previous keys only below every packet of the current phase (RFC 9001 Section 6.5)
+- | maybe False (pn <) (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
++ | maybe False (pn <=) (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
+
+why: with no packet of the current phase yet, the other bit is the next keys
+- | maybe False (pn <) (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
++ | maybe True (pn <) (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
+
+why: a peer's update is followed only when we could answer it
+- | wPhase o == rPhase o, Nothing <- wNext o -> NoReadKey
++ | wPhase o /= rPhase o, Nothing <- wNext o -> NoReadKey
+
+why: the highest packet opened with previous keys is kept, not the last
+- Previous -> Right (ks { kOneRtt = o { rPrevHighest = Just (maybe pn (max pn) (rPrevHighest o)) } }, [])
++ Previous -> Right (ks { kOneRtt = o { rPrevHighest = Just pn } }, [])
+
+why: a current packet below one opened with previous keys is KEY_UPDATE_ERROR (RFC 9001 Section 6.4)
+- | maybe False (pn <) (rPrevHighest o) -> Left OlderKeysAbove
++ | False -> Left OlderKeysAbove
+
+why: the lowest packet of the current phase is kept
+- | otherwise -> Right (ks { kOneRtt = o { rLowest = Just (maybe pn (min pn) (rLowest o))
++ | otherwise -> Right (ks { kOneRtt = o { rLowest = Just (maybe pn (max pn) (rLowest o))
+
+why: the highest packet of the current phase is kept
+- , rHighest = Just (maybe pn (max pn) (rHighest o)) } }, [])
++ , rHighest = Just (maybe pn (min pn) (rHighest o)) } }, [])
+
+why: next keys below a packet of the current phase is KEY_UPDATE_ERROR; at it, a duplicate
+- | maybe False (pn <) (rHighest o) -> Left OlderKeysAbove
++ | maybe False (pn <=) (rHighest o) -> Left OlderKeysAbove
+
+why: a second update by the peer before our ACK is KEY_UPDATE_ERROR (RFC 9001 Section 6.2)
+- | not (rAcked o), wPhase o == rPhase o -> Left ConsecutiveUpdate
++ | False -> Left ConsecutiveUpdate
+
+why: the peer answering our update is not a second update
+- | not (rAcked o), wPhase o == rPhase o -> Left ConsecutiveUpdate
++ | not (rAcked o) -> Left ConsecutiveUpdate
+
+why: the old phase's packets are the ones opened with the previous keys
+- , rLowest = Just pn, rHighest = Just pn, rPrevHighest = rHighest o, rAcked = False }
++ , rLowest = Just pn, rHighest = Just pn, rPrevHighest = Nothing, rAcked = False }
+
+why: after an update, the next ACK we send is still owed
+- , rLowest = Just pn, rHighest = Just pn, rPrevHighest = rHighest o, rAcked = False }
++ , rLowest = Just pn, rHighest = Just pn, rPrevHighest = rHighest o, rAcked = True }
+
+why: an update we started is not advanced again when the peer answers
+- | wPhase o == phase' = (read', [])
++ | wPhase o /= phase' = (read', [])
+
+why: the keys before the previous are freed when the phase advances
+- , maybe [] (pure . Discard) (rPrevious o)
++ , []
+
+why: failed decryptions count one each
+- failedDecryption ks = ks { kFailed = kFailed ks + 1 }
++ failedDecryption ks = ks { kFailed = kFailed ks }
+
+why: sealed packets count one each
+- sealed ks = ks { kOneRtt = (kOneRtt ks) { wSealed = wSealed (kOneRtt ks) + 1 } }
++ sealed ks = ks { kOneRtt = (kOneRtt ks) { wSealed = wSealed (kOneRtt ks) } }
+
+why: no second update while one is under way
+- | wPhase o /= rPhase o = Nothing
++ | False = Nothing
+
+why: the count restarts with each write generation
+- ( o { wPhase = not (wPhase o), wCurrent = wNext o, wNext = Nothing, wSealed = 0 }
++ ( o { wPhase = not (wPhase o), wCurrent = wNext o, wNext = Nothing }
+
+why: the old write key is freed at once (RFC 9001 Section 6.4)
+- , maybe [] (pure . Discard) (wCurrent o) ++ maybe [] (pure . DeriveNext) (wNext o) )
++ , maybe [] (pure . DeriveNext) (wNext o) )
