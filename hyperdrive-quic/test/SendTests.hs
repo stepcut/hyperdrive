@@ -14,6 +14,8 @@ import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..))
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), parsePacket)
 import Hyperdrive.QUIC.Space (SentPacket(..), SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
+import qualified Data.Map.Strict as M
+import SendScenario
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters
 import Test.QuickCheck
@@ -35,6 +37,7 @@ sendTests = testGroup "Connection: sending (step 2, part 3.2)"
   , testProperty "packet numbers count up from 0 in each space" (once packetNumbers)
   , testProperty "the packet number's length follows what the peer acknowledged" (once packetNumberLength)
   , testProperty "HANDSHAKE_DONE is recorded as ack-eliciting" (once doneEliciting)
+  , testProperty "random scenarios: every invariant of sending, at every step" (withMaxSuccess 2000 (checkCoverage prop_invariants))
   ]
 
 ------------------------------------------------------------------------
@@ -334,3 +337,56 @@ doneEliciting :: Property
 doneEliciting =
   let (c, _) = confirmed
   in fmap (map sentAckEliciting . fst) (S.ackReceived [(0, 0)] (connSpace ApplicationSpace c)) === Right [True]
+
+-- | The invariants of sending, after every step of a random scenario.
+prop_invariants :: Property
+prop_invariants = forAllShrink scenario shrinkList' $ \evs ->
+  let (recs, tls) = runScenario evs
+      perStep = [ counterexample (show (rInput rec)) (stepOk rec) | rec <- recs ]
+      sentAll = [ s | rec <- recs, d <- transmitted (rOuts rec), s <- readDatagram d ]
+      levelOf s = case sType s of
+        Initial -> InitialSpace
+        Handshake -> HandshakeSpace
+        _ -> ApplicationSpace
+      byLevel lvl = [ s | s <- sentAll, levelOf s == lvl ]
+      cryptoOk lvl =
+        let pieces = [ (o, d) | s <- byLevel lvl, Crypto o d <- sFrames s ]
+            expected = M.findWithDefault B.empty lvl tls
+        in counterexample ("CRYPTO at " ++ show lvl) $ case stream pieces of
+             Just got -> property (got `B.isPrefixOf` expected)
+             Nothing -> counterexample (show (map fst pieces)) False
+      numbersOk lvl = let ns = map sNumber (byLevel lvl) in counterexample ("packet numbers at " ++ show lvl) (and (zipWith (<) ns (drop 1 ns)))
+      final = rAfter (last recs)
+      -- the amplification limit held something back: a step ended with
+      -- CRYPTO still queued and less than a datagram of allowance left
+      blocked = or [ not (connValidated (rAfter rec)) && 3 * connReceived (rAfter rec) - connSent (rAfter rec) < 1200
+                     && any (\l -> S.cryptoUnsent (connSpace l (rAfter rec)) > 0) [InitialSpace, HandshakeSpace]
+                   | rec <- recs ]
+      coalesced = any (\d -> length (readDatagramTypes d) > 1) [ d | rec <- recs, d <- transmitted (rOuts rec) ]
+      readDatagramTypes (OutDatagram ps) = ps
+  in cover 10 blocked "the limit held CRYPTO back"
+   $ cover 20 (connValidated final) "validated"
+   $ cover 5 (connState final == Confirmed) "confirmed"
+   $ cover 20 coalesced "packets coalesced"
+   $ cover 5 (any (\s -> sType s == OneRtt) sentAll) "1-RTT sent"
+   $ conjoin (perStep ++ map cryptoOk [InitialSpace, HandshakeSpace] ++ map numbersOk [InitialSpace, HandshakeSpace, ApplicationSpace])
+  where
+    shrinkList' = shrinkList (const [])
+    stepOk rec =
+      let ds = transmitted (rOuts rec)
+          after = rAfter rec
+          eliciting s = any (\f -> case f of { Ack {} -> False; Padding _ -> False; _ -> True }) (sFrames s)
+      in conjoin
+           [ counterexample "a datagram past 1200" (all ((<= 1200) . datagramSize) ds)
+           , counterexample "an ack-eliciting Initial not padded to 1200"
+               (and [ datagramSize d == 1200 | d <- ds, any (\s -> sType s == Initial && eliciting s) (readDatagram d) ])
+           , counterexample ("past three times: sent " ++ show (connSent after) ++ ", received " ++ show (connReceived after))
+               (connValidated after || connSent after <= 3 * connReceived after)
+           , counterexample "a Transmit in a step that asked TLS"
+               (null ds || null [ () | TlsProvide {} <- rOuts rec ])
+           , counterexample "sent at a level whose keys were gone"
+               (and [ lvl `notElem` connDiscarded (rBefore rec) | d <- ds, s <- readDatagram d
+                    , let lvl = case sType s of { Initial -> InitialSpace; Handshake -> HandshakeSpace; _ -> ApplicationSpace } ])
+           , counterexample "under four octets from the packet number"
+               (and [ sPnLen s + B.length (sPayload s) >= 4 | d <- ds, s <- readDatagram d ])
+           , counterexample "octets sent counted" (connSent after - connSent (rBefore rec) === sum (map datagramSize ds)) ]

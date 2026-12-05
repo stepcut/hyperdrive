@@ -17,7 +17,9 @@ import Data.List (sortOn)
 import qualified Data.Map.Strict as M
 import Data.Ord (Down(..))
 import Gen
+import Hyperdrive.QUIC.Connection.Types (OutDatagram(..), OutPacket(..))
 import Known
+import SendScenario (serverDatagrams)
 import Numeric (showHex)
 import System.Environment (lookupEnv)
 import Test.QuickCheck
@@ -37,9 +39,20 @@ main = do
       , testProperty "transport parameters: agreed, or a known difference"
           (withMaxSuccess 20000 (agrees transportParameters compareTransportParameters))
       , testProperty "packet headers: agreed, or a known difference" (withMaxSuccess 20000 (agrees header compareHeaders))
+      , testProperty "what our connection core sends: ngtcp2 reads every header and frame as we meant"
+          (withMaxSuccess 500 (forAll serverDatagrams sentAgrees))
       , testProperty "the comparison sees a difference: a frame ngtcp2 knows and we refuse (DATAGRAM)"
           (once (compareFrames (B.pack [0x30, 0x01]) =/= Agree))
       ]
+
+-- | Every packet of the datagrams, as sealing would lay it out (a
+-- stand-in tag after the payload): its header and its frames must read
+-- the same in ngtcp2 as in our decoders, with no known difference.
+sentAgrees :: [OutDatagram] -> Property
+sentAgrees ds = conjoin
+  [ counterexample (hex bytes) (compareHeaders bytes === Agree .&&. compareFrames (outPayload p) === Agree)
+  | OutDatagram ps <- ds, p <- ps
+  , let bytes = outHeader p <> outPayload p <> B.replicate 16 0 ]
 
 agrees :: Gen ByteString -> (ByteString -> Verdict) -> Property
 agrees gen cmp = forAllShow gen hex $ \bs -> case cmp bs of

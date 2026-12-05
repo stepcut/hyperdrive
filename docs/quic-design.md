@@ -2276,3 +2276,22 @@ unsealed datagram back with our parser and frame decoder), 30 mutants.
 - The shell must answer every `TlsProvide` with a `Tls` step, with
   events or none, since that step is the one that sends (review E4).
 - RFC 9000 §14.1#1 (a client pads its Initials) is MECHANICAL now.
+- Two checks added after 3.2 (the user agreed, 2026-12-04):
+  - **Random scenarios** (`test/SendScenario.hs`): a server driven with
+    TLS output of random sizes, whole flights, client datagrams of random
+    sizes with ACKs or PINGs, the client's Handshake packet and Finished,
+    timeouts. After every step: no datagram past 1200; every datagram
+    with an ack-eliciting Initial exactly 1200; before validation never
+    past three times what was received; no `Transmit` in a step that
+    asked TLS; nothing at a level whose keys were gone; at least 4 octets
+    from every packet number; octets sent counted. Over the whole run:
+    each level's CRYPTO contiguous and a prefix of what TLS gave; packet
+    numbers increasing. 2,000 scenarios, with coverage required (the
+    limit holding CRYPTO back in half of them, packets coalesced in 70%,
+    confirmed in 60%). Planted bugs (a ×4 limit; padding one octet
+    short) fail it on their own.
+  - **ngtcp2 reads what we send:** in the differential suite, every
+    packet of 500 random scenarios, laid out as sealing would, has its
+    header and frames read by ngtcp2 exactly as by our decoders, with no
+    known difference allowed. This catches a mistake our encoder and
+    decoder would share.

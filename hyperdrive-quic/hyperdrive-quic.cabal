@@ -54,6 +54,7 @@ test-suite hyperdrive-quic-tests
                     FrameTests
                     KeysTests
                     PacketTests
+                    SendScenario
                     SendTests
                     SpaceTests
                     TransportParametersTests
@@ -77,6 +78,7 @@ test-suite hyperdrive-quic-ngtcp2
                     Known
                     Ours
                     Shim
+                    SendScenario
   default-language: GHC2021
   if flag(ngtcp2)
     c-sources:       test-ngtcp2/shim.c
