@@ -729,9 +729,11 @@ packet now lvl room cryptoAllowed = do
               ConnectionId peer = cPeerId c
               ConnectionId ours = cOurId c
               token = if cRole c == Client then cToken c else B.empty
+              -- given the payload's length, tag included; the Length
+              -- adds the packet number's octets
               header len = case lvl of
-                InitialSpace -> longHeader Initial peer ours token pnLen pn (len - pnLen)
-                HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn (len - pnLen)
+                InitialSpace -> longHeader Initial peer ours token pnLen pn len
+                HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn len
                 ApplicationSpace -> shortHeader peer False phase pnLen pn
               -- room for frames: the header (its Length takes two
               -- octets) and the tag

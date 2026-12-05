@@ -11,7 +11,7 @@ import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
 import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..))
-import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), parsePacket)
+import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import Hyperdrive.QUIC.Space (SentPacket(..), SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
 import qualified Data.Map.Strict as M
@@ -56,14 +56,25 @@ data Sent = Sent
 transmitted :: [Output] -> [OutDatagram]
 transmitted outs = concat [ ds | Transmit _ ds <- outs ]
 
+-- | A datagram as a receiver reads it: laid out as sealing would (a
+-- stand-in tag after each payload) and split by 'parseDatagram', each
+-- packet starting and ending exactly where it was put, so every Length
+-- is right (a Length short by the packet number's octets went unseen
+-- when packets were read one by one; part 3.3b).
 readDatagram :: OutDatagram -> [Sent]
-readDatagram (OutDatagram ps) = map one ps
+readDatagram (OutDatagram ps)
+  | map fst parsed /= starts = error ("packets at " ++ show (map fst parsed) ++ ", laid out at " ++ show starts)
+  | otherwise = zipWith3 one ps parsed ends
   where
-    one op =
-      let bytes = outHeader op <> outPayload op <> B.replicate 16 0
-          p = case parsePacket 8 bytes 0 of
-                Parsed x -> x
-                other -> error ("not parsed: " ++ show other)
+    laid = [ outHeader op <> outPayload op <> B.replicate 16 0 | op <- ps ]
+    whole = B.concat laid
+    starts = init (scanl (+) 0 (map B.length laid))
+    ends = drop 1 (scanl (+) 0 (map B.length laid))
+    parsed = parseDatagram 8 whole
+    one op (_, pr) end =
+      let p = case pr of
+                Parsed x | packetEnd x == end -> x
+                other -> error ("not parsed, or not ending at " ++ show end ++ ": " ++ show other)
           fs = either (error . show) id (decodeFrames (packetType p) (outPayload op))
           pnLen = B.length (outHeader op) - outPnOffset op
           -- the offset the shell protects from agrees with the first octet

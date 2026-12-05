@@ -937,3 +937,13 @@ why: HANDSHAKE_DONE goes once
 why: a CRYPTO frame's own octets come out of the room (review S1)
 - let overhead = 1 + 8 + 2
 + let overhead = 0
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a long header's Length counts the packet number, the payload and the tag (RFC 9000 Section 17.2; found by the shell's first handshake, part 3.3b)
+- InitialSpace -> longHeader Initial peer ours token pnLen pn len
++ InitialSpace -> longHeader Initial peer ours token pnLen pn (len - pnLen)
+
+why: likewise for Handshake packets
+- HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn len
++ HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn (len - pnLen)
