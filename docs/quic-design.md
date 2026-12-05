@@ -2295,3 +2295,343 @@ unsealed datagram back with our parser and frame decoder), 30 mutants.
     header and frames read by ngtcp2 exactly as by our decoders, with no
     known difference allowed. This catches a mistake our encoder and
     decoder would share.
+
+### Part 3.3: the plan (2026-12-04)
+
+The outline under "Sub-parts" stands; this fills in what the code built
+in 3.1 and 3.2 now requires, in four commits.
+
+**3.3a, `hyperdrive-tls`: what the shell needs from the shim.**
+- G1: `hd_tls_quic_peer_transport_params`
+  (`SSL_get_peer_quic_transport_params`) and `quicPeerTransportParams ::
+  Session -> IO ByteString`, read once the handshake is done.
+- S2: the alert starts at -1 ("none"), since the session is `calloc`ed
+  and 0 is close_notify. `quicAlert` returns `Maybe Word8`.
+- Tests in `PacketProtectionTests` (or a QUIC handshake test there):
+  both sides' parameters arrive intact; no alert reads `Nothing`; a
+  refused ALPN reads `Just 120`. C mutants for the getter and the -1.
+
+**3.3b, `hyperdrive-quic-shell`: the shell.** A new package (D3),
+depending on `hyperdrive-quic` and `hyperdrive-tls`; added to
+`cabal.project`, the flake's packages, checks and dev shell, and
+`scripts/mutation-test` (`mutants` file, `parallel: yes`). One module,
+`Hyperdrive.QUIC.Shell`, in IO over AWS-LC only:
+- **State** (`Shell`, in an `IORef`): the role, the TLS `Session`
+  (`Maybe`, freed at `HandshakeConfirmed` for a server), the key table
+  (`IntMap PacketKeys` from `KeyId`, and the next `KeyId`), whether
+  `TlsDone` has been given, and a pinned scratch buffer of 1500 octets
+  for sealing.
+- **`newServer :: Config -> ConnSettings -> Time -> NewConn -> IO
+  (Shell, Conn, [Output], [ByteString])`** and **`newClient`** likewise
+  from `ClientStart`: make the session (a client's with the server
+  name), call `quicSetTransportParams` with `ourTransportParameters`
+  before any `handshake` (G2), then `perform` the core's first outputs.
+- **`receive :: Shell -> Time -> PathInfo -> ByteString -> Conn -> IO
+  (Conn, [Output], [ByteString])`**: step `DatagramArrived`, copy the
+  datagram once into a pinned buffer (the operations work in place);
+  `parseDatagram` with our ID's length; per packet: `admitPacket`. On
+  `Buffer`, a copy of the packet's octets, still protected, as
+  `PacketBuffered` (taken before anything is unmasked). On `Unmask k`:
+  `headerMask`, unmask the first octet and the packet number, `planOpen`,
+  `openInPlace`, then `PacketOpened` or `PacketUndecryptable`. A Retry:
+  the tag checked with `retryIntegrityTag` over `retryPseudoPacket
+  (connOriginalDcid c)`, then `RetryReceived` or `PacketDropped`.
+  **Each packet's outputs are performed before the next packet is
+  admitted (E1).**
+- **`replay`**: as `receive` for one buffered packet, without
+  `DatagramArrived` (C1), with the arrival time it was buffered with.
+- **`perform`**, until the outputs need nothing more from crypto:
+  - `InitialKeys d`: `initialSecrets d`, `newPacketKeys AES128GCM` for
+    each, numbered; `Tls [TlsKeys Initial Read a, TlsKeys Initial Write
+    b]` by role.
+  - `TlsProvide l bs`: `quicProvide` (unless empty, G2), `handshake`;
+    then, in this order: `quicTakeKeys` as `TlsKeys` (newly numbered),
+    `quicTake` as `TlsSend`, and on the first `Done` `TlsDone` with
+    `agreed`'s ALPN and `quicPeerTransportParams`. A failure is
+    `TlsAlert a`, or `TlsFailed` when there is no alert. Always
+    answered, with events or none (E4). After TLS is freed, any
+    `TlsProvide` is a bug in the core (the server closes with 0x010a
+    before asking).
+  - `DeriveNextKeys k`: `nextPacketKeys`, as `KeysDerived`.
+  - `KeysDiscard k`: removed from the table at once (the finalizer frees
+    it; tests force it with `finalizeForeignPtr` to count).
+  - `HandshakeConfirmed`: the session dropped and finalized, after
+    `quicTakenWiped` is checked in tests.
+  - `Transmit p ds`: each datagram laid out in the scratch buffer,
+    packet by packet `sealInPlace` then `protectHeader`, copied out as
+    one `ByteString`. A `KeyId` not in the table is a bug and throws
+    (E4's assertion).
+  - `Replay ps`: `replay` each, in arrival order.
+  - The rest (`Deadline`, `ToEndpoint`, `Dropped`, `Closed`) returned
+    to the caller.
+- A packet too short to sample (RFC 9001 Section 5.4.2) is dropped
+  before the mask; **decision needed:** a new `DropReason`
+  (`TooShortToSample`) or `Undecryptable`. A new one is recommended: an
+  `Undecryptable` counts toward the integrity limit (Q4), and this packet
+  never reached the AEAD.
+- Tests of the shell alone: the Appendix A packets of RFC 9001 opened
+  by `receive` and sealed by `perform` exactly (server Initial, client
+  Initial, the ChaCha20 short header); a Retry with a bad tag dropped; a
+  datagram whose first packet is a short header split by our ID's
+  length; the 1-RTT copy made before unmasking.
+- Duvet: citations for Section 5.4.2's sample (shell), Section 5.8's
+  tag check, RFC 9000 Section 12.2's per-packet processing.
+
+**3.3c, the handshake tests.** A harness in the shell's test suite:
+two shells over an in-memory, lossless link with a fake clock; every
+datagram recorded with its direction, time and size; the test decides
+when each is delivered, so it can hold one back or deliver it again.
+The server's `NewConn` is made by the test from the client's first
+Initial (the endpoint is step 3's). Certificates from
+`hyperdrive-tls/test/data`. The tests are the outline's list, with the
+review's cases:
+- both sides confirmed; ALPN `hq-interop`; each side's parameters as
+  the other sent them; a client's Initial and Handshake coalesced from
+  the server, completed (E1);
+- every datagram with an Initial at least 1200 octets; at the server a
+  short one dropped but its octets credited (G6: the client accepts
+  short ACK-only ones);
+- before validation, at every point of the transcript, the server's
+  octets sent at most three times those received;
+- the stopped flight: `csFlightCap` (at least 1200, C5) holds the
+  certificate back until the client's next datagram, then all of it;
+  the chain long enough (`chain.pem`) that the cap matters at 3600;
+- keys discarded when Section 4.9 says, nothing sealed with them after
+  (E4), the retransmitted Finished dropped as `KeysDiscarded` (G8);
+- 1-RTT packets before the server completes: PINGs sealed by the test
+  with the client's 1-RTT key, delivered while the Finished is held;
+  ten buffered and processed after confirmation, the eleventh
+  `BufferedKeysFull` (G8);
+- a Retry built by the test (`retryPacket`, its tag): the client's new
+  Initial keys, its token, the same ClientHello from offset 0 (E5), the
+  server's `retry_source_connection_id` checked; a second Retry and
+  one with an empty token discarded;
+- a HelloRetryRequest (the client offers a group the server does not
+  prefer): the handshake still completes (it is C6's case, before
+  aioquic);
+- each of the three suites through a whole handshake, if AWS-LC lets a
+  test choose TLS 1.3's suite (`SSL_CTX_set_ciphersuites` or AWS-LC's
+  equivalent; **to check**; if not, AES-128 and AES-256 by key
+  preference and ChaCha20 left to RFC 9001 Appendix A.5);
+- after `Shutdown` at both, the key table empty (G7), every secret
+  wiped (`quicTakenWiped`).
+- A property over the handshake: random certificate (of the five),
+  group, flight cap, ID lengths (8 to 20), with and without Retry; each
+  run completes and keeps the invariants of `SendScenario` at every
+  datagram, checked on the recorded transcript.
+
+**3.3d, the interface and the flow test.** `docs/quic-interface.hs`
+brought to what was built (`admitPacket`, `Admit`, `Opening`,
+`InitialKeys`, `Replay`, `PacketBuffered`, `RetryReceived`,
+`TlsFailed`, `KeysDiscard` by `KeyId`, the shell's real signatures);
+`spike/quic-flows/Flows.hs` updated so every new input has its producer
+and every output its consumer.
+
+Mutants: the shell's (each a one-line mistake: the TLS events in another
+order, keys numbered twice, `PacketBuffered` after unmasking, the Retry
+tag over the wrong ID, no `DatagramArrived`, the next packet admitted
+before the last's `TlsProvide`, a discarded key kept in the table), and
+any of the core's that the handshake tests now catch and the unit tests
+did not.
+
+Not in 3.3: allocation and speed (the copy into a pinned buffer per
+datagram stays until the UDP driver gives one; measured then), UDP
+(3.4), loss.
+
+Questions for the user:
+1. The too-short packet: a new `DropReason`, or `Undecryptable`?
+2. The shell concrete in IO over AWS-LC, rather than the interface's
+   `Shell m` record with a `NullCrypto` for tests? Recommended: concrete.
+   Choice A put real AWS-LC on both sides of the tests, and the core's
+   tests already run without crypto; `NullCrypto`'s check (code keeping
+   references into a buffer that is rewritten) is covered by the
+   shell's own copy-before-unmask test.
+3. Review by Fable before building, as for part 3?
+
+### Part 3.3: changes after Fable's review and the survey (2026-12-04)
+
+Fable reviewed the plan above (`~/src/quic-survey/fable-step2-part3.3-review.md`:
+2 errors, 5 concerns, 10 gaps, 5 suggestions), and a survey of ngtcp2,
+quinn, quiche and picoquic answered four questions the review raised
+(`~/src/quic-survey/notes/step3.3-survey.md`). Each finding was checked
+against the code before being taken in. Where this section and the
+plan differ, this section holds.
+
+Decided by the user on 2026-12-04, as recommended:
+- **The too-short packet is `TooShortToSample`**, a new `DropReason`,
+  not counted toward the integrity limit (RFC 9001 §6.6 counts "received
+  packets that fail authentication"; ngtcp2, quinn and quiche agree).
+  The walk ends there, as for every parser discard. Step 5's
+  stateless-reset comparison (RFC 9000 §10.3.1) attaches to this path
+  as well as to `Undecryptable` and "not ours" (all four implementations
+  check it there); a test asserts `failedDecryptions` stays 0.
+- **The shell is concrete IO over AWS-LC,** on Fable's three
+  conditions: one reused receive buffer (C2 below); `Shell m` and
+  `NullCrypto` removed from `docs/quic-interface.hs` and Q4's "Testing"
+  text in 3.3d; and `openPacket` / `sealPacket` as separate functions
+  (C3).
+- **Early 1-RTT is tested both ways (E1).**
+
+Errors:
+- **E1, the hand-sealed 1-RTT PINGs closed the client.** The server
+  acknowledges them, and the client never sent those packet numbers, so
+  the ACK is a PROTOCOL_VIOLATION (`Connection.hs:420`, `Space.hs:221`).
+  No surveyed implementation tests it that way. Now two tests:
+  - (a) **`Probe` built early** (the interface's input, planned for step
+    4's PTO): `step` with `Probe` queues a PING at the highest level with
+    write keys, sent by the step's `send` as HANDSHAKE_DONE is (quinn's
+    `Connection::ping` does the same). Test: the client completes (its
+    Finished sent and held back), a `Probe` makes its 1-RTT PING, that
+    datagram reaches the server first and is buffered, the Finished
+    follows, the server replays it and acknowledges a packet number the
+    client did send. A mutant: the PING not ack-eliciting.
+  - (b) **The buffer's limit at the server alone** (as ngtcp2's
+    `buffer_pkt` and picoquic's `not_decrypted_stash_test` do): eleven
+    PINGs sealed by the test with the client's 1-RTT key, delivered while
+    the Finished is held; ten replayed, the eleventh `BufferedKeysFull`;
+    nothing the server sends after is delivered to the client, and the
+    test asserts nothing about the client.
+- **E2, the stopped flight could not be built as written.**
+  `csFlightCap` is a fixed cap (`allowance`, `Connection.hs:628-633`):
+  the client's next datagram does not raise it, and what releases the
+  rest is validation on the client's first Handshake packet. The part 3
+  note's C5 ("the client's padded Initial ACK of it supplies the
+  allowance for the rest") is true of the 3x limit only, not of the cap.
+  No test chain reaches 3600 octets (`chain.pem` is two certificates),
+  and with the default `X25519MLKEM768` a cap below about 2400 deadlocks:
+  the ServerHello spans two Initials, the second datagram needs 1200 of
+  allowance, and without the whole ServerHello the client has no
+  Handshake keys to validate with. quiche's tests hit the same wall
+  (`quiche/src/tests.rs:952`: a five-certificate chain and a group
+  without ML-KEM). Now two tests, both with X25519:
+  - **the 3x limit itself:** a test chain of five RSA certificates in
+    `hyperdrive-quic-shell/test/data`, so the flight passes 3600 after one
+    1200-octet ClientHello; the server sends exactly up to the limit,
+    and the rest after the client's padded Initial ACK;
+  - **the cap:** at least 1200 (the ServerHello and the first Handshake
+    packet share a datagram with X25519); the rest follows the server's
+    processing of the client's first Handshake packet (validation).
+  - The property draws the cap only for X25519, from the safe range, and
+    no cap with the hybrid group.
+
+Concerns:
+- **C1, `Replay` before `Transmit`.** The core outputs `Replay` before
+  the step's own `Transmit`, so HANDSHAKE_DONE (packet number 0) would
+  leave after the replayed packets' ACKs. The shell seals every
+  `Transmit` of a step before performing that step's `Replay`. The
+  transcript check "per level, packet numbers increase in sending order"
+  catches the mutant.
+- **C2, the receive buffer.** The core keeps slices of what it is given
+  (the peer's connection ID from `opScid`, `Connection.hs:403`; the
+  Retry's fields; out-of-order CRYPTO pieces, `Space.hs:263-267`).
+  One receive buffer per connection, reused for every datagram, as
+  ngtcp2's `decrypt_buf` (`ngtcp2_conn.h:557`); `PacketOpened` carries a
+  copy of the plaintext, `PacketBuffered` a copy of the protected
+  packet, and the shell copies `opScid` and a Retry's ID and token. Any
+  reference kept by mistake is then overwritten by the next datagram,
+  which the handshake tests see at once: the check `NullCrypto` was for.
+  A mutant: the plaintext not copied.
+- **C3, Appendix A.** `receive` and `perform` don't expose the bytes.
+  The shell has `openPacket` (mask, unmask, `planOpen`, AEAD; the
+  `Opening` and plaintext) and `sealPacket` (seal, protect), tested
+  against RFC 9001 Appendix A exactly; `receive` is tested on A.2 for
+  its effect (the server core given the ClientHello's CRYPTO).
+- **C4, keys freed at once.** `KeysDiscard` calls `finalizeForeignPtr`
+  in production, not only in tests: the table is the only holder, and
+  E4 guarantees no `OutPacket` names a discarded key.
+- **C5, test data.** The shell's certificates are its own,
+  `hyperdrive-quic-shell/test/data`, in `extra-source-files`; the Nix
+  build cannot reach another package's directory. The package joins
+  the duvet loop in `flake.nix` if its tests cite RFC text.
+
+Gaps:
+- **G1, post-handshake CRYPTO.** After completion `SSL_do_handshake`
+  returns at once (AWS-LC `ssl_lib.cc:808`); 1-RTT CRYPTO needs
+  `SSL_process_quic_post_handshake`. 3.3a adds
+  `hd_tls_quic_post_handshake` / `quicPostHandshake`, and the shell calls
+  it for a client's `TlsProvide` after `Done`, failures mapped as for
+  `handshake`. Without it the part 3 note's C2 (a refused KeyUpdate
+  closes with 0x010a) cannot happen.
+- **G2, a second `TlsDone`** set a confirmed client back to `Complete`
+  (`Connection.hs:530`). The core ignores it (`unless (cTlsDone c)`), a
+  `ConnectionTests` test and a mutant; the shell keeps its flag.
+- **G3, a Retry's Destination Connection ID** was never checked (a
+  Retry bypasses `admitPacket`). The shell refuses one not addressed to
+  `connOurId` as `WrongConnectionId`, before the tag (RFC 9000 §5.2.1);
+  a test and a mutant.
+- **G4, the parser's other discards** (`Truncated`, `FixedBitZero`,
+  `ConnectionIdTooLong`, `OtherVersion`, `VersionNegotiationReceived`)
+  become `PacketDropped (Unparseable d)`, one new `DropReason` carrying
+  the parser's reason, counted (the datagram was already credited). A
+  test: a datagram starting with a zero Fixed Bit is counted and nothing
+  else happens.
+- **G5, the stateless-reset hook.** The interface's `PacketUndecryptable`
+  had "first packet?" and the datagram's last 16 octets; as built it has
+  neither. Nothing to build until step 5; 3.3d records in the interface
+  where the comparison will attach (see the decision above).
+- **G6, timers in the harness.** It keeps each side's latest `Deadline`
+  and steps that side with `Timeout` when the test moves the clock past
+  it, before delivering the next datagram; otherwise HANDSHAKE_DONE is
+  never acknowledged.
+- **G7, a corrupted packet.** One octet flipped in the Handshake packet
+  of a recorded server datagram (an Initial and a Handshake packet): the
+  Initial's CRYPTO still reaches TLS, the Handshake packet is
+  `Undecryptable`, `failedDecryptions` is 1 (RFC 9000 §12.2: "MUST
+  attempt to process the remaining packets"), and the intact datagram
+  delivered after completes the handshake. The same test covers a
+  server Initial sealed with the keys from before a Retry, at the client.
+  Two mutants: an open failure not counted; the walk stopping at it.
+- **G8, the three suites.** AWS-LC 5.12.0 has `SSL_CTX_set_ciphersuites`
+  (`ssl.h:1757`), which limits the server's choice and the client's
+  offer. 3.3a adds `hd_tls_config_set_ciphersuites` and `csCiphersuites
+  :: Maybe ByteString` in `ConfigSettings`; the suite test sets it on the
+  server. Without it AES wins on AES hardware and ChaCha20 never runs. A
+  mutant: the setter ignored.
+- **G9, groups.** The deterministic tests run with X25519; the HRR test
+  pins the client to `P-256:X25519`, so the server, preferring X25519,
+  asks again; the property draws from all three groups, and its
+  invariants don't depend on how many Initial datagrams each side sends.
+- **G10, mutants added** to the shell's list: Initial secrets given to
+  the wrong role; the plaintext handed on with the tag; a too-short
+  packet counted as a failed decryption; the Retry's ID unchecked;
+  `TlsDone` given twice; `Replay` before `Transmit`; the plaintext not
+  copied; `quicPostHandshake` not called; an open failure not counted;
+  the walk stopped at it.
+
+Suggestions taken:
+- **S1:** `quicProvide` refusing (a level TLS is not reading,
+  `ssl_lib.cc:782-785`) is a bug in the core, thrown, not `TlsFailed`.
+- **S2:** one loop owns the `Conn`: a work list of pending outputs and
+  pending packets, drained in order, instead of `receive` calling
+  `perform` calling `replay`. The ordering rules (E1 of the part 3
+  review, C1 here) live in that one loop. The `Shell` and the `Conn` are
+  in one `IORef`.
+- **S3:** one ALPN list: the shell builds the TLS `Config` from the
+  core's `csAlpn`.
+- **S4:** on an exception in the shell (a `KeyId` not in the table), the
+  session and every key are freed before it is rethrown, so "every
+  secret wiped" holds on failure too.
+- **S5:** "keys first, then sends" depends on AWS-LC's callback order,
+  which Fable checked in 5.12.0: server `tls13_server.cc:802, 813-816,
+  918-922, 994-998, 1199-1202`; client `tls13_client.cc:506-517, 908,
+  912-917`; and `ssl.h`'s guarantee that a level's
+  `add_handshake_data` never comes before its `set_write_secret`. A
+  mutant: sends before keys.
+
+From the survey, handshake tests added to 3.3c (each needs no loss
+recovery):
+- a bogus packet coalesced in front of good ones;
+- the server offering no ALPN the client offered: alert 120, 0x0178;
+- a ClientHello across two Initials (the hybrid group does this);
+- after a Retry, the server's transport parameters naming the wrong
+  connection IDs: TRANSPORT_PARAMETER_ERROR at the client.
+
+Left to step 4, since they need loss recovery or timers: a first flight
+lost from either side; the client's ACK lost while the server is held
+by the 3x limit; the server on its timers alone with no reply. The
+integrity limit reached is part 6's.
+
+Public types this changes (the user's decision, taken above): `Input`
+gains `Probe`; `DropReason` gains `TooShortToSample` and `Unparseable`;
+`hyperdrive-tls`'s `ConfigSettings` gains `csCiphersuites`, and it gains
+`quicPeerTransportParams` and `quicPostHandshake`.
