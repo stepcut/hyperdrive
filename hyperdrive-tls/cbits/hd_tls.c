@@ -370,6 +370,15 @@ int hd_tls_config_set_ciphers(hd_tls_config *c, const char *list, char *err, siz
   return 0;
 }
 
+/* TLS 1.3's suites (SSL_CTX_set_strict_cipher_list sets TLS 1.2's
+   only): for tests, a server limited to one, so each is exercised;
+   without it AES is chosen wherever the machine has AES instructions */
+int hd_tls_config_set_ciphersuites(hd_tls_config *c, const char *list, char *err, size_t errcap) {
+  ERR_clear_error();
+  if (!SSL_CTX_set_ciphersuites(c->ctx, list)) { take_error(err, errcap, "TLS 1.3 cipher suites"); return -1; }
+  return 0;
+}
+
 void hd_tls_config_free(hd_tls_config *c) {
   if (!c) return;
   SSL_CTX_free(c->ctx);
@@ -385,6 +394,7 @@ hd_tls *hd_tls_new(hd_tls_config *c, const char *servername, size_t max_buffered
   t->ssl = SSL_new(c->ctx);
   if (!t->ssl) { ERR_clear_error(); free(t); return NULL; }
   t->max_buffered = max_buffered;
+  t->alert = -1;   /* none yet: 0 is close_notify */
   SSL_set_app_data(t->ssl, t);
   if (c->server) SSL_set_accept_state(t->ssl);
   else {
@@ -629,4 +639,23 @@ int hd_tls_quic_taken_wiped(const hd_tls *t) {
   return 1;
 }
 
+/* the alert TLS asked QUIC to send, or -1 */
 int hd_tls_quic_alert(hd_tls *t) { return t->alert; }
+
+/* the peer's transport parameters, once the handshake has them (NULL
+   before); valid while the session lives */
+const uint8_t *hd_tls_quic_peer_transport_params(hd_tls *t, size_t *len) {
+  const uint8_t *p = NULL;
+  SSL_get_peer_quic_transport_params(t->ssl, &p, len);
+  return p;
+}
+
+/* handshake octets provided after the handshake is done (1-RTT
+   CRYPTO): SSL_do_handshake returns at once then, and only this reads
+   them. 0, or HD_ERROR (an alert may be waiting). */
+int hd_tls_quic_post_handshake(hd_tls *t) {
+  ERR_clear_error();
+  if (SSL_process_quic_post_handshake(t->ssl)) return 0;
+  take_error(t->error, sizeof t->error, "post-handshake");
+  return HD_ERROR;
+}

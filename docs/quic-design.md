@@ -2635,3 +2635,17 @@ Public types this changes (the user's decision, taken above): `Input`
 gains `Probe`; `DropReason` gains `TooShortToSample` and `Unparseable`;
 `hyperdrive-tls`'s `ConfigSettings` gains `csCiphersuites`, and it gains
 `quicPeerTransportParams` and `quicPostHandshake`.
+
+### As built: part 3.3a (2026-12-04)
+
+`hyperdrive-tls`, as planned: `csCiphersuites`
+(`hd_tls_config_set_ciphersuites`), `quicPeerTransportParams`,
+`quicPostHandshake` (a `safe` call, as `handshake` is), and the alert
+starting at -1, with `quicAlert` now `Maybe Word8`. Four tests (each
+side's parameters as the other set them, none before; alert 120 when no
+ALPN is shared; each of the three suites chosen by the server, its keys
+sealing as Haskell-made keys of that suite do; a KeyUpdate in 1-RTT
+CRYPTO ignored by `handshake` and refused by `quicPostHandshake` with
+unexpected_message, 10). `prop_quic`'s handshake loop became
+`quicSessions` / `quicHandshake` for them. 6 mutants; the changed
+files' 44 all caught.

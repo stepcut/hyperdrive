@@ -14,6 +14,7 @@ module Hyperdrive.TLS.Shim
   , configSetGroups
   , configSetVersions
   , configSetCiphers
+  , configSetCiphersuites
   , p_configFree
     -- * Sessions
   , sessionNew
@@ -44,6 +45,8 @@ module Hyperdrive.TLS.Shim
   , quicTakeKeys
   , quicTakenWiped
   , quicAlert
+  , quicPeerTransportParams
+  , quicPostHandshake
     -- * QUIC packet protection (cbits/hd_quic.c)
   , PacketKeys
   , quicKeysNew
@@ -80,6 +83,8 @@ foreign import capi unsafe "hd_tls.h hd_tls_config_set_versions"
   configSetVersions :: Ptr Config -> CInt -> CInt -> IO CInt
 foreign import capi unsafe "hd_tls.h hd_tls_config_set_ciphers"
   configSetCiphers :: Ptr Config -> CString -> CString -> CSize -> IO CInt
+foreign import capi unsafe "hd_tls.h hd_tls_config_set_ciphersuites"
+  configSetCiphersuites :: Ptr Config -> CString -> CString -> CSize -> IO CInt
 foreign import capi unsafe "hd_tls.h &hd_tls_config_free"
   p_configFree :: FunPtr (Ptr Config -> IO ())
 
@@ -138,6 +143,10 @@ foreign import capi unsafe "hd_tls.h hd_tls_quic_taken_wiped"
   quicTakenWiped :: Ptr Session -> IO CInt
 foreign import capi unsafe "hd_tls.h hd_tls_quic_alert"
   quicAlert :: Ptr Session -> IO CInt
+foreign import capi unsafe "hd_tls.h hd_tls_quic_peer_transport_params"
+  quicPeerTransportParams :: Ptr Session -> Ptr CSize -> IO (ConstPtr Word8)
+foreign import capi safe "hd_tls.h hd_tls_quic_post_handshake"
+  quicPostHandshake :: Ptr Session -> IO CInt
 
 -- | QUIC packet-protection keys held in C (cbits/hd_quic.c).
 data PacketKeys

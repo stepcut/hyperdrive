@@ -20,6 +20,7 @@ int hd_tls_config_set_alpn(hd_tls_config *c, const uint8_t *wire, size_t len);
 int hd_tls_config_set_groups(hd_tls_config *c, const char *groups, char *err, size_t errcap);
 int hd_tls_config_set_versions(hd_tls_config *c, int min_version, int max_version);
 int hd_tls_config_set_ciphers(hd_tls_config *c, const char *list, char *err, size_t errcap);
+int hd_tls_config_set_ciphersuites(hd_tls_config *c, const char *list, char *err, size_t errcap);
 void hd_tls_config_free(hd_tls_config *c);
 
 hd_tls *hd_tls_new(hd_tls_config *c, const char *servername, size_t max_buffered);
@@ -52,5 +53,7 @@ long hd_tls_quic_take(hd_tls *t, int *level, uint8_t *out, size_t cap);
 int hd_tls_quic_take_keys(hd_tls *t, int *level, int *write, void **keys);
 int hd_tls_quic_taken_wiped(const hd_tls *t);   /* for the tests only */
 int hd_tls_quic_alert(hd_tls *t);
+const uint8_t *hd_tls_quic_peer_transport_params(hd_tls *t, size_t *len);
+int hd_tls_quic_post_handshake(hd_tls *t);
 
 #endif

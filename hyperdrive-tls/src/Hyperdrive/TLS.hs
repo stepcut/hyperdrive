@@ -37,6 +37,8 @@ module Hyperdrive.TLS
   , quicTakeKeys
   , quicTakenWiped
   , quicAlert
+  , quicPeerTransportParams
+  , quicPostHandshake
   ) where
 
 import Data.ByteString (ByteString)
@@ -82,6 +84,10 @@ data ConfigSettings = ConfigSettings
   , csCiphers     :: !(Maybe ByteString)
     -- ^ TLS 1.2's ciphers; 'Nothing': ECDHE with AEAD only (T2). Only a
     -- test client should set this.
+  , csCiphersuites :: !(Maybe ByteString)
+    -- ^ TLS 1.3's suites, colon-separated (@TLS_AES_128_GCM_SHA256@);
+    -- 'Nothing': all three, AES first on machines with AES instructions.
+    -- For tests, which pin each suite in turn.
   } deriving (Show)
 
 defaultConfigSettings :: Role -> ConfigSettings
@@ -93,6 +99,7 @@ defaultConfigSettings role = ConfigSettings
   , csGroups = Just "X25519MLKEM768:X25519:P-256"
   , csVersions = (TLS12, TLS13)
   , csCiphers = Nothing
+  , csCiphersuites = Nothing
   }
 
 newtype Config = Config (ForeignPtr C.Config)
@@ -147,6 +154,9 @@ newConfig cs = allocaBytes errorCap $ \err -> do
       , case csCiphers cs of
           Nothing -> pure (Right ())
           Just l -> B.useAsCString l $ \lp -> withError (\e -> C.configSetCiphers c lp e (fromIntegral errorCap))
+      , case csCiphersuites cs of
+          Nothing -> pure (Right ())
+          Just l -> B.useAsCString l $ \lp -> withError (\e -> C.configSetCiphersuites c lp e (fromIntegral errorCap))
       ]
     pure (Config fp <$ r)
   where
@@ -359,6 +369,26 @@ quicTakeKeys sess = withSession sess $ \s -> alloca $ \lp -> alloca $ \wp -> all
 quicTakenWiped :: Session -> IO Bool
 quicTakenWiped sess = withSession sess $ fmap (/= 0) . C.quicTakenWiped
 
-quicAlert :: Session -> IO Int
-quicAlert sess = withSession sess $ fmap fromIntegral . C.quicAlert
+-- | The alert TLS asked QUIC to send in its place (RFC 9001 Section
+-- 4.8), if any.
+quicAlert :: Session -> IO (Maybe Word8)
+quicAlert sess = withSession sess $ \s -> do
+  a <- C.quicAlert s
+  pure (if a < 0 then Nothing else Just (fromIntegral a))
+
+-- | The peer's transport parameters as it sent them; empty until the
+-- handshake has them.
+quicPeerTransportParams :: Session -> IO ByteString
+quicPeerTransportParams sess = withSession sess $ \s -> alloca $ \lp -> do
+  ConstPtr p <- C.quicPeerTransportParams s lp
+  n <- peek lp
+  if p == nullPtr || n == 0 then pure B.empty else B.packCStringLen (castPtr p, fromIntegral n)
+
+-- | Handshake octets provided after the handshake is done (1-RTT
+-- CRYPTO: NewSessionTicket, or a KeyUpdate, which QUIC forbids): only
+-- this reads them, since 'handshake' then returns at once.
+quicPostHandshake :: Session -> IO (Either TLSError ())
+quicPostHandshake sess = withSession sess $ \s -> do
+  r <- C.quicPostHandshake s
+  if r == 0 then pure (Right ()) else Left <$> lastError s
 

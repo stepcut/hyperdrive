@@ -42,6 +42,10 @@ main = do
   , testProperty "TLS 1.2 with ECDHE-RSA-AES128-GCM-SHA256 over P-256 (RFC 9113 9.2.2)" (once prop_h2Mandatory)
   , testProperty "no SHA-1 signatures: a TLS 1.2 client offering only ECDSA+SHA1 is refused (RFC 9155)" (once prop_noSha1)
   , testProperty "QUIC: the handshake by level, keys agreeing, secrets wiped" (once prop_quic)
+  , testProperty "QUIC: each side reads the other's transport parameters" (once prop_quicPeerParams)
+  , testProperty "QUIC: no ALPN in common, alert 120 for QUIC to send" (once prop_quicAlpnAlert)
+  , testProperty "QUIC: each TLS 1.3 suite, chosen by the server" (once prop_quicSuites)
+  , testProperty "QUIC: a KeyUpdate after the handshake, refused with unexpected_message" (once prop_quicKeyUpdate)
   ]
 
 ------------------------------------------------------------------------------
@@ -441,23 +445,29 @@ prop_h2Mandatory = ioProperty $ do
   pure $ fmap (\a -> (agreedCipher a, agreedGroup a, agreedALPN a)) r
     === Right ("ECDHE-RSA-AES128-GCM-SHA256", "P-256", Just "h2")
 
-prop_quic :: Property
-prop_quic = ioProperty $ do
-  scs <- server "ec.pem" "ec.key"
-  sc <- config scs { csQuic = True, csALPN = ["h3"], csVersions = (TLS13, TLS13) }
-  cc <- config client { csQuic = True, csALPN = ["h3"], csVersions = (TLS13, TLS13) }
+-- | QUIC sessions over TLS 1.3, each with its transport parameters set.
+quicSessions :: ConfigSettings -> ConfigSettings -> ByteString -> ByteString -> IO (Session, Session)
+quicSessions scs ccs sp cp = do
+  sc <- config scs { csQuic = True, csVersions = (TLS13, TLS13) }
+  cc <- config ccs { csQuic = True, csVersions = (TLS13, TLS13) }
   s <- newSession sc Nothing 65536
   c <- newSession cc (Just "localhost") 65536
-  _ <- quicSetTransportParams s "\x01\x02\x40\x64"
-  _ <- quicSetTransportParams c "\x01\x02\x40\x64"
-  -- each level's octets handed over, the receiver stepped after each
+  quicSetTransportParams s sp >>= either (fail . show) pure
+  quicSetTransportParams c cp >>= either (fail . show) pure
+  pure (s, c)
+
+-- | The handshake between QUIC sessions: each level's octets handed over,
+-- the receiver stepped after each; the levels used, newest first, and
+-- each side's last answer.
+quicHandshake :: Session -> Session -> IO ([Int], Either TLSError Step, Either TLSError Step)
+quicHandshake s c = do
   levels <- newIORef []
   let passQ from to = quicTake from >>= mapM_ (\(l, b) -> do
         modifyIORef levels (l :)
         quicProvide to l b >>= either (fail . show) pure
         _ <- handshake to
         pure ())
-      go :: Int -> IO ()
+      go :: Int -> IO (Either TLSError Step, Either TLSError Step)
       go n = do
         _ <- handshake c
         passQ c s
@@ -465,9 +475,24 @@ prop_quic = ioProperty $ do
         passQ s c
         rc <- handshake c
         rs <- handshake s
-        if (rc, rs) == (Right Done, Right Done) || n > 10 then pure () else go (n + 1)
-  go 0
+        if (rc, rs) == (Right Done, Right Done) || n > 10 then pure (rs, rc) else go (n + 1)
+  (rs, rc) <- go 0
+  used <- readIORef levels
+  pure (used, rs, rc)
+
+quicServer :: IO ConfigSettings
+quicServer = (\scs -> scs { csALPN = ["h3"] }) <$> server "ec.pem" "ec.key"
+
+quicClient :: ConfigSettings
+quicClient = client { csALPN = ["h3"] }
+
+prop_quic :: Property
+prop_quic = ioProperty $ do
+  scs <- quicServer
+  (s, c) <- quicSessions scs quicClient "\x01\x02\x40\x64" "\x01\x02\x40\x64"
+  (used, _, _) <- quicHandshake s c
   -- handshake data beyond what AWS-LC allows at a level is refused
+  sc <- config scs { csQuic = True, csVersions = (TLS13, TLS13) }
   big <- newSession sc Nothing 65536
   flood <- quicProvide big 0 (B.replicate 1000000 0x01)
   a <- agreed s
@@ -478,7 +503,6 @@ prop_quic = ioProperty $ do
   cs <- quicTakeKeys c >>= either (fail . show) pure
   more <- (,) <$> quicTakeKeys s <*> quicTakeKeys c
   wiped <- (&&) <$> quicTakenWiped s <*> quicTakenWiped c
-  used <- readIORef levels
   -- a packet sealed with one side's write keys opens with the other's
   -- read keys at the same level, and not at the other level
   let header = B.pack (0x40 : replicate 8 0xaa ++ [7])
@@ -520,3 +544,81 @@ prop_quic = ioProperty $ do
     .&&. counterexample "nothing left to take" (fmap (map (\(l, w, _) -> (l, w))) (fst more) === Right [] .&&. fmap length (snd more) === Right 0)
     .&&. counterexample "the secrets taken are wiped" wiped
     .&&. counterexample "the suite agreed" sameSuite
+
+-- each side's parameters arrive as the other set them; none before the
+-- handshake; and no alert after a handshake that worked (S2: none is not
+-- 0, which is close_notify)
+prop_quicPeerParams :: Property
+prop_quicPeerParams = ioProperty $ do
+  scs <- quicServer
+  let sp = "\x01\x02\x40\x64\x04\x04\x80\x10\x00\x00"
+      cp = "\x01\x02\x40\x1e"
+  (s, c) <- quicSessions scs quicClient sp cp
+  before <- (,) <$> quicPeerTransportParams s <*> quicPeerTransportParams c
+  (_, rs, rc) <- quicHandshake s c
+  after <- (,) <$> quicPeerTransportParams s <*> quicPeerTransportParams c
+  alerts <- (,) <$> quicAlert s <*> quicAlert c
+  pure $ (rs, rc) === (Right Done, Right Done)
+    .&&. counterexample "before the handshake" (before === ("", ""))
+    .&&. counterexample "the server has the client's, the client the server's" (after === (cp, sp))
+    .&&. counterexample "no alert" (alerts === (Nothing, Nothing))
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-8.1
+-- # When using ALPN, endpoints MUST immediately close a connection (see
+-- # Section 10.2 of [QUIC-TRANSPORT]) with a no_application_protocol TLS
+-- # alert (QUIC error code 0x0178; see Section 4.8) if an application
+-- # protocol is not negotiated.
+prop_quicAlpnAlert :: Property
+prop_quicAlpnAlert = ioProperty $ do
+  scs <- quicServer
+  (s, c) <- quicSessions scs quicClient { csALPN = ["hq-interop"] } "\x01\x02\x40\x64" "\x01\x02\x40\x64"
+  (_, rs, _) <- quicHandshake s c
+  a <- quicAlert s
+  pure $ counterexample (show rs) (either (const True) (const False) rs) .&&. a === Just 120
+
+-- the server limited to one TLS 1.3 suite agrees on it, and the packet
+-- keys the shim makes are that suite's: they seal as keys made in
+-- Haskell from the same secret with that suite do
+prop_quicSuites :: Property
+prop_quicSuites = ioProperty $ do
+  scs <- quicServer
+  fmap conjoin $ mapM (\(name, suite) -> do
+    (s, c) <- quicSessions scs { csCiphersuites = Just name } quicClient "\x01\x02\x40\x64" "\x01\x02\x40\x64"
+    _ <- quicHandshake s c
+    a <- agreed s
+    ss <- quicTakeKeys s >>= either (fail . show) pure
+    _ <- quicTakeKeys c
+    let header = B.pack (0x40 : replicate 8 0xaa ++ [7])
+        payload = B.pack [1 .. 40]
+    same <- case [ k | (2, True, k) <- ss ] of
+      k : _ -> do
+        secret <- packetKeysSecret k
+        Just k' <- newPacketKeys suite secret
+        (==) <$> seal k header payload 9 7 <*> seal k' header payload 9 7
+      [] -> pure False
+    pure $ counterexample (show name) (agreedCipher a === name .&&. counterexample "the keys' suite" same))
+    [ ("TLS_AES_128_GCM_SHA256", AES128GCM)
+    , ("TLS_AES_256_GCM_SHA384", AES256GCM)
+    , ("TLS_CHACHA20_POLY1305_SHA256", ChaCha20Poly1305) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6
+-- # Endpoints MUST treat the receipt of a TLS KeyUpdate message as a
+-- # connection error of type 0x010a, equivalent to a fatal TLS alert of
+-- # unexpected_message; see Section 4.8.
+-- Only quicPostHandshake reads 1-RTT CRYPTO: handshake, done, reads
+-- nothing (review G1).
+prop_quicKeyUpdate :: Property
+prop_quicKeyUpdate = ioProperty $ do
+  scs <- quicServer
+  (s, c) <- quicSessions scs quicClient "\x01\x02\x40\x64" "\x01\x02\x40\x64"
+  _ <- quicHandshake s c
+  -- KeyUpdate (24), length 1, update_not_requested
+  quicProvide c 2 "\x18\x00\x00\x01\x00" >>= either (fail . show) pure
+  viaHandshake <- handshake c
+  alertBefore <- quicAlert c
+  r <- quicPostHandshake c
+  a <- quicAlert c
+  pure $ counterexample "handshake reads nothing" (viaHandshake === Right Done .&&. alertBefore === Nothing)
+    .&&. counterexample (show r) (either (const True) (const False) r)
+    .&&. a === Just 10
+

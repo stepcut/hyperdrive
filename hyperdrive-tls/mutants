@@ -248,3 +248,31 @@ file: src/Hyperdrive/TLS.hs
 why: the shim's 1 is a write key
 - Just k -> loop ((fromIntegral l, w == 1, k) : acc)
 + Just k -> loop ((fromIntegral l, w == 0, k) : acc)
+
+file: cbits/hd_tls.c
+
+why: a test can pin TLS 1.3's suite, so ChaCha20 is exercised on AES hardware (step 2 part 3.3, review G8)
+- if (!SSL_CTX_set_ciphersuites(c->ctx, list)) { take_error(err, errcap, "TLS 1.3 cipher suites"); return -1; }
++ (void)list;
+
+why: no alert is -1, since 0 is close_notify (part 3 review S2)
+- t->alert = -1;   /* none yet: 0 is close_notify */
++ t->alert = 0;   /* none yet: 0 is close_notify */
+
+why: the peer's transport parameters are TLS's (part 3 review G1)
+- SSL_get_peer_quic_transport_params(t->ssl, &p, len);
++ *len = 0;
+
+why: 1-RTT CRYPTO is read by SSL_process_quic_post_handshake (part 3.3 review G1)
+- if (SSL_process_quic_post_handshake(t->ssl)) return 0;
++ return 0;
+
+file: src/Hyperdrive/TLS.hs
+
+why: csCiphersuites reaches the shim
+- , case csCiphersuites cs of
++ , case Nothing of
+
+why: a negative alert is none
+- pure (if a < 0 then Nothing else Just (fromIntegral a))
++ pure (Just (fromIntegral a))
