@@ -21,6 +21,7 @@ module Hyperdrive.QUIC.Space
     -- * Sent packets
   , SentPacket(..)
   , nextPacketNumber
+  , largestAcked
   , packetSent
   , ackReceived
   , AckError(..)
@@ -57,6 +58,7 @@ data Space = Space
     -- sent
   , spNext            :: !Word64
   , spSent            :: !(M.Map Word64 SentPacket)
+  , spLargestAcked    :: !(Maybe Word64)                   -- ^ for the packet number's length (RFC 9000 Section 17.1)
     -- CRYPTO
   , spCryptoIn        :: !Word64                     -- ^ delivered to TLS up to here
   , spCryptoPieces    :: !(M.Map Word64 ByteString)  -- ^ out of order, by offset
@@ -66,7 +68,7 @@ data Space = Space
   } deriving (Eq, Show)
 
 newSpace :: SpaceKind -> Space
-newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty 0 M.empty B.empty 0 False
+newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Nothing 0 M.empty B.empty 0 False
 
 ------------------------------------------------------------------------
 -- Received packets
@@ -197,6 +199,10 @@ data SentPacket = SentPacket
 nextPacketNumber :: Space -> Word64
 nextPacketNumber = spNext
 
+-- | The largest packet number the peer has acknowledged.
+largestAcked :: Space -> Maybe Word64
+largestAcked = spLargestAcked
+
 -- | A packet was sent with the next packet number.
 packetSent :: Time -> Bool -> Maybe Bool -> Space -> Space
 packetSent now eliciting phase sp = sp
@@ -216,7 +222,9 @@ ackReceived ranges sp = case ranges of
   _ ->
     let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (< lo)
         acked = M.unions [ inRange r (spSent sp) | r <- ranges ]
-    in Right (reverse (M.elems acked), sp { spSent = spSent sp `M.difference` acked })
+    in Right ( reverse (M.elems acked)
+             , sp { spSent = spSent sp `M.difference` acked
+                  , spLargestAcked = max (spLargestAcked sp) (fst <$> M.lookupMax acked) } )
 
 ------------------------------------------------------------------------
 -- CRYPTO

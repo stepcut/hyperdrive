@@ -1,8 +1,8 @@
 {-# LANGUAGE MultiWayIf #-}
 -- | The connection core: pure, a step from the time and an input to the
 -- new state and outputs (docs/quic-design.md, Q2; step 2, part 3).
--- This module has the state and receiving (part 3.1); sending is part
--- 3.2's.
+-- Receiving is part 3.1's, sending part 3.2's: every step but one that
+-- asks TLS for something ends by sending what is owed (review E4).
 --
 -- The shell's glue for a received datagram, per packet: 'admitPacket'
 -- (which key removes the header protection, or why the packet goes no
@@ -32,19 +32,22 @@ module Hyperdrive.QUIC.Connection
   , connValidated
   , connDiscarded
   , connBuffered
+  , connSent
   ) where
 
 import Control.Monad (forM_, unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
+import Data.Maybe (isJust)
 import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error
-import Hyperdrive.QUIC.Frame (Frame, FrameError(..), decodeFrames)
+import Hyperdrive.QUIC.Frame (Frame, FrameError(..), decodeFrames, encodeFrame)
 import qualified Hyperdrive.QUIC.Frame as F
-import Hyperdrive.QUIC.Keys (KeyAction(..), Keys, ReadChoice(..))
+import Hyperdrive.QUIC.Keys (KeyAction(..), KeyId, Keys, ReadChoice(..))
 import qualified Hyperdrive.QUIC.Keys as K
-import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), decodePacketNumber, keyPhase, reservedBitsClear)
+import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), decodePacketNumber, keyPhase, longHeader,
+                               packetNumberLengthFor, reservedBitsClear, shortHeader)
 import Hyperdrive.QUIC.Space (Received(..), Space, SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Time
@@ -70,12 +73,14 @@ data Conn = Conn
   , cToken         :: !ByteString            -- ^ a client's Initial token, from a Retry
   , cClientHello   :: !ByteString            -- ^ a client's Initial CRYPTO, kept for a Retry (review E5)
   , cReceived      :: !Int                   -- ^ octets received, for the amplification limit
+  , cSent          :: !Int                   -- ^ octets sent, likewise
   , cValidated     :: !Bool                  -- ^ the peer's address (RFC 9000 Section 8.1)
   , cBuffered      :: ![(PathInfo, Time, ByteString)]   -- ^ early 1-RTT packets, newest first
   , cPeerParams    :: !(Maybe TransportParameters)
   , cTlsDone       :: !Bool
   , cTlsFreed      :: !Bool                  -- ^ a server freed TLS at confirmation
-  , cHandshakeDone :: !Bool                  -- ^ a server's HANDSHAKE_DONE still to send (part 3.2)
+  , cSendDone      :: !Bool                  -- ^ a server's HANDSHAKE_DONE still to send
+  , cGotDone       :: !Bool                  -- ^ a client received HANDSHAKE_DONE
   }
 
 ------------------------------------------------------------------------
@@ -115,8 +120,8 @@ blank role settings path ours peer original = Conn
   , cApplication = S.newSpace ApplicationSpace, cKeys = K.noKeys, cDiscarded = []
   , cOurId = ours, cPeerId = peer, cOriginalDcid = original, cRetryScid = Nothing
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
-  , cClientHello = B.empty, cReceived = 0, cValidated = False, cBuffered = []
-  , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cHandshakeDone = False }
+  , cClientHello = B.empty, cReceived = 0, cSent = 0, cValidated = False, cBuffered = []
+  , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cGotDone = False }
 
 -- | A server connection. Its Initial keys come from the client's
 -- original Destination Connection ID, or after a Retry from the Retry's
@@ -250,10 +255,20 @@ planOpen c p first truncated pnLen = case levelOf (packetType p) of
 step :: Time -> Input -> Conn -> (Conn, [Output])
 step now input c
   | cState c == Ended = (c, [ Dropped AfterClose | isPacket input ])
-  | otherwise = run (input' now input) c
+  | otherwise =
+      let (c1, outs) = run (input' now input) c
+      in if cState c1 == Ended || any asksTls outs then (c1, outs)
+         else let (c2, sent) = run (send now) c1 in (c2, outs ++ sent)
   where
     isPacket i = case i of
       PacketOpened {} -> True
+      _ -> False
+    -- the step that takes TLS's answer sends instead: keys are installed
+    -- and discarded there, so no packet is sealed with a key that goes
+    -- (review E4); the shell answers every 'TlsProvide' with a 'Tls'
+    -- step, events or none
+    asksTls o = case o of
+      TlsProvide {} -> True
       _ -> False
 
 input' :: Time -> Input -> S ()
@@ -427,7 +442,7 @@ frame lvl f c = case f of
   -- # error of type PROTOCOL_VIOLATION.
   F.HandshakeDone
     | cRole c == Server -> Left (Fail protocolViolation (Just 0x1e) "HANDSHAKE_DONE from a client")
-    | otherwise -> Right (c { cHandshakeDone = True }, [])   -- confirmed after the packet
+    | otherwise -> Right (c { cGotDone = True }, [])   -- confirmed after the packet
   F.NewToken t
     -- = https://www.rfc-editor.org/rfc/rfc9000#section-19.7
     -- # A server MUST treat receipt
@@ -455,8 +470,8 @@ frame lvl f c = case f of
 confirmIfDone :: S ()
 confirmIfDone = do
   c <- get
-  when (cRole c == Client && cHandshakeDone c && cState c == Complete) $ do
-    modify (\c' -> c' { cState = Confirmed, cHandshakeDone = False })
+  when (cRole c == Client && cGotDone c && cState c == Complete) $ do
+    modify (\c' -> c' { cState = Confirmed })
     discardLevel HandshakeSpace   -- the client's, at confirmation
 
 ------------------------------------------------------------------------
@@ -514,7 +529,7 @@ handshakeDone alpn raw = do
         Right tp -> do
           modify (\c' -> c' { cPeerParams = Just tp, cTlsDone = True, cState = Complete })
           when (cRole c == Server) $ do
-            modify (\c' -> c' { cState = Confirmed, cTlsFreed = True, cHandshakeDone = True })
+            modify (\c' -> c' { cState = Confirmed, cTlsFreed = True, cSendDone = True })
             -- the Handshake ACK of the client's Finished goes with the
             -- keys: HANDSHAKE_DONE says the same (the survey, decided
             -- 2026-12-03)
@@ -576,6 +591,191 @@ retry scid token = do
         emit (InitialKeys scid)
 
 ------------------------------------------------------------------------
+-- Sending (part 3.2)
+
+-- | The largest datagram until path MTU discovery (step 4).
+maxDatagram :: Int
+maxDatagram = 1200
+
+-- | AEAD expansion: the 16-octet tag of every QUIC suite.
+tagLength :: Int
+tagLength = 16
+
+-- | Everything owed, in as many datagrams as it takes and the
+-- amplification limit allows; then the ACK timer.
+send :: Time -> S ()
+send now = do
+  sent <- datagrams []
+  c <- get
+  unless (null sent) $ emit (Transmit (cPath c) sent)
+  case S.ackOwed (csAckDelay (cSettings c)) (cApplication c) of
+    S.AckAt t | t > now, not (ApplicationSpace `elem` cDiscarded c) -> emit (Deadline t)
+    _ -> pure ()
+  where
+    datagrams acc = do
+      d <- datagram now
+      case d of
+        Nothing -> pure (reverse acc)
+        Just dg -> datagrams (dg : acc)
+
+-- | What a server may still send to an unvalidated address.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8
+-- # Therefore, after receiving packets from an address that is
+-- # not yet validated, an endpoint MUST limit the amount of data it sends
+-- # to the unvalidated address to three times the amount of data received
+-- # from that address.
+allowance :: Conn -> Int
+allowance c
+  | cRole c == Client || cValidated c = maxBound
+  | otherwise =
+      let limit = csAmplification (cSettings c) * cReceived c
+      in maybe limit (min limit) (csFlightCap (cSettings c)) - cSent c
+
+-- | Whether an ACK is due now at a level.
+ackDue :: Time -> Conn -> Level -> Bool
+ackDue now c lvl = case S.ackOwed (csAckDelay (cSettings c)) (spaceOf lvl c) of
+  S.AckNow -> True
+  S.AckAt t -> t <= now
+  S.NoAckOwed -> False
+
+-- | One datagram, if anything is owed and the limit allows it.
+datagram :: Time -> S (Maybe OutDatagram)
+datagram now = do
+  c <- get
+  let budget = min maxDatagram (allowance c)
+      -- an ack-eliciting Initial must be padded to 1200; if the
+      -- allowance cannot take that, only an ACK goes in an Initial
+      -- (the survey of step 2, Q1; review C5)
+      initialCrypto = budget >= maxDatagram
+  packets <- fill budget initialCrypto [InitialSpace, HandshakeSpace, ApplicationSpace]
+  if null packets then pure Nothing else do
+    let built = pad (cRole c) packets
+        dg = OutDatagram (map finish built)
+    modify (\c' -> c' { cSent = cSent c' + datagramSize dg })
+    -- = https://www.rfc-editor.org/rfc/rfc9001#section-4.9.1
+    -- # Thus, a client MUST discard Initial keys when it first sends a
+    -- # Handshake packet and a server MUST discard Initial keys when it first
+    -- # successfully processes a Handshake packet.
+    when (cRole c == Client && any (\b -> bLevel b == HandshakeSpace) built) $
+      discardLevel InitialSpace
+    pure (Just dg)
+  where
+    fill _ _ [] = pure []
+    fill room initialCrypto (lvl : rest) = do
+      p <- packet now lvl room (lvl /= InitialSpace || initialCrypto)
+      case p of
+        Nothing -> fill room initialCrypto rest
+        Just b -> (b :) <$> fill (room - builtSize b) initialCrypto rest
+
+-- | A packet being built: its payload can still grow by padding.
+data Built = Built
+  { bLevel     :: !Level
+  , bKey       :: !KeyId
+  , bNumber    :: !Word64
+  , bPnLen     :: !Int
+  , bHeader    :: !(Int -> ByteString)   -- ^ given the payload's length, tag included
+  , bPayload   :: !ByteString
+  , bEliciting :: !Bool
+  }
+
+builtSize :: Built -> Int
+builtSize b = B.length (bHeader b (B.length (bPayload b) + tagLength)) + B.length (bPayload b) + tagLength
+
+finish :: Built -> OutPacket
+finish b =
+  let header = bHeader b (B.length (bPayload b) + tagLength)
+  in OutPacket (bKey b) (bNumber b) header (B.length header - bPnLen b) (bPayload b)
+
+-- | Padding to 1200 octets for a datagram with an Initial a client
+-- sends, or an ack-eliciting one a server sends, added as PADDING to
+-- the last packet (its Length takes two octets, so the header does not
+-- grow).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-14.1
+-- # A client MUST expand the payload of all UDP datagrams carrying
+-- # Initial packets to at least the smallest allowed maximum datagram
+-- # size of 1200 bytes by adding PADDING frames to the Initial packet or
+-- # by coalescing the Initial packet; see Section 12.2.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-14.1
+-- # Similarly, a server MUST expand the payload of all UDP
+-- # datagrams carrying ack-eliciting Initial packets to at least the
+-- # smallest allowed maximum datagram size of 1200 bytes.
+pad :: Role -> [Built] -> [Built]
+pad role bs
+  | needs, short > 0, (_ : _) <- bs =
+      let lastB = last bs
+      in init bs ++ [lastB { bPayload = bPayload lastB <> B.replicate short 0 }]
+  | otherwise = bs
+  where
+    initials = filter (\b -> bLevel b == InitialSpace) bs
+    needs = not (null initials) && (role == Client || any bEliciting initials)
+    short = maxDatagram - sum (map builtSize bs)
+
+-- | One packet at a level, within the room, if the level has keys and
+-- something is owed: an ACK, CRYPTO, a server's HANDSHAKE_DONE.
+packet :: Time -> Level -> Int -> Bool -> S (Maybe Built)
+packet now lvl room cryptoAllowed = do
+  c <- get
+  let sp = spaceOf lvl c
+  case K.writeKey lvl (cKeys c) of
+    Nothing -> pure Nothing
+    Just (key, phase)
+      | lvl `elem` cDiscarded c -> pure Nothing
+      | otherwise -> do
+          let pn = S.nextPacketNumber sp
+              pnLen = packetNumberLengthFor pn (S.largestAcked sp)
+              ConnectionId peer = cPeerId c
+              ConnectionId ours = cOurId c
+              token = if cRole c == Client then cToken c else B.empty
+              header len = case lvl of
+                InitialSpace -> longHeader Initial peer ours token pnLen pn (len - pnLen)
+                HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn (len - pnLen)
+                ApplicationSpace -> shortHeader peer False phase pnLen pn
+              -- room for frames: the header (its Length takes two
+              -- octets) and the tag
+              frameRoom = room - B.length (header (pnLen + 2)) - tagLength
+              ack = if ackDue now c lvl
+                      then S.ackFrame now (fromIntegral (tpAckDelayExponent (csParameters (cSettings c)))) sp
+                      else Nothing
+              ackBytes = maybe B.empty encodeFrame ack
+              done = lvl == ApplicationSpace && cSendDone c
+              doneBytes = if done then encodeFrame F.HandshakeDone else B.empty
+              afterFixed = frameRoom - B.length ackBytes - B.length doneBytes
+              (cryptoBytes, sp') =
+                if cryptoAllowed then cryptoFrames afterFixed sp else (B.empty, sp)
+              frames = ackBytes <> doneBytes <> cryptoBytes
+              eliciting = done || not (B.null cryptoBytes)
+          if frameRoom < 4 || B.null frames || B.length ackBytes > frameRoom then pure Nothing else do
+            -- = https://www.rfc-editor.org/rfc/rfc9001#section-5.4.2
+            -- # To ensure that sufficient data is available for sampling, packets are
+            -- # padded so that the combined lengths of the encoded packet number and
+            -- # protected payload is at least 4 bytes longer than the sample required
+            -- # for header protection.
+            let payload = frames <> B.replicate (4 - pnLen - B.length frames) 0
+                sp'' = (if isJust ack then S.ackSent else id)
+                         (S.packetSent now eliciting (if lvl == ApplicationSpace then Just phase else Nothing) sp')
+            modify $ \c' -> (setSpace lvl sp'' c')
+              { cKeys = (if lvl == ApplicationSpace && isJust ack then K.ackSentInPhase else id)
+                          ((if lvl == ApplicationSpace then K.sealed else id) (cKeys c'))
+              , cSendDone = cSendDone c' && not done }
+            pure (Just (Built lvl key pn pnLen header payload eliciting))
+
+-- | CRYPTO frames filling the room: each frame's type, offset and length
+-- come out of it (review S1).
+cryptoFrames :: Int -> Space -> (ByteString, Space)
+cryptoFrames room sp
+  | S.cryptoUnsent sp == 0 = (B.empty, sp)
+  | otherwise =
+      -- the frame's own octets: the type, the offset, the length (at
+      -- most two octets, since a datagram is at most 1200)
+      let overhead = 1 + 8 + 2
+      in case S.cryptoNextFrame (room - overhead) sp of
+           Just (f, sp') -> let b = encodeFrame f in (b, sp')
+           Nothing -> (B.empty, sp)
+
+------------------------------------------------------------------------
 -- What the shell and the tests read
 
 connRole :: Conn -> Role
@@ -613,3 +813,6 @@ connDiscarded = cDiscarded
 
 connBuffered :: Conn -> Int
 connBuffered = length . cBuffered
+
+connSent :: Conn -> Int
+connSent = cSent

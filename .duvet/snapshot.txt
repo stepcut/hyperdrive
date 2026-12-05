@@ -846,10 +846,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    frame was discarded.
 
   SECTION: [Address Validation](#section-8)
-    TEXT[!MUST]: Therefore, after receiving packets from an address that is
-    TEXT[!MUST]:    not yet validated, an endpoint MUST limit the amount of data it sends
-    TEXT[!MUST]:    to the unvalidated address to three times the amount of data received
-    TEXT[!MUST]:    from that address.
+    TEXT[!MUST,implementation,test]: Therefore, after receiving packets from an address that is
+    TEXT[!MUST,implementation,test]:    not yet validated, an endpoint MUST limit the amount of data it sends
+    TEXT[!MUST,implementation,test]:    to the unvalidated address to three times the amount of data received
+    TEXT[!MUST,implementation,test]:    from that address.
 
   SECTION: [Address Validation during Connection Establishment](#section-8.1)
     TEXT[!MAY]:    Additionally, an endpoint MAY consider the peer address validated if
@@ -1624,13 +1624,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    endpoint MAY discard such datagrams.
 
   SECTION: [Initial Datagram Size](#section-14.1)
-    TEXT[!MUST,exception]:    A client MUST expand the payload of all UDP datagrams carrying
-    TEXT[!MUST,exception]:    Initial packets to at least the smallest allowed maximum datagram
-    TEXT[!MUST,exception]:    size of 1200 bytes by adding PADDING frames to the Initial packet or
-    TEXT[!MUST,exception]:    by coalescing the Initial packet; see Section 12.2.
-    TEXT[!MUST]: Similarly, a server MUST expand the payload of all UDP
-    TEXT[!MUST]:    datagrams carrying ack-eliciting Initial packets to at least the
-    TEXT[!MUST]:    smallest allowed maximum datagram size of 1200 bytes.
+    TEXT[!MUST,implementation,test]:    A client MUST expand the payload of all UDP datagrams carrying
+    TEXT[!MUST,implementation,test]:    Initial packets to at least the smallest allowed maximum datagram
+    TEXT[!MUST,implementation,test]:    size of 1200 bytes by adding PADDING frames to the Initial packet or
+    TEXT[!MUST,implementation,test]:    by coalescing the Initial packet; see Section 12.2.
+    TEXT[!MUST,implementation,test]: Similarly, a server MUST expand the payload of all UDP
+    TEXT[!MUST,implementation,test]:    datagrams carrying ack-eliciting Initial packets to at least the
+    TEXT[!MUST,implementation,test]:    smallest allowed maximum datagram size of 1200 bytes.
     TEXT[!MAY]:    Datagrams containing Initial packets MAY exceed 1200 bytes if the
     TEXT[!MAY]:    sender believes that the network path and peer both support the size
     TEXT[!MAY]:    that it chooses.
@@ -2383,6 +2383,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
   SECTION: [Header Protection Sample](#section-5.4.2)
     TEXT[!MUST,implementation,test]:    An endpoint MUST discard packets that are not long enough to contain
     TEXT[!MUST,implementation,test]:    a complete sample.
+    TEXT[implementation,test]:    To ensure that sufficient data is available for sampling, packets are
+    TEXT[implementation,test]:    padded so that the combined lengths of the encoded packet number and
+    TEXT[implementation,test]:    protected payload is at least 4 bytes longer than the sample required
+    TEXT[implementation,test]:    for header protection.
 
   SECTION: [Receiving Protected Packets](#section-5.5)
     TEXT[!MUST]:    Once an endpoint successfully receives a packet with a given packet

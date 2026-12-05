@@ -355,7 +355,7 @@ rfc9000	section-14	1	MUST	MECHANICAL	1200-octet minimum (Q12 "1200 octets until 
 rfc9000	section-14	2	MUST	COVERED Q12	"The don't-fragment bit: set with `IP_PMTUDISC_PROBE`"
 rfc9000	section-14	3	MUST	COVERED Q12	`IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER`
 rfc9000	section-14	4	MUST	MECHANICAL	never close on an undersized datagram; discard
-rfc9000	section-14.1	1	MUST	CLIENT	client padding of Initials (our test client must do it)
+rfc9000	section-14.1	1	MUST	MECHANICAL	the test client role, step 2 part 3.2; client padding of Initials
 rfc9000	section-14.1	2	MUST	MECHANICAL	pad ack-eliciting Initial datagrams to 1200
 rfc9000	section-14.1	3	MAY	COVERED Q12	not taken: "1200 octets until the handshake is confirmed"
 rfc9000	section-14.1	4	MUST	MECHANICAL	discard Initial in < 1200 datagram

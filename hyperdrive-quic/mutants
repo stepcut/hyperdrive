@@ -137,8 +137,16 @@ why: a long header starts with the Header Form and Fixed Bits (Section 17.2)
 + [ B.singleton (0x80 .|. typeBits `shiftL` 4 .|. fromIntegral (pnLen - 1))
 
 why: only an Initial has a token field (Section 17.2.2)
-- , if ty == Initial then encodeVarint 0 else B.empty
-+ , encodeVarint 0
+- , if ty == Initial then encodeVarint (fromIntegral (B.length token)) <> token else B.empty
++ , encodeVarint (fromIntegral (B.length token)) <> token
+
+why: a client's Initial carries its token, with its length
+- , if ty == Initial then encodeVarint (fromIntegral (B.length token)) <> token else B.empty
++ , if ty == Initial then encodeVarint 0 else B.empty
+
+why: the Length takes at least two octets, so padding does not move the packet number
+- , encodeVarintLength (max 2 (varintLength len)) len
++ , encodeVarint len
 
 why: a Handshake packet's type is 2 (Section 17.2.4)
 - Handshake -> 2
@@ -396,6 +404,10 @@ why: the sample is 16 octets, 4 past the packet number's start (RFC 9001 Section
 
 file: src/Hyperdrive/QUIC/Space.hs
 
+why: the largest acknowledged grows with each ACK
+- , spLargestAcked = max (spLargestAcked sp) (fst <$> M.lookupMax acked) } )
++ , spLargestAcked = spLargestAcked sp } )
+
 why: everything up to the floor is a duplicate, the floor included
 - | maybe False (pn <=) (spFloor sp) = Duplicate
 + | maybe False (pn <) (spFloor sp) = Duplicate
@@ -465,8 +477,8 @@ why: a range includes its lowest packet number
 + let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (<= lo)
 
 why: acknowledged packets are forgotten, so a second ACK does not return them
-- in Right (reverse (M.elems acked), sp { spSent = spSent sp `M.difference` acked })
-+ in Right (reverse (M.elems acked), sp)
+- , sp { spSent = spSent sp `M.difference` acked
++ , sp { spSent = spSent sp
 
 why: data ending exactly where delivery reached is a duplicate, even at a closed level
 - | end <= delivered = Right (B.empty, sp)
@@ -745,7 +757,7 @@ why: a server discards Initial keys on processing a Handshake packet (RFC 9001 S
 + when (lvl == HandshakeSpace) $ do
 
 why: a client confirms only once complete, on HANDSHAKE_DONE (RFC 9001 Section 4.1.2)
-- when (cRole c == Client && cHandshakeDone c && cState c == Complete) $ do
+- when (cRole c == Client && cGotDone c && cState c == Complete) $ do
 + when (cRole c == Client && cState c == Complete) $ do
 
 why: a client discards Handshake keys at confirmation (RFC 9001 Section 4.9.2)
@@ -775,6 +787,10 @@ why: a client checks the server's original_destination_connection_id (RFC 9000 S
 why: a server confirms when TLS completes (RFC 9001 Section 4.1.2)
 - when (cRole c == Server) $ do
 + when False $ do
+
+why: a server sends HANDSHAKE_DONE once it confirms (RFC 9001 Section 4.1.2)
+- modify (\c' -> c' { cState = Confirmed, cTlsFreed = True, cSendDone = True })
++ modify (\c' -> c' { cState = Confirmed, cTlsFreed = True })
 
 why: a TLS alert closes with 0x0100 + alert (RFC 9001 Section 4.8)
 - TlsAlert a -> closeUs (cryptoError a) Nothing "TLS alert"
@@ -819,3 +835,105 @@ why: closing frees every key (review G7)
 why: datagram octets are counted for the amplification limit (RFC 9000 Section 8.1)
 - DatagramArrived _ n -> modify (\c -> c { cReceived = cReceived c + n })
 + DatagramArrived _ _ -> pure ()
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: after a Retry the ClientHello goes again from offset 0 (RFC 9000 Section 17.2.5.3)
+- , cInitial = S.cryptoResend (cClientHello c') (cInitial c') }
++ }
+
+why: a client keeps the ClientHello it sent, for a Retry (review E5)
+- in if cRole c' == Client && lvl == InitialSpace then c'' { cClientHello = cClientHello c'' <> d } else c''
++ in c''
+
+why: a step that asks TLS sends nothing (review E4)
+- in if cState c1 == Ended || any asksTls outs then (c1, outs)
++ in if cState c1 == Ended then (c1, outs)
+
+why: the 1-RTT ACK timer is announced
+- S.AckAt t | t > now, not (ApplicationSpace `elem` cDiscarded c) -> emit (Deadline t)
++ S.AckAt _ | False -> pure ()
+
+why: a client has no amplification limit; a validated address neither
+- | cRole c == Client || cValidated c = maxBound
++ | cValidated c = maxBound
+
+why: before validation, at most three times what was received (RFC 9000 Section 8.1)
+- let limit = csAmplification (cSettings c) * cReceived c
++ let limit = (csAmplification (cSettings c) + 1) * cReceived c
+
+why: what was sent counts against the allowance
+- in maybe limit (min limit) (csFlightCap (cSettings c)) - cSent c
++ in maybe limit (min limit) (csFlightCap (cSettings c))
+
+why: an ACK delayed in 1-RTT is due when its time comes
+- S.AckAt t -> t <= now
++ S.AckAt t -> t < now
+
+why: an ack-eliciting Initial needs room for 1200 octets (the step 2 survey, Q1)
+- initialCrypto = budget >= maxDatagram
++ initialCrypto = True
+
+why: octets sent are counted
+- modify (\c' -> c' { cSent = cSent c' + datagramSize dg })
++ modify id
+
+why: a client discards Initial keys once it sends a Handshake packet (RFC 9001 Section 4.9.1)
+- when (cRole c == Client && any (\b -> bLevel b == HandshakeSpace) built) $
++ when False $
+
+why: each packet takes room from the next in the datagram
+- Just b -> (b :) <$> fill (room - builtSize b) initialCrypto rest
++ Just b -> (b :) <$> fill room initialCrypto rest
+
+why: the packet number's offset is the header's end less its length
+- in OutPacket (bKey b) (bNumber b) header (B.length header - bPnLen b) (bPayload b)
++ in OutPacket (bKey b) (bNumber b) header (B.length header - 1) (bPayload b)
+
+why: padding fills the datagram to 1200 (RFC 9000 Section 14.1)
+- in init bs ++ [lastB { bPayload = bPayload lastB <> B.replicate short 0 }]
++ in init bs ++ [lastB { bPayload = bPayload lastB <> B.replicate (short - 1) 0 }]
+
+why: a client pads every datagram with an Initial (RFC 9000 Section 14.1)
+- needs = not (null initials) && (role == Client || any bEliciting initials)
++ needs = not (null initials) && any bEliciting initials
+
+why: a server does not pad an ACK-only Initial
+- needs = not (null initials) && (role == Client || any bEliciting initials)
++ needs = not (null initials)
+
+why: a client's Initial carries its token
+- token = if cRole c == Client then cToken c else B.empty
++ token = B.empty
+
+why: the packet number's length from the largest acknowledged (RFC 9000 Section 17.1)
+- pnLen = packetNumberLengthFor pn (S.largestAcked sp)
++ pnLen = packetNumberLengthFor pn Nothing
+
+why: the frames' room leaves the tag
+- frameRoom = room - B.length (header (pnLen + 2)) - tagLength
++ frameRoom = room - B.length (header (pnLen + 2))
+
+why: an ACK goes when it is due
+- ack = if ackDue now c lvl
++ ack = if True
+
+why: HANDSHAKE_DONE is ack-eliciting (RFC 9002 Section 2)
+- eliciting = done || not (B.null cryptoBytes)
++ eliciting = not (B.null cryptoBytes)
+
+why: at least 4 - pnLen octets of frames, for the sample (RFC 9001 Section 5.4.2; review E3)
+- let payload = frames <> B.replicate (4 - pnLen - B.length frames) 0
++ let payload = frames
+
+why: an ACK sent clears what is owed
+- sp'' = (if isJust ack then S.ackSent else id)
++ sp'' = id
+
+why: HANDSHAKE_DONE goes once
+- , cSendDone = cSendDone c' && not done }
++ , cSendDone = cSendDone c' }
+
+why: a CRYPTO frame's own octets come out of the room (review S1)
+- let overhead = 1 + 8 + 2
++ let overhead = 0

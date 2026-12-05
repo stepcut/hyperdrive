@@ -2255,3 +2255,24 @@ Where the code differs from the plan's words:
   waits for 3.2: it shows only once part of the ClientHello has been
   sent. A server's guard against Retry packets has no mutant: a server
   already holds its peer's ID, so the next guard drops the Retry too.
+
+### As built: part 3.2 (2026-12-04)
+
+Sending, in `Hyperdrive.QUIC.Connection`: every step but one that
+outputs `TlsProvide` ends with `send`, which builds as many datagrams as
+what is owed and the amplification limit allow, then the 1-RTT ACK
+timer's `Deadline`. 14 tests (`test/SendTests.hs`, which reads each
+unsealed datagram back with our parser and frame decoder), 30 mutants.
+- `Transmit PathInfo [OutDatagram]`; `OutPacket` has the key, the packet
+  number, the unprotected header, the packet number's offset in it, and
+  the payload without the tag.
+- `longHeader` takes a token (a client's Initial) and writes the Length
+  in at least two octets, so padding the last packet never moves its
+  packet number; RFC 9001 Appendix A's packets do the same.
+- `Space` tracks the largest acknowledged packet number, for the packet
+  number's length.
+- A HANDSHAKE_DONE received (client) and one to send (server) were one
+  field; the mutants showed the overload, and they are two.
+- The shell must answer every `TlsProvide` with a `Tls` step, with
+  events or none, since that step is the one that sends (review E4).
+- RFC 9000 §14.1#1 (a client pads its Initials) is MECHANICAL now.

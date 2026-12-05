@@ -271,10 +271,12 @@ packetNumberLengthFor pn largestAcked = go 1
       | 2 * unacked < 1 `shiftL` (8 * n) = n
       | otherwise = go (n + 1)
 
--- | A long header up to and including the packet number, for the
--- packets a server sends: Initial (with an empty token) and Handshake.
--- The Length counts the packet number and the payload that follows,
--- authentication tag included.
+-- | A long header up to and including the packet number: Initial (with
+-- its token, empty from a server) or Handshake. The Length counts the
+-- packet number and the payload that follows, authentication tag
+-- included, and takes at least two octets, so padding a packet up to
+-- 16383 octets does not move its packet number (RFC 9001 Appendix A's
+-- packets do the same).
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2
 -- # The value
@@ -285,16 +287,17 @@ packetNumberLengthFor pn largestAcked = go 1
 -- # to 0; clients that receive an Initial packet with a non-zero Token
 -- # Length field MUST either discard the packet or generate a
 -- # connection error of type PROTOCOL_VIOLATION.
-longHeader :: PacketType -> ByteString -> ByteString -> Int -> Word64 -> Int -> ByteString
-longHeader ty dcid scid pnLen pn payloadLen = B.concat
+longHeader :: PacketType -> ByteString -> ByteString -> ByteString -> Int -> Word64 -> Int -> ByteString
+longHeader ty dcid scid token pnLen pn payloadLen = B.concat
   [ B.singleton (0xc0 .|. typeBits `shiftL` 4 .|. fromIntegral (pnLen - 1))
   , word32 version1
   , B.singleton (fromIntegral (B.length dcid)), dcid
   , B.singleton (fromIntegral (B.length scid)), scid
-  , if ty == Initial then encodeVarint 0 else B.empty
-  , encodeVarint (fromIntegral (pnLen + payloadLen))
+  , if ty == Initial then encodeVarint (fromIntegral (B.length token)) <> token else B.empty
+  , encodeVarintLength (max 2 (varintLength len)) len
   , truncatedPn pnLen pn ]
   where
+    len = fromIntegral (pnLen + payloadLen)
     typeBits = case ty of
       Initial -> 0
       ZeroRtt -> 1

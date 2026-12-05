@@ -21,6 +21,10 @@ module Hyperdrive.QUIC.Connection.Types
   , Opening(..)
   , OpenPlan(..)
   , DropReason(..)
+    -- * Sending
+  , OutPacket(..)
+  , OutDatagram(..)
+  , datagramSize
     -- * Steps
   , TlsEvent(..)
   , Input(..)
@@ -143,6 +147,28 @@ data DropReason
   deriving (Eq, Show)
 
 ------------------------------------------------------------------------
+-- Sending
+
+-- | A packet the core built, for the shell to seal: the AEAD over the
+-- payload with the header as associated data, then header protection
+-- (RFC 9001 Sections 5.3, 5.4).
+data OutPacket = OutPacket
+  { outKey      :: !KeyId
+  , outNumber   :: !Word64
+  , outHeader   :: !ByteString    -- ^ unprotected, up to and including the packet number
+  , outPnOffset :: !Int           -- ^ where the packet number starts in the header
+  , outPayload  :: !ByteString    -- ^ frames and padding; the 16-octet tag is added in sealing
+  } deriving (Eq, Show)
+
+-- | One UDP datagram: its packets, coalesced in order.
+newtype OutDatagram = OutDatagram [OutPacket]
+  deriving (Eq, Show)
+
+-- | The datagram's size once sealed.
+datagramSize :: OutDatagram -> Int
+datagramSize (OutDatagram ps) = sum [ B.length (outHeader p) + B.length (outPayload p) + 16 | p <- ps ]
+
+------------------------------------------------------------------------
 -- Steps
 
 -- | What TLS answered, through the shell.
@@ -168,7 +194,8 @@ data Input
   deriving (Eq, Show)
 
 data Output
-  = Deadline !Time
+  = Transmit !PathInfo ![OutDatagram]
+  | Deadline !Time
   | InitialKeys !ConnectionId                         -- ^ answered with 'Tls' and both Initial keys
   | TlsProvide !Level !ByteString                     -- ^ CRYPTO octets for TLS, in order
   | DeriveNextKeys !KeyId                             -- ^ answered with 'KeysDerived'

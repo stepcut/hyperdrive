@@ -34,6 +34,7 @@ spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
     [ testProperty "an ACK returns the packets it newly covers, highest first" prop_ackReceived
     , testProperty "an ACK of a packet never sent is refused, the largest sent is not" (once ackUnsent)
     , testProperty "packet numbers are sent in order from 0" (once sentInOrder)
+    , testProperty "the largest acknowledged only grows" (once largestAckedGrows)
     ]
   , testGroup "CRYPTO"
     [ testProperty "pieces in any order are delivered in order, once" prop_cryptoReassembled
@@ -195,6 +196,15 @@ prop_ackReceived = forAll (choose (1, 40)) $ \n ->
            , case ackReceived ranges2 sp' of
                Left e -> counterexample (show e) False
                Right (ps2, _) -> map sentNumber ps2 === reverse (S.toAscList (S.fromList acked2 S.\\ S.fromList acked)) ]
+
+largestAckedGrows :: Property
+largestAckedGrows =
+  let step1 = ackReceived [(3, 5)] (sendN 8)
+      step2 = step1 >>= ackReceived [(1, 1)] . snd
+  in conjoin
+       [ largestAcked (sendN 8) === Nothing
+       , fmap (largestAcked . snd) step1 === Right (Just 5)
+       , fmap (largestAcked . snd) step2 === Right (Just 5) ]
 
 ackUnsent :: Property
 ackUnsent = conjoin

@@ -100,7 +100,7 @@ clientInitial rfc =
   in parsePacket 8 datagram 0 === Parsed Packet
        { packetType = Initial, packetDcid = dcid, packetScid = B.empty, packetToken = B.empty
        , packetNumberOffset = 18, packetEnd = B.length datagram }
-     .&&. longHeader Initial dcid B.empty 4 2 (1162 + 16) === header
+     .&&. longHeader Initial dcid B.empty B.empty 4 2 (1162 + 16) === header
 
 serverInitial :: String -> Property
 serverInitial rfc =
@@ -110,7 +110,7 @@ serverInitial rfc =
   in parsePacket 8 datagram 0 === Parsed Packet
        { packetType = Initial, packetDcid = B.empty, packetScid = scid, packetToken = B.empty
        , packetNumberOffset = 18, packetEnd = B.length datagram }
-     .&&. longHeader Initial B.empty scid 2 1 (0x75 - 2) === header
+     .&&. longHeader Initial B.empty scid B.empty 2 1 (0x75 - 2) === header
 
 retry :: String -> Property
 retry rfc =
@@ -212,7 +212,7 @@ instance Arbitrary Long where
     where cid = B.pack <$> (choose (0, 20) >>= vector)
 
 encodeLong :: Long -> B.ByteString
-encodeLong (Long ty d s n pn payload) = longHeader ty d s n pn payload <> B.replicate payload 0xab
+encodeLong (Long ty d s n pn payload) = longHeader ty d s B.empty n pn payload <> B.replicate payload 0xab
 
 prop_longRoundTrip :: Long -> Property
 prop_longRoundTrip l@(Long ty d s n _ payload) =
@@ -421,7 +421,7 @@ tooShortToSample = conjoin
   , parsePacket 8 (shortOf 19) 0 === Discarded TooShortToSample
   , isParsed (parsePacket 8 (shortOf 20) 0) ]
   where
-    longOf n = longHeader Handshake (B.replicate 8 1) (B.replicate 8 2) 1 0 (n - 1) <> B.replicate (n - 1) 0
+    longOf n = longHeader Handshake (B.replicate 8 1) (B.replicate 8 2) B.empty 1 0 (n - 1) <> B.replicate (n - 1) 0
     shortOf n = B.pack (0x40 : replicate 8 1) <> B.replicate n 0
     isParsed (Parsed _) = property True
     isParsed other = counterexample (show other) False

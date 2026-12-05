@@ -54,6 +54,7 @@ test-suite hyperdrive-quic-tests
                     FrameTests
                     KeysTests
                     PacketTests
+                    SendTests
                     SpaceTests
                     TransportParametersTests
                     VarintTests
