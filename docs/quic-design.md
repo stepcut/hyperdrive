@@ -3159,3 +3159,228 @@ no warnings.
 The design note's Q2 outline, Q4's "Testing", the GOAWAY paragraph and
 the rows of "The interface, checked" are updated to match.
 
+## Part 3.4: the plan (2026-12-05)
+
+3.4 is the differential test of part 2's key handoff. Every part 3.3
+test runs our client against our server: AWS-LC, our core and our shell
+on both sides. So a key installed at the wrong level, direction or
+suite passes there, as long as both sides make the same mistake.
+aioquic 1.3.0 has its own TLS 1.3 and its own QUIC, and its AEAD and
+HKDF come from Python's `cryptography`. A mistake shared by both of our
+sides fails against it.
+
+### What was checked first (2026-12-05)
+
+These come from aioquic 1.3.0's source, as pinned by our nixpkgs, and
+from one sandbox build.
+- **aioquic has no HelloRetryRequest at all.** Its `tls.py` has no
+  code for it.
+  - Its client sends a key share for every group it supports: P-256,
+    P-384, X25519, and X448 when the backend has it.
+  - So our server never needs one, and C6 of the part 3 review (pin the
+    server's group) has nothing to do.
+  - Our client must offer a group aioquic supports first.
+    `defaultConfigSettings` puts X25519MLKEM768 first, which aioquic
+    lacks. Its server then fails silently: `assert shared_key is not
+    None` (`tls.py`) raises an `AssertionError`, which the connection
+    doesn't catch (it catches only `tls.Alert`), so no CONNECTION_CLOSE
+    is sent.
+- **A refusal it does send:** no common ALPN raises
+  `AlertHandshakeFailure`, which closes with CRYPTO_ERROR + 40
+  (0x0128).
+- **Versions:**
+  - aioquic's client sends version 1 Initials and lists versions 1 and
+    2 in `version_information` (RFC 9368). Our server ignores that
+    parameter and stays on version 1.
+  - aioquic's server changes version only when the client sends
+    `version_information`. Ours doesn't.
+  - aioquic checks a peer's `version_information` only when it is
+    present.
+- **Suites:** the three, and `QuicConfiguration.cipher_suites` pins
+  one.
+- **After the handshake** aioquic sends NEW_CONNECTION_ID, as many as
+  our `active_connection_id_limit` allows (2, so one frame). Our core
+  acknowledges and ignores it (D4).
+  - Its server sends HANDSHAKE_DONE.
+  - Its server sends no session tickets unless a
+    `session_ticket_handler` is set.
+  - It has no NEW_TOKEN writer.
+- **Retry:** aioquic's server sends one when started with
+  `retry=True`.
+- **Logs:** `secrets_log_file` writes an SSLKEYLOGFILE, and
+  `quic_logger` writes qlog.
+- **Loopback UDP works inside a Nix build sandbox.** A `runCommand`
+  sent 1500 octets between two sockets on 127.0.0.1. So S4 holds: 3.4
+  can be a flake check.
+- **Our TLS client verifies nothing.** `hd_tls.c` never calls
+  `SSL_CTX_set_verify`, so only aioquic's client checks a chain.
+- **Certificates:**
+  - `ec.pem` is self-signed (CA:TRUE, SAN localhost), so aioquic's
+    client can take it as its `cafile`.
+  - `make-chain` threw away the five-certificate chains' roots, so
+    aioquic cannot verify those.
+
+### The pieces
+
+**The driver** is test-only, per D2: one connection, no endpoint.
+- It lives in a new test suite, `hyperdrive-quic-shell-interop`, which
+  depends on `network` and `process`.
+- **As a server:**
+  - binds 127.0.0.1:0 and waits for the first datagram;
+  - reads its first packet's Destination and Source Connection IDs with
+    `parsePacket`;
+  - makes a `NewConn` with an 8-octet ID of ours and a reset token,
+    then calls `newServer` and `receive`.
+- **As a client:** `newClient` with an 8-octet random Destination
+  Connection ID, server name `localhost`, and X25519 first.
+- **The loop:**
+  - waits on the socket until the earliest `Deadline`, then feeds
+    `Timeout`;
+  - sends each of `Sent`'s datagrams with `sendTo`;
+  - stops at `Closed`, at the peer's report, or after 10 s, which
+    fails with the transcript.
+- **Time and paths:** time is `getMonotonicTimeNSec`, and `PathInfo`
+  comes from the socket's own name and `recvFrom`'s address (IPv4).
+- **The record:** every datagram each way, with its time; the outputs
+  the shell gives back; then `shellConn`'s state, the peer's
+  parameters, the discarded levels, `wipedAtFree`, and `liveKeys` after
+  `closeShell`.
+- **Reuses the harness:** both directions are read back with keys from
+  our own table (`keyFor`). This also opens aioquic's packets, since we
+  hold the read keys. The interop suite then checks the transcript
+  against the `Link`'s invariants:
+  - packet numbers rise;
+  - Initials are padded;
+  - at most 3x before validation;
+  - nothing is sent at a level after its discard;
+  - no packet is left unread.
+
+**`scripts/aioquic-peer`** is Python, run with `python3.withPackages
+(p: [p.aioquic])`.
+- `client PORT` and `server CERT KEY`, with `--suite`, `--cafile`,
+  `--retry` and `--log-dir` (the keylog and qlog, kept for diagnosis).
+- It uses aioquic's asyncio `connect` and `serve`, with ALPN
+  `hq-interop`.
+- It prints `key=value` lines:
+  - `handshake` (completed or the error);
+  - `alpn`, `suite`, `version`;
+  - our transport parameters as aioquic decoded them;
+  - whether HANDSHAKE_DONE arrived (the client's
+    `_handshake_confirmed`);
+  - the close it received.
+- Reading `QuicConnection`'s private `_remote_*` fields ties the script
+  to 1.3.0, which nixpkgs pins.
+
+### The runs (each a tasty test)
+
+1. **aioquic's client to our server, once per suite:**
+   - certificate `ec`, trusted as aioquic's `cafile`;
+   - its report: the handshake completed, ALPN `hq-interop`, the pinned
+     suite, HANDSHAKE_DONE received;
+   - our parameters as it decoded them equal ours (the original
+     Destination Connection ID is its first, the initial Source
+     Connection ID is ours, the reset token, Q13's numbers);
+   - our side: `Confirmed`, Initial and Handshake keys discarded, TLS
+     freed with its secrets wiped, the client's parameters taken;
+   - then aioquic closes, and our core ends `Closed` by `Peer` with
+     NO_ERROR. This is the first CONNECTION_CLOSE in 1-RTT from another
+     implementation.
+2. **aioquic's client to our server with `rsa5-4096`** (6491 octets of
+   DER):
+   - the flight is past 3 x 1200, so our server waits for aioquic's
+     Initial ACKs to grant the rest (C5). aioquic's client pads every
+     datagram that carries an Initial, ACK-only ones included
+     (`packet_builder.py:278`), so each grants 3600 octets;
+   - the limit is now tested against a client that isn't ours, and
+     aioquic checks the whole chain;
+   - this needs the root: `make-chain` gains `NAME.root.pem`, and a new
+     set `interop-rsa5-4096` is made. 3.3c's chains are left alone,
+     since their sizes are in that part's tests.
+3. **Our client to aioquic's server, once per suite:**
+   - its report: the handshake completed, and our client's
+     `initial_source_connection_id` as it decoded it;
+   - our side: `Complete`, then `Confirmed` on HANDSHAKE_DONE; Handshake
+     keys discarded; the server's parameters checked by the core
+     (original and initial IDs);
+   - its NEW_CONNECTION_ID acknowledged and ignored;
+   - our client ends with `Shutdown`. Sending CONNECTION_CLOSE is part
+     4's, so aioquic's script reports at completion and exits without
+     waiting for an idle timeout.
+4. **Our client to aioquic's server with `retry=True`:** a Retry from
+   another implementation. New Initial keys from its Source Connection
+   ID, its token, the same ClientHello from offset 0, and its
+   `retry_source_connection_id` checked.
+5. **Our client offering only ALPN `h3`** to aioquic's `hq-interop`
+   server: aioquic closes in an Initial with handshake_failure, and our
+   core ends `Closed` by `Peer` with 0x0128. This is a CONNECTION_CLOSE
+   received in an Initial. A group mismatch can't be used for this
+   test, because aioquic sends nothing back (above).
+
+aioquic retransmits on its PTO (initial RTT 100 ms). A slow first step
+on our side can bring a second Initial with CRYPTO we already have, and
+the core takes it (the offsets are already received). The allowed drops
+are listed per run (late Initials as `KeysDiscarded`, and duplicates).
+Any other `Dropped` fails the run.
+
+Loss on loopback is practically nil, but nothing recovers from it
+before step 4. A lost datagram ends a run at the 10 s limit with its
+transcript, not as a hang.
+
+### Mutants
+
+These are the mistakes 3.3c can't see, because both of our sides would
+make them:
+- `installed` (the shell's TLS keys) with Read and Write swapped: the
+  client writes with the server's secret and the server reads with it,
+  so our own handshake still completes;
+- the suite of a key made from TLS's secret fixed at AES-128-GCM: our
+  own handshake completes at every pinned suite;
+- `InitialKeys`' role test inverted. RFC 9001 Appendix A through the
+  shell may already catch this; if so, it is recorded as caught there.
+
+`scripts/mutation-test` skips suites marked `buildable: False`, which
+is how the flag below turns this suite off. So these mutants go in
+their own file, run by `scripts/interop-aioquic --mutants`. Whether
+`mutation-test` can take a suite and a file is **to check** when
+building.
+
+### The wiring
+
+- The suite sits behind a flag `interop` (as `ngtcp2` is), so `cabal
+  test` needs no Python. With the flag on, an unset `AIOQUIC_PEER`
+  fails the suite; it is never skipped.
+- `nix develop .#interop` has Python with aioquic, and
+  `scripts/interop-aioquic` runs the suite with the flag.
+- A flake check, `interop-aioquic`, builds `hyperdrive-quic-shell` with
+  the flag and Python as a test tool. Each run takes under a second.
+
+### Not in 3.4
+
+- Loss and retransmission (step 4).
+- A Retry from our server: the endpoint makes Retries (step 5).
+- Sending CONNECTION_CLOSE (part 4).
+- Key update (part 6). aioquic's `request_key_update` will test it
+  then.
+- Tickets and 0-RTT.
+- ngtcp2's client as a second peer (D1's follow-up).
+- A pcap of the transcript for Wireshark, with aioquic's keylog: built
+  only if a failure needs it.
+
+### Decided by the user (2026-12-05)
+
+The user took all three recommendations: the suite goes behind a flag,
+run by a script and a flake check; run 2 uses a new chain that keeps
+its root; run 5 is included. Fable reviews the plan before anything is
+built (`~/src/quic-survey/fable-step2-part3.4-review.md`).
+
+### Questions for the user (answered above)
+
+1. **The suite behind a flag, run by a script and a flake check?**
+   Recommended: yes, as ngtcp2's suites are. The alternative puts
+   Python in every `cabal test`.
+2. **The chain run (2) with a new kept-root chain?** Recommended: yes.
+   It is the only run that tests the amplification limit against
+   another client. The alternative is `ec` only.
+3. **The negative run (5)?** Recommended: yes. It is cheap, and it is
+   the only CONNECTION_CLOSE received in an Initial.
+4. **A review by Fable before building,** as for 3.3c?
