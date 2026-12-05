@@ -150,8 +150,9 @@ hyperdrive-quic          Hyperdrive.QUIC.Varint, .Packet (headers, packet number
                          .Frame, .TransportParameters, .Recovery (RFC 9002),
                          .Congestion (NewReno, then CUBIC), .Stream (reassembly,
                          flow control), .Connection (the pure core), .Endpoint
-                         (the pure endpoint), .Admission, .Shell (the crypto
-                         shell, Q2), .NullCrypto (for tests)
+                         (the pure endpoint), .Admission
+hyperdrive-quic-shell    Hyperdrive.QUIC.Shell (the crypto shell, Q2: IO over
+                         AWS-LC; its own package since step 2 part 3, D3)
 hyperdrive-http3         Hyperdrive.QPACK.*, Hyperdrive.HTTP3.Frame,
                          Hyperdrive.HTTP3.Connection (step)
 hyperdrive-server        Hyperdrive.Server.QUIC (UDP sockets, dispatcher,
@@ -170,11 +171,12 @@ The interfaces are in `docs/quic-interface.hs`, which type-checks
   - Its outputs are plaintext packets to seal, CRYPTO octets for TLS,
     key operations, one deadline, path and stream events, and events
     for the endpoint.
-- **A thin crypto shell** in the same package does only the
-  cryptography, through the C shim: header masks, AEAD open and seal,
-  key derivation and key update, the TLS handshake, random bytes.
-  Tests replace it with `NullCrypto`, which also rewrites buffers in
-  place.
+- **A thin crypto shell** does only the cryptography, through the C
+  shim: header masks, AEAD open and seal, key derivation and key
+  update, the TLS handshake, random bytes. As built (step 2, part 3) it
+  is its own package, `hyperdrive-quic-shell`, and concrete IO over
+  AWS-LC; the `NullCrypto` first planned for tests was dropped (Q4's
+  "Testing").
 - **The endpoint is pure and owned by the dispatcher thread.** It owns
   the routing table, the client's reset tokens, the caps and counts, the
   token buckets, and the stateless replies: Version Negotiation, Retry,
@@ -425,12 +427,21 @@ and randomness given to it.**
   - Initial keys are discarded when the first Handshake packet is
     processed, and no Initial packet is sent after that.
   - Handshake keys are discarded at confirmation.
-- **Testing:** `NullCrypto`, a shell for fuzzing and the simulator, as
-  quiche and neqo have null-protection builds. It rewrites buffers in
-  place like the real one (XOR with a fixed mask), and stands in for TLS
-  with a scripted handshake that carries transport parameters and ALPN.
-  A fixed subset of simulator seeds also runs with the AWS-LC shell, so
-  the TLS glue is exercised under loss (second review SUGGESTION 16).
+- **Testing (revised 2026-12-05, step 2 part 3.3):** the core's tests
+  and its random scenarios run with no crypto at all, since the core is
+  pure and takes keys as `KeyId`s. The shell is tested with AWS-LC on
+  both sides: a harness links two shells through a queue it controls
+  (delivering, holding, reordering, duplicating and corrupting
+  datagrams) and reads every datagram back with the sender's keys.
+  The shell reuses one receive buffer for every datagram, so code
+  keeping a reference into it sees it overwritten in these tests; that
+  was `NullCrypto`'s purpose. The first plan was `NullCrypto`, a
+  null-protection shell for fuzzing and the simulator (as quiche and
+  neqo have), rewriting buffers in place with a scripted TLS; it was
+  dropped when the shell became concrete (part 3.3, the user's
+  decision). The simulator (step 4) runs the AWS-LC shell, so the TLS
+  glue is exercised under loss (second review SUGGESTION 16); if its
+  speed needs a null shell, that is decided then.
 - **Recommended.** Per-packet crypto in Haskell is one of the places
   where Kazu's stack spends time (`crypton`).
 
@@ -953,7 +964,9 @@ user's go-ahead. (b) is kept only if it measures better.
   processed.
   - **"A round trip later":** HTTP/3 asks the QUIC core for an
     ack-eliciting PING (`Probe`) with the first GOAWAY, and sends the
-    second when it's acknowledged (`ProbeAcked`). This is the analogue
+    second when it's acknowledged (`ProbeAcked`). `Probe` is built
+    (step 2, part 3.3c) without its argument; the argument and
+    `ProbeAcked` come with step 4's loss recovery. This is the analogue
     of HTTP/2's GOAWAY + PING. Kazu waits one PTO instead.
 - **Cancellation:**
   - A handler that fails after its response started: `RESET_STREAM`
@@ -1344,20 +1357,21 @@ first.
 
 | behaviour | flow (producer → consumer) |
 |---|---|
-| a new connection (Q2, Q7) | dispatcher: `EDatagram` → `endpointStep` (`admit` with `AdmissionSettings` and `AdmissionState`) → `EMakeIds` → `EndpointShell.makeIds` → `EIdsMade` → `EAccepted NewConn` → driver forks the owner: `newConn`, `Shell.setTransportParameters (ourTransportParameters c)`, then `receive` of the first datagram |
-| a datagram for a connection (Q3) | `EDatagram` → `ERoute` → owner's inbox → `receive`: `DatagramArrived PathInfo`, `headerMask`, `planOpen c PathInfo`, `aeadOpen`, then `PacketOpened` or `PacketUndecryptable` |
+| a new connection (Q2, Q7) | dispatcher: `EDatagram` → `endpointStep` (`admit` with `AdmissionSettings` and `AdmissionState`) → `EMakeIds` → `EndpointShell.makeIds` → `EIdsMade` → `EAccepted NewConn` → driver forks the owner: the shell's `newServer` (`newConn`, `ourTransportParameters` into TLS, `InitialKeys` → `Tls [TlsKeys ...]`), then `receive` of the first datagram |
+| a datagram for a connection (Q3) | `EDatagram` → `ERoute` → owner's inbox → the shell's `receive`: `DatagramArrived PathInfo size`, then for each packet `admitPacket` (`Unmask KeyId`, `Buffer` → `PacketBuffered`, `Refuse` → `PacketDropped`), header protection removed, `planOpen` (`OpenWith KeyId Opening` or `DropPacket` → `PacketDropped`), the AEAD, then `PacketOpened` or `PacketUndecryptable`; a Retry with a good tag → `RetryReceived`; parser discards → `PacketDropped`; each packet's outputs performed before the next |
+| early 1-RTT packets (Q9) | `Buffer` → `PacketBuffered PathInfo Time copy` → (keys in, handshake complete) `Replay` → the shell admits each again once the datagram being read is done |
 | amplification credit (Q10) | `DatagramArrived PathInfo size` counts for a path the core already has; a new address gets a path only after an authenticated packet (`PathNew`) |
-| sealing, coalescing, GSO batches (Q4, Q16) | `Transmit PathId [OutDatagram]` → `perform` → `Shell.sealPacket` for each packet, joined in order → driver `sendmsg` → `Sent` or `SendFailed` |
-| the TLS handshake (Q2) | `TlsProvide` → `perform` → `Shell.tlsProvide` → `Tls [TlsEvent]` (send octets, keys as `KeyHandle`s, ALPN and the client's parameters, alerts) |
-| key update and limits (Q4) | `DeriveNextKeys h` → `perform` → `Shell.nextKeys` → `KeysDerived old new`; `KeysDiscard` → `Shell.discardKeys`; `PacketUndecryptable` counts toward the integrity limit; the core chooses handles in `planOpen` and `OutPacket.outKey` |
-| HANDSHAKE_DONE, confirmation (Q4) | `HandshakeConfirmed` → `perform` → `Shell.tlsFree`; `ToEndpoint HandshakeDone` → handshake count |
+| sealing, coalescing, GSO batches (Q4, Q16) | `Transmit PathId [OutDatagram]` → the shell seals each packet (AEAD, then header protection), joined in order → the entry point's `Sent` datagrams → driver `sendmsg` → `Sent` or `SendFailed`; a step's `KeysDiscard` after its `Transmit` |
+| the TLS handshake (Q2) | `TlsProvide` → the shell's TLS → `Tls [TlsEvent]` (keys as `KeyId`s, then send octets, then ALPN and the peer's parameters; or an alert, or `TlsFailed`) |
+| key update and limits (Q4) | `DeriveNextKeys k` → the shell → `KeysDerived old new`; `KeysDiscard k` → the shell frees them; `PacketUndecryptable` counts toward the integrity limit; the core chooses keys in `admitPacket`, `planOpen` and `OutPacket.outKey` |
+| HANDSHAKE_DONE, confirmation (Q4) | `HandshakeConfirmed` → the shell frees TLS (at a server); `ToEndpoint HandshakeCompleted` → handshake count |
 | time, one deadline (Q2, Q15) | dispatcher stamps `Time` → every step; `Deadline` and `H3Deadline` → owner waits for the earlier → `Timeout`, `H3Tick` |
-| randomness (Q2) | `entropyWanted` → `Shell.randomBytes` → `Entropy`; HTTP/3: `H3Entropy`; IDs: `EndpointShell.makeIds` |
+| randomness (Q2) | `entropyWanted` → the shell's `RAND_bytes` → `Entropy` (not built yet); HTTP/3: `H3Entropy`; IDs: `EndpointShell.makeIds` |
 | our IDs, routed before announced (Q3, Q5) | `ToEndpoint (WantIds n)` → dispatcher's inbox (wakes it) → `EMakeIds` → `makeIds` → `EIdsMade` (routes inserted) → `EGiveIds` → owner's inbox → `LocalIds` |
 | retiring an ID one PTO later (Q9) | `ToEndpoint (RetireId cid)` → route removed |
 | the client's original ID routed until close (Q3) | inserted with `EAccepted` (keyed by address and ID); removed on `ConnClosed` |
 | the client's reset tokens (Q6) | `ToEndpoint (PeerToken path token add)`, when we first send with that client ID and for each new remote address; removed when it's retired |
-| detecting the client's reset (Q6) | unroutable `EDatagram` → `EResetDetected` → owner's inbox → `PeerReset`; or `PacketUndecryptable`'s last 16 octets, checked by the core |
+| detecting the client's reset (Q6) | unroutable `EDatagram` → `EResetDetected` → owner's inbox → `PeerReset`; or, in the shell's walk, the datagram's last 16 octets where it gives `PacketUndecryptable`, `PacketDropped TooShortToSample` or `PacketDropped WrongConnectionId` → `PeerReset` (step 5) |
 | our stateless replies (Q6-Q8) | `endpointStep` → `ESend PathInfo StatelessReply` → `EndpointShell.buildReply` (and `resetTokenFor`) → `sendmsg` |
 | tokens (Q7) | `EOpenToken IncomingId` → `EndpointShell.openToken` → `ETokenOpened IncomingId TokenCheck` → `admit` (`CloseInvalidToken` for a bad Retry token) |
 | drops counted (Q8, Q9, operations) | endpoint: `EDropped DropCause`; `ETruncated` for `MSG_TRUNC`; connection: `Dropped DropReason` |
@@ -1367,7 +1381,7 @@ first.
 | stream credit returned (Missing 2) | `HandlerDone` → `ToQuic (StreamRelease)`; a stream HTTP/3 refuses or abandons without a handler also gets `StreamRelease`, exactly once per stream |
 | priorities (Q17) | PRIORITY_UPDATE or the field → `h3Step` → `ToQuic (StreamPriority)` |
 | resets and STOP_SENDING both ways (Q17, §3.5) | `StreamReset`, `StopSending` in; `StreamResetByPeer`, `StreamStopSending` out → `RequestAborted` |
-| the GOAWAY round trip (Q17) | `h3Step` → `ToQuic (Probe n)` → `ProbeAcked n` → `FromQuic` → second GOAWAY |
+| the GOAWAY round trip (Q17) | `h3Step` → `ToQuic Probe` (built in 3.3c, without an argument); step 4 adds `Probe n` → `ProbeAcked n` → `FromQuic` → second GOAWAY |
 | closing, draining, why (§10.2) | `Closing`, `Draining` → owner keeps running → `Closed CloseReason` → `ToEndpoint ConnClosed` |
 | shutdown (operations) | `Shutdown`, `H3Shutdown`, `EShutdown` (`admit` sees `shuttingDown`) |
 | an owner's death (operations) | `ToEndpoint ConnClosed` from a `finally` |
@@ -3074,3 +3088,74 @@ Where it differs from the plan and the review:
   §6), as has happened before. They are now copied from the RFC. The
   `bogusInFront` test now cites §12.2's receiver requirement, and the
   shell's `walk` cites it as the implementation.
+
+### As built: part 3.3d (2026-12-05)
+
+`docs/quic-interface.hs` now has the shapes step 2 built, and keeps the
+design for what it hasn't (paths, streams, the endpoint, HTTP/3).
+`nix develop -c ghc -fno-code -Wall docs/quic-interface.hs` passes with
+no warnings.
+- **Gone:** the `Shell m` record, `NullCrypto`, `receive` and `perform`
+  over it, `KeyHandle`, `PacketNumber`, `ProbeAcked`.
+- **The shell's real API:** `ShellConfig`, `newShellConfig`, `Shell`,
+  `Sent`, `newServer`, the shell's `newClient` (primed in the file,
+  where the core's has the name), `receive`, `input`, `closeShell`.
+- **The core:** `newConn` returns its first outputs; `newClient` and
+  `ClientStart` are added; `admitPacket` and `planOpen` have their
+  built arguments.
+- **Types brought to what was built:**
+  - `KeyId`, `Generation`, `Admit`, `Opening`;
+  - `Level` is `SpaceKind`;
+  - `OutPacket` has `outPnOffset`;
+  - `DropReason` has its built constructors, with `WrongPath` and
+    `BeforeConfirmation` kept for paths;
+  - `Discard` holds the parser's other discards.
+- **Inputs:** `PacketOpened` and `PacketUndecryptable` carry an
+  `Opening`. Added: `PacketDropped`, `PacketBuffered`, `RetryReceived`,
+  `TlsFailed`, and a nullary `Probe`.
+- **Outputs:** `InitialKeys` and `Replay` are added; `KeysDiscard` and
+  `DeriveNextKeys` take a `KeyId`; `ToEndpoint HandshakeDone` is now
+  `HandshakeCompleted`.
+- **Where the stateless-reset check will go:** in the shell's walk,
+  where it gives `PacketUndecryptable`, `TooShortToSample` or
+  `WrongConnectionId` (G5). It is written on `PacketUndecryptable`.
+- **`Transmit` keeps `PathId`.** Its comment says step 2 names the path
+  by `PathInfo` until paths are built.
+- **Unbuilt names renamed where they clashed with built ones** (the
+  file is one module):
+  - `Admission`'s `Refuse` is now `Reject`;
+  - `DropCause`'s `Truncated` and `Unparseable` are now
+    `TruncatedDatagram` and `NotQuic`.
+- **Kept as designed:** `EndpointShell` stays a record; step 5 decides
+  whether it becomes concrete IO.
+
+`spike/quic-flows/Flows.hs`:
+- Its glue now follows the built shell:
+  - `start`: transport parameters, then `newConn`'s outputs;
+  - `receive'`: `DatagramArrived`, then each packet of the datagram
+    (packets are joined by `|`), through admit, unmask, plan and open;
+  - parser discards, Retry tags and `Buffer` handled as the shell does;
+  - replays drained after the datagram, and after each other entry.
+- The shell's cryptography is stood in for by a `Crypto` record of log
+  notes. This stand-in belongs to the spike; it is not an interface.
+- New checks:
+  - Initial keys are made before the first datagram;
+  - an early 1-RTT packet is buffered, then replayed and opened after
+    the Finished;
+  - a five-packet datagram gives, in order: too short, undecryptable,
+    no keys, not ours, opened;
+  - a Retry with a good tag reaches the core, and one with a bad tag is
+    dropped.
+- GOAWAY's check is now only that HTTP/3's `Probe` reaches the core.
+- 6 scenarios and 25 checks pass, and every input constructor is
+  delivered.
+- Four planted mistakes each fail it:
+  - a walk that stops at the first packet (two checks, and
+    `PacketUndecryptable` never delivered);
+  - a dropped `Replay` (one check);
+  - an extra output (a compile error);
+  - an extra input (reported).
+
+The design note's Q2 outline, Q4's "Testing", the GOAWAY paragraph and
+the rows of "The interface, checked" are updated to match.
+

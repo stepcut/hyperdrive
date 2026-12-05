@@ -6,9 +6,12 @@
 step 0; "The interface, checked").
 
 The glue below is the real wiring: the dispatcher's handling of the
-endpoint's outputs, the owner's handling of the core's and HTTP/3's
-outputs, and the shells' calls. The endpoint, the connection core and
-HTTP/3's step are scripted stubs. Two mechanical checks:
+endpoint's outputs, the connection shell's walk of a datagram and its
+performing of the core's outputs (as hyperdrive-quic-shell does them,
+part 3.3d), the owner's handling of the rest and of HTTP/3's outputs.
+The endpoint, the connection core and HTTP/3's step are scripted stubs,
+and the shell's cryptography is stood in for: the spike checks the
+wiring, not AWS-LC. Two mechanical checks:
 
 * Every output type is consumed by a `case` with no catch-all pattern,
   compiled with -Werror, so an output nobody handles fails to compile.
@@ -45,11 +48,13 @@ deriving instance Data ConnectionId
 deriving instance Data ResetToken
 deriving instance Data StreamId
 deriving instance Data ErrorCode
-deriving instance Data PacketNumber
-deriving instance Data Level
+deriving instance Data SpaceKind
 deriving instance Data Priority
-deriving instance Data KeyHandle
+deriving instance Data KeyId
 deriving instance Data Direction
+deriving instance Data Generation
+deriving instance Data Opening
+deriving instance Data Discard
 deriving instance Data TlsEvent
 deriving instance Data OutPacket
 deriving instance Data OutDatagram
@@ -74,9 +79,14 @@ deriving instance Data H3Output
 ------------------------------------------------------------------------
 -- The world: queues instead of threads, so every run is deterministic
 
+-- | A packet in the spike is a string: its first character says what
+-- it is ('I', 'H', 'S' for 1-RTT, 'R' for a Retry), and a datagram's
+-- packets are joined by '|'. One character is too short to sample.
 data CoreStub = CoreStub
-  { csStep   :: Input -> IO [Output]
-  , csPlan   :: PathInfo -> Level -> B.ByteString -> OpenPlan
+  { csStart  :: [Output]                               -- `newConn`'s
+  , csStep   :: Input -> IO [Output]
+  , csAdmit  :: B.ByteString -> IO Admit
+  , csPlan   :: B.ByteString -> OpenPlan
   , csWanted :: IO Int
   , csParams :: B.ByteString
   }
@@ -93,6 +103,7 @@ data Owner = Owner
   , oActive    :: IORef (Maybe PathId)
   , oValidated :: IORef (S.Set PathId)
   , oAlive     :: IORef Bool
+  , oReplays   :: IORef [(PathInfo, Time, B.ByteString)]   -- waiting for the datagram being read
   }
 
 data OwnerMsg = MDatagram PathInfo B.ByteString | MInput Input
@@ -121,18 +132,36 @@ count :: World -> String -> IO ()
 count w k = modifyIORef' (wCounts w) (M.insertWith (+) k 1)
 
 ------------------------------------------------------------------------
--- Null shells (tests' shells: no real crypto)
+-- The connection shell's cryptography, stood in for, and the endpoint's
+-- null shell
 
-connShell :: World -> Shell IO
-connShell w = Shell
-  { headerMask   = \_ _ -> pure (B.replicate 5 '\0')
-  , aeadOpen     = \_ _ _ ct -> pure (if B.take 1 ct == B.pack "U" then Nothing else Just ct)
-  , sealPacket   = \p -> do note w "sealPacket"; pure (outHeader p <> outPayload p)
-  , nextKeys     = \(KeyHandle k) -> do note w "nextKeys"; pure (KeyHandle (k + 1))
-  , discardKeys  = \_ -> note w "discardKeys"
-  , setTransportParameters = \tp -> note w ("setTransportParameters " ++ B.unpack tp)
+-- | What hyperdrive-quic-shell does with AWS-LC, as notes in the log.
+data Crypto = Crypto
+  { setTransportParameters :: B.ByteString -> IO ()
+  , initialKeys  :: ConnectionId -> IO (KeyId, KeyId)
+  , unmask       :: KeyId -> B.ByteString -> IO ()
+  , open         :: KeyId -> B.ByteString -> IO (Maybe B.ByteString)
+  , seal         :: OutPacket -> IO B.ByteString
+  , nextKeys     :: KeyId -> IO KeyId
+  , freeKeys     :: KeyId -> IO ()
+  , tlsProvide   :: Level -> B.ByteString -> IO [TlsEvent]
+  , tlsFree      :: IO ()
+  , retryTagOk   :: B.ByteString -> Bool
+  , randomBytes  :: Int -> IO B.ByteString
+  }
+
+crypto :: World -> Crypto
+crypto w = Crypto
+  { setTransportParameters = \tp -> note w ("setTransportParameters " ++ B.unpack tp)
+  , initialKeys  = \_ -> do note w "initialKeys"; pure (KeyId 1, KeyId 2)
+  , unmask       = \_ _ -> note w "unmask"
+  , open         = \_ d -> pure (if B.take 1 (B.drop 1 d) == B.pack "U" then Nothing else Just (B.drop 1 d))
+  , seal         = \p -> do note w "seal"; pure (outHeader p <> outPayload p)
+  , nextKeys     = \(KeyId k) -> do note w "nextKeys"; pure (KeyId (k + 1))
+  , freeKeys     = \_ -> note w "freeKeys"
   , tlsProvide   = \l b -> do note w "tlsProvide"; wTls w l b
   , tlsFree      = note w "tlsFree"
+  , retryTagOk   = (== B.pack "Rgood")
   , randomBytes  = \n -> pure (B.replicate n 'r')
   }
 
@@ -162,7 +191,7 @@ deliver w h i = do
       when alive $ do
         wanted <- csWanted (oCore o)
         when (wanted > 0) $ do
-          e <- randomBytes (connShell w) wanted
+          e <- randomBytes (crypto w) wanted
           seen w "Input" (Entropy e)
           _ <- csStep (oCore o) (Entropy e)
           pure ()
@@ -175,44 +204,81 @@ deliver w h i = do
           pure []
         mapM_ (output w h o) outs
 
--- | The owner's `receive`: header mask, `planOpen`, AEAD, then the core.
+-- | The shell's `newServer`: our transport parameters into TLS, then
+-- `newConn`'s outputs performed.
+start :: World -> ConnHandle -> Owner -> IO ()
+start w h o = do
+  setTransportParameters (crypto w) (csParams (oCore o))
+  mapM_ (output w h o) (csStart (oCore o))
+  drainReplays w h o
+
+-- | The shell's `receive`: `DatagramArrived`, then each packet in turn,
+-- its outputs performed before the next is admitted, then the replays.
 receive' :: World -> ConnHandle -> PathInfo -> B.ByteString -> IO ()
 receive' w h p d = do
   owners <- readIORef (wOwners w)
   forM_ (M.lookup h owners) $ \o -> do
     deliver w h (DatagramArrived p (B.length d))
-    let sh = connShell w
-        lvl = case B.take 1 d of
-          s | s == B.pack "I" -> Initial
-            | s == B.pack "H" -> Handshake
-            | otherwise       -> OneRtt
-    _ <- headerMask sh (KeyHandle 0) d
-    case csPlan (oCore o) p lvl d of
-      DropPacket r -> seenDrop r
-      OpenWith k pn -> aeadOpen sh k pn B.empty (B.drop 1 d) >>= \case
-        Just pt -> deliver w h (PacketOpened p lvl pn pt)
-        Nothing -> deliver w h (PacketUndecryptable p lvl True (B.takeEnd 16 d))
-  where seenDrop r = count w ("Dropped " ++ show r)
+    t <- readIORef (wTime w)
+    mapM_ (packet w h o p t) (B.split '|' d)
+    drainReplays w h o
 
--- | Every output of the core, consumed. No catch-all: -Werror makes a
--- new constructor without a consumer a compile error.
+-- | One packet: a parser discard, a Retry, or admitted by the core,
+-- unmasked, planned and opened. The walk goes on whatever happens.
+packet :: World -> ConnHandle -> Owner -> PathInfo -> Time -> B.ByteString -> IO ()
+packet w h o p t d
+  | B.length d < 2 = deliver w h (PacketDropped TooShortToSample)
+  | B.take 1 d == B.pack "R" =
+      deliver w h $ if retryTagOk (crypto w) d
+        then RetryReceived (ConnectionId (B.pack "rscid")) (B.pack "token")
+        else PacketDropped RetryDiscarded
+  | otherwise = csAdmit (oCore o) d >>= \case
+      Refuse r -> deliver w h (PacketDropped r)
+      Buffer -> deliver w h (PacketBuffered p t (B.copy d))
+      Unmask k -> do
+        unmask (crypto w) k d
+        case csPlan (oCore o) d of
+          DropPacket r -> deliver w h (PacketDropped r)
+          OpenWith k' op -> open (crypto w) k' d >>= \case
+            Just pt -> deliver w h (PacketOpened p op pt)
+            Nothing -> deliver w h (PacketUndecryptable p op)
+
+-- | Replays wait until the datagram being read is done; each is admitted
+-- again, at the time it arrived, and not counted as a datagram again.
+drainReplays :: World -> ConnHandle -> Owner -> IO ()
+drainReplays w h o = readIORef (oReplays o) >>= \case
+  [] -> pure ()
+  (p, t, d) : rest -> do
+    writeIORef (oReplays o) rest
+    packet w h o p t d
+    drainReplays w h o
+
+-- | Every output of the core, consumed: the shell performs the first
+-- group, stepping the core with each answer; the owner takes the rest.
+-- No catch-all: -Werror makes a new constructor without a consumer a
+-- compile error.
 output :: World -> ConnHandle -> Owner -> Output -> IO ()
 output w h o = \case
+  -- the shell's
   Transmit pid ds -> do
     paths <- readIORef (oPaths o)
     case M.lookup pid paths of
       Nothing -> note w ("Transmit on unknown path " ++ show pid)
       Just p -> do
-        sent <- mapM (\(OutDatagram ps) -> B.concat <$> mapM (sealPacket (connShell w)) ps) ds
+        sent <- mapM (\(OutDatagram ps) -> B.concat <$> mapM (seal (crypto w)) ps) ds
         let (ok, rest) = span ((<= wSendMax w) . B.length) sent
         modifyIORef' (wSocket w) (++ map ((,) p) ok)
         deliver w h (Sent pid (length ok))
         unless (null rest) $ deliver w h (SendFailed pid MessageTooLarge)
+  InitialKeys d -> initialKeys (crypto w) d >>= \(r, wr) ->
+    deliver w h (Tls [TlsKeys InitialSpace Read r, TlsKeys InitialSpace Write wr])
+  TlsProvide l b -> tlsProvide (crypto w) l b >>= deliver w h . Tls
+  DeriveNextKeys k -> nextKeys (crypto w) k >>= deliver w h . KeysDerived k
+  KeysDiscard k -> freeKeys (crypto w) k
+  HandshakeConfirmed -> tlsFree (crypto w)
+  Replay ps -> modifyIORef' (oReplays o) (++ ps)
+  -- the owner's
   Deadline t -> modifyIORef' (oDeadline o) (\(_, b) -> (Just t, b))
-  TlsProvide l b -> tlsProvide (connShell w) l b >>= deliver w h . Tls
-  DeriveNextKeys k -> nextKeys (connShell w) k >>= deliver w h . KeysDerived k
-  KeysDiscard k -> discardKeys (connShell w) k
-  HandshakeConfirmed -> tlsFree (connShell w)
   PathNew pid p -> modifyIORef' (oPaths o) (M.insert pid p)
   PathValidated pid -> modifyIORef' (oValidated o) (S.insert pid)
   PathActive pid -> writeIORef (oActive o) (Just pid)
@@ -223,7 +289,6 @@ output w h o = \case
   x@StreamAcknowledged{} -> toH3 w h o (FromQuic x)
   x@StreamResetByPeer{} -> toH3 w h o (FromQuic x)
   x@StreamStopSending{} -> toH3 w h o (FromQuic x)
-  x@ProbeAcked{} -> toH3 w h o (FromQuic x)
   Dropped r -> count w ("Dropped " ++ show r)
   ToEndpoint e -> toEndpoint w h e
   Closing _ -> note w "closing"
@@ -278,8 +343,8 @@ endpoint w i = do
     EAccepted nc p d -> do
       o <- wFactory w nc
       modifyIORef' (wOwners w) (M.insert (ncHandle nc) o)
-      setTransportParameters (connShell w) (csParams (oCore o))
-      e <- randomBytes (connShell w) 16
+      start w (ncHandle nc) o
+      e <- randomBytes (crypto w) 16
       toH3 w (ncHandle nc) o (H3Entropy e)
       receive' w (ncHandle nc) p d
     EGiveIds h ids -> ownerInbox h (MInput (LocalIds ids))
@@ -305,7 +370,7 @@ settle w = do
     writeIORef (oInbox o) []
     forM_ ms $ \case
       MDatagram p d -> receive' w h p d
-      MInput i -> deliver w h i
+      MInput i -> deliver w h i >> drainReplays w h o
     pure (not (null ms))) owners
   more <- not . null <$> readIORef (wEInbox w)
   when (busy || more) (settle w)
@@ -327,6 +392,7 @@ advance w t = do
     when (maybe False (<= t) q) $ do
       modifyIORef' (oDeadline o) (\(_, b) -> (Nothing, b))
       deliver w h Timeout
+      drainReplays w h o
     when (maybe False (<= t) hd) $ do
       modifyIORef' (oDeadline o) (\(a, _) -> (a, Nothing))
       toH3 w h o H3Tick
@@ -368,9 +434,27 @@ newWorld f ep = do
 mkOwner :: CoreStub -> H3Stub -> (H3Output -> IO [H3Input]) -> IO Owner
 mkOwner c h3 hd = Owner c h3 hd <$> newIORef [] <*> newIORef (Nothing, Nothing)
   <*> newIORef M.empty <*> newIORef Nothing <*> newIORef S.empty <*> newIORef True
+  <*> newIORef []
 
-openAll :: PathInfo -> Level -> B.ByteString -> OpenPlan
-openAll _ _ _ = OpenWith (KeyHandle 1) (PacketNumber 0)
+levelOf :: B.ByteString -> Level
+levelOf d = case B.take 1 d of
+  s | s == B.pack "I" -> InitialSpace
+    | s == B.pack "H" -> HandshakeSpace
+    | otherwise       -> ApplicationSpace
+
+openingOf :: B.ByteString -> Opening
+openingOf d = Opening (levelOf d) 0 Current 0 (ConnectionId B.empty)
+
+admitAll :: B.ByteString -> IO Admit
+admitAll _ = pure (Unmask (KeyId 1))
+
+openAll :: B.ByteString -> OpenPlan
+openAll d = OpenWith (KeyId 1) (openingOf d)
+
+core0 :: CoreStub
+core0 = CoreStub
+  { csStart = [], csStep = \_ -> pure [], csAdmit = admitAll, csPlan = openAll
+  , csWanted = pure 0, csParams = B.empty }
 
 -- | An endpoint that accepts the first datagram from pathA, routes the
 -- rest to connection 1, and answers owners' events.
@@ -386,7 +470,7 @@ simpleEndpoint accepted = \case
          else writeIORef accepted True >> pure [EAccepted (newConnFor pathA) pathA (B.pack "Ifirst")]
   EEvent h (WantIds n) -> pure [EMakeIds h n]
   EEvent _ _ -> pure []
-  ETruncated _ -> pure [EDropped Truncated]
+  ETruncated _ -> pure [EDropped TruncatedDatagram]
   ETokenOpened _ _ -> pure []
   ETick -> pure []
   EShutdown -> pure []
@@ -404,35 +488,56 @@ scenarios :: IORef [String] -> IORef (S.Set String) -> IO ()
 scenarios failures allSeen = do
   let done w = readIORef (wSeen w) >>= \s -> modifyIORef' allSeen (S.union s)
 
-  -- 1-3. a new connection, its handshake, our IDs, key update
+  -- 1-3. a new connection, its handshake, early 1-RTT, our IDs, key update
   do accepted <- newIORef False
      got <- newIORef []
-     let core = CoreStub
-           { csStep = \i -> do
+     oneRttKeys <- newIORef False
+     let isDone = \case
+           TlsDone{} -> True
+           _ -> False
+         core = core0
+           { csStart = [InitialKeys (ConnectionId (B.pack "odcid"))]
+           , csStep = \i -> do
                modifyIORef' got (showConstr (toConstr i) :)
-               pure $ case i of
-                 PacketOpened _ Initial _ _ ->
-                   [PathNew (PathId 0) pathA, PathActive (PathId 0), TlsProvide Initial (B.pack "ch")]
-                 Tls _ -> [ Transmit (PathId 0) [OutDatagram [OutPacket (KeyHandle 1) (PacketNumber 0) (B.pack "H") (B.pack "sh")]]
-                          , HandshakeConfirmed, ToEndpoint HandshakeDone, ToEndpoint (WantIds 3)
-                          , PathValidated (PathId 0), Deadline (Time 100) ]
-                 Timeout -> [DeriveNextKeys (KeyHandle 5)]
-                 KeysDerived _ _ -> [KeysDiscard (KeyHandle 4)]
-                 _ -> []
-           , csPlan = openAll, csWanted = pure 8, csParams = B.pack "tp" }
+               case i of
+                 PacketOpened _ op pt -> case opLevel op of
+                   InitialSpace -> pure [PathNew (PathId 0) pathA, PathActive (PathId 0), TlsProvide InitialSpace (B.pack "ch")]
+                   HandshakeSpace -> do
+                     -- the client's Finished: 1-RTT keys in, the early packet replayed
+                     writeIORef oneRttKeys True
+                     pure [Replay [(pathA, Time 0, B.pack "Searly")]]
+                   ApplicationSpace -> do
+                     modifyIORef' got (("1-RTT " ++ B.unpack pt) :)
+                     pure []
+                 Tls evs | any isDone evs ->
+                   pure [ Transmit (PathId 0) [OutDatagram [OutPacket (KeyId 3) 0 (B.pack "H") 1 (B.pack "sh")]]
+                        , HandshakeConfirmed, KeysDiscard (KeyId 1), ToEndpoint HandshakeCompleted, ToEndpoint (WantIds 3)
+                        , PathValidated (PathId 0), Deadline (Time 100) ]
+                 Timeout -> pure [DeriveNextKeys (KeyId 5)]
+                 KeysDerived _ _ -> pure [KeysDiscard (KeyId 4)]
+                 _ -> pure []
+           , csAdmit = \d -> do
+               keys <- readIORef oneRttKeys
+               pure (if levelOf d == ApplicationSpace && not keys then Buffer else Unmask (KeyId 1))
+           , csWanted = pure 8, csParams = B.pack "tp" }
      w0 <- newWorld (\_ -> mkOwner core noH3 (\_ -> pure [])) (simpleEndpoint accepted)
-     let w = w0 { wTls = \_ _ -> pure [TlsSend Handshake (B.pack "sh"), TlsKeys OneRtt Write (KeyHandle 5), TlsDone (B.pack "h3") (B.pack "tp")] }
+     let w = w0 { wTls = \_ _ -> pure [TlsSend HandshakeSpace (B.pack "sh"), TlsKeys ApplicationSpace Write (KeyId 5), TlsDone (B.pack "h3") (B.pack "tp")] }
      arrive w pathA "Ihello"
+     arrive w pathA "Searly"
+     arrive w pathA "Hfinished"
      advance w (Time 200)
      gs <- readIORef got
      logs <- readIORef (wLog w)
      check failures "new connection: transport parameters set" ("setTransportParameters tp" `elem` logs)
+     check failures "new connection: Initial keys made before the first datagram" ("initialKeys" `elem` logs && "Tls" `elem` gs)
      check failures "new connection: first datagram opened" ("PacketOpened" `elem` gs)
+     check failures "early 1-RTT: buffered before its keys" ("PacketBuffered" `elem` gs)
+     check failures "early 1-RTT: replayed and opened after the Finished" ("1-RTT early" `elem` gs)
      check failures "handshake: TLS events reach the core" ("Tls" `elem` gs)
      check failures "handshake: TLS freed at confirmation" ("tlsFree" `elem` logs)
      check failures "our IDs: LocalIds delivered" ("LocalIds" `elem` gs)
      check failures "key update: KeysDerived delivered" ("KeysDerived" `elem` gs)
-     check failures "key update: old keys discarded" ("discardKeys" `elem` logs)
+     check failures "key update: old keys freed" ("freeKeys" `elem` logs)
      check failures "entropy topped up" ("Entropy" `elem` gs)
      sock <- readIORef (wSocket w)
      check failures "handshake: sealed and sent" (not (null sock))
@@ -441,17 +546,16 @@ scenarios failures allSeen = do
   -- 4. migration and contextPeer; send failure
   do accepted <- newIORef True
      got <- newIORef []
-     let core = CoreStub
+     let core = core0
            { csStep = \i -> do
                modifyIORef' got (showConstr (toConstr i) :)
                pure $ case i of
-                 PacketOpened p OneRtt _ _ | p == pathB ->
+                 PacketOpened p op _ | p == pathB && opLevel op == ApplicationSpace ->
                    [PathNew (PathId 1) pathB, PathActive (PathId 1)
-                   , Transmit (PathId 1) [OutDatagram [OutPacket (KeyHandle 1) (PacketNumber 9) (B.pack "S") (B.replicate 2000 'x')]] ]
-                 PacketOpened p OneRtt _ pt | p == pathA && pt == B.pack "validated" ->
+                   , Transmit (PathId 1) [OutDatagram [OutPacket (KeyId 1) 9 (B.pack "S") 1 (B.replicate 2000 'x')]] ]
+                 PacketOpened p op pt | p == pathA && opLevel op == ApplicationSpace && pt == B.pack "validated" ->
                    [PathValidated (PathId 1), PathAbandoned (PathId 0)]
-                 _ -> []
-           , csPlan = openAll, csWanted = pure 0, csParams = B.empty }
+                 _ -> [] }
      o <- mkOwner core noH3 (\_ -> pure [])
      writeIORef (oPaths o) (M.singleton (PathId 0) pathA)
      writeIORef (oActive o) (Just (PathId 0))
@@ -468,13 +572,13 @@ scenarios failures allSeen = do
      check failures "send failure: SendFailed delivered" ("SendFailed" `elem` gs)
      done w
 
-  -- 5. the client's reset, our replies, tokens, drops
+  -- 5. the client's reset, our replies, tokens, drops, a Retry, the walk
   do accepted <- newIORef True
      got <- newIORef []
-     let core = CoreStub
+     let core = core0
            { csStep = \i -> modifyIORef' got (showConstr (toConstr i) :) >> pure []
-           , csPlan = \_ l _ -> if l == Handshake then DropPacket NoKeysYet else OpenWith (KeyHandle 1) (PacketNumber 0)
-           , csWanted = pure 0, csParams = B.empty }
+           , csAdmit = \d -> pure (if d == B.pack "Snot-ours" then Refuse WrongConnectionId else Unmask (KeyId 1))
+           , csPlan = \d -> if levelOf d == HandshakeSpace then DropPacket NoKeysYet else openAll d }
      o <- mkOwner core noH3 (\_ -> pure [])
      let ep = \case
            EDatagram p d
@@ -487,35 +591,42 @@ scenarios failures allSeen = do
      w <- newWorld (\_ -> pure o) ep
      modifyIORef' (wOwners w) (M.insert h1 o)
      arrive w pathA "reset"
-     arrive w pathA "SUndecryptable-by-the-null-shell"
-     arrive w pathA "Hwithout-keys"
+     -- one datagram: each packet reported, the walk going on (RFC 9000 §12.2)
+     before <- length <$> readIORef got
+     arrive w pathA "x|SUndecryptable-by-the-stand-in|Hwithout-keys|Snot-ours|Sfine"
+     now' <- readIORef got
+     let walked = reverse (take (length now' - before) now')
+     arrive w pathA "Rgood"
+     arrive w pathA "Rbad"
      arrive w pathA "token"
      arrive w pathA (replicate 3000 'x')
      gs <- readIORef got
      counts <- readIORef (wCounts w)
      sock <- readIORef (wSocket w)
      check failures "reset: PeerReset delivered" ("PeerReset" `elem` gs)
-     check failures "undecryptable: reported with the tail" ("PacketUndecryptable" `elem` gs)
-     check failures "planOpen's drop counted" (M.member "Dropped NoKeysYet" counts)
+     check failures "undecryptable: reported" ("PacketUndecryptable" `elem` gs)
+     check failures "the walk: too short, undecryptable, no keys, not ours, then opened"
+       (walked == [ "DatagramArrived", "PacketDropped", "PacketUndecryptable"
+                  , "PacketDropped", "PacketDropped", "PacketOpened" ])
+     check failures "Retry: a good tag reaches the core" ("RetryReceived" `elem` gs)
      check failures "token: opened and answered" (any ((== B.pack "Retry") . snd) sock)
-     check failures "endpoint drops counted" (M.member "BucketEmpty" counts && M.member "Truncated" counts)
+     check failures "endpoint drops counted" (M.member "BucketEmpty" counts && M.member "TruncatedDatagram" counts)
      done w
 
   -- 6. a request with an upload, credit, priority, resets, release
   do accepted <- newIORef True
      got <- newIORef []
      let s = StreamId 0
-         core = CoreStub
+         core = core0
            { csStep = \i -> do
                modifyIORef' got (showConstr (toConstr i) :)
                pure $ case i of
-                 PacketOpened _ _ _ _ ->
+                 PacketOpened _ _ _ ->
                    [ StreamOpened s, StreamData s (B.pack "upload") False
                    , StreamWritable s 1000, StreamAcknowledged s 10
                    , StreamResetByPeer (StreamId 4) (ErrorCode 1)
                    , StreamStopSending (StreamId 8) (ErrorCode 2) ]
-                 _ -> []
-           , csPlan = openAll, csWanted = pure 0, csParams = B.empty }
+                 _ -> [] }
          h3 = H3Stub $ \case
            FromQuic (StreamOpened _) -> pure [NewRequest s (B.pack "GET /"), ToQuic (StreamPriority s (Priority 3 False))]
            FromQuic (StreamData _ d _) -> pure [RequestData s d]
@@ -546,17 +657,14 @@ scenarios failures allSeen = do
   -- 7. timers, GOAWAY's round trip, shutdown and closing
   do accepted <- newIORef True
      got <- newIORef []
-     let core = CoreStub
+     let core = core0
            { csStep = \i -> do
                modifyIORef' got (showConstr (toConstr i) :)
                pure $ case i of
-                 Probe n -> [ProbeAcked n]
                  Shutdown _ -> [Closing (Time 10), Draining (Time 20), Closed (CloseReason Us (ErrorCode 0) Nothing B.empty)]
-                 _ -> []
-           , csPlan = openAll, csWanted = pure 0, csParams = B.empty }
+                 _ -> [] }
          h3 = H3Stub $ \case
-           H3Shutdown -> pure [ToQuic (Probe 1), H3Deadline (Time 5)]
-           FromQuic (ProbeAcked _) -> pure []
+           H3Shutdown -> pure [ToQuic Probe, H3Deadline (Time 5)]
            _ -> pure []
      o <- mkOwner core h3 (\_ -> pure [])
      w <- newWorld (\_ -> pure o) (simpleEndpoint accepted)
@@ -565,16 +673,16 @@ scenarios failures allSeen = do
      advance w (Time 10)
      gs <- readIORef got
      ss <- readIORef (wSeen w)
-     check failures "GOAWAY: the probe is acknowledged back to HTTP/3" ("H3Input.FromQuic" `S.member` ss && "Probe" `elem` gs)
+     -- `ProbeAcked`, the answer that completes GOAWAY's round trip,
+     -- comes with step 4's loss recovery
+     check failures "GOAWAY: HTTP/3's Probe reaches the core" ("Probe" `elem` gs)
      check failures "timers: HTTP/3's deadline fires" ("H3Input.H3Tick" `S.member` ss)
      check failures "closing: ConnClosed reaches the endpoint" ("EInput.EEvent" `S.member` ss)
      done w
 
   -- 8. an owner that dies
   do accepted <- newIORef True
-     let core = CoreStub
-           { csStep = \_ -> throwIO (ErrorCall "a core bug")
-           , csPlan = openAll, csWanted = pure 0, csParams = B.empty }
+     let core = core0 { csStep = \_ -> throwIO (ErrorCall "a core bug") }
      o <- mkOwner core noH3 (\_ -> pure [])
      events <- newIORef []
      let ep = \case

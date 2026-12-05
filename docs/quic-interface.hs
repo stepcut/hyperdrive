@@ -2,7 +2,10 @@
 compiler checks them and every behaviour the note promises can be traced
 to a constructor (the table in the note, "The interface, checked").
 
-Types only; nothing here is implemented. Check with:
+Types only. Where step 2 built a piece (the connection core's
+handshake and the connection's shell), its shape here is the built one,
+brought up to date in part 3.3d (2026-12-05); the rest (paths, streams,
+the endpoint, HTTP/3) is still the design. Check with:
 
   nix develop -c ghc -fno-code -Wall docs/quic-interface.hs
 
@@ -16,10 +19,13 @@ Shape (Q2, decided 2026-12-02):
   step that takes the time and an input, as HTTP/1.1's and HTTP/2's cores
   are. They hold all protocol logic, including which key opens a packet,
   packet-number recovery and key phases.
-* Two thin shells in `hyperdrive-quic` do the cryptography through the C
-  shim, and nothing else: `Shell` for a connection, `EndpointShell` for
-  the endpoint. Tests use `NullCrypto` versions that still rewrite
-  buffers in place.
+* The connection's shell, in its own package `hyperdrive-quic-shell`
+  (part 3, D3), does the cryptography and TLS through `hyperdrive-tls`
+  and AWS-LC, and nothing else. It is concrete IO, not a record of
+  operations with a null version for tests (decided 2026-12-04, part
+  3.3): the core's tests run without crypto, and the shell's with
+  AWS-LC on both sides. The endpoint's shell will live in the same
+  package; its shape below is still the design's.
 * Randomness comes from `RAND_bytes`, through the shells.
 * Time is monotonic nanoseconds, stamped by the dispatcher when
   `recvmsg` returns, and passed to every step.
@@ -28,6 +34,13 @@ module QuicInterface where
 
 import Data.ByteString (ByteString)
 import Data.Word (Word8, Word16, Word32, Word64)
+
+------------------------------------------------------------------------
+-- From the other packages, abstract here
+
+data Packet         -- Hyperdrive.QUIC.Packet: a packet as parsed, header protection still on
+data ConfigSettings -- Hyperdrive.TLS: certificates, groups, suites, ALPN
+data TLSError       -- Hyperdrive.TLS
 
 ------------------------------------------------------------------------
 -- Common types
@@ -55,10 +68,11 @@ newtype ConnectionId = ConnectionId ByteString deriving (Eq, Ord, Show)
 newtype ResetToken = ResetToken ByteString deriving (Eq, Ord, Show)   -- 16 octets
 newtype StreamId = StreamId Word64 deriving (Eq, Ord, Show)
 newtype ErrorCode = ErrorCode Word64 deriving (Eq, Show)
-newtype PacketNumber = PacketNumber Word64 deriving (Eq, Ord, Show)
 
--- | No 0-RTT (excluded).
-data Level = Initial | Handshake | OneRtt deriving (Eq, Ord, Show, Enum, Bounded)
+-- | An encryption level, named by its packet-number space. No 0-RTT
+-- (excluded).
+data SpaceKind = InitialSpace | HandshakeSpace | ApplicationSpace deriving (Eq, Ord, Show, Enum, Bounded)
+type Level = SpaceKind
 
 -- | RFC 9218's two parameters, from `hyperdrive-schedule` (Q1).
 data Priority = Priority { urgency :: Word8, incremental :: Bool } deriving (Eq, Show)
@@ -66,66 +80,71 @@ data Priority = Priority { urgency :: Word8, incremental :: Bool } deriving (Eq,
 ------------------------------------------------------------------------
 -- Keys
 
--- | A handle to one direction's packet-protection key held in C (key,
--- IV, header-protection key). Haskell never sees the secrets (Q4). The
--- core keeps the handles for every level and 1-RTT phase and chooses
--- among them; the shell only uses the handle it is given, so key-phase
--- logic stays in the pure core (third review ERROR 3).
-newtype KeyHandle = KeyHandle Word64 deriving (Eq, Show)
+-- | One direction's packet-protection keys held in C (key, IV,
+-- header-protection key), named by a number the shell allocates from a
+-- counter in its key table and reports in `TlsKeys` and `KeysDerived`.
+-- Haskell never sees the secrets (Q4). The core keeps the names for
+-- every level and 1-RTT generation and chooses among them; the shell
+-- only uses the one it is given, so key-phase logic stays in the pure
+-- core (third review ERROR 3).
+newtype KeyId = KeyId Word64 deriving (Eq, Ord, Show)
 
 data Direction = Read | Write deriving (Eq, Show)
 
+-- | A 1-RTT read key's generation relative to the current one (RFC 9001
+-- Section 6.5).
+data Generation = Previous | Current | Next deriving (Eq, Show)
+
 ------------------------------------------------------------------------
--- The connection's crypto shell
+-- What passes between the core and the shell
 
--- | The shell's operations. In production they call the C shim; in
--- tests `NullCrypto` implements them in Haskell, rewriting the buffer
--- in place (XOR with a fixed mask) so that code keeping references into
--- a pooled buffer is caught (second review CONCERN 6).
-data Shell m = Shell
-  { headerMask   :: KeyHandle -> ByteString -> m ByteString          -- 5-octet mask from the 16-octet sample
-  , aeadOpen     :: KeyHandle -> PacketNumber -> ByteString -> ByteString -> m (Maybe ByteString)
-      -- header (AAD), ciphertext; opened in place
-  , sealPacket   :: OutPacket -> m ByteString
-      -- one packet: the AEAD seal, then header protection, two C calls;
-      -- the glue joins a datagram's packets in order (Q4, decided
-      -- 2026-12-03 after Fable's review of step 1: a C call costs 2-5 ns
-      -- against about 280 ns of sealing, so a batch call is not worth
-      -- its C logic until GSO measurements say otherwise)
-  , nextKeys     :: KeyHandle -> m KeyHandle                          -- RFC 9001 §6, "quic ku"
-  , discardKeys  :: KeyHandle -> m ()
-  , setTransportParameters :: ByteString -> m ()
-      -- ours, encoded by the core, before TLS reads the ClientHello
-      -- (the shim has `hd_tls_quic_set_transport_params`,
-      -- hyperdrive-tls/cbits/hd_tls.h:48; third review ERROR 4)
-  , tlsProvide   :: Level -> ByteString -> m [TlsEvent]               -- CRYPTO octets into TLS
-  , tlsFree      :: m ()                                              -- at confirmation (Q4)
-  , randomBytes  :: Int -> m ByteString                               -- RAND_bytes
-  }
-
--- | What TLS answered. The shell turns AWS-LC's callbacks into these.
+-- | What TLS answered. The shell turns AWS-LC's callbacks into these:
+-- the keys it made, then what it wrote, then whether it completed (the
+-- order AWS-LC gives them).
 data TlsEvent
   = TlsSend Level ByteString                   -- handshake octets to send in CRYPTO frames
-  | TlsKeys Level Direction KeyHandle          -- keys installed in C
-  | TlsDone ByteString ByteString              -- ALPN, the client's transport parameters (raw)
+  | TlsKeys Level Direction KeyId              -- keys installed in C
+  | TlsDone ByteString ByteString              -- the ALPN agreed, the peer's transport parameters (raw)
   | TlsAlert Word8                             -- becomes 0x0100 + alert (RFC 9001 §4.8)
+  | TlsFailed                                  -- a failure without an alert: 0x0128
   deriving (Show)
 
--- | A plaintext packet the core built; `sealPacket` protects it.
+-- | A plaintext packet the core built, for the shell to seal: the AEAD
+-- over the payload with the header as associated data, then header
+-- protection (RFC 9001 §5.3, §5.4).
 data OutPacket = OutPacket
-  { outKey     :: KeyHandle
-  , outNumber  :: PacketNumber
-  , outHeader  :: ByteString                   -- unprotected header
-  , outPayload :: ByteString                   -- frames, padding included
+  { outKey      :: KeyId
+  , outNumber   :: Word64
+  , outHeader   :: ByteString                  -- unprotected, up to and including the packet number
+  , outPnOffset :: Int                         -- where the packet number starts in the header
+  , outPayload  :: ByteString                  -- frames, padding included; the tag is added in sealing
   } deriving (Show)
 
--- | One datagram: its packets, coalesced.
+-- | One datagram: its packets, coalesced in order.
 newtype OutDatagram = OutDatagram [OutPacket] deriving (Show)
 
--- | What the core decided after the header mask was removed: the full
--- packet number (RFC 9000 Appendix A.3) and the key to try.
+-- | Before header protection is removed (`admitPacket`): the key to
+-- remove it with, or why the packet goes no further.
+data Admit
+  = Unmask KeyId
+  | Buffer                                     -- 1-RTT before its keys: given back as `PacketBuffered` (Q9: at most 10)
+  | Refuse DropReason
+  deriving (Eq, Show)
+
+-- | What a packet was opened as: given back with `PacketOpened` or
+-- `PacketUndecryptable`.
+data Opening = Opening
+  { opLevel      :: Level
+  , opNumber     :: Word64                     -- the full packet number (RFC 9000 Appendix A.3)
+  , opGeneration :: Generation
+  , opFirst      :: Word8                      -- the first octet, header protection removed
+  , opScid       :: ConnectionId               -- a long header's Source Connection ID; empty for 1-RTT
+  } deriving (Eq, Show)
+
+-- | After header protection is removed (`planOpen`): the key to open
+-- with, or why to drop.
 data OpenPlan
-  = OpenWith KeyHandle PacketNumber
+  = OpenWith KeyId Opening
   | DropPacket DropReason
   deriving (Eq, Show)
 
@@ -134,8 +153,8 @@ data OpenPlan
 
 data Conn                                      -- abstract
 
--- | Everything a connection starts with, from the endpoint's acceptance
--- (third review ERROR 4).
+-- | Everything a server connection starts with, from the endpoint's
+-- acceptance (third review ERROR 4).
 data NewConn = NewConn
   { ncHandle       :: ConnHandle
   , ncPath         :: PathInfo
@@ -144,16 +163,32 @@ data NewConn = NewConn
   , ncRetryScid    :: Maybe ConnectionId          -- retry_source_connection_id, after a Retry
   , ncClientScid   :: ConnectionId
   , ncValidated    :: Bool                        -- the address came with a valid Retry token
-  , ncEntropy      :: ByteString                  -- the first entropy (skipped packet numbers, ...)
+  , ncEntropy      :: ByteString                  -- the first entropy (skipped packet numbers, ...); not built yet
+  } deriving (Show)
+
+-- | A client connection, for tests (step 2, part 3).
+data ClientStart = ClientStart
+  { clPath       :: PathInfo
+  , clDcid       :: ConnectionId                  -- random, at least 8 octets (RFC 9000 §7.2)
+  , clScid       :: ConnectionId
+  , clServerName :: ByteString
   } deriving (Show)
 
 -- | Settings the core needs (limits, windows, timeouts of Q9, Q13).
 data ConnSettings = ConnSettings deriving (Show)
 
-newConn :: ConnSettings -> Time -> NewConn -> Conn
+-- | A server connection. Its first output is `InitialKeys`.
+newConn :: ConnSettings -> Time -> NewConn -> (Conn, [Output])
 newConn = undefined
 
--- | Our transport parameters, encoded, for `setTransportParameters`.
+-- | A client connection, for tests: `InitialKeys`, then an empty
+-- `TlsProvide` that makes TLS write the ClientHello. `Left` for a
+-- Destination Connection ID under 8 octets.
+newClient :: ConnSettings -> Time -> ClientStart -> Either String (Conn, [Output])
+newClient = undefined
+
+-- | Our transport parameters, encoded, which the shell gives TLS before
+-- its first step.
 ourTransportParameters :: Conn -> ByteString
 ourTransportParameters = undefined
 
@@ -161,40 +196,102 @@ ourTransportParameters = undefined
 step :: Time -> Input -> Conn -> (Conn, [Output])
 step = undefined
 
--- | Between header-mask removal and AEAD open: which key, which packet
--- number, or why to drop (wrong path, before confirmation, no keys).
-planOpen :: Conn -> PathInfo -> Level -> ByteString -> OpenPlan
+-- | Before header protection is removed: the datagram's size, the
+-- Destination Connection ID of its first packet, and the packet as
+-- parsed. Which key unmasks it, whether it waits for keys, or why it is
+-- dropped (no keys, keys discarded, not our ID, a short Initial
+-- datagram, a duplicate Retry's, and so on).
+admitPacket :: Conn -> Int -> ByteString -> Packet -> Admit
+admitPacket = undefined
+
+-- | After header protection is removed: the packet, its first octet,
+-- and the truncated packet number and its length. The full packet
+-- number (RFC 9000 Appendix A.3) and the key, by key phase for 1-RTT
+-- (RFC 9001 §6.5); or why to drop (wrong path, before confirmation).
+planOpen :: Conn -> Packet -> Word8 -> Word64 -> Int -> OpenPlan
 planOpen = undefined
 
 -- | The shell tops the core's entropy up to this many octets before a
 -- step, so no step waits for randomness. Tests feed a fixed sequence.
+-- Not built yet: step 2 needs no randomness in the core.
 entropyWanted :: Conn -> Int
 entropyWanted = undefined
 
--- | The shell's glue: split a datagram into packets, remove header
--- protection, `planOpen`, open, and step the core with each outcome.
-receive :: Monad m => Shell m -> Time -> PathInfo -> ByteString -> Conn -> m (Conn, [Output])
+------------------------------------------------------------------------
+-- The connection's shell (hyperdrive-quic-shell: IO over AWS-LC)
+
+-- | The TLS configuration and the core's settings, made once and shared
+-- by connections. TLS's ALPN list is the core's, so the two cannot
+-- disagree.
+data ShellConfig                               -- abstract
+
+newShellConfig :: ConfigSettings -> ConnSettings -> IO (Either TLSError ShellConfig)
+newShellConfig = undefined
+
+-- | A connection: the core, its TLS session, its keys by `KeyId`, one
+-- receive buffer reused for every datagram (whatever the core keeps is
+-- copied out first), and the replays waiting for the datagram being
+-- read to be done.
+data Shell                                     -- abstract
+
+-- | What every entry point gives back: the datagrams to send, in order,
+-- and the outputs the shell does not consume. The shell performs
+-- `InitialKeys`, `TlsProvide`, `DeriveNextKeys`, `KeysDiscard`,
+-- `HandshakeConfirmed`, `Transmit` (sealed into the datagrams) and
+-- `Replay` itself, stepping the core with each answer, so each
+-- packet's outputs, TLS included, are done before the next packet of
+-- its datagram is admitted.
+type Sent = ([(PathInfo, ByteString)], [Output])
+
+-- | A server connection: `newConn`, our transport parameters into TLS,
+-- then its first outputs performed.
+newServer :: ShellConfig -> Time -> NewConn -> IO (Shell, Sent)
+newServer = undefined
+
+-- | A client connection, for tests, with the server's name for SNI.
+-- (`Hyperdrive.QUIC.Shell.newClient`; primed here, where the core's has
+-- the name.)
+newClient' :: ShellConfig -> Time -> ClientStart -> IO (Either String (Shell, Sent))
+newClient' = undefined
+
+-- | A datagram on the connection's path: `DatagramArrived`, then each
+-- packet in turn. Parser discards and the core's refusals become
+-- `PacketDropped`; a 1-RTT packet before its keys `PacketBuffered` (a
+-- copy, still protected); a Retry with a good integrity tag (RFC 9001
+-- §5.8) `RetryReceived`; the rest `PacketOpened` or
+-- `PacketUndecryptable`. The walk goes on past a packet it cannot use
+-- (RFC 9000 §12.2).
+receive :: Shell -> Time -> PathInfo -> ByteString -> IO Sent
 receive = undefined
 
--- | The shell's glue for the outputs that need crypto: seal each
--- `Transmit`, run `TlsProvide`, `DeriveNextKeys` and `KeysDiscard`, and
--- step the core with the results. Returns the datagrams to send.
-perform :: Monad m => Shell m -> Time -> [Output] -> Conn -> m (Conn, [Output], [(PathId, [ByteString])])
-perform = undefined
+-- | Any other input: `Timeout`, `Probe`, `Shutdown`, and later the
+-- endpoint's, HTTP/3's and the driver's.
+input :: Shell -> Time -> Input -> IO Sent
+input = undefined
+
+-- | Frees TLS and every key still held.
+closeShell :: Shell -> IO ()
+closeShell = undefined
 
 data Input
   -- Datagrams, through `receive`. Every frame of a packet is decoded
   -- and checked before any is acted on (second review CONCERN 12).
   = DatagramArrived PathInfo Int                 -- size: amplification credit for a path we already have (Q10)
-  | PacketOpened PathInfo Level PacketNumber ByteString      -- plaintext frames
-  | PacketUndecryptable PathInfo Level Bool ByteString
-      -- counts toward the integrity limit (Q4); first packet of its
-      -- datagram?, and the datagram's last 16 octets, compared with the
-      -- client's reset tokens (RFC 9000 §10.3.1)
-  | PeerReset                                    -- the endpoint matched the client's token (Q6)
-  -- Crypto, through `perform`
+  | PacketOpened PathInfo Opening ByteString     -- plaintext frames
+  | PacketUndecryptable PathInfo Opening
+      -- counts toward the integrity limit (Q4). The stateless-reset
+      -- comparison (RFC 9000 §10.3.1, step 5) is the shell's: the
+      -- datagram's last 16 octets against the client's reset tokens,
+      -- where the walk gives this, `PacketDropped TooShortToSample`, or
+      -- `PacketDropped WrongConnectionId`, as ngtcp2, quinn, quiche and
+      -- picoquic check it; a match becomes `PeerReset`
+  | PacketDropped DropReason                     -- a parser discard, or `admitPacket`'s or `planOpen`'s refusal: counted
+  | PacketBuffered PathInfo Time ByteString      -- a 1-RTT packet's octets, still protected, and when it arrived
+  | RetryReceived ConnectionId ByteString        -- a Retry whose tag the shell checked: its Source Connection ID, its token
+  | PeerReset                                    -- the client's reset token matched (Q6)
+  -- Crypto, from the shell
   | Tls [TlsEvent]
-  | KeysDerived KeyHandle KeyHandle              -- old, next: the answer to `DeriveNextKeys`
+  | KeysDerived KeyId KeyId                      -- old, next: the answer to `DeriveNextKeys`
   -- Timers and randomness
   | Timeout
   | Entropy ByteString
@@ -210,7 +307,12 @@ data Input
   | StreamReset StreamId ErrorCode
   | StopSending StreamId ErrorCode
   | StreamPriority StreamId Priority             -- RFC 9218 (Q17)
-  | Probe Word64                                 -- ack-eliciting PING; `ProbeAcked` answers (GOAWAY's round trip)
+  | Probe
+      -- the application's PING: one ack-eliciting packet at the highest
+      -- level with keys (as quinn's `ping`), not loss recovery's probe.
+      -- Step 4 gives it an argument and the answer `ProbeAcked`, for
+      -- GOAWAY's round trip (Q17); nothing can know a packet was
+      -- acknowledged before loss recovery
   -- From the driver
   | Sent PathId Int                              -- datagrams of the last Transmit written; the rest count as lost
   | SendFailed PathId SendError
@@ -220,12 +322,25 @@ data Input
 data SendError = MessageTooLarge | OtherSendError deriving (Eq, Show)
 
 data Output
-  = Transmit PathId [OutDatagram]                -- all but the last of one size: GSO's rule (Q16)
+  = Transmit PathId [OutDatagram]
+      -- all but the last of one size: GSO's rule (Q16). Step 2 has one
+      -- path and names it by its `PathInfo`; `PathId` comes with paths.
+      -- A step's key discards come after its `Transmit`, so the
+      -- coalesced Initial that a client's first Handshake packet
+      -- follows is sealed before its keys go (part 3.3c)
   | Deadline Time                                -- the earliest of every timer (Q2)
+  | InitialKeys ConnectionId
+      -- answered with `Tls` and both Initial keys for the role: at
+      -- `newConn`, and at a client after a Retry, from its Source
+      -- Connection ID (RFC 9001 §5.2)
   | TlsProvide Level ByteString                  -- CRYPTO octets for TLS, in order
-  | DeriveNextKeys KeyHandle                     -- answered with `KeysDerived` (Q4)
-  | KeysDiscard KeyHandle                        -- Initial, Handshake, old 1-RTT (RFC 9001 §4.9, §6.5)
-  | HandshakeConfirmed                           -- the shell frees TLS (Q4)
+  | DeriveNextKeys KeyId                         -- answered with `KeysDerived` (Q4)
+  | KeysDiscard KeyId                            -- Initial, Handshake, old 1-RTT (RFC 9001 §4.9, §6.5)
+  | HandshakeConfirmed                           -- at a server, the shell frees TLS (Q4)
+  | Replay [(PathInfo, Time, ByteString)]
+      -- buffered 1-RTT packets, once their keys are in and the
+      -- handshake complete: the shell admits each again after the
+      -- datagram being read is done
   -- Paths
   | PathNew PathId PathInfo
   | PathValidated PathId
@@ -238,7 +353,6 @@ data Output
   | StreamAcknowledged StreamId Int              -- octets acknowledged (Q13a)
   | StreamResetByPeer StreamId ErrorCode
   | StreamStopSending StreamId ErrorCode         -- RESET_STREAM already sent with the client's code
-  | ProbeAcked Word64
   -- Counted drops inside the connection (third review, part of CONCERN 16)
   | Dropped DropReason
   -- To the endpoint, through the dispatcher's inbox
@@ -259,8 +373,28 @@ data CloseReason = CloseReason
 data Side = Us | Peer | Idle | Stateless deriving (Eq, Show)
 
 data DropReason
-  = NoKeysYet | KeysDiscarded | Undecryptable | WrongPath
-  | BeforeConfirmation | BufferedKeysFull
+  = NoKeysYet
+  | KeysDiscarded
+  | Undecryptable
+  | BufferedKeysFull
+  | DuplicatePacket
+  | WrongConnectionId     -- not ours, not the datagram's first, or not the peer's first (RFC 9000 §7.2, §12.2)
+  | ShortInitialDatagram  -- at a server, an Initial in a datagram under 1200 octets (§14.1)
+  | TokenFromServer       -- at a client, a server Initial with a token (§17.2.2)
+  | ForgeableInitial      -- an Initial with an error: dropped, since anyone can forge one
+  | RetryDiscarded        -- a Retry the client may not act on, or whose tag is wrong (§17.2.5)
+  | AfterClose
+  | TooShortToSample      -- no whole header-protection sample (RFC 9001 §5.4.2): not counted toward the integrity limit
+  | Unparseable Discard   -- the parser's other discards
+  | UnknownVersion        -- not version 1, or Version Negotiation (RFC 9000 §5.2.1)
+  | WrongPath             -- with paths (Q14); not built yet
+  | BeforeConfirmation    -- with paths (Q14); not built yet
+  deriving (Eq, Show)
+
+-- | The parser's discards (Hyperdrive.QUIC.Packet) other than its
+-- `TooShortToSample`, which the shell gives as the `DropReason` of that
+-- name.
+data Discard = Truncated | FixedBitZero | ConnectionIdTooLong
   deriving (Eq, Show)
 
 ------------------------------------------------------------------------
@@ -299,6 +433,8 @@ data EOutput
 
 -- | The endpoint's crypto shell (third review, part of CONCERN 1): the
 -- reset key and the token key live in C, and the pure endpoint asks.
+-- Still the design's record; step 5 decides whether it is concrete IO,
+-- as the connection's shell became.
 data EndpointShell m = EndpointShell
   { makeIds      :: Int -> m [(ConnectionId, ResetToken)]
       -- RAND_bytes for the seven random octets, HMAC-SHA256(key, ID)
@@ -321,7 +457,7 @@ data EndpointEvent
       -- for each new remote address, removed when the ID is retired:
       -- RFC 9000 §10.3.1 forbids checking tokens of IDs not used or
       -- retired (third review CONCERN 1)
-  | HandshakeDone                                 -- leaves the handshakes-in-progress count
+  | HandshakeCompleted                            -- leaves the handshakes-in-progress count (renamed: the frame is HANDSHAKE_DONE)
   | ConnClosed                                    -- routes, tokens and counts removed
   deriving (Show)
 
@@ -346,7 +482,7 @@ admit :: AdmissionSettings -> AdmissionState -> PathInfo -> IncomingInfo -> Admi
 admit = undefined
 
 data Admission
-  = Accept | SendRetry | Refuse | Drop
+  = Accept | SendRetry | Reject | Drop          -- `Reject` was `Refuse`, which `Admit` now has
   | CloseInvalidToken                              -- RFC 9000 §8.1.2 (third review CONCERN 5)
   deriving (Eq, Show)
 
@@ -374,7 +510,10 @@ data StatelessReply
 
 data DropCause
   = PortRule | ThrottledPort | BucketEmpty | InboxFull | BufferBudget
-  | Truncated | Unparseable | ShortUnknownVersion | NoConnection
+  | TruncatedDatagram | NotQuic | ShortUnknownVersion | NoConnection
+      -- `TruncatedDatagram` and `NotQuic` were `Truncated` and
+      -- `Unparseable`, names the connection's `Discard` and
+      -- `DropReason` now have
   | HandshakesFull | DuringShutdown
   deriving (Eq, Show, Enum, Bounded)
 
