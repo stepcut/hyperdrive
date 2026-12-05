@@ -15,14 +15,15 @@ import Data.Word (Word64, Word8)
 import Foreign.ForeignPtr (mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
-import Hyperdrive.QUIC.Connection (connKeys, connReceived, connState)
+import Hyperdrive.QUIC.Connection (connKeys, connReceived)
 import Hyperdrive.QUIC.Connection.Types
 import qualified Hyperdrive.QUIC.Keys as K
-import Hyperdrive.QUIC.Error (cryptoError, noError)
-import Hyperdrive.QUIC.Packet (Discard(FixedBitZero), Packet(..), Parsed(..), parseDatagram, retryPacket, retryPseudoPacket)
+import Hyperdrive.QUIC.Error (cryptoError)
+import Hyperdrive.QUIC.Frame (Frame(Ping), encodeFrames)
+import Hyperdrive.QUIC.Packet (Discard(FixedBitZero), Packet(..), PacketType(Initial), Parsed(..), longHeader, parseDatagram, retryPacket, retryPseudoPacket)
 import Hyperdrive.QUIC.Shell
 import Hyperdrive.QUIC.Time
-import Hyperdrive.TLS (ConfigSettings(..), Role(..), defaultConfigSettings)
+import Harness
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, openInPlace, retryIntegrityTag)
 import Numeric (readHex)
 import Test.QuickCheck
@@ -31,7 +32,7 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.QuickCheck (testProperty)
 
 shellTests :: String -> TestTree
-shellTests rfc = testGroup "Shell (step 2, part 3.3b)"
+shellTests rfc = testGroup "Shell (step 2, parts 3.3b and 3.3c)"
   [ testGroup "RFC 9001 Appendix A, through the shell's unmask and seal"
     [ testProperty "A.2: the client Initial" (once (a2 rfc))
     , testProperty "A.3: the server Initial" (once (a3 rfc))
@@ -41,7 +42,8 @@ shellTests rfc = testGroup "Shell (step 2, part 3.3b)"
   , testProperty "Retry: a bad tag and a wrong ID dropped, a good one acted on" (once retries)
   , testProperty "too short to sample: dropped, not a failed decryption" (once tooShort)
   , testProperty "a Fixed Bit of zero: dropped and counted" (once fixedBitZero)
-  , testProperty "a handshake between two shells: both confirmed, every key freed" (once handshake)
+  , testProperty "another version: dropped and counted" (once otherVersion)
+  , testProperty "at a server, an Initial in a datagram under 1200: dropped and counted" (once shortInitial)
   ]
 
 ------------------------------------------------------------------------
@@ -158,33 +160,12 @@ a5 rfc = monadicIO $ do
 ------------------------------------------------------------------------
 -- Fixtures
 
-t0 :: Time
-t0 = Time 1000000000
-
-later :: Time -> Word64 -> Time
-later (Time t) ms = Time (t + ms * 1000000)
-
-path, clientPath :: PathInfo
-path = PathInfo (Address (IPv4 0x7f000001) 4433) (Address (IPv4 0x7f000001) 50000)
-clientPath = PathInfo (pathRemote path) (pathLocal path)
-
-load :: FilePath -> IO ByteString
-load f = B.readFile ("test/data/" ++ f)
-
-serverConfig :: IO ShellConfig
-serverConfig = do
-  cert <- load "ec.pem"
-  key <- load "ec.key"
-  either (fail . show) pure =<< newShellConfig
-    (defaultConfigSettings Server) { csCertificate = Just (cert, key), csGroups = Just "X25519" }
-    defaultConnSettings
-
-clientConfig :: IO ShellConfig
-clientConfig = either (fail . show) pure =<< newShellConfig
-  (defaultConfigSettings Client) { csGroups = Just "X25519" } defaultConnSettings
+serverConfig, clientConfig :: IO ShellConfig
+serverConfig = serverConfigFor defaultSetup
+clientConfig = clientConfigFor defaultSetup
 
 ourId :: ConnectionId
-ourId = ConnectionId (B.replicate 8 0x11)
+ourId = ConnectionId (suServerId defaultSetup)
 
 -- | A server for a client's first datagram, as the endpoint would make
 -- it (step 3's).
@@ -197,10 +178,7 @@ acceptFirst sc now dgram = case parseDatagram 8 dgram of
   other -> fail ("the client's first datagram: " ++ show (take 1 other))
 
 clientStart :: ClientStart
-clientStart = ClientStart clientPath (ConnectionId (B.replicate 8 0x22)) (ConnectionId (B.replicate 8 0x33)) "localhost"
-
-dropsOf :: [Output] -> [DropReason]
-dropsOf outs = [ r | Dropped r <- outs ]
+clientStart = clientStartFor defaultSetup
 
 ------------------------------------------------------------------------
 -- Through receive
@@ -289,57 +267,44 @@ fixedBitZero = ioProperty $ do
     .&&. connReceived c === 41
     .&&. sent === []
 
-------------------------------------------------------------------------
--- A handshake
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
+-- # Servers MUST
+-- # drop smaller packets that specify unsupported versions.
+--
+-- (a client drops them too: version 2 is not ours, RFC 9000 Section
+-- 5.2.1)
+otherVersion :: Property
+otherVersion = ioProperty $ do
+  cc <- clientConfig
+  Right (sh, _) <- newClient cc t0 clientStart
+  let ClientStart _ _ (ConnectionId scid) _ = clientStart
+      dgram = B.pack [0xc0, 0x6b, 0x33, 0x43, 0xcf, 8] <> scid <> B.pack [8] <> B.replicate 8 0x11 <> B.replicate 50 0
+  (sent, outs) <- receive sh t0 clientPath dgram
+  c <- shellConn sh
+  pure $ dropsOf outs === [UnknownVersion]
+    .&&. connReceived c === B.length dgram
+    .&&. sent === []
 
-data To = ToServer | ToClient
-  deriving (Eq, Show)
-
--- | Delivers datagrams in the order sent; when none is in flight, moves
--- the clock to the earlier side's timer and fires it; until neither has
--- anything to send or a timer set. Each side's outputs, in order.
-pump :: Shell -> Shell -> Time -> [(To, ByteString)] -> IO (Time, [Output], [Output])
-pump server client = go ([], []) (Nothing, Nothing) (0 :: Int)
-  where
-    go (so, co) _ n now _ | n > 100 = pure (now, so, co)
-    go (so, co) (ds, dc) n now ((to, d) : rest) = case to of
-      ToServer -> do
-        (sent, os) <- receive server now path d
-        go (so ++ os, co) (deadline os ds, dc) (n + 1) now (rest ++ [ (ToClient, x) | (_, x) <- sent ])
-      ToClient -> do
-        (sent, oc) <- receive client now clientPath d
-        go (so, co ++ oc) (ds, deadline oc dc) (n + 1) now (rest ++ [ (ToServer, x) | (_, x) <- sent ])
-    go (so, co) (ds, dc) n now [] = case (ds, dc) of
-      (Just t, _) | maybe True (t <=) dc -> do
-        (sent, os) <- input server (max now t) Timeout
-        go (so ++ os, co) (deadline os Nothing, dc) (n + 1) (max now t) [ (ToClient, x) | (_, x) <- sent ]
-      (_, Just t) -> do
-        (sent, oc) <- input client (max now t) Timeout
-        go (so, co ++ oc) (ds, deadline oc Nothing) (n + 1) (max now t) [ (ToServer, x) | (_, x) <- sent ]
-      _ -> pure (now, so, co)
-    deadline outs d = case [ t | Deadline t <- outs ] of
-      [] -> d
-      ts -> Just (last ts)
-
-handshake :: Property
-handshake = ioProperty $ do
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-14.1
+-- # A server MUST discard an Initial packet that is carried in a UDP
+-- # datagram with a payload that is smaller than the smallest allowed
+-- # maximum datagram size of 1200 bytes.
+shortInitial :: Property
+shortInitial = ioProperty $ do
   sc <- serverConfig
   cc <- clientConfig
-  Right (client, (cfirst, _)) <- newClient cc t0 clientStart
-  (server, _) <- case cfirst of
-    (_, d) : _ -> acceptFirst sc t0 d
-    [] -> fail "the client sent nothing"
-  (now, so, co) <- pump server client t0 [ (ToServer, d) | (_, d) <- cfirst ]
-  states <- (,) <$> (connState <$> shellConn server) <*> (connState <$> shellConn client)
-  wiped <- wipedAtFree server
-  _ <- input server (later now 1) (Shutdown noError)
-  _ <- input client (later now 1) (Shutdown noError)
-  live <- (,) <$> liveKeys server <*> liveKeys client
-  closeShell server
-  closeShell client
-  pure $ counterexample (show (dropsOf so, dropsOf co)) $
-    states === (Confirmed, Confirmed)
-    .&&. counterexample "the server's endpoint told" (HandshakeCompleted `elem` [ e | ToEndpoint e <- so ])
-    .&&. counterexample "TLS's secrets wiped when freed" (wiped === Just True)
-    .&&. counterexample "no key left" (live === (0, 0))
-    .&&. counterexample "nothing dropped" (dropsOf so ++ dropsOf co === [])
+  Right (_, ((_, first) : _, _)) <- newClient cc t0 clientStart
+  (sh, _) <- acceptFirst sc t0 first
+  let ClientStart _ (ConnectionId odcid) (ConnectionId scid) _ = clientStart
+      ConnectionId sid = ourId
+      payload = encodeFrames [Ping] <> B.replicate 40 0
+      header = longHeader Initial odcid scid B.empty 2 1 (B.length payload + 16)
+  (clientSecret, _) <- initialSecrets odcid
+  Just keys <- newPacketKeys AES128GCM clientSecret
+  dgram <- sealWith keys (OutPacket (K.KeyId 0) 1 header (B.length header - 2) payload)
+  (sent, outs) <- receive sh t0 path dgram
+  c <- shellConn sh
+  pure $ counterexample (show (B.length dgram, sid)) $
+    dropsOf outs === [ShortInitialDatagram]
+    .&&. connReceived c === B.length dgram
+    .&&. sent === []

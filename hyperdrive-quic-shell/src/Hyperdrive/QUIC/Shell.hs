@@ -345,6 +345,12 @@ intoBuffer bs st = do
 
 -- | Each packet of the datagram, in order; its outputs performed before
 -- the next is admitted.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-12.2
+-- # For example, if decryption fails (because the keys are
+-- # not available or for any other reason), the receiver MAY either
+-- # discard or buffer the packet for later processing and MUST attempt to
+-- # process the remaining packets.
 walk :: Time -> PathInfo -> Ptr Word8 -> ByteString -> ByteString -> [(Int, Parsed)] -> St -> IO St
 walk now path buf bs firstDcid = go
   where

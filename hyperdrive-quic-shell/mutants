@@ -45,3 +45,31 @@ why: the Retry tag covers the client's original Destination Connection ID (RFC 9
 why: a packet too short to sample is its own drop, not a failed decryption (decided 2026-12-04)
 - Discarded P.TooShortToSample -> stepCore now (PacketDropped TooShortToSample) st
 + Discarded P.TooShortToSample -> stepCore now (PacketDropped Undecryptable) st
+
+why: a step's Transmit is sealed before its Replay is performed, so packet numbers leave in order (part 3.3 review C1)
+- Replay ps -> pure st { stReplays = stReplays st ++ ps }
++ Replay ps -> drainReplays st { stReplays = stReplays st ++ ps }
+
+why: after TLS completes, its CRYPTO is read by the post-handshake call, which refuses a KeyUpdate (part 3.3 review G1)
+- | stTlsDone st -> T.quicPostHandshake s >>= pure . fmap (const Nothing)
++ | stTlsDone st -> T.handshake s >>= pure . fmap (const Nothing)
+
+why: a packet that fails authentication counts toward the integrity limit (RFC 9001 Section 6.6)
+- Nothing -> stepCore now (PacketUndecryptable path op) st
++ Nothing -> stepCore now (PacketDropped Undecryptable) st
+
+why: every packet of a datagram is processed, not only the first (RFC 9000 Section 12.2)
+- go ((i, parsed) : rest) st = packet i parsed st >>= go rest
++ go ((i, parsed) : _) st = packet i parsed st
+
+why: a datagram's packets in order, each's TLS step before the next is admitted (part 3 review E1)
+- go ((i, parsed) : rest) st = packet i parsed st >>= go rest
++ go ((i, parsed) : rest) st = go rest st >>= packet i parsed
+
+why: the plaintext is copied out of the receive buffer, which the next datagram overwrites (part 3.3 review C2)
+- plain <- B.packCStringLen (castPtr (buf `plusPtr` (i + hdrLen)), n)
++ plain <- BU.unsafePackCStringLen (castPtr (buf `plusPtr` (i + hdrLen)), n)
+
+why: the core is given the datagram's size, for a server's short Initial (RFC 9000 Section 14.1)
+- | otherwise -> admitted now path buf (B.length bs) i firstDcid p st
++ | otherwise -> admitted now path buf 1200 i firstDcid p st

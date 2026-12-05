@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# make-chain NAME BITS: a leaf (CN=localhost) and four intermediates,
+# RSA of BITS, for the 3x limit's tests (docs/quic-design.md, part
+# 3.3c): NAME.pem holds the leaf then the intermediates, NAME.key the
+# leaf's key. The root is thrown away. Valid for 100 years.
+#   nix shell nixpkgs#openssl -c ./make-chain rsa5-2048 2048
+set -euo pipefail
+name=$1; bits=$2
+out=$(pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+ca='[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n'
+openssl genrsa -out root.key "$bits" 2>/dev/null
+openssl req -x509 -new -key root.key -subj "/CN=root" -days 36500 -out root.pem
+prev=root; chain=""
+for i in 1 2 3 4; do
+  openssl genrsa -out ca$i.key "$bits" 2>/dev/null
+  openssl req -new -key ca$i.key -subj "/CN=ca$i" -out ca$i.csr
+  openssl x509 -req -in ca$i.csr -CA $prev.pem -CAkey $prev.key -CAcreateserial -days 36500 \
+    -extensions v3_ca -extfile <(printf "$ca") -out ca$i.pem 2>/dev/null
+  chain="ca$i.pem $chain"
+  prev=ca$i
+done
+openssl genrsa -out leaf.key "$bits" 2>/dev/null
+openssl req -new -key leaf.key -subj "/CN=localhost" -out leaf.csr
+openssl x509 -req -in leaf.csr -CA ca4.pem -CAkey ca4.key -CAcreateserial -days 36500 \
+  -extfile <(printf 'subjectAltName=DNS:localhost\n') -out leaf.pem 2>/dev/null
+cat leaf.pem $chain > "$out/$name.pem"
+cp leaf.key "$out/$name.key"
+echo "$name: $(for f in leaf.pem $chain; do openssl x509 -in $f -outform DER | wc -c; done | paste -sd+ | bc) octets of DER"

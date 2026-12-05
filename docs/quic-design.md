@@ -2705,3 +2705,372 @@ by every send test and the random scenarios) now lays out the whole
 datagram as sealing would and splits it with `parseDatagram`, requiring
 each packet to start and end where it was put; with the old line, ten
 tests fail. Two mutants restore the old line.
+
+### Part 3.3c: the plan (2026-12-05)
+
+The handshake tests from the 3.3 plan and its changes section, made
+concrete against what 3.3b built. Two changes in the core (the `Probe`
+input, and nothing else unless a test finds a bug), the rest in
+`hyperdrive-quic-shell/test`. One commit, or two if `Probe` goes first
+with its core test.
+
+**The core: `Probe` (E1a).** `Input` gains `Probe`. `Conn` gains
+`cPing :: Bool`, set by `Probe`. `packet` adds a PING frame (after the
+ACK, before HANDSHAKE_DONE and CRYPTO) when `cPing` is set and the level
+is the highest with a write key that is not discarded; the packet is
+then ack-eliciting, and `cPing` is cleared when it is built. If nothing
+can be sent (the amplification limit), the PING stays owed. `Probe`
+after `Ended` is ignored, as every input is. A `ConnectionTests` test (a
+client at `Complete` sends a 1-RTT packet holding only PING, and a
+second `Probe` another) and two mutants: the PING not ack-eliciting;
+the PING at the lowest level with keys (a Handshake packet).
+
+**The harness** replaces `pump`. A `Link`: both shells, the clock, two
+queues of datagrams in flight, each side's latest `Deadline`, and the
+transcript `[(To, Time, ByteString)]` of everything either side sent,
+in order. Operations:
+- `flush`: deliver everything queued in order, firing a side's timer
+  with `Timeout` when nothing is queued and the clock passes it (G6),
+  until both are quiet (a bound of 200 steps, failing the test beyond);
+- `held :: To -> IO [ByteString]` and `deliver :: To -> ByteString ->
+  IO ()`, so a test can take what is queued and deliver it in its own
+  order, more than once, altered, or not at all;
+- `outputsOf :: To -> IO [Output]`, everything a side gave the caller.
+The server's `NewConn` is made from the client's first datagram, as
+`acceptFirst` does now, with the Retry fields when a test asks.
+
+**Test data.** `hyperdrive-quic-shell/test/data` gains `rsa5.pem` /
+`rsa5.key`: a leaf and four intermediates, RSA-2048, so the server's
+first flight passes 3600 octets with X25519 (C5, E2); and copies of
+`hyperdrive-tls`'s `rsa`, `p384`, `ed25519` for the property. Made once
+with `nix shell nixpkgs#openssl` by a script kept beside them
+(`make-chain`), committed with its output; the certificates do not
+expire for 100 years. All in `extra-source-files`.
+
+**The tests** (each `once`, X25519 unless it says otherwise):
+1. *Confirmed, parameters, ALPN* (extends `handshake`): both
+   `Confirmed`; ALPN `hq-interop`; each side's `connPeerParameters` as
+   the other's `ourTransportParameters`; the server's endpoint told once.
+2. *Initials padded:* on the transcript, every datagram carrying an
+   Initial the client sent is at least 1200 octets, and every one the
+   server sent with an ack-eliciting Initial.
+3. *The 3x limit* (`rsa5`): after the client's ClientHello (1200), the
+   server has sent exactly 3600 with Handshake CRYPTO still unsent
+   (`cryptoUnsent`). A duplicate of the client's first datagram is then
+   delivered: dropped as `DuplicatePacket`, still counted (RFC 9000
+   §8.1: "datagrams that contain packets that are all discarded"), and
+   the server sends up to 7200 and no further. The client's replies
+   then validate the address and the rest goes. At every point before
+   validation, sent ≤ 3 × received. **Correction to E2:** with X25519
+   the client's first reply carries a Handshake packet, so what
+   releases the rest is validation, not the 3x credit of a padded
+   Initial ACK; the duplicate datagram is what tests the credit alone.
+4. *The cap* (`rsa5`, `csFlightCap = Just 1200`): the server's first
+   datagram is the ServerHello and the start of its Handshake flight,
+   1200 octets, and nothing more until the client's reply validates;
+   then the rest; the handshake completes.
+5. *Key discard (RFC 9001 §4.9):* the client discards Initial keys when
+   it first sends a Handshake packet, the server when it first opens
+   one, both Handshake keys at confirmation; after each, no datagram on
+   the transcript from that side carries that level (checked by long
+   header type, which the parser reads without keys). The client's
+   Finished delivered a second time after confirmation is `Dropped
+   KeysDiscarded` at the server (G8).
+6. *Early 1-RTT through the client (E1a):* the client completes; its
+   Finished datagram is held; `input client Probe` sends a 1-RTT PING;
+   it reaches the server first and is buffered (`connBuffered` 1); the
+   Finished follows; the server replays and acknowledges the PING's
+   packet number, and the client, given that ACK, is `Confirmed`, not
+   closed.
+7. *The buffer's limit at the server alone (E1b):* the client's 1-RTT
+   write key (`writeKey ApplicationSpace`, `keyFor`) seals eleven PINGs
+   by `sealPacket` with `shortHeader` to the server's ID, numbers 0 to
+   10, delivered while the Finished is held: ten buffered, the eleventh
+   `Dropped BufferedKeysFull`; then the Finished: the server
+   `Confirmed`, its 1-RTT `receivedRanges` 0..9. Nothing the server
+   sends after is delivered.
+8. *A corrupted packet (G7):* one octet flipped inside the Handshake
+   packet of the server's first datagram: the Initial's ServerHello
+   reaches TLS (the client has Handshake keys), the Handshake packet is
+   `Undecryptable`, `failedDecryptions` 1; the intact datagram
+   delivered after completes the handshake. And a server Initial sealed
+   with the Initial keys from before a Retry, at a client that took the
+   Retry: `Undecryptable`.
+9. *A bogus packet in front:* a long-header Initial with the right
+   connection IDs and a random payload, coalesced before the server's
+   first datagram: `Undecryptable`, and the real Initial and Handshake
+   packets after it are processed (RFC 9000 §12.2), so the handshake
+   completes.
+10. *Reordered within a level* (`rsa5`): the server's flight is three
+    datagrams; the third is delivered before the second. Its Handshake
+    CRYPTO waits, out of order, in the core (a slice the shell must
+    have copied: the C2 mutant), and the handshake completes.
+11. *Retry:* the test answers the client's first Initial with a Retry
+    (new ID, a token, the tag); the client's next Initial goes to the
+    Retry's ID with the token and the ClientHello from offset 0 (E5);
+    a server made with `ncRetryScid`, `ncOriginalDcid` and `ncValidated
+    = True` completes the handshake, and the client accepted its
+    `original_destination_connection_id` and `retry_source_connection_id`.
+    A second Retry after that is `RetryDiscarded`.
+12. *Wrong IDs after a Retry:* as 11, but the server's `ncOriginalDcid`
+    is not the client's: the client closes with
+    TRANSPORT_PARAMETER_ERROR.
+13. *HelloRetryRequest (G9):* the client's groups `P-256:X25519`, the
+    server's `X25519`: the server asks again, the handshake completes,
+    and the client sent two ClientHellos (the Initial CRYPTO it sent is
+    longer than one).
+14. *A ClientHello across two Initials:* the client's group
+    `X25519MLKEM768`: its first flight is two datagrams, the server is
+    made from the first, and the handshake completes.
+15. *The three suites (G8):* the server's `csCiphersuites` set to each;
+    the handshake completes, and the client's 1-RTT write key seals as
+    keys of that suite made from its `packetKeysSecret` do (as 3.3a's
+    test checks).
+16. *No shared ALPN:* the client offers `h3` only: the server closes
+    with 0x0178 (`Closed`, `cryptoError 120`), its keys freed.
+17. *A refused KeyUpdate (part 3 C2, G1):* after confirmation, a 1-RTT
+    packet sealed with the server's write key, at the server's next
+    packet number, carrying CRYPTO with a KeyUpdate at the server's
+    next 1-RTT CRYPTO offset: the client closes with 0x010a. Without
+    `quicPostHandshake` TLS ignores it (the deferred mutant).
+18. *After `Shutdown`*, in every test that completes: both key tables
+    empty, the server's TLS wiped when freed.
+
+**The property** (100 runs): certificate (`ec`, `p384`, `ed25519`,
+`rsa`, `rsa5`), group (`X25519`, `P-256`, `X25519MLKEM768`), the cap
+(only for the two classical groups: none, or 1200 to 4000), the server's
+and client's ID lengths (8 to 20), with or without a Retry. Each run
+completes, `Shutdown` leaves no key, and on the transcript:
+- every client datagram with an Initial is at least 1200 octets;
+- before validation, the server's octets sent at most 3 × received at
+  every point;
+- per level and side, packet numbers increase in sending order (C1).
+  The harness reads them by unmasking copies: Initial with keys the
+  test derives from the IDs, 1-RTT with the sender's write key (kept
+  until `Shutdown`), Handshake with the sender's write key read after
+  each entry point while it is still in the table; a Handshake packet
+  whose key is gone by then is skipped and counted, and the run fails
+  if every one was skipped.
+
+**Mutants.** The five left from 3.3b, and which test catches each:
+replays before the step's `Transmit` (the property's order, test 6);
+`quicPostHandshake` not called (17); an open failure not counted (8);
+the walk stopped at it (9); the plaintext not copied (10). The two
+`Probe` mutants. Any of the core's that the shell's tests newly catch
+are left as they are; any that survive both suites, and any bug found,
+are recorded in the as-built note.
+
+**Duvet:** test citations for RFC 9000 §8.1 (counting discarded
+datagrams), §12.2 (the remaining packets processed), RFC 9001 §4.9.1
+and §4.9.2 (key discard), copied exactly from the RFC text.
+
+Not in 3.3c (step 4's, needing loss recovery): a lost first flight from
+either side; a lost client ACK while the server is held by the limit;
+the server on its timers alone.
+
+Questions for the user:
+1. `Probe` without an argument now, or the interface's `Probe Word64`
+   with `ProbeAcked`? Recommended: without. `ProbeAcked` needs to know
+   when a particular packet is acknowledged, which is step 4's loss
+   recovery; 3.3d records that the argument and the answer come with it.
+2. The packet-number order check by the harness unmasking copies (no
+   change to the shell), or a test hook in the shell that records each
+   sealed `(KeyId, number)`? Recommended: the harness, as above; the
+   hook would put test code on the sending path.
+
+### Part 3.3c: changes after Fable's review (2026-12-05)
+
+Fable reviewed the plan above (`~/src/quic-survey/fable-step2-part3.3c-review.md`:
+3 errors, 8 concerns, 8 gaps, 6 suggestions) and ran the sequences it
+depends on with a tracer: two real shells over an in-memory link, and
+five-certificate RSA chains made with openssl. Where this section and
+the plan differ, this section holds.
+
+Decided by the user, as recommended: **`Probe` takes no argument**
+(nothing can produce `ProbeAcked` before step 4's loss recovery), and
+**the harness reads packet numbers by unmasking copies**, with no hook
+in the shell.
+
+Errors:
+- **E1, test 3's numbers.** After the ClientHello the server sends
+  3588, not 3600: a datagram of Handshake packets alone is 1194, since
+  `cryptoFrames` reserves 11 octets of frame overhead
+  (`Connection.hs:777`) and uses 5 or 6, and nothing pads a datagram
+  without an Initial. With five RSA-2048 certificates the flight is
+  4567 octets, so after the duplicate's credit nothing is held back.
+  Now two tests: **the 3x limit** with five RSA-4096 certificates (a
+  7524-octet flight: 3588, then the Initial ACK's credit to 7170, then
+  the Handshake ACK validates and the last 354 go), asserting at each
+  pause that sent ≤ 3 × received and the next datagram would not fit;
+  and **the credit of a discarded datagram** (RFC 9000 §8.1) with the
+  RSA-2048 chain: 3588, the duplicate ClientHello dropped and counted,
+  then the rest (to 4567). Tests do not assume exact fill (S1).
+- **E2, the "correction to E2" is withdrawn.** The shell performs each
+  packet's TLS step before admitting the next, and that step sends: the
+  client's first reply is a padded Initial ACK alone, its Finished
+  follows in a Handshake datagram of its own. The padded Initial ACK
+  does supply 3x credit, as part 3's C5 said; validation comes with the
+  second reply.
+- **E3, the Replay-before-Transmit mutant was caught by nothing.** One
+  replayed PING only sets the ACK timer (`Space.hs:166-171`), so its
+  step sends nothing; the property never buffers. Test 6 now uses two
+  `Probe`s (the second replay sends an ACK at once), and test 7 checks
+  the order of the server's 1-RTT packet numbers after the Finished
+  (0, the HANDSHAKE_DONE, before the replays' 1..5).
+
+Concerns:
+- **C1, a bug in the core: Initial keys discarded before the datagram
+  that uses them is sealed.** When a client's datagram coalesces an
+  Initial with its first Handshake packet, `datagram` discards the
+  Initial level (`KeysDiscard`) while building it, before `send` emits
+  the `Transmit` naming the Initial key (`Connection.hs:608-612`,
+  `662-663`, `330-336`); the shell frees the key, and sealing throws
+  `ShellBug "no key"`. Unreachable in 3.3c only because of E2's order;
+  step 4's retransmissions reach it. Fixed in 3.3c: the key actions of
+  a send are emitted after its `Transmit`. `clientDiscards`
+  (`SendTests.hs`) asserts the order, with a mutant.
+- **C2, `Probe` at the Initial level** obeys the same rule as Initial
+  CRYPTO (`initialCrypto`, `Connection.hs:648-653`): it goes only when
+  the budget takes a padded datagram, so a server's PING neither
+  breaks the 3x limit by padding nor goes unpadded (RFC 9000 §14.1);
+  its octet is counted in `afterFixed`. A core test (a server with
+  Initial keys only and less than 1200 of allowance: the PING stays
+  owed, then goes padded once the allowance allows) and its mutant
+  (S6). The note for 3.3d: `Probe` is the application's PING (quinn's
+  `Connection::ping`), not step 4's PTO probe, which needs a level.
+- **C3, test 8:** the intact datagram delivered after also gives
+  `Dropped DuplicatePacket` for its Initial; expected. The flipped
+  octet is in the Handshake packet's payload or tag, not its first
+  octet, Length or IDs.
+- **C4, tests 2 and 13 open Initials**, not only unmask them: the
+  harness derives Initial keys from the IDs. Test 2's "ack-eliciting"
+  and test 13's two ClientHellos are read from the frames.
+- **C5, test 10:** three datagrams because the 3x limit stops the flight
+  at 3588 (the RSA-2048 chain); the reordered third datagram's CRYPTO
+  waits in the core as a slice, overwritten when the second is copied
+  into the reused buffer: the only test that catches the plaintext
+  copy's mutant, and its comment says so.
+- **C6, test 4:** the client's two replies delivered separately: the
+  padded Initial ACK releases nothing under the cap, the Handshake ACK
+  (validation) does.
+- **C7, the property's packet-number check:** the Handshake write key is
+  always still in the table after the entry point that sent with it
+  (both discards come before `send`), so no Handshake packet may be
+  skipped; numbers decoded with `decodePacketNumber`.
+- **C8:** the second `Probe` mutant's level is the lowest with keys,
+  Initial in `clientDone`'s state, not Handshake; still caught.
+
+Gaps, all added:
+- **G1:** the client's two replies reordered (the Finished before the
+  Initial ACK): the handshake completes, the late Initial ACK `Dropped
+  KeysDiscarded`.
+- **G2:** test 1 asserts HANDSHAKE_DONE acknowledged (`largestAcked` of
+  the server's 1-RTT space is packet 0), which needs the harness's
+  timers (part 3.3 G6).
+- **G3:** `UnknownVersion` through the shell: a version-2 long header at
+  a client, dropped and counted, nothing else.
+- **G4:** the mutant from the 3.3 plan, "the next packet admitted before
+  the last's TLS step" (`walk` processing the rest first), was never
+  added; test 1 catches it.
+- **G5:** test 11's server ID differs from the Retry's Source Connection
+  ID, so the client's move to the server's Initial ID and both
+  `initial_source_connection_id` and `retry_source_connection_id` are
+  checked.
+- **G6:** `ShortInitialDatagram` through the shell: a client Initial
+  sealed by the harness in a datagram under 1200, dropped at the server
+  but counted, with a mutant on the size the shell passes.
+- **G7:** the property draws occasional duplicates and swaps of two
+  adjacent datagrams from the same side.
+- **G8:** test 7 checks the order of the server's six queued datagrams
+  (E3).
+
+Suggestions taken: S1 (no exact fill assumed), S2 (two chains,
+`rsa5-2048` and `rsa5-4096`; AWS-LC's client accepts both), S3
+(`connDiscarded` recorded after every entry point, placing test 5's
+boundaries on the transcript), S4 (the property's 3x check is vacuous on
+Retry runs, `ncValidated = True`, and says so), S5 (several `Deadline`s
+from one entry point are harmless; the harness keeps the last), S6
+(above, C2).
+
+The survey (`~/src/quic-survey/notes/step3.3c-survey.md`):
+- **C1's fix.** Every surveyed implementation seals each packet as it
+  finishes it, so the coalesced Initial is protected before the Initial
+  keys go (ngtcp2 `conn_write_handshake_pkts`, quinn's
+  `finish_and_track` then `discard_space`, quiche, neqo, picoquic).
+  quic-go discards after the whole datagram is sealed, which is the
+  order of our fix. None has a test that the coalesced Initial still
+  opens after the discard, so ours is new.
+- **`Probe`.** quinn's `ping()` is the same rule as ours: the highest
+  space with keys, through the normal Initial padding and the
+  amplification check. quiche's is similar. ngtcp2 and picoquic have no
+  application PING. In quinn a PING still owed in a level that is
+  discarded is dropped. Ours is one flag for the connection, not one
+  per level, and is placed when a packet is built, so it moves up to
+  the new highest level instead.
+
+### As built: part 3.3c (2026-12-05)
+
+**The core.**
+- `Input` gains `Probe`, which takes no argument. A connection-wide
+  flag places one PING at the highest level that has a write key and is
+  not discarded. In an Initial it goes only when the datagram can be
+  padded within the limit. Its packet is ack-eliciting.
+- A send's key actions now follow its `Transmit` (C1's bug). This uses
+  `held`, which collects what building the datagrams emits.
+- The room check in `packet` now covers every fixed frame (ACK, PING,
+  HANDSHAKE_DONE), not only the ACK.
+- The random sending scenarios draw `Probe` as well.
+- New core tests:
+  - `probe`: one 1-RTT PING at a completed client, recorded as
+    ack-eliciting; a second `Probe` sends a second PING, and nothing
+    goes again on `Timeout`;
+  - `probeAllowance`: a server with Initial keys and 900 octets of
+    allowance sends nothing; with 1500 it sends one padded Initial PING;
+  - `clientDiscards` now checks that no `KeysDiscard` comes before the
+    `Transmit`.
+- Four new mutants, and one updated for the changed line. All 85 of
+  Connection.hs's mutants are caught.
+
+**The shell's tests.**
+- `test/Harness.hs` holds the `Link`. It reads every packet back with
+  the sender's keys: Initial keys derived from the ID, and the others
+  from the sender's table after each entry point.
+- It checks these invariants after every entry point:
+  - packet numbers increase per side and level;
+  - no packet is left unread;
+  - Initials are padded;
+  - the server sends at most 3x what it has received before validation;
+  - nothing is sent at a level after the entry point that discarded it.
+- `test/HandshakeTests.hs` holds 18 tests and the property. The plan's
+  tests are there, with the review's changes. The property runs 100
+  cases under `checkCoverage` (it ran 400 when last checked): about half
+  after a Retry, a quarter with a cap, a fifth with duplicates, and a
+  third with the ClientHello across two Initials.
+- `ShellTests` moved its fixtures to the harness. Its handshake test is
+  now the first handshake test. It gained two tests: another version,
+  and a short Initial at a server.
+- The test data:
+  - `make-chain` makes `rsa5-2048` (3931 octets of DER) and `rsa5-4096`
+    (6491);
+  - `rsa` and `p384` are copied from `hyperdrive-tls`.
+- 7 new shell mutants: the five left from 3.3b, E1's (the walk out of
+  order), and G6's (the datagram's size). All 18 are caught.
+
+Where it differs from the plan and the review:
+- **No Ed25519 in the property.** AWS-LC's client does not accept it, as
+  `hyperdrive-tls`'s tests already note. The server then fails with
+  handshake_failure, 0x0128. `rsa5-4096` takes its place.
+- **Test 5's server boundary.** With a one-datagram flight, the client's
+  Finished shares its datagram with its first Handshake packet. So the
+  server first opens a Handshake packet, and discards its Initial keys,
+  in the same step that confirms.
+- **The second part of test 8** (a server Initial sealed with the keys
+  from before the Retry) is in the Retry test, where the client has
+  taken a Retry.
+- **G7 takes duplicates only.** A swap can put a Handshake packet before
+  the keys that open it, and without loss recovery its CRYPTO would
+  never come again.
+- **Two citations quoted from memory were wrong** (RFC 9001 §4.9.2 and
+  §6), as has happened before. They are now copied from the RFC. The
+  `bogusInFront` test now cites §12.2's receiver requirement, and the
+  shell's `walk` cites it as the implementation.

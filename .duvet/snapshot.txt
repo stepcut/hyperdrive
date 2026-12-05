@@ -689,7 +689,7 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    packet as described in Section 6.1.
     TEXT[!MAY]: A server MAY limit the number of
     TEXT[!MAY]:    packets to which it responds with a Version Negotiation packet.
-    TEXT[!MUST]:    Servers MUST drop smaller packets that specify unsupported versions.
+    TEXT[!MUST,test]:    Servers MUST drop smaller packets that specify unsupported versions.
     TEXT[!SHOULD]: Servers SHOULD respond with a Version
     TEXT[!SHOULD]:    Negotiation packet, provided that the datagram is sufficiently long.
     TEXT[!SHOULD]:    If a server refuses to accept a new connection, it SHOULD send an
@@ -857,13 +857,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    Additionally, an endpoint MAY consider the peer address validated if
     TEXT[!MAY]:    the peer uses a connection ID chosen by the endpoint and the
     TEXT[!MAY]:    connection ID contains at least 64 bits of entropy.
-    TEXT[!MUST]:    Prior to validating the client address, servers MUST NOT send more
-    TEXT[!MUST]:    than three times as many bytes as the number of bytes they have
-    TEXT[!MUST]:    received.
+    TEXT[!MUST,test]:    Prior to validating the client address, servers MUST NOT send more
+    TEXT[!MUST,test]:    than three times as many bytes as the number of bytes they have
+    TEXT[!MUST,test]:    received.
     TEXT[!MUST]: For the purposes of
     TEXT[!MUST]:    avoiding amplification prior to address validation, servers MUST
     TEXT[!MUST]:    count all of the payload bytes received in datagrams that are
     TEXT[!MUST]:    uniquely attributed to a single connection.
+    TEXT[test]: This includes datagrams
+    TEXT[test]:    that contain packets that are successfully processed and datagrams
+    TEXT[test]:    that contain packets that are all discarded.
     TEXT[!MUST,exception]:    Clients MUST ensure that UDP datagrams containing Initial packets
     TEXT[!MUST,exception]:    have UDP payloads of at least 1200 bytes, adding PADDING frames as
     TEXT[!MUST,exception]:    necessary.
@@ -1408,20 +1411,22 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD,implementation,test]: Receivers
     TEXT[!SHOULD,implementation,test]:    SHOULD ignore any subsequent packets with a different Destination
     TEXT[!SHOULD,implementation,test]:    Connection ID than the first packet in the datagram.
+    TEXT[test]:    Every QUIC packet that is coalesced into a single UDP datagram is
+    TEXT[test]:    separate and complete.
     TEXT[!MUST]: The receiver of coalesced QUIC packets MUST
     TEXT[!MUST]:    individually process each QUIC packet and separately acknowledge
     TEXT[!MUST]:    them, as if they were received as the payload of different UDP
     TEXT[!MUST]:    datagrams.
-    TEXT[!MUST]: For example, if decryption fails (because the keys are
-    TEXT[!MUST]:    not available or for any other reason), the receiver MAY either
-    TEXT[!MUST]:    discard or buffer the packet for later processing and MUST attempt to
-    TEXT[!MUST]:    process the remaining packets.
+    TEXT[!MUST,implementation,test]: For example, if decryption fails (because the keys are
+    TEXT[!MUST,implementation,test]:    not available or for any other reason), the receiver MAY either
+    TEXT[!MUST,implementation,test]:    discard or buffer the packet for later processing and MUST attempt to
+    TEXT[!MUST,implementation,test]:    process the remaining packets.
 
   SECTION: [Packet Numbers](#section-12.3)
     TEXT[!MUST]: Subsequent packets sent in the same packet
     TEXT[!MUST]:    number space MUST increase the packet number by at least one.
-    TEXT[!MUST]:    A QUIC endpoint MUST NOT reuse a packet number within the same packet
-    TEXT[!MUST]:    number space in one connection.
+    TEXT[!MUST,test]:    A QUIC endpoint MUST NOT reuse a packet number within the same packet
+    TEXT[!MUST,test]:    number space in one connection.
     TEXT[!MUST]: If the packet number for sending
     TEXT[!MUST]:    reaches 2^62-1, the sender MUST close the connection without sending
     TEXT[!MUST]:    a CONNECTION_CLOSE frame or any further packets; an endpoint MAY send
@@ -2232,6 +2237,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!SHOULD]:    datagram.
 
   SECTION: [Handshake Confirmed](#section-4.1.2)
+    TEXT[test]: the TLS handshake is considered confirmed at the
+    TEXT[test]:    server when the handshake completes.
     TEXT[!MUST]: The server MUST send a
     TEXT[!MUST]:    HANDSHAKE_DONE frame as soon as the handshake is complete.
     TEXT[!MAY,exception]:    Additionally, a client MAY consider the handshake to be confirmed
@@ -2368,6 +2375,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MUST,implementation,test]:    TLS 1.3.
 
   SECTION: [AEAD Usage](#section-5.3)
+    TEXT[test]:    QUIC can use any of the cipher suites defined in [TLS13] with the
+    TEXT[test]:    exception of TLS_AES_128_CCM_8_SHA256.
     TEXT[!MUST]: A cipher suite MUST NOT be
     TEXT[!MUST]:    negotiated unless a header protection scheme is defined for the
     TEXT[!MUST]:    cipher suite.

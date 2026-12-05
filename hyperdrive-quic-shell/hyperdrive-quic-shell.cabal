@@ -15,6 +15,7 @@ build-type:         Simple
 extra-source-files: test/data/*.txt
                     test/data/*.pem
                     test/data/*.key
+                    test/data/make-chain
 
 common warnings
   ghc-options: -Wall
@@ -36,7 +37,9 @@ test-suite hyperdrive-quic-shell-tests
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    ShellTests
+  other-modules:    Harness
+                    HandshakeTests
+                    ShellTests
   default-language: GHC2021
   ghc-options:      -threaded
   build-depends:    base
