@@ -3384,3 +3384,179 @@ built (`~/src/quic-survey/fable-step2-part3.4-review.md`).
 3. **The negative run (5)?** Recommended: yes. It is cheap, and it is
    the only CONNECTION_CLOSE received in an Initial.
 4. **A review by Fable before building,** as for 3.3c?
+
+### Part 3.4: changes after Fable's review (2026-12-05)
+
+Fable reviewed the plan above
+(`~/src/quic-survey/fable-step2-part3.4-review.md`): 4 errors, 8
+concerns, 7 gaps, 7 suggestions. It ran each claim it could:
+- the mutants, in a scratch worktree;
+- aioquic against itself over loopback, in a plain, a Retry, an ALPN
+  mismatch and a no-shared-group mode;
+- the same inside a Nix sandbox;
+- aioquic's TLS server fed AWS-LC's default key shares.
+
+I checked each error against the sources before taking it in. Where
+this section and the plan differ, this section holds.
+
+Errors:
+- **E1, the mutants:**
+  - None of the plan's three is invisible to 3.3c.
+  - **The full Read/Write swap fails 17 of 28 shell tests.** AWS-LC's
+    server gets its 1-RTT write secret in its first TLS step. Swapped,
+    that secret is installed as a read key, which closes the Handshake
+    level's CRYPTO before the client's Finished arrives. The swap is
+    symmetric in keys but not in time.
+  - **The fixed-suite mutant would live in `hd_tls.c`.** There
+    `prop_quicSuites` and the shell's `suites` test catch it, and
+    `mutation-test` builds only the mutant's own package.
+  - **The Initial role inversion** is already
+    `hyperdrive-quic-shell/mutants` line 5, and caught.
+  - **3.4's one mutant is the swap at the Handshake level only.** Both
+    Handshake secrets come in one TLS step on both sides, so all 28 of
+    3.3c's tests pass with it. The other three are recorded as caught
+    where they are.
+- **E2, aioquic pads by appending zero octets after its last packet**
+  (`packet_builder.py:371-376`). Our parser reads the first of them as
+  a packet whose Fixed Bit is zero and drops it, as RFC 9000 §17.2
+  requires. So:
+  - `Dropped (Unparseable FixedBitZero)` is allowed once per padded
+    datagram from aioquic, in runs 1 to 4;
+  - the transcript reader treats such a tail as padding, not as a
+    packet left unread.
+- **E3, why our client pins X25519:**
+  - AWS-LC's client sends two key shares with the default list: the
+    first group and the first classical group after it
+    (`extensions.cc:2210-2216`).
+  - aioquic's server skips shares it can't decode.
+  - So the default completes on X25519. The silent failure needs a
+    ClientHello with no classical share at all.
+  - X25519 stays first in the runs, so the ClientHello fits one Initial
+    as in 3.3c's defaults; the plan's "must" is wrong.
+  - G6: a group mistake shows up as the 10 s limit with one Initial
+    each way.
+- **E4, run 2's sequence:**
+  - aioquic answers our first datagram with one padded datagram
+    carrying an Initial ACK and a Handshake ACK. It then discards its
+    Initial keys, so every later ACK is a 48-octet Handshake datagram.
+  - Our server validates the address on that first Handshake packet.
+    So run 2 holds the flight at most 3 × 1200, then releases all of it
+    on aioquic's first reply.
+  - Run 2 asserts that sequence:
+    - after the ClientHello: at most 3600 octets sent, with Handshake
+      CRYPTO still unsent;
+    - after aioquic's first reply: validated, and the whole flight out.
+  - Credit from padded ACK-only Initials stays with 3.3c's
+    `threeTimes`.
+
+Concerns:
+- **C1, run 1's close:**
+  - aioquic closes with APPLICATION_CLOSE (0x1d), code 0. Our core
+    keeps it as `TransportError 0`, so "NO_ERROR" held by coincidence.
+  - Run 1 asserts `CloseReason Peer (TransportError 0) Nothing ""` and
+    calls it an application close.
+  - Part 4's notes: `CloseReason` has to carry the kind of close.
+- **C2, the script polls `_handshake_confirmed`** for up to 1 s before
+  it reports or closes.
+  - `wait_connected` resolves one round trip before HANDSHAKE_DONE
+    arrives.
+  - Closing before confirmation also sends a Handshake-level close.
+- **C3, aioquic's PTO is about 28-55 ms on loopback, so assertions
+  count "at least":**
+  - a HANDSHAKE_DONE and a NEW_CONNECTION_ID re-sent in runs 3 and 4;
+  - `KeysDiscarded` allowed at any level, since `DropReason` carries
+    none.
+  - The driver feeds `Timeout` as soon as a `Deadline` passes, by
+    waiting with `recvFrom`'s timeout, so our 20 ms ACK goes out inside
+    aioquic's PTO.
+- **C4, reading aioquic's packets:** each received datagram is read
+  back before `receive`.
+  - Initial keys are derived from the IDs, as `Harness.hs` does.
+  - Handshake packets are read with the table's keys as they stand
+    then.
+  - The datagram carrying aioquic's Finished takes both levels' read
+    keys out of the table within that one `receive`.
+- **C5, "Q13's numbers":** our parameters are all defaults, and the
+  encoder leaves out every default, so the plan's assertion checked
+  nothing.
+  - The runs' `ConnSettings` now carry Q13's values that differ from
+    the defaults: idle timeout 30 s, 1 MiB for the connection and each
+    request stream, 4 KiB for each unidirectional stream, and Q9's
+    stream counts.
+  - aioquic's decoding of each is asserted.
+  - `max_ack_delay` 25 and `ack_delay_exponent` 3 are the RFC's
+    defaults and stay unsent.
+  - `defaultConnSettings` is unchanged.
+- **C6, the flake check:** `callCabal2nix` sees only the package's
+  directory.
+  - The check passes `AIOQUIC_PEER = ${./scripts/aioquic-peer}`, with
+    Python and aioquic in `testToolDepends`, and `-finterop` (S6).
+  - aioquic's client uses an AF_INET6 socket with v4-mapped addresses.
+    Fable ran that inside the sandbox too, and both the plain and the
+    Retry handshakes completed.
+- **C7, `scripts/mutation-test`** gains four things:
+  - a `--mutants NAME` option;
+  - a `mutants-interop` header with the flag's constraint and the
+    suite's name;
+  - that suite allowed although it is `buildable: False` without the
+    flag;
+  - an absolute `AIOQUIC_PEER`.
+
+  `scripts/interop-aioquic --mutants` runs it inside `nix develop
+  .#interop`.
+- **C8, aioquic's Finished datagram carries a 1-RTT NEW_CONNECTION_ID
+  after the Finished.** Our server opens it rather than buffering it,
+  because AWS-LC gives the server its 1-RTT read secret in the
+  Finished's TLS step.
+  - Run 1 asserts `connBuffered` is 0, and that the packet is
+    acknowledged.
+  - This checks the per-packet TLS order against a peer that coalesces
+    this way.
+
+Gaps:
+- **G1:** the script connects to 127.0.0.1 with `server_name` set to
+  "localhost". aioquic verifies an IP literal against the certificate's
+  IP addresses, and `ec.pem` has none.
+- **G2, the allowed drops:**
+  - runs 1-4: E2's tail drops, and `KeysDiscarded` (C3);
+  - `DuplicatePacket` never, since aioquic re-sends under new packet
+    numbers;
+  - run 5: none.
+- **G3:** run 5's close is a 73-octet Initial, which our client takes.
+  Only a server checks the 1200 minimum. The test says so, so nobody
+  adds a client-side check later and breaks it.
+- **G4, what a mistake shared by both of our sides can still hide
+  behind after 3.4:**
+  - the ACK Delay field. aioquic decodes it and checks nothing; its
+    qlog's decoded `ack_delay` against the driver's timestamps would
+    close this, recorded for step 4;
+  - our reset token, unused until step 5;
+  - an ACK of packets never sent, which aioquic ignores;
+  - our close codes, since we send none until part 4.
+- **G5:** unpinned, aioquic chooses AES-256. Every run pins its suite.
+- **G7:** aioquic needs the chain's root as its `cafile`; with the
+  leaf's issuer instead it fails "unable to get issuer certificate".
+  So `make-chain` keeping `NAME.root.pem` is exactly what is needed.
+
+Suggestions, all taken:
+- S1: E1's single mutant, with the record of the others.
+- S2: aioquic's default close, asserted exactly.
+- S3: received datagrams read back before `receive` (C4).
+- S4: the "at least" assertions and the prompt `Timeout` (C3).
+- S5: the script also prints:
+  - the close's kind and code;
+  - the suite;
+  - the polled confirmation;
+  - the peer's parameters by identifier;
+  - the number of `ConnectionIdIssued` events.
+- S6: the `interop` shell has Python with aioquic first in
+  `nativeBuildInputs`, as the `tlsfuzzer` shell does. The check is
+  `overrideCabal` with the flag, the test tool and `preCheck`.
+- S7: the script's `--log-dir` keeps a datagram-by-datagram transcript
+  (each one's size and packet types) beside the keylog and qlog, so
+  diagnosis needn't start from a pcap.
+
+Fable found nothing else aioquic sends that our core refuses. In these
+runs its server sends only HANDSHAKE_DONE and one NEW_CONNECTION_ID in
+1-RTT, and its ACKs are always type 0x02. Every transport parameter it
+sends, either way and after a Retry, is accepted by our decoder.
