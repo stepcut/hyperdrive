@@ -495,7 +495,9 @@ tlsEvent ev = do
           case S.cryptoClose (spaceOf lower c) of
             Left _ -> closeUs protocolViolation (Just 0x06) "CRYPTO left unread when TLS moved on"
             Right sp -> modify (setSpace lower sp)
-    TlsDone alpn raw -> handshakeDone alpn raw
+    -- TLS completes once: a second would set a confirmed client back to
+    -- Complete (step 2 part 3.3 review G2)
+    TlsDone alpn raw -> unless (cTlsDone c) (handshakeDone alpn raw)
     TlsAlert a -> closeUs (cryptoError a) Nothing "TLS alert"
     TlsFailed -> closeUs (cryptoError 0x28) Nothing "TLS failed"
   where

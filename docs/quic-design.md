@@ -2649,3 +2649,59 @@ CRYPTO ignored by `handshake` and refused by `quicPostHandshake` with
 unexpected_message, 10). `prop_quic`'s handshake loop became
 `quicSessions` / `quicHandshake` for them. 6 mutants; the changed
 files' 44 all caught.
+
+### As built: part 3.3b (2026-12-05)
+
+`hyperdrive-quic-shell`, one module `Hyperdrive.QUIC.Shell`: a
+`ShellConfig` (TLS's configuration and the core's settings, made once;
+TLS's ALPN list is the core's, S3), `newServer`, `newClient`, `receive`,
+`input` (`Timeout`, `Shutdown`), `closeShell`, and for tests
+`shellConn`, `liveKeys`, `keyFor`, `wipedAtFree`, `unmaskInPlace`,
+`sealPacket`. 8 tests: Appendix A.2, A.3 and A.5 through the shell's
+unmask and seal; A.2's datagram through `receive` at a server (TLS
+reads the ClientHello and, since it offers no ALPN, answers 120); a
+Retry not for us, one with a bad tag, then a good one (the next
+Initial carries its token to the Retry's ID); a packet too short to
+sample (not a failed decryption); a Fixed Bit of zero (counted); and a
+handshake between a client and a server shell, both confirmed, TLS's
+secrets wiped when freed, no key left after `Shutdown`. 11 mutants.
+In the core: G2's guard (a test, a mutant).
+
+Where it differs from the plan:
+- **S2:** no separate work list. Outputs are performed in order as they
+  come, TLS's answer stepped at once (nesting is one level deep: a `Tls`
+  step never asks TLS again); `Replay` only records the packets, which
+  run once the entry point's datagram is done. That meets C1 (every
+  `Transmit` of the step is sealed before any replay) and keeps the one
+  receive buffer safe: a replay mid-datagram would overwrite the
+  packets after it. The `Conn` and the shell's state are one `IORef`.
+- **S1 not taken:** `quicProvide` refusing closes as `TlsFailed`, not as
+  a bug, since the peer can cause it (a flight over AWS-LC's limit).
+- **G4:** three drop reasons, not two: `TooShortToSample`, `Unparseable
+  Discard` (truncated, Fixed Bit zero, an ID over 20 octets), and
+  `UnknownVersion` (another version, or Version Negotiation).
+- A replayed packet is stepped at the time it arrived (C1 of part 3),
+  so its ACK delay counts from then.
+- `hyperdrive-tls` gained `freePacketKeys` and `freeSession`
+  (`finalizeForeignPtr`, C4).
+- **S5:** the order of TLS's keys and writes within one `Tls` step does
+  not matter to the core: a `TlsSend` only queues outgoing CRYPTO, and
+  keys close a lower level's incoming CRYPTO. The mutant swapping them
+  survived as equivalent and was removed.
+- RFC 9000 §17.2.5.2#3 (a Retry's tag) is MECHANICAL: the shell checks
+  it for the test client.
+- Mutants left for 3.3c, whose tests reach them: replays before the
+  step's `Transmit`, `quicPostHandshake` not called, an open failure not
+  counted, the walk stopped at it, a plaintext not copied.
+
+**A bug from 3.2, found by the first handshake:** a long header's
+Length was short by the packet number's octets. `packet` gave
+`longHeader` the payload's length less `pnLen`, and `longHeader` adds
+`pnLen` itself. 3.2's tests and the ngtcp2 check read each packet alone
+and decoded its frames from the payload directly, and the parser
+accepts a Length shorter than what follows it, so nothing noticed until
+a real receiver split a real datagram. Fixed, and `readDatagram` (used
+by every send test and the random scenarios) now lays out the whole
+datagram as sealing would and splits it with `parseDatagram`, requiring
+each packet to start and end where it was put; with the old line, ten
+tests fail. Two mutants restore the old line.

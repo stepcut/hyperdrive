@@ -1,0 +1,9 @@
+module Main (main) where
+
+import ShellTests (shellTests)
+import Test.Tasty
+
+main :: IO ()
+main = do
+  rfc9001 <- readFile "test/data/rfc9001.txt"
+  defaultMain (testGroup "hyperdrive-quic-shell" [shellTests rfc9001])

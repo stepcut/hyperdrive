@@ -16,6 +16,7 @@ module Hyperdrive.TLS
     -- * Sessions
   , Session
   , newSession
+  , freeSession
   , Step(..)
   , handshake
   , feed
@@ -50,7 +51,7 @@ import Data.Word (Word16, Word8)
 import Foreign.C.ConstPtr (ConstPtr(..))
 import Foreign.C.String (CString, peekCString)
 import Foreign.C.Types (CInt)
-import Foreign.ForeignPtr (ForeignPtr, newForeignPtr, withForeignPtr)
+import Foreign.ForeignPtr (ForeignPtr, finalizeForeignPtr, newForeignPtr, withForeignPtr)
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
 import Foreign.Marshal.Array (allocaArray)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
@@ -178,6 +179,11 @@ newSession cfg@(Config cfp) name maxBuffered = withForeignPtr cfp $ \c -> do
     fp <- newForeignPtr C.p_sessionFree p
     scratch <- BI.mallocByteString recordSize >>= newIORef
     pure (Session fp cfg scratch)
+
+-- | Frees the session now (its secrets wiped), not when the collector
+-- finds it: a QUIC server's at confirmation. It must not be used after.
+freeSession :: Session -> IO ()
+freeSession (Session fp _ _) = finalizeForeignPtr fp
 
 withSession :: Session -> (Ptr C.Session -> IO a) -> IO a
 withSession (Session fp (Config cfp) _) act =

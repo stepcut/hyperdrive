@@ -1,0 +1,47 @@
+# Deliberate bugs that the test suite must catch. See scripts/mutation-test.
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: a server reads with the client's Initial secret and writes with its own (RFC 9001 Section 5.2)
+- let (r, w) = if C.connRole (stConn st) == Server then (client, server) else (server, client)
++ let (r, w) = if C.connRole (stConn st) == Server then (server, client) else (client, server)
+
+why: each key gets a KeyId of its own
+- in (KeyId n, st { stKeys = IM.insert (fromIntegral n) k (stKeys st), stNextKey = n + 1 })
++ in (KeyId n, st { stKeys = IM.insert (fromIntegral n) k (stKeys st), stNextKey = n })
+
+why: a discarded key leaves the table (part 3 review G7)
+- pure st { stKeys = IM.delete (fromIntegral k) (stKeys st) }
++ pure st
+
+why: QUIC's levels are TLS's 0, 1, 2
+- HandshakeSpace -> 1
++ HandshakeSpace -> 2
+
+why: every datagram's octets are counted first, for the amplification limit (RFC 9000 Section 8.1)
+- st1 <- stepCore now (DatagramArrived path (B.length dgram)) st
++ st1 <- pure st
+
+why: a long header's first octet hides four bits, a short header's five (RFC 9001 Section 5.4.1)
+- let first = b0 `xor` (m0 .&. (if testBit b0 7 then 0x0f else 0x1f))
++ let first = b0 `xor` (m0 .&. (if testBit b0 7 then 0x1f else 0x0f))
+
+why: the plaintext is the payload without its tag
+- plain <- B.packCStringLen (castPtr (buf `plusPtr` (i + hdrLen)), n)
++ plain <- B.packCStringLen (castPtr (buf `plusPtr` (i + hdrLen)), n + 16)
+
+why: the peer's connection ID is copied out of the receive buffer, which the next datagram overwrites (part 3.3 review C2)
+- stepCore now (PacketOpened path op { opScid = ConnectionId (B.copy scid) } plain) st
++ stepCore now (PacketOpened path op { opScid = ConnectionId scid } plain) st
+
+why: a Retry must be for us (RFC 9000 Section 5.2.1; part 3.3 review G3)
+- if packetDcid p /= ours then stepCore now (PacketDropped WrongConnectionId) st else do
++ if False then stepCore now (PacketDropped WrongConnectionId) st else do
+
+why: the Retry tag covers the client's original Destination Connection ID (RFC 9001 Section 5.8)
+- expected <- Q.retryIntegrityTag (retryPseudoPacket odcid body)
++ expected <- Q.retryIntegrityTag (retryPseudoPacket ours body)
+
+why: a packet too short to sample is its own drop, not a failed decryption (decided 2026-12-04)
+- Discarded P.TooShortToSample -> stepCore now (PacketDropped TooShortToSample) st
++ Discarded P.TooShortToSample -> stepCore now (PacketDropped Undecryptable) st

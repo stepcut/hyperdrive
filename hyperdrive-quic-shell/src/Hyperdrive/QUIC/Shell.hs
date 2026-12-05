@@ -1,0 +1,513 @@
+{-# LANGUAGE LambdaCase #-}
+-- | The connection's shell (docs/quic-design.md, step 2 part 3.3): the
+-- pure connection core of @hyperdrive-quic@ driven with real
+-- cryptography from @hyperdrive-tls@ (AWS-LC). It removes and applies
+-- packet protection, runs TLS, keeps the table from the core's 'KeyId's
+-- to the keys held in C, and gives the caller the datagrams to send and
+-- the outputs that are not crypto's.
+--
+-- Concrete in IO over AWS-LC (decided 2026-12-04): the core's own tests
+-- run without crypto; this one's run with it.
+--
+-- Ordering rules, all here:
+--
+-- * Each packet's outputs, TLS included, are performed before the next
+--   packet of its datagram is admitted (part 3 review E1).
+-- * Every 'Transmit' of a step is sealed before that step's 'Replay' is
+--   performed (part 3.3 review C1); replays wait until the datagram
+--   being read is done, since they reuse its buffer.
+-- * TLS's answer is the keys it made, then what it wrote, then whether
+--   it completed (the order AWS-LC gives them; part 3.3 review S5).
+--
+-- One receive buffer per connection, reused for every datagram (part
+-- 3.3 review C2, as ngtcp2's @decrypt_buf@): whatever the core keeps is
+-- copied out of it first, so a reference kept by mistake is overwritten
+-- by the next datagram and the handshake tests see it.
+module Hyperdrive.QUIC.Shell
+  ( -- * Configuration
+    ShellConfig
+  , newShellConfig
+    -- * Connections
+  , Shell
+  , Sent
+  , newServer
+  , newClient
+  , receive
+  , input
+  , closeShell
+    -- * For tests
+  , shellConn
+  , liveKeys
+  , keyFor
+  , wipedAtFree
+  , unmaskInPlace
+  , sealPacket
+  , ShellBug(..)
+  ) where
+
+import Control.Exception (Exception, onException, throwIO)
+import Data.Bits (testBit, xor, (.&.))
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as B
+import qualified Data.ByteString.Internal as BI
+import qualified Data.ByteString.Unsafe as BU
+import Data.IORef
+import qualified Data.IntMap.Strict as IM
+import Data.Word (Word64, Word8)
+import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrBytes, withForeignPtr)
+import Foreign.Marshal.Alloc (allocaBytes)
+import Foreign.Marshal.Utils (copyBytes)
+import Foreign.Ptr (Ptr, castPtr, plusPtr)
+import Foreign.Storable (peekByteOff, pokeByteOff)
+import Hyperdrive.QUIC.Connection (Conn)
+import qualified Hyperdrive.QUIC.Connection as C
+import Hyperdrive.QUIC.Connection.Types
+import Hyperdrive.QUIC.Keys (KeyId(..))
+import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), parseDatagram, parsePacket, retryPseudoPacket)
+import qualified Hyperdrive.QUIC.Packet as P
+import Hyperdrive.QUIC.Space (SpaceKind(..))
+import Hyperdrive.QUIC.Time (Time)
+import Hyperdrive.QUIC.TransportParameters (Role(..))
+import Hyperdrive.TLS (Config, ConfigSettings(..), Session, Step(..), TLSError, Version(..))
+import qualified Hyperdrive.TLS as T
+import Hyperdrive.TLS.QUIC (PacketKeys)
+import qualified Hyperdrive.TLS.QUIC as Q
+
+------------------------------------------------------------------------
+-- Configuration
+
+-- | The TLS configuration and the core's settings, made once and shared
+-- by connections. TLS's ALPN list is the core's, so the two cannot
+-- disagree (part 3.3 review S3).
+data ShellConfig = ShellConfig
+  { scTls      :: !Config
+  , scSettings :: !ConnSettings
+  }
+
+-- | QUIC over TLS 1.3 only, with the core's ALPN list.
+newShellConfig :: ConfigSettings -> ConnSettings -> IO (Either TLSError ShellConfig)
+newShellConfig tcs cs = fmap (\c -> ShellConfig c cs) <$>
+  T.newConfig tcs { csQuic = True, csVersions = (TLS13, TLS13), csALPN = csAlpn cs }
+
+------------------------------------------------------------------------
+-- State
+
+-- | A connection: the core and everything the shell holds for it.
+newtype Shell = Shell (IORef St)
+
+data St = St
+  { stConn      :: !Conn
+  , stTls       :: !(Maybe Session)            -- ^ freed at a server's confirmation
+  , stTlsDone   :: !Bool                       -- ^ TLS has completed: 1-RTT CRYPTO goes to post-handshake
+  , stKeys      :: !(IM.IntMap PacketKeys)     -- ^ by 'KeyId'
+  , stNextKey   :: !Word64
+  , stRecv      :: !(ForeignPtr Word8)         -- ^ the receive buffer, reused
+  , stRecvCap   :: !Int
+  , stSend      :: !(ForeignPtr Word8)         -- ^ sealing's scratch buffer, reused
+  , stSendCap   :: !Int
+  , stReplays   :: ![(PathInfo, Time, ByteString)]   -- ^ waiting for the datagram being read to be done
+  , stOut       :: ![(PathInfo, ByteString)]   -- ^ datagrams to send, newest first
+  , stOutputs   :: ![Output]                   -- ^ for the caller, newest first
+  , stWiped     :: !(Maybe Bool)               -- ^ whether TLS's secrets were all wiped when it was freed
+  }
+
+-- | What an entry point gives back: the datagrams to send, in order,
+-- and the outputs the shell does not consume ('Deadline', 'ToEndpoint',
+-- 'Dropped', 'Closed').
+type Sent = ([(PathInfo, ByteString)], [Output])
+
+-- | A mistake in the core or the shell, never the peer's: a 'KeyId' not
+-- in the table (review E4 of part 3), TLS asked for after it was freed,
+-- a packet the core built that cannot be sealed.
+newtype ShellBug = ShellBug String
+  deriving (Show)
+
+instance Exception ShellBug
+
+bug :: String -> IO a
+bug = throwIO . ShellBug
+
+recvStart, sendStart :: Int
+recvStart = 1500
+sendStart = 1500
+
+newSt :: Conn -> Session -> IO St
+newSt c s = do
+  r <- mallocForeignPtrBytes recvStart
+  w <- mallocForeignPtrBytes sendStart
+  pure St { stConn = c, stTls = Just s, stTlsDone = False, stKeys = IM.empty, stNextKey = 1
+          , stRecv = r, stRecvCap = recvStart, stSend = w, stSendCap = sendStart
+          , stReplays = [], stOut = [], stOutputs = [], stWiped = Nothing }
+
+------------------------------------------------------------------------
+-- Entry points
+
+-- | A server connection, from the endpoint's acceptance.
+newServer :: ShellConfig -> Time -> NewConn -> IO (Shell, Sent)
+newServer sc now nc = do
+  let (c, outs) = C.newConn (scSettings sc) now nc
+  sess <- T.newSession (scTls sc) Nothing 65536
+  start sess c now outs
+
+-- | A client connection (for tests), with the server's name for SNI.
+newClient :: ShellConfig -> Time -> ClientStart -> IO (Either String (Shell, Sent))
+newClient sc now cs = case C.newClient (scSettings sc) now cs of
+  Left e -> pure (Left e)
+  Right (c, outs) -> do
+    sess <- T.newSession (scTls sc) (Just (clServerName cs)) 65536
+    Right <$> start sess c now outs
+
+-- our transport parameters go to TLS before its first step (part 3
+-- review G2)
+start :: Session -> Conn -> Time -> [Output] -> IO (Shell, Sent)
+start sess c now outs = do
+  T.quicSetTransportParams sess (C.ourTransportParameters c) >>= either (bug . ("transport parameters: " ++) . show) pure
+  sh <- Shell <$> (newSt c sess >>= newIORef)
+  sent <- entry sh (handle now outs)
+  pure (sh, sent)
+
+-- | A datagram received on the connection's path.
+receive :: Shell -> Time -> PathInfo -> ByteString -> IO Sent
+receive sh now path dgram = entry sh $ \st -> do
+  st1 <- stepCore now (DatagramArrived path (B.length dgram)) st
+  st2 <- intoBuffer dgram st1
+  withForeignPtr (stRecv st2) $ \buf -> do
+    bs <- BU.unsafePackCStringLen (castPtr buf, B.length dgram)
+    let shortLen = let ConnectionId ours = C.connOurId (stConn st2) in B.length ours
+        -- the whole walk parsed before anything is unmasked, so no
+        -- header is read after its bytes change
+        packets = parseDatagram shortLen bs
+        firstDcid = case packets of
+          (_, Parsed p) : _ -> packetDcid p
+          _ -> B.empty
+    _ <- pure $! length packets
+    walk now path buf bs firstDcid packets st2
+
+-- | Any other input: 'Timeout', 'Shutdown'.
+input :: Shell -> Time -> Input -> IO Sent
+input sh now i = entry sh (stepCore now i)
+
+-- | Frees TLS and every key still held. The shell must not be used after.
+closeShell :: Shell -> IO ()
+closeShell (Shell ref) = readIORef ref >>= freeAll >>= writeIORef ref
+
+-- the state threaded through one call; replays drained at the end;
+-- on an exception, TLS and every key freed before it goes on (part 3.3
+-- review S4)
+entry :: Shell -> (St -> IO St) -> IO Sent
+entry (Shell ref) act = do
+  st0 <- readIORef ref
+  st1 <- (act st0 { stOut = [], stOutputs = [] } >>= drainReplays) `onException` (freeAll st0 >>= writeIORef ref)
+  writeIORef ref st1
+  pure (reverse (stOut st1), reverse (stOutputs st1))
+
+freeAll :: St -> IO St
+freeAll st = do
+  mapM_ T.freeSession (stTls st)
+  mapM_ Q.freePacketKeys (IM.elems (stKeys st))
+  pure st { stTls = Nothing, stKeys = IM.empty }
+
+------------------------------------------------------------------------
+-- The core's steps and outputs
+
+stepCore :: Time -> Input -> St -> IO St
+stepCore now i st = do
+  let (c', outs) = C.step now i (stConn st)
+  handle now outs st { stConn = c' }
+
+-- | Performs the outputs that need crypto, in order; 'Replay' waits.
+handle :: Time -> [Output] -> St -> IO St
+handle now outs st0 = go outs st0
+  where
+    go [] st = pure st
+    go (o : rest) st = perform o st >>= go rest
+    perform o st = case o of
+      InitialKeys (ConnectionId d) -> do
+        (client, server) <- Q.initialSecrets d
+        let (r, w) = if C.connRole (stConn st) == Server then (client, server) else (server, client)
+        (kr, st1) <- adopt "Initial read" st (Q.newPacketKeys Q.AES128GCM r)
+        (kw, st2) <- adopt "Initial write" st1 (Q.newPacketKeys Q.AES128GCM w)
+        stepCore now (Tls [TlsKeys InitialSpace Read kr, TlsKeys InitialSpace Write kw]) st2
+      TlsProvide lvl d -> tlsProvide lvl d st >>= \(evs, st') -> stepCore now (Tls evs) st'
+      DeriveNextKeys k -> do
+        old <- keyOf k st
+        (new, st') <- adopt "the next 1-RTT generation" st (Q.nextPacketKeys old)
+        stepCore now (KeysDerived k new) st'
+      KeysDiscard (KeyId k) -> do
+        mapM_ Q.freePacketKeys (IM.lookup (fromIntegral k) (stKeys st))
+        pure st { stKeys = IM.delete (fromIntegral k) (stKeys st) }
+      HandshakeConfirmed
+        | C.connRole (stConn st) == Server -> case stTls st of
+            Just s -> do
+              wiped <- T.quicTakenWiped s
+              T.freeSession s
+              pure st { stTls = Nothing, stWiped = Just wiped }
+            Nothing -> pure st
+        | otherwise -> pure st
+      Transmit path ds -> foldIO (\s d -> sealDatagram path d s) st ds
+      Replay ps -> pure st { stReplays = stReplays st ++ ps }
+      Deadline _ -> pure (out o st)
+      ToEndpoint _ -> pure (out o st)
+      Dropped _ -> pure (out o st)
+      Closed _ -> pure (out o st)
+    out o st = st { stOutputs = o : stOutputs st }
+
+foldIO :: (s -> a -> IO s) -> s -> [a] -> IO s
+foldIO f = go
+  where
+    go s [] = pure s
+    go s (a : as) = f s a >>= \s' -> go s' as
+
+-- | Keys into the table under a new 'KeyId'.
+adopt :: String -> St -> IO (Maybe PacketKeys) -> IO (KeyId, St)
+adopt what st make = make >>= \case
+  Nothing -> bug ("keys not made: " ++ what)
+  Just k -> pure (register k st)
+
+register :: PacketKeys -> St -> (KeyId, St)
+register k st =
+  let n = stNextKey st
+  in (KeyId n, st { stKeys = IM.insert (fromIntegral n) k (stKeys st), stNextKey = n + 1 })
+
+keyOf :: KeyId -> St -> IO PacketKeys
+keyOf (KeyId k) st = maybe (bug ("no key " ++ show k)) pure (IM.lookup (fromIntegral k) (stKeys st))
+
+------------------------------------------------------------------------
+-- TLS
+
+levelNumber :: Level -> Int
+levelNumber l = case l of
+  InitialSpace -> 0
+  HandshakeSpace -> 1
+  ApplicationSpace -> 2
+
+levelOfNumber :: Int -> IO Level
+levelOfNumber n = case n of
+  0 -> pure InitialSpace
+  1 -> pure HandshakeSpace
+  2 -> pure ApplicationSpace
+  _ -> bug ("TLS gave QUIC level " ++ show n)
+
+-- | CRYPTO octets into TLS, and TLS's answer: always some 'Tls' step,
+-- events or none, since that step is the one that sends (part 3 review
+-- E4). An empty provide only steps the handshake: a client's first
+-- (part 3 review G2). Once TLS has completed, its octets are read by
+-- the post-handshake call (part 3.3 review G1).
+tlsProvide :: Level -> ByteString -> St -> IO ([TlsEvent], St)
+tlsProvide lvl d st = case stTls st of
+  Nothing -> bug "TLS asked for after it was freed"
+  Just s -> do
+    provided <- if B.null d then pure (Right ()) else T.quicProvide s (levelNumber lvl) d
+    stepped <- case provided of
+      -- a refusal can be the peer's doing (a flight over AWS-LC's
+      -- limit), so it closes as TLS's failure, not as a bug
+      Left e -> pure (Left e)
+      Right ()
+        | stTlsDone st -> T.quicPostHandshake s >>= pure . fmap (const Nothing)
+        | otherwise -> T.handshake s >>= pure . fmap Just
+    taken <- T.quicTakeKeys s
+    case (stepped, taken) of
+      (Right r, Right ks) -> do
+        (keyEvents, st1) <- foldIO installed ([], st) ks
+        sends <- T.quicTake s
+        sendEvents <- mapM (\(l, b) -> (\l' -> TlsSend l' b) <$> levelOfNumber l) sends
+        doneEvents <- case r of
+          Just Done | not (stTlsDone st1) -> do
+            a <- T.agreed s
+            params <- T.quicPeerTransportParams s
+            pure [TlsDone (maybe B.empty id (T.agreedALPN a)) params]
+          _ -> pure []
+        let st2 = if null doneEvents then st1 else st1 { stTlsDone = True }
+        pure (reverse keyEvents ++ sendEvents ++ doneEvents, st2)
+      _ -> do
+        -- keys TLS made before failing are freed, never reported: the
+        -- core is closing and would not discard them
+        either (const (pure ())) (mapM_ (\(_, _, k) -> Q.freePacketKeys k)) taken
+        alert <- T.quicAlert s
+        pure ([maybe TlsFailed TlsAlert alert], st)
+  where
+    installed (evs, st') (l, w, k) = do
+      lvl' <- levelOfNumber l
+      let (kid, st'') = register k st'
+      pure (TlsKeys lvl' (if w then Write else Read) kid : evs, st'')
+
+------------------------------------------------------------------------
+-- Receiving
+
+-- | The datagram into the receive buffer, grown if it does not fit.
+intoBuffer :: ByteString -> St -> IO St
+intoBuffer bs st = do
+  st' <- if B.length bs <= stRecvCap st then pure st else do
+    r <- mallocForeignPtrBytes (B.length bs)
+    pure st { stRecv = r, stRecvCap = B.length bs }
+  withForeignPtr (stRecv st') $ \p -> BU.unsafeUseAsCStringLen bs $ \(s, n) -> copyBytes p (castPtr s) n
+  pure st'
+
+-- | Each packet of the datagram, in order; its outputs performed before
+-- the next is admitted.
+walk :: Time -> PathInfo -> Ptr Word8 -> ByteString -> ByteString -> [(Int, Parsed)] -> St -> IO St
+walk now path buf bs firstDcid = go
+  where
+    go [] st = pure st
+    go ((i, parsed) : rest) st = packet i parsed st >>= go rest
+    packet i parsed st = case parsed of
+      Discarded P.TooShortToSample -> stepCore now (PacketDropped TooShortToSample) st
+      Discarded d -> stepCore now (PacketDropped (Unparseable d)) st
+      OtherVersion {} -> stepCore now (PacketDropped UnknownVersion) st
+      VersionNegotiationReceived -> stepCore now (PacketDropped UnknownVersion) st
+      Parsed p
+        | packetType p == Retry -> retryPacket now buf bs i p st
+        | otherwise -> admitted now path buf (B.length bs) i firstDcid p st
+
+-- | One packet, admitted by the core or not, then opened.
+admitted :: Time -> PathInfo -> Ptr Word8 -> Int -> Int -> ByteString -> Packet -> St -> IO St
+admitted now path buf size i firstDcid p st =
+  case C.admitPacket (stConn st) size firstDcid p of
+    Refuse r -> stepCore now (PacketDropped r) st
+    -- a copy, still protected, taken before anything is unmasked
+    Buffer -> do
+      copy <- B.packCStringLen (castPtr (buf `plusPtr` i), packetEnd p - i)
+      stepCore now (PacketBuffered path now copy) st
+    Unmask k -> do
+      maskKeys <- keyOf k st
+      let len = packetEnd p - i
+          pnAt = packetNumberOffset p - i
+      unmasked <- unmaskInPlace maskKeys (buf `plusPtr` i) len pnAt
+      case unmasked of
+        -- the parser already refused packets too short to sample
+        Nothing -> stepCore now (PacketDropped TooShortToSample) st
+        Just (first, truncated, pnLen) -> case C.planOpen (stConn st) p first truncated pnLen of
+          DropPacket r -> stepCore now (PacketDropped r) st
+          OpenWith k' op -> do
+            keys <- keyOf k' st
+            let hdrLen = pnAt + pnLen
+            opened <- Q.openInPlace keys (opNumber op) (buf `plusPtr` i) hdrLen len
+            case opened of
+              Nothing -> stepCore now (PacketUndecryptable path op) st
+              Just n -> do
+                -- copies of what the core keeps (review C2)
+                plain <- B.packCStringLen (castPtr (buf `plusPtr` (i + hdrLen)), n)
+                let ConnectionId scid = opScid op
+                stepCore now (PacketOpened path op { opScid = ConnectionId (B.copy scid) } plain) st
+
+-- | A Retry: for us (part 3.3 review G3), its integrity tag right (RFC
+-- 9001 Section 5.8), then to the core, which decides whether to act on
+-- it.
+retryPacket :: Time -> Ptr Word8 -> ByteString -> Int -> Packet -> St -> IO St
+retryPacket now _ bs i p st = do
+  let ConnectionId ours = C.connOurId (stConn st)
+      ConnectionId odcid = C.connOriginalDcid (stConn st)
+      tagAt = packetNumberOffset p
+      body = B.take (tagAt - i) (B.drop i bs)
+      tag = B.take 16 (B.drop tagAt bs)
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.1
+  -- # Valid packets sent to clients always include a Destination Connection
+  -- # ID that matches a value the client selects.
+  if packetDcid p /= ours then stepCore now (PacketDropped WrongConnectionId) st else do
+    expected <- Q.retryIntegrityTag (retryPseudoPacket odcid body)
+    -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.2
+    -- # Clients MUST discard Retry packets that have a Retry Integrity Tag
+    -- # that cannot be validated; see Section 5.8 of [QUIC-TLS].
+    if expected /= tag then stepCore now (PacketDropped RetryDiscarded) st
+    else stepCore now (RetryReceived (ConnectionId (B.copy (packetScid p))) (B.copy (packetToken p))) st
+
+-- | Buffered 1-RTT packets, once the datagram that freed them is done:
+-- each copied into the receive buffer, as a datagram of its own but
+-- not counted again (part 3 review C1), at the time it arrived.
+drainReplays :: St -> IO St
+drainReplays st = case stReplays st of
+  [] -> pure st
+  ((path, t, bs) : rest) -> do
+    st1 <- intoBuffer bs st { stReplays = rest }
+    st2 <- withForeignPtr (stRecv st1) $ \buf -> do
+      view <- BU.unsafePackCStringLen (castPtr buf, B.length bs)
+      let shortLen = let ConnectionId ours = C.connOurId (stConn st1) in B.length ours
+      case parsePacket shortLen view 0 of
+        Parsed p -> admitted t path buf (B.length bs) 0 (packetDcid p) p st1
+        _ -> bug "a buffered packet no longer parses"
+    drainReplays st2
+
+------------------------------------------------------------------------
+-- Header protection and sealing, alone (tested against RFC 9001
+-- Appendix A; part 3.3 review C3)
+
+-- | Removes header protection in place from a packet of the given
+-- length whose packet number starts at the offset: the first octet,
+-- the truncated packet number and its length; Nothing, and nothing
+-- changed, if there is no whole sample (RFC 9001 Section 5.4.2).
+unmaskInPlace :: PacketKeys -> Ptr Word8 -> Int -> Int -> IO (Maybe (Word8, Word64, Int))
+unmaskInPlace keys p len pnAt = allocaBytes 5 $ \mask -> do
+  sampled <- Q.headerMask keys p len (pnAt + 4) mask
+  if not sampled then pure Nothing else do
+    b0 <- peekByteOff p 0 :: IO Word8
+    m0 <- peekByteOff mask 0 :: IO Word8
+    -- = https://www.rfc-editor.org/rfc/rfc9001#section-5.4.1
+    -- # The least significant bits of the first byte of the
+    -- # packet are masked by the least significant bits of the first mask
+    -- # byte, and the packet number is masked with the remaining bytes.
+    let first = b0 `xor` (m0 .&. (if testBit b0 7 then 0x0f else 0x1f))
+        pnLen = fromIntegral (first .&. 3) + 1
+    pokeByteOff p 0 first
+    pn <- foldIO (\acc k -> do
+                    b <- peekByteOff p (pnAt + k) :: IO Word8
+                    m <- peekByteOff mask (1 + k) :: IO Word8
+                    let v = b `xor` m
+                    pokeByteOff p (pnAt + k) v
+                    pure (acc * 256 + fromIntegral v)) 0 [0 .. pnLen - 1]
+    pure (Just (first, pn, pnLen))
+
+-- | Seals one packet the core built into the buffer at the pointer,
+-- with room for the given octets: the AEAD, then header protection.
+-- The protected packet's length, or Nothing if it did not fit or is
+-- too short to sample.
+sealPacket :: PacketKeys -> Ptr Word8 -> Int -> OutPacket -> IO (Maybe Int)
+sealPacket keys p cap op = do
+  let hdr = outHeader op
+      payload = outPayload op
+      hl = B.length hdr
+      pl = B.length payload
+  if hl + pl + 16 > cap then pure Nothing else do
+    BU.unsafeUseAsCStringLen hdr $ \(s, n) -> copyBytes p (castPtr s) n
+    BU.unsafeUseAsCStringLen payload $ \(s, n) -> copyBytes (p `plusPtr` hl) (castPtr s) n
+    sealed <- Q.sealInPlace keys (outNumber op) p hl pl (cap - hl)
+    case sealed of
+      Nothing -> pure Nothing
+      Just n -> do
+        protected <- Q.protectHeader keys p (hl + n) (outPnOffset op)
+        pure (if protected then Just (hl + n) else Nothing)
+
+-- | A datagram the core built, sealed packet by packet into the scratch
+-- buffer and copied out whole.
+sealDatagram :: PathInfo -> OutDatagram -> St -> IO St
+sealDatagram path d@(OutDatagram ps) st = do
+  st1 <- if datagramSize d <= stSendCap st then pure st else do
+    w <- mallocForeignPtrBytes (datagramSize d)
+    pure st { stSend = w, stSendCap = datagramSize d }
+  bytes <- withForeignPtr (stSend st1) $ \buf -> do
+    end <- foldIO (\at op -> do
+                     keys <- keyOf (outKey op) st1
+                     r <- sealPacket keys (buf `plusPtr` at) (stSendCap st1 - at) op
+                     maybe (bug ("a packet that cannot be sealed: " ++ show (outNumber op))) (pure . (at +)) r)
+                  0 ps
+    BI.create end $ \dst -> copyBytes dst buf end
+  pure st1 { stOut = (path, bytes) : stOut st1 }
+
+------------------------------------------------------------------------
+-- For tests
+
+shellConn :: Shell -> IO Conn
+shellConn (Shell ref) = stConn <$> readIORef ref
+
+-- | Keys in the table: none once the connection has closed (part 3
+-- review G7).
+liveKeys :: Shell -> IO Int
+liveKeys (Shell ref) = IM.size . stKeys <$> readIORef ref
+
+-- | The keys behind a 'KeyId', for a test that seals as the peer would.
+keyFor :: Shell -> KeyId -> IO (Maybe PacketKeys)
+keyFor (Shell ref) (KeyId k) = IM.lookup (fromIntegral k) . stKeys <$> readIORef ref
+
+-- | At a server, once TLS was freed: whether every secret it gave had
+-- been wiped.
+wipedAtFree :: Shell -> IO (Maybe Bool)
+wipedAtFree (Shell ref) = stWiped <$> readIORef ref

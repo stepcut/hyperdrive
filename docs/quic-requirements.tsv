@@ -415,7 +415,7 @@ rfc9000	section-17.2.5.1	4	MAY	COVERED Q7	"When to send Retry: only under load" 
 rfc9000	section-17.2.5.1	5	MUST	MECHANICAL	at most one Retry per datagram; Q8 bucket
 rfc9000	section-17.2.5.2	1	MUST	MECHANICAL	the test client role, step 2 part 3.1
 rfc9000	section-17.2.5.2	2	MUST	MECHANICAL	the test client role, step 2 part 3.1
-rfc9000	section-17.2.5.2	3	MUST	CLIENT	
+rfc9000	section-17.2.5.2	3	MUST	MECHANICAL	the test client role, step 2 part 3.3b (the shell checks the tag)
 rfc9000	section-17.2.5.2	4	MUST	MECHANICAL	the test client role, step 2 part 3.1
 rfc9000	section-17.2.5.2	5	MUST	CLIENT	
 rfc9000	section-17.2.5.3	1	MUST	CLIENT	

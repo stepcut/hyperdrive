@@ -20,6 +20,7 @@ module Hyperdrive.TLS.QUIC
   , initialSecrets
   , retryIntegrityTag
   , adoptPacketKeys
+  , freePacketKeys
     -- * For tests
   , packetKeysSecret
   , packetKeysExport
@@ -30,7 +31,7 @@ import qualified Data.ByteString as B
 import qualified Data.ByteString.Unsafe as BU
 import Data.Word (Word64, Word8)
 import Foreign.C.Types (CInt)
-import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrBytes, newForeignPtr, withForeignPtr)
+import Foreign.ForeignPtr (ForeignPtr, finalizeForeignPtr, mallocForeignPtrBytes, newForeignPtr, withForeignPtr)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import qualified Hyperdrive.TLS.Shim as Shim
 
@@ -52,6 +53,11 @@ newtype PacketKeys = PacketKeys (ForeignPtr Shim.PacketKeys)
 -- finalizer.
 adoptPacketKeys :: Ptr Shim.PacketKeys -> IO (Maybe PacketKeys)
 adoptPacketKeys = adopt
+
+-- | Frees the keys now (wiped in C), not when the collector finds them
+-- (docs/quic-design.md, part 3.3 review C4). They must not be used after.
+freePacketKeys :: PacketKeys -> IO ()
+freePacketKeys (PacketKeys k) = finalizeForeignPtr k
 
 adopt :: Ptr Shim.PacketKeys -> IO (Maybe PacketKeys)
 adopt p

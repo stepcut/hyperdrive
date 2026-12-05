@@ -940,6 +940,10 @@ why: a CRYPTO frame's own octets come out of the room (review S1)
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
+why: TLS completes once; a second TlsDone must not set a confirmed client back (part 3.3 review G2)
+- TlsDone alpn raw -> unless (cTlsDone c) (handshakeDone alpn raw)
++ TlsDone alpn raw -> handshakeDone alpn raw
+
 why: a long header's Length counts the packet number, the payload and the tag (RFC 9000 Section 17.2; found by the shell's first handshake, part 3.3b)
 - InitialSpace -> longHeader Initial peer ours token pnLen pn len
 + InitialSpace -> longHeader Initial peer ours token pnLen pn (len - pnLen)

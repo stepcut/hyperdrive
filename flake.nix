@@ -35,6 +35,7 @@
         hyperdrive-http2 = (final.callCabal2nix "hyperdrive-http2" ./hyperdrive-http2 { }).overrideAttrs
           (_: { HPACK_TEST_CASE = "${hpack-test-case}"; });
         hyperdrive-quic = final.callCabal2nix "hyperdrive-quic" ./hyperdrive-quic { };
+        hyperdrive-quic-shell = final.callCabal2nix "hyperdrive-quic-shell" ./hyperdrive-quic-shell { };
         hyperdrive-server = final.callCabal2nix "hyperdrive-server" ./hyperdrive-server { };
         # AWS-LC's libraries as nixpkgs names them (D3)
         hyperdrive-tls = final.callCabal2nix "hyperdrive-tls" ./hyperdrive-tls {
@@ -83,6 +84,7 @@
         hyperdrive-http1 = (haskellPackages pkgs).hyperdrive-http1;
         hyperdrive-http2 = (haskellPackages pkgs).hyperdrive-http2;
         hyperdrive-quic = (haskellPackages pkgs).hyperdrive-quic;
+        hyperdrive-quic-shell = (haskellPackages pkgs).hyperdrive-quic-shell;
         hyperdrive-server = (haskellPackages pkgs).hyperdrive-server;
         hyperdrive-tls = (haskellPackages pkgs).hyperdrive-tls;
         hyperdrive-bench = (haskellPackages pkgs).hyperdrive-bench;
@@ -99,10 +101,11 @@
         hyperdrive-http1 = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-http1;
         hyperdrive-http2 = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-http2;
         hyperdrive-quic = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-quic;
+        hyperdrive-quic-shell = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-quic-shell;
         hyperdrive-server = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-server;
         hyperdrive-tls = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-tls;
 
-        # hyperdrive-abnf's, -hpack-codec's, -http2's, -quic's and -tls's tests read RFCs from
+        # hyperdrive-abnf's, -hpack-codec's, -http2's, -quic's, -quic-shell's and -tls's tests read RFCs from
         # their own copies, which must be the text duvet checks citations
         # against.
         abnf-test-data = pkgs.runCommand "abnf-test-data" { } ''
@@ -112,7 +115,7 @@
           touch $out
         '';
         http2-test-data = pkgs.runCommand "http2-test-data" { } ''
-          for f in ${./hyperdrive-http2/test/data}/rfc*.txt ${./hyperdrive-hpack-codec/test/data}/rfc*.txt ${./hyperdrive-quic/test/data}/rfc*.txt ${./hyperdrive-tls/test/data}/rfc*.txt; do
+          for f in ${./hyperdrive-http2/test/data}/rfc*.txt ${./hyperdrive-hpack-codec/test/data}/rfc*.txt ${./hyperdrive-quic/test/data}/rfc*.txt ${./hyperdrive-quic-shell/test/data}/rfc*.txt ${./hyperdrive-tls/test/data}/rfc*.txt; do
             cmp "$f" ${./.duvet/specifications/www.rfc-editor.org/rfc}/"$(basename "$f")"
           done
           touch $out
@@ -133,7 +136,7 @@
 
       devShells = forAllSystems (pkgs: {
         default = (haskellPackages pkgs).shellFor {
-          packages = p: [ p.hyperdrive-schedule p.hyperdrive-hpack-codec p.hyperdrive-semantics p.hyperdrive-abnf p.hyperdrive-http1 p.hyperdrive-http2 p.hyperdrive-quic p.hyperdrive-server p.hyperdrive-tls ];
+          packages = p: [ p.hyperdrive-schedule p.hyperdrive-hpack-codec p.hyperdrive-semantics p.hyperdrive-abnf p.hyperdrive-http1 p.hyperdrive-http2 p.hyperdrive-quic p.hyperdrive-quic-shell p.hyperdrive-server p.hyperdrive-tls ];
           nativeBuildInputs = [
             pkgs.cabal-install
             pkgs.python3 # for scripts/mutation-test

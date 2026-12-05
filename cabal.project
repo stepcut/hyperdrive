@@ -5,6 +5,7 @@ packages: hyperdrive-schedule/
           hyperdrive-hpack-codec/
           hyperdrive-http2/
           hyperdrive-quic/
+          hyperdrive-quic-shell/
           hyperdrive-server/
           hyperdrive-tls/
 

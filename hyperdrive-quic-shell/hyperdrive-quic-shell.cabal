@@ -1,0 +1,50 @@
+cabal-version:      3.0
+name:               hyperdrive-quic-shell
+version:            0.1.0.0
+synopsis:           The IO shell of hyperdrive's QUIC connections
+description:
+  Drives the pure QUIC connection core of hyperdrive-quic with packet
+  protection and TLS from hyperdrive-tls (AWS-LC): receiving, sealing,
+  and the table of keys held in C (docs/quic-design.md, step 2 part 3.3).
+license:            BSD-3-Clause
+license-file:       LICENSE
+author:             Jeremy Shaw
+maintainer:         jeremy@seereason.com
+category:           Network
+build-type:         Simple
+extra-source-files: test/data/*.txt
+                    test/data/*.pem
+                    test/data/*.key
+
+common warnings
+  ghc-options: -Wall
+
+library
+  import:           warnings
+  hs-source-dirs:   src
+  default-language: GHC2021
+  ghc-options:      -O2
+  exposed-modules:  Hyperdrive.QUIC.Shell
+  build-depends:    base            >= 4.18 && < 5
+                  , bytestring      >= 0.11 && < 0.13
+                  , containers      >= 0.6  && < 0.9
+                  , hyperdrive-quic
+                  , hyperdrive-tls
+
+test-suite hyperdrive-quic-shell-tests
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   test
+  main-is:          Main.hs
+  other-modules:    ShellTests
+  default-language: GHC2021
+  ghc-options:      -threaded
+  build-depends:    base
+                  , bytestring
+                  , containers
+                  , hyperdrive-quic
+                  , hyperdrive-quic-shell
+                  , hyperdrive-tls
+                  , QuickCheck       >= 2.14 && < 2.18
+                  , tasty            >= 1.4  && < 1.6
+                  , tasty-quickcheck >= 0.10 && < 0.12

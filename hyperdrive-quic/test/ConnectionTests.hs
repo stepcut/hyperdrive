@@ -476,7 +476,9 @@ clientConfirms =
        [ connState clientDone === Complete
        , connState c === Confirmed
        , discarded outs === [KeyId 3, KeyId 4]
-       , connState (fst (feed [onConfirmedC [Ping]] clientDone)) === Complete ]
+       , connState (fst (feed [onConfirmedC [Ping]] clientDone)) === Complete
+         -- a second TlsDone changes nothing (review G2 of part 3.3)
+       , connState (fst (feed [Tls [TlsDone hq (paramsOf Server)]] c)) === Confirmed ]
 
 alerts :: Property
 alerts = conjoin

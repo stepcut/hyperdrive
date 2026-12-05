@@ -675,6 +675,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    changes made during that processing.
 
   SECTION: [Client Packet Handling](#section-5.2.1)
+    TEXT[implementation]:    Valid packets sent to clients always include a Destination Connection
+    TEXT[implementation]:    ID that matches a value the client selects.
     TEXT[!MAY,exception]:    The client MAY drop these packets, or it MAY buffer them in
     TEXT[!MAY,exception]:    anticipation of later packets that allow it to compute the key.
     TEXT[!MUST,exception]:    If a client receives a packet that uses a different version than it
@@ -1813,8 +1815,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]: After the client has received and processed an
     TEXT[!MUST,implementation,test]:    Initial or Retry packet from the server, it MUST discard any
     TEXT[!MUST,implementation,test]:    subsequent Retry packets that it receives.
-    TEXT[!MUST,exception]:    Clients MUST discard Retry packets that have a Retry Integrity Tag
-    TEXT[!MUST,exception]:    that cannot be validated; see Section 5.8 of [QUIC-TLS].
+    TEXT[!MUST,implementation,test]:    Clients MUST discard Retry packets that have a Retry Integrity Tag
+    TEXT[!MUST,implementation,test]:    that cannot be validated; see Section 5.8 of [QUIC-TLS].
     TEXT[!MUST,implementation,test]: A client
     TEXT[!MUST,implementation,test]:    MUST discard a Retry packet with a zero-length Retry Token field.
     TEXT[!MUST,exception]: The
@@ -2377,6 +2379,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MUST]:    use.
 
   SECTION: [Header Protection Application](#section-5.4.1)
+    TEXT[implementation]: The least significant
+    TEXT[implementation]:    bits of the first byte of the packet are masked by the least
+    TEXT[implementation]:    significant bits of the first mask byte, and the packet number is
+    TEXT[implementation]:    masked with the remaining bytes.
     TEXT[!MUST,exception]:    Before a TLS cipher suite can be used with QUIC, a header protection
     TEXT[!MUST,exception]:    algorithm MUST be specified for the AEAD used with that cipher suite.
 

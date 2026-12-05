@@ -40,6 +40,7 @@ import qualified Data.ByteString as B
 import Data.Word (Word16, Word32, Word64, Word8)
 import Hyperdrive.QUIC.Error (TransportError)
 import Hyperdrive.QUIC.Keys (Generation, KeyId)
+import Hyperdrive.QUIC.Packet (Discard)
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters (TransportParameters, defaultTransportParameters)
@@ -144,6 +145,10 @@ data DropReason
   | ForgeableInitial      -- ^ an Initial with an error: dropped, since anyone can forge one
   | RetryDiscarded        -- ^ a Retry the client may not act on (Section 17.2.5)
   | AfterClose
+  | TooShortToSample      -- ^ no whole header-protection sample (RFC 9001 Section 5.4.2):
+                          --   never reached the AEAD, so not counted toward the integrity limit
+  | Unparseable !Discard  -- ^ the parser's other discards: truncated, Fixed Bit zero, an ID over 20 octets
+  | UnknownVersion        -- ^ not version 1, or Version Negotiation (RFC 9000 Section 5.2.1)
   deriving (Eq, Show)
 
 ------------------------------------------------------------------------
