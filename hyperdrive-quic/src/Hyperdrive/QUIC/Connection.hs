@@ -81,6 +81,7 @@ data Conn = Conn
   , cTlsFreed      :: !Bool                  -- ^ a server freed TLS at confirmation
   , cSendDone      :: !Bool                  -- ^ a server's HANDSHAKE_DONE still to send
   , cGotDone       :: !Bool                  -- ^ a client received HANDSHAKE_DONE
+  , cPing          :: !Bool                  -- ^ a 'Probe''s PING still to send
   }
 
 ------------------------------------------------------------------------
@@ -110,6 +111,10 @@ modify f = S $ \c -> ((), f c, id)
 emit :: Output -> S ()
 emit o = S $ \c -> ((), c, (o :))
 
+-- | What an action emits, held back for the caller to emit.
+held :: S a -> S (a, [Output])
+held (S g) = S $ \c -> let (a, c', o) = g c in ((a, o []), c', id)
+
 ------------------------------------------------------------------------
 -- Starting
 
@@ -121,7 +126,7 @@ blank role settings path ours peer original = Conn
   , cOurId = ours, cPeerId = peer, cOriginalDcid = original, cRetryScid = Nothing
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
   , cClientHello = B.empty, cReceived = 0, cSent = 0, cValidated = False, cBuffered = []
-  , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cGotDone = False }
+  , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cGotDone = False, cPing = False }
 
 -- | A server connection. Its Initial keys come from the client's
 -- original Destination Connection ID, or after a Retry from the Retry's
@@ -290,6 +295,7 @@ input' now input = case input of
     replayIfReady
   KeysDerived old new -> modify (\c -> c { cKeys = K.keysDerived old new (cKeys c) })
   Timeout -> pure ()
+  Probe -> modify (\c -> c { cPing = True })
   Shutdown code -> close (CloseReason Us code Nothing B.empty)
 
 -- | Ends the connection: every key freed (review G7), the endpoint
@@ -607,9 +613,13 @@ tagLength = 16
 -- amplification limit allows; then the ACK timer.
 send :: Time -> S ()
 send now = do
-  sent <- datagrams []
+  -- the key actions of building (a client's Initial keys discarded with
+  -- its first Handshake packet) come after the Transmit, which may
+  -- still hold an Initial packet sealed with them (part 3.3c review C1)
+  (sent, keyActions) <- held (datagrams [])
   c <- get
   unless (null sent) $ emit (Transmit (cPath c) sent)
+  mapM_ emit keyActions
   case S.ackOwed (csAckDelay (cSettings c)) (cApplication c) of
     S.AckAt t | t > now, not (ApplicationSpace `elem` cDiscarded c) -> emit (Deadline t)
     _ -> pure ()
@@ -746,12 +756,17 @@ packet now lvl room cryptoAllowed = do
               ackBytes = maybe B.empty encodeFrame ack
               done = lvl == ApplicationSpace && cSendDone c
               doneBytes = if done then encodeFrame F.HandshakeDone else B.empty
-              afterFixed = frameRoom - B.length ackBytes - B.length doneBytes
+              -- a Probe's PING at the highest level with keys; in an
+              -- Initial only if it may be padded, as Initial CRYPTO
+              -- (part 3.3c review C2)
+              ping = cPing c && cryptoAllowed && Just lvl == highestWritable c
+              pingBytes = if ping then encodeFrame F.Ping else B.empty
+              afterFixed = frameRoom - B.length ackBytes - B.length pingBytes - B.length doneBytes
               (cryptoBytes, sp') =
                 if cryptoAllowed then cryptoFrames afterFixed sp else (B.empty, sp)
-              frames = ackBytes <> doneBytes <> cryptoBytes
-              eliciting = done || not (B.null cryptoBytes)
-          if frameRoom < 4 || B.null frames || B.length ackBytes > frameRoom then pure Nothing else do
+              frames = ackBytes <> pingBytes <> doneBytes <> cryptoBytes
+              eliciting = done || ping || not (B.null cryptoBytes)
+          if frameRoom < 4 || B.null frames || afterFixed < 0 then pure Nothing else do
             -- = https://www.rfc-editor.org/rfc/rfc9001#section-5.4.2
             -- # To ensure that sufficient data is available for sampling, packets are
             -- # padded so that the combined lengths of the encoded packet number and
@@ -763,8 +778,16 @@ packet now lvl room cryptoAllowed = do
             modify $ \c' -> (setSpace lvl sp'' c')
               { cKeys = (if lvl == ApplicationSpace && isJust ack then K.ackSentInPhase else id)
                           ((if lvl == ApplicationSpace then K.sealed else id) (cKeys c'))
-              , cSendDone = cSendDone c' && not done }
+              , cSendDone = cSendDone c' && not done
+              , cPing = cPing c' && not ping }
             pure (Just (Built lvl key pn pnLen header payload eliciting))
+
+-- | The highest level we can send at: write keys, not discarded.
+highestWritable :: Conn -> Maybe Level
+highestWritable c = case [ l | l <- [ApplicationSpace, HandshakeSpace, InitialSpace]
+                             , isJust (K.writeKey l (cKeys c)), l `notElem` cDiscarded c ] of
+  l : _ -> Just l
+  [] -> Nothing
 
 -- | CRYPTO frames filling the room: each frame's type, offset and length
 -- come out of it (review S1).

@@ -196,6 +196,9 @@ data Input
   | KeysDerived !KeyId !KeyId                         -- ^ the old, the next
   | Timeout
   | Shutdown !TransportError
+  | Probe                                             -- ^ the application's PING: one ack-eliciting packet at the
+                                                      --   highest level with keys (as quinn's @ping@), not
+                                                      --   loss recovery's probe
   deriving (Eq, Show)
 
 data Output

@@ -33,6 +33,8 @@ sendTests = testGroup "Connection: sending (step 2, part 3.2)"
   , testProperty "a client pads every Initial; its token after a Retry" (once clientInitials)
   , testProperty "a client discards Initial keys once it sends a Handshake packet, after its ACK" (once clientDiscards)
   , testProperty "after a Retry, the whole ClientHello again from offset 0" (once retryResend)
+  , testProperty "Probe: a PING at the highest level with keys, ack-eliciting, once" (once probe)
+  , testProperty "Probe in an Initial only when it can be padded within the limit" (once probeAllowance)
   , testProperty "nothing is sent at a level whose keys are gone" (once nothingDiscarded)
   , testProperty "packet numbers count up from 0 in each space" (once packetNumbers)
   , testProperty "the packet number's length follows what the peer acknowledged" (once packetNumberLength)
@@ -296,7 +298,67 @@ clientDiscards =
        , counterexample "padded, though its Initial holds only an ACK" (map datagramSize (transmitted outs) === [1200])
        , [ f | s <- ss, sType s == Initial, f@Ack {} <- sFrames s ] === [Ack 0 0 [(0, 0)] Nothing]
        , [ k | KeysDiscard k <- outs ] === [KeyId 1, KeyId 2]
+       , counterexample "the Initial sealed before its keys go (part 3.3c review C1)"
+           ([ () | KeysDiscard _ <- takeWhile (not . isTransmit) outs ] === [])
        , property (InitialSpace `elem` connDiscarded c2) ]
+
+isTransmit :: Output -> Bool
+isTransmit o = case o of
+  Transmit {} -> True
+  _ -> False
+
+-- | A client whose TLS has completed: its Finished sent, its Initial
+-- keys gone.
+clientComplete :: Conn
+clientComplete = fst (feed
+  [ Tls [TlsSend InitialSpace "hello"]
+  , PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Crypto 0 "sh"])
+  , Tls [ TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)
+        , TlsSend HandshakeSpace "finished"
+        , TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
+        , TlsDone hq serverParams ] ] client)
+  where
+    serverParams = encodeTransportParameters defaultTransportParameters
+      { tpInitialSourceConnectionId = Just (bytesOf ours), tpOriginalDestinationConnectionId = Just (bytesOf original) } []
+
+-- | What a packet carries apart from padding.
+framesOf :: Sent -> [Frame]
+framesOf s = [ f | f <- sFrames s, not (isPadding f) ]
+  where
+    isPadding f = case f of
+      Padding _ -> True
+      _ -> False
+
+probe :: Property
+probe =
+  let (c1, outs1) = feed [Probe] clientComplete
+      (c2, outs2) = feed [Probe] c1
+      (_, outs3) = feed [Timeout] c2
+      sent1 = concatMap readDatagram (transmitted outs1)
+      sent2 = concatMap readDatagram (transmitted outs2)
+  in conjoin
+       [ connState clientComplete === Complete
+       , [ (sType s, framesOf s) | s <- sent1 ] === [(OneRtt, [Ping])]
+       , counterexample "recorded as ack-eliciting"
+           (fmap (map sentAckEliciting . fst) (S.ackReceived [(0, 0)] (connSpace ApplicationSpace c1)) === Right [True])
+       , counterexample "a second Probe, a second PING"
+           ([ (sType s, sNumber s, framesOf s) | s <- sent2 ] === [(OneRtt, 1, [Ping])])
+       , counterexample "sent once" (transmitted outs3 === []) ]
+
+-- a server with Initial keys only: under 1200 of allowance the PING
+-- waits (an ack-eliciting Initial is padded, which would pass the
+-- limit), and goes padded once the allowance takes it
+probeAllowance :: Property
+probeAllowance =
+  let (c1, outs1) = feed [DatagramArrived path 300, Probe] (serverWith defaultConnSettings)
+      (c2, outs2) = feed [DatagramArrived path 200] c1
+      sent2 = concatMap readDatagram (transmitted outs2)
+  in conjoin
+       [ counterexample "nothing within 900" (transmitted outs1 === [])
+       , connSent c1 === 0
+       , [ (sType s, framesOf s) | s <- sent2 ] === [(Initial, [Ping])]
+       , map datagramSize (transmitted outs2) === [1200]
+       , counterexample "within three times 500" (connSent c2 <= 1500) ]
 
 retryResend :: Property
 retryResend =

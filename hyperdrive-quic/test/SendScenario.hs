@@ -35,6 +35,7 @@ data Event
   | ClientPing !Level           -- ^ a client packet holding only a PING, in a datagram of 50
   | Wait !Int                   -- ^ milliseconds pass, then a Timeout
   | Finish                      -- ^ the client's Finished, and TLS completes
+  | OurProbe                    -- ^ the application's 'Probe'
   deriving (Eq, Show)
 
 -- | One step: its input, the connection before and after, the outputs.
@@ -54,7 +55,8 @@ scenario = do
     , (3, ClientDatagram <$> elements [1200, 1200, 1250, 100, 40] <*> elements [InitialSpace, InitialSpace, HandshakeSpace])
     , (2, ClientPing <$> elements [InitialSpace, HandshakeSpace, ApplicationSpace])
     , (2, Wait <$> elements [1, 10, 25])
-    , (1, pure Finish) ]
+    , (1, pure Finish)
+    , (1, pure OurProbe) ]
 
 cid :: Word8 -> ConnectionId
 cid n = ConnectionId (B.replicate 8 n)
@@ -159,6 +161,7 @@ event r ev = case ev of
             params = encodeTransportParameters defaultTransportParameters { tpInitialSourceConnectionId = Just "33333333" } []
         in feed (withKeys ApplicationSpace r1) (Tls [TlsKeys ApplicationSpace Read (KeyId 5), TlsDone "hq-interop" params])
     | otherwise -> r
+  OurProbe -> feed r Probe
 
 -- | A client packet at the next number for its level.
 clientPacket :: Level -> [Frame] -> Run -> Run

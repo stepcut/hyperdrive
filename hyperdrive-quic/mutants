@@ -919,8 +919,8 @@ why: an ACK goes when it is due
 + ack = if True
 
 why: HANDSHAKE_DONE is ack-eliciting (RFC 9002 Section 2)
-- eliciting = done || not (B.null cryptoBytes)
-+ eliciting = not (B.null cryptoBytes)
+- eliciting = done || ping || not (B.null cryptoBytes)
++ eliciting = ping || not (B.null cryptoBytes)
 
 why: at least 4 - pnLen octets of frames, for the sample (RFC 9001 Section 5.4.2; review E3)
 - let payload = frames <> B.replicate (4 - pnLen - B.length frames) 0
@@ -931,8 +931,8 @@ why: an ACK sent clears what is owed
 + sp'' = id
 
 why: HANDSHAKE_DONE goes once
-- , cSendDone = cSendDone c' && not done }
-+ , cSendDone = cSendDone c' }
+- , cSendDone = cSendDone c' && not done
++ , cSendDone = cSendDone c'
 
 why: a CRYPTO frame's own octets come out of the room (review S1)
 - let overhead = 1 + 8 + 2
@@ -951,3 +951,19 @@ why: a long header's Length counts the packet number, the payload and the tag (R
 why: likewise for Handshake packets
 - HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn len
 + HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn (len - pnLen)
+
+why: a send's key actions follow its Transmit, which may hold an Initial sealed with the keys discarded (part 3.3c review C1)
+- (sent, keyActions) <- held (datagrams [])
++ (sent, keyActions) <- (\d -> (d, [])) <$> datagrams []
+
+why: a Probe's PING makes its packet ack-eliciting
+- eliciting = done || ping || not (B.null cryptoBytes)
++ eliciting = done || not (B.null cryptoBytes)
+
+why: a Probe's PING goes at the highest level with keys (as quinn's ping)
+- l : _ -> Just l
++ ls@(_ : _) -> Just (last ls)
+
+why: a Probe's PING in an Initial only if the datagram may be padded (part 3.3c review C2)
+- ping = cPing c && cryptoAllowed && Just lvl == highestWritable c
++ ping = cPing c && Just lvl == highestWritable c
