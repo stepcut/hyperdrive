@@ -3560,3 +3560,98 @@ Fable found nothing else aioquic sends that our core refuses. In these
 runs its server sends only HANDSHAKE_DONE and one NEW_CONNECTION_ID in
 1-RTT, and its ACKs are always type 0x02. Every transport parameter it
 sends, either way and after a Retry, is accepted by our decoder.
+
+### As built: part 3.4 (2026-12-05)
+
+**What was built:**
+- **`scripts/aioquic-peer`** runs aioquic 1.3.0 as a client or a
+  server.
+  - It prints the review's report (S5): whether the handshake
+    completed; the ALPN; the suite; HANDSHAKE_DONE, polled for up to
+    1 s (C2); the peer's parameters as aioquic decoded them, and their
+    identifiers; `ConnectionIdIssued` events; and the close aioquic saw.
+  - It connects to 127.0.0.1 with the server name "localhost" (G1).
+  - It writes a datagram transcript, a keylog and a qlog into the run's
+    log directory (S7).
+- **`hyperdrive-quic-shell/interop/Driver.hs`** is the test-only UDP
+  driver: one socket, one shell, the monotonic clock. It feeds
+  `Timeout` as soon as a deadline passes (S4).
+  - It reads every datagram back. aioquic's are read with our read keys
+    before `receive`, and again after it for the 1-RTT packet that
+    receive's own TLS step makes readable (C4, C8). Ours are read with
+    our write keys.
+  - It checks the harness's invariants on what we send.
+  - It counts the zero octets aioquic appends as padding, not as an
+    unread packet (E2).
+  - It records our state after each entry point, and, for each
+    received datagram, the 1-RTT packet numbers the core had received
+    once `receive` returned.
+- **`interop/Main.hs`** holds the five runs as 9 tests: run 1 per
+  suite, run 2, run 3 per suite, run 4, run 5.
+  - The cabal file has the `interop` flag and the suite
+    `hyperdrive-quic-shell-interop`, which shares `test/Harness.hs`.
+    The harness now exports `openCopy`.
+- **The wiring:**
+  - `nix develop .#interop`, Python with aioquic first;
+  - `scripts/interop-aioquic` and its `--mutants` option;
+  - the flake check `interop-aioquic`, which adds `-finterop`, Python
+    as a test tool, `AIOQUIC_PEER`, and `network`.
+- **`scripts/mutation-test`** gains `--mutants NAME`, and the header
+  lines `constraint:` and `suites:` (C7).
+  - `hyperdrive-quic-shell/mutants-interop` holds the Handshake-only
+    swap (E1, S1).
+  - `mutants` gains the full Read/Write swap, so 3.3c's catching it is
+    checked, not just recorded.
+- **`make-chain`** now keeps the root as `NAME.root.pem`. A new set,
+  `interop-rsa5-4096`, has 6491 octets of DER. 3.3c's chains are
+  untouched.
+
+**Results:**
+- All 9 tests pass, in `cabal test` and inside the Nix sandbox.
+- 15 runs in a row, and 4 suites at once 5 times each, all passed.
+- The Handshake-only swap fails all 8 runs that reach the Handshake
+  level. Run 5 doesn't reach it.
+- Both mutant files are fully caught: `mutants`, 19 of 19;
+  `mutants-interop`, 1 of 1.
+- `nix flake check` passes.
+
+What the runs showed, beyond completing:
+- **aioquic decoded our parameters as we sent them:** both connection
+  IDs, the reset token, and Q13's values (idle 30000, 1 MiB, 4 KiB,
+  100 and 8 streams).
+- **Our client takes aioquic's server's Retry.**
+- **Every close is asserted exactly:**
+  - run 1: aioquic's client closes with an application close, code 0;
+  - runs 3 and 4: aioquic's server, at the script's `server.close()`,
+    does the same;
+  - run 5: handshake_failure, 0x0128, for frame type 6, in an Initial
+    under 1200 octets.
+- **Run 2's flight:** our server sends 3000 to 3600 octets before
+  aioquic's first reply, then the rest of the flight.
+
+Where it differs from the plan and the review:
+- **Runs 3 and 4 end with aioquic's close,** not our `Shutdown`.
+  - The script's `server.close()` sends an application close, which our
+    client receives. That is a second close from another
+    implementation, so the run keeps it and asserts it.
+  - "Confirmed on HANDSHAKE_DONE" is checked in the states after each
+    entry point, not in the final one.
+- **C8 checks that the packet was received, not acknowledged.**
+  - aioquic's client closes about 20 ms after it is confirmed, which
+    is our ACK delay, so our ACK of the coalesced 1-RTT packet never
+    goes.
+  - What C8 is about is checked instead: the core had received that
+    packet when the `receive` of aioquic's Finished datagram returned,
+    and nothing was buffered.
+- **Run 2's check is 3000 to 3600 octets held,** where the plan said
+  only "at most 3600".
+  - aioquic's own transcript seemed to show it replying after our
+    first datagram. That was its processing order: it reads one
+    datagram and transmits before reading the next. Our side's
+    record shows the whole hold went before the reply.
+- **Run 2 pins AES-128,** since unpinned aioquic chooses AES-256 (G5).
+- **aioquic's transcript doesn't show its Retry.** Its server object
+  sends it, not a connection. Our driver's record has it.
+- **The script calls `transmit()` after `connect(...,
+  wait_connected=False)`.** Without that call nothing is sent until the
+  context exits.

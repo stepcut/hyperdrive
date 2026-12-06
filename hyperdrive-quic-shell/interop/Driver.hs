@@ -1,0 +1,483 @@
+{-# LANGUAGE OverloadedStrings #-}
+-- | A test-only UDP driver for one connection against aioquic
+-- (docs/quic-design.md, "Part 3.4"): one socket on 127.0.0.1, the shell,
+-- the clock, and @scripts/aioquic-peer@ as the other end. No endpoint
+-- (part 3, D2).
+--
+-- Every datagram each way is read back, as the in-memory harness does,
+-- and the same invariants are checked on what we send: packet numbers
+-- rising per level, every packet read, Initial datagrams padded, at
+-- most three times what was received before validation, nothing at a
+-- level after its keys are gone. What aioquic sends is read with our
+-- own read keys: before 'receive', since the datagram with its Finished
+-- takes both the Initial and the Handshake keys out of the table, and
+-- after, for a 1-RTT packet whose key that same datagram installs
+-- (part 3.4 review C4, C8).
+--
+-- aioquic pads by appending zero octets after its last packet (review
+-- E2): the transcript counts such a tail as padding, and our core drops
+-- it as 'Unparseable' 'FixedBitZero'.
+module Driver
+  ( -- * The peer
+    Peer
+  , PeerMode(..)
+  , startPeer
+  , peerPort
+  , peerExited
+  , peerReport
+    -- * A run
+  , Way(..)
+  , Dgram(..)
+  , Run
+  , runServer
+  , runClient
+  , runShell
+  , runOutputs
+  , runDgrams
+  , runProblems
+  , runStates
+  , runLogDir
+  , finish
+    -- * Settings
+  , q13
+  , serverConfig
+  , clientConfig
+  ) where
+
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Monad (forM, forM_, unless, when)
+import Data.Bits (shiftL, (.|.))
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as B
+import Data.IORef
+import qualified Data.Map.Strict as M
+import Data.Maybe (fromMaybe, isNothing)
+import Data.Word (Word64)
+import GHC.Clock (getMonotonicTimeNSec)
+import Harness (Pkt(..), load, openCopy)
+import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connReceived, connSpace, connState, connValidated)
+import Hyperdrive.QUIC.Connection.Types
+import Hyperdrive.QUIC.Error (noError)
+import qualified Hyperdrive.QUIC.Keys as K
+import Hyperdrive.QUIC.Packet (Discard(..), Packet(..), PacketType(..), Parsed(..), parseDatagram)
+import qualified Hyperdrive.QUIC.Space as S
+import Hyperdrive.QUIC.Space (SpaceKind(..))
+import Hyperdrive.QUIC.Shell
+import Hyperdrive.QUIC.Time
+import Hyperdrive.QUIC.TransportParameters (TransportParameters(..), defaultTransportParameters)
+import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
+import qualified Hyperdrive.TLS as T
+import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys)
+import Network.Socket
+import qualified Network.Socket.ByteString as NB
+import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
+import System.Environment (lookupEnv)
+import System.IO
+import System.Process
+import System.Timeout (timeout)
+
+------------------------------------------------------------------------
+-- The peer
+
+data PeerMode
+  = PeerClient Int FilePath (Maybe String)          -- ^ our server's port, the CA file, the suite
+  | PeerServer FilePath FilePath (Maybe String) Bool  -- ^ certificate, key, suite, Retry
+  deriving (Show)
+
+data Peer = PeerProc
+  { pProc   :: ProcessHandle
+  , pLines  :: IORef [String]         -- ^ newest first
+  , pEnded  :: IORef Bool
+  , pLogDir :: FilePath
+  }
+
+-- | The script, from AIOQUIC_PEER, run with the python3 on the path. A
+-- missing AIOQUIC_PEER fails the run: the suite is never skipped.
+startPeer :: FilePath -> PeerMode -> IO Peer
+startPeer logDir mode = do
+  script <- lookupEnv "AIOQUIC_PEER" >>= maybe (fail "AIOQUIC_PEER is not set (scripts/interop-aioquic sets it)") pure
+  createDirectoryIfMissing True logDir
+  let suite s = maybe [] (\n -> ["--suite", n]) s
+      args = case mode of
+        PeerClient port ca s -> ["client", show port, ca] ++ suite s
+        PeerServer cert key s retry -> ["server", cert, key] ++ suite s ++ ["--retry" | retry]
+  err <- openFile (logDir ++ "/peer-stderr.txt") WriteMode
+  (_, Just out, _, ph) <- createProcess (proc "python3" (["-I", script] ++ args ++ ["--log-dir", logDir]))
+    { std_out = CreatePipe, std_err = UseHandle err }
+  ls <- newIORef []
+  ended <- newIORef False
+  _ <- forkIO $ let go = do
+                      eof <- hIsEOF out
+                      if eof then writeIORef ended True else do
+                        l <- hGetLine out
+                        modifyIORef ls (l :)
+                        if l == "end" then writeIORef ended True else go
+                in go
+  pure (PeerProc ph ls ended logDir)
+
+-- | A server peer's port, once it has printed it.
+peerPort :: Peer -> IO Int
+peerPort p = waitFor 5000
+  where
+    waitFor :: Int -> IO Int
+    waitFor ms = do
+      ls <- readIORef (pLines p)
+      case [ read (drop 5 l) | l <- ls, take 5 l == "port=" ] of
+        n : _ -> pure n
+        [] | ms <= 0 -> fail ("aioquic's server printed no port; see " ++ pLogDir p)
+           | otherwise -> threadDelay 10000 >> waitFor (ms - 10)
+
+-- | Whether the peer's process has exited.
+peerExited :: Peer -> IO Bool
+peerExited p = (/= Nothing) <$> getProcessExitCode (pProc p)
+
+-- | What the peer reported, once it has ended (or the empty map).
+peerReport :: Peer -> IO (M.Map String String)
+peerReport p = do
+  ls <- reverse <$> readIORef (pLines p)
+  pure (M.fromList [ (k, drop 1 v) | l <- ls, let (k, v) = break (== '=') l, not (null v) ])
+
+------------------------------------------------------------------------
+-- Settings
+
+-- | Q13's transport parameters that differ from the RFC's defaults, so
+-- that aioquic's decoding of them is checked (part 3.4 review C5):
+-- idle timeout 30 s; 1 MiB for the connection and each request stream;
+-- 4 KiB for each unidirectional stream; Q9's 100 and 8 streams.
+-- max_ack_delay 25 and ack_delay_exponent 3 are the defaults, unsent.
+q13 :: TransportParameters
+q13 = defaultTransportParameters
+  { tpMaxIdleTimeout = 30000
+  , tpInitialMaxData = 1048576
+  , tpInitialMaxStreamDataBidiRemote = 1048576
+  , tpInitialMaxStreamDataUni = 4096
+  , tpInitialMaxStreamsBidi = 100
+  , tpInitialMaxStreamsUni = 8 }
+
+serverConfig :: String -> Maybe ByteString -> IO ShellConfig
+serverConfig cert suite = do
+  c <- load (cert ++ ".pem")
+  k <- load (cert ++ ".key")
+  either (fail . show) pure =<< newShellConfig
+    (defaultConfigSettings T.Server) { csCertificate = Just (c, k), csCiphersuites = suite }
+    defaultConnSettings { csParameters = q13 }
+
+-- | X25519 first: AWS-LC's default would work too (review E3), but this
+-- keeps the ClientHello in one Initial.
+clientConfig :: [ByteString] -> IO ShellConfig
+clientConfig alpn = either (fail . show) pure =<< newShellConfig
+  (defaultConfigSettings T.Client) { csGroups = Just "X25519:P-256" }
+  defaultConnSettings { csParameters = q13, csAlpn = alpn }
+
+------------------------------------------------------------------------
+-- A run
+
+data Way = Out | In
+  deriving (Eq, Ord, Show)
+
+-- | A datagram: which way, when, from which entry point, its packets
+-- read back, how many octets of padding followed them, and (for one
+-- received) the 1-RTT packet numbers the core had received once
+-- 'receive' returned.
+data Dgram = Dgram
+  { dWay     :: !Way
+  , dTime    :: !Time
+  , dEntry   :: !Int
+  , dBytes   :: !ByteString
+  , dPkts    :: ![Pkt]
+  , dPadding :: !Int
+  , dOneRtt  :: ![(Word64, Word64)]
+  } deriving (Show)
+
+data Role' = OurServer | OurClient
+  deriving (Eq, Show)
+
+data Run = Run
+  { rRole      :: Role'
+  , rSock      :: Socket
+  , rLocal     :: Address
+  , rPeerAddr  :: IORef (Maybe SockAddr)
+  , rShell     :: IORef (Maybe Shell)
+  , rInitial   :: IORef (Maybe (PacketKeys, PacketKeys))   -- ^ the client's and the server's
+  , rDgrams    :: IORef [Dgram]                            -- ^ newest first
+  , rOuts      :: IORef [Output]
+  , rDeadline  :: IORef (Maybe Time)
+  , rLargest   :: IORef (M.Map (Way, Level) Word64)
+  , rDiscarded :: IORef (M.Map Level Int)                  -- ^ the entry point that discarded each
+  , rEntry     :: IORef Int
+  , rProblems  :: IORef [String]
+  , rStates    :: IORef [State]                            -- ^ after each entry point, newest first
+  , rLogDir    :: FilePath
+  }
+
+runShell :: Run -> IO (Maybe Shell)
+runShell = readIORef . rShell
+
+runOutputs :: Run -> IO [Output]
+runOutputs r = reverse <$> readIORef (rOuts r)
+
+runDgrams :: Run -> IO [Dgram]
+runDgrams r = reverse <$> readIORef (rDgrams r)
+
+runLogDir :: Run -> FilePath
+runLogDir = rLogDir
+
+now' :: IO Time
+now' = Time <$> getMonotonicTimeNSec
+
+problem :: Run -> String -> IO ()
+problem r s = modifyIORef (rProblems r) (s :)
+
+-- | A fresh directory for a run's logs.
+logDirFor :: String -> IO FilePath
+logDirFor name = do
+  tmp <- getTemporaryDirectory
+  t <- getMonotonicTimeNSec
+  let d = tmp ++ "/hyperdrive-interop/" ++ name ++ "-" ++ show t
+  createDirectoryIfMissing True d
+  pure d
+
+newRun :: Role' -> String -> IO Run
+newRun role name = do
+  sock <- socket AF_INET Datagram defaultProtocol
+  bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
+  SockAddrInet port _ <- getSocketName sock
+  dir <- logDirFor name
+  Run role sock (Address (IPv4 0x7f000001) (fromIntegral port)) <$> newIORef Nothing <*> newIORef Nothing
+    <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
+    <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> pure dir
+
+addressOf :: SockAddr -> IO Address
+addressOf a = case a of
+  SockAddrInet port h -> let (b1, b2, b3, b4) = hostAddressToTuple h
+                         in pure (Address (IPv4 (ip b1 b2 b3 b4)) (fromIntegral port))
+  _ -> fail ("not IPv4: " ++ show a)
+  where
+    ip b1 b2 b3 b4 = foldl (\acc b -> acc `shiftL` 8 .|. fromIntegral b) 0 [b1, b2, b3, b4]
+
+pathFor :: Run -> SockAddr -> IO PathInfo
+pathFor r a = PathInfo (rLocal r) <$> addressOf a
+
+initialKeys :: ByteString -> IO (PacketKeys, PacketKeys)
+initialKeys d = do
+  (cs, ss) <- initialSecrets d
+  ck <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM cs
+  sk <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM ss
+  pure (ck, sk)
+
+-- | Our server: starts aioquic's client at our port, waits for its
+-- first datagram, then runs until @stop@ says so or 10 s pass.
+runServer :: String -> ShellConfig -> (FilePath -> Int -> IO Peer) -> (Peer -> Run -> IO Bool) -> IO (Run, Peer)
+runServer name sc startIt stop = do
+  r <- newRun OurServer name
+  let Address _ port = rLocal r
+  peer <- startIt (rLogDir r) (fromIntegral port)
+  (\r' -> (r', peer)) <$> loop r (stop peer) (\now from d -> do
+    -- the first datagram makes the connection, as the endpoint would
+    p0 <- case parseDatagram 8 d of
+      (_, Parsed p) : _ -> pure p
+      _ -> fail "aioquic's first datagram does not parse"
+    ours <- randomBytes 8
+    token <- randomBytes 16
+    path <- pathFor r from
+    writeIORef (rInitial r) . Just =<< initialKeys (packetDcid p0)
+    (sh, sent) <- newServer sc now NewConn
+      { ncPath = path, ncOurId = (ConnectionId ours, ResetToken token)
+      , ncOriginalDcid = ConnectionId (packetDcid p0), ncRetryScid = Nothing
+      , ncClientScid = ConnectionId (packetScid p0), ncValidated = False }
+    writeIORef (rShell r) (Just sh)
+    entryPoint r now sent)
+
+-- | Our client: starts aioquic's server, then connects to its port.
+runClient :: String -> ShellConfig -> (FilePath -> IO Peer) -> (Peer -> Run -> IO Bool) -> IO (Run, Peer)
+runClient name cc startIt stop = do
+  r <- newRun OurClient name
+  peer <- startIt (rLogDir r)
+  port <- peerPort peer
+  let server = SockAddrInet (fromIntegral port) (tupleToHostAddress (127, 0, 0, 1))
+  writeIORef (rPeerAddr r) (Just server)
+  path <- pathFor r server
+  dcid <- randomBytes 8
+  scid <- randomBytes 8
+  writeIORef (rInitial r) . Just =<< initialKeys dcid
+  now <- now'
+  res <- newClient cc now (ClientStart path (ConnectionId dcid) (ConnectionId scid) "localhost")
+  case res of
+    Left e -> fail e
+    Right (sh, sent) -> do
+      writeIORef (rShell r) (Just sh)
+      entryPoint r now sent
+  (\r' -> (r', peer)) <$> loop r (stop peer) (\_ _ _ -> fail "the client has a shell from the start")
+
+-- | Waits for a datagram or the deadline, until @stop@ or 10 s. The
+-- first datagram from the peer goes to @first@ when there is no shell
+-- yet (a server's), then to 'receive'.
+loop :: Run -> (Run -> IO Bool) -> (Time -> SockAddr -> ByteString -> IO ()) -> IO Run
+loop r stop first = do
+  t0 <- now'
+  let limit = addDuration t0 (milliseconds 10000)
+      go = do
+        done <- stop r
+        now <- now'
+        if done then pure () else if now >= limit then problem r "the 10 s limit" else do
+          dl <- readIORef (rDeadline r)
+          let Time n = now
+              waitUs = case dl of
+                Just (Time t) | t > n -> fromIntegral ((t - n) `div` 1000)
+                              | otherwise -> 0
+                Nothing -> 20000
+          -- at most 20 ms at a time, so that stop and the limit are seen
+          got <- timeout (min 20000 waitUs) (NB.recvFrom (rSock r) 65536)
+          now2 <- now'
+          case got of
+            Just (d, from) -> do
+              writeIORef (rPeerAddr r) (Just from)
+              sh <- readIORef (rShell r)
+              when (isNothing sh) (first now2 from d)
+              received r now2 from d
+            Nothing -> pure ()
+          -- a deadline that has passed fires at once (review S4)
+          dl2 <- readIORef (rDeadline r)
+          case dl2 of
+            Just t | t <= now2 -> do
+              writeIORef (rDeadline r) Nothing
+              withShell r $ \sh -> input sh now2 Timeout >>= entryPoint r now2
+            _ -> pure ()
+          go
+  go
+  pure r
+
+withShell :: Run -> (Shell -> IO ()) -> IO ()
+withShell r act = readIORef (rShell r) >>= maybe (pure ()) act
+
+-- | A datagram from the peer: read back with the keys before 'receive'
+-- and, for what that could not read, after it.
+received :: Run -> Time -> SockAddr -> ByteString -> IO ()
+received r now from d = withShell r $ \sh -> do
+  path <- pathFor r from
+  n <- readIORef (rEntry r)
+  c0 <- shellConn sh
+  before <- readBack r True In sh c0 d
+  sent <- receive sh now path d
+  c1 <- shellConn sh
+  after <- readBack r False In sh c1 d
+  let (pkts, pad) = merge before after
+  discarded <- readIORef (rDiscarded r)
+  forM_ pkts $ \p -> when (isNothing (pkFrames p) && not (pkLevel p `M.member` discarded)) $
+    problem r ("a packet from aioquic not read: " ++ show (pkLevel p))
+  modifyIORef (rDgrams r) (Dgram In now n d pkts pad (S.receivedRanges (connSpace ApplicationSpace c1)) :)
+  entryPoint r now sent
+  where
+    merge (ps, pad) (qs, _) = (zipWith (\p q -> if isNothing (pkFrames p) then q else p) ps qs, pad)
+
+-- | What an entry point gave back: its datagrams read back and sent,
+-- its outputs kept, its deadline, and the invariants.
+entryPoint :: Run -> Time -> Sent -> IO ()
+entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
+  n <- atomicModifyIORef' (rEntry r) (\k -> (k + 1, k))
+  c <- shellConn sh
+  modifyIORef (rStates r) (connState c :)
+  modifyIORef (rOuts r) (reverse outs ++)
+  case [ t | Deadline t <- outs ] of
+    [] -> pure ()
+    ts -> writeIORef (rDeadline r) (Just (last ts))
+  dest <- readIORef (rPeerAddr r)
+  forM_ dgrams $ \(_, d) -> do
+    (pkts, pad) <- readBack r True Out sh c d
+    when (pad > 0) $ problem r ("we sent " ++ show pad ++ " octets after our last packet")
+    forM_ pkts $ \p -> when (isNothing (pkFrames p)) $ problem r ("a packet of ours not read: " ++ show (pkLevel p))
+    discarded <- readIORef (rDiscarded r)
+    forM_ pkts $ \p -> forM_ (M.lookup (pkLevel p) discarded) $ \k -> when (k < n) $
+      problem r ("sent at " ++ show (pkLevel p) ++ " after discarding its keys")
+    let initials = [ p | p <- pkts, pkLevel p == InitialSpace ]
+        eliciting = any (any S.isAckEliciting . fromMaybe [] . pkFrames) initials
+    when (not (null initials) && B.length d < 1200 && (rRole r == OurClient || eliciting)) $
+      problem r ("an Initial in " ++ show (B.length d) ++ " octets")
+    modifyIORef (rDgrams r) (Dgram Out now n d pkts 0 [] :)
+    maybe (problem r "nowhere to send") (\a -> () <$ NB.sendTo (rSock r) d a) dest
+  forM_ (connDiscarded c) $ \lvl -> modifyIORef (rDiscarded r) (M.insertWith (\_ old -> old) lvl n)
+  when (rRole r == OurServer && not (connValidated c)) $ do
+    ds <- readIORef (rDgrams r)
+    let sent = sum [ B.length (dBytes x) | x <- ds, dWay x == Out ]
+    when (sent > 3 * connReceived c) $
+      problem r ("before validation, " ++ show sent ++ " sent for " ++ show (connReceived c) ++ " received")
+
+-- | A datagram's packets read with the keys of the side that sent it
+-- (for 'Out', our write keys; for 'In', our read keys), and the
+-- octets of zero padding after the last packet (review E2). A second
+-- reading of a datagram (@first@ False) reports nothing and leaves the
+-- Initial keys as they are.
+readBack :: Run -> Bool -> Way -> Shell -> Conn -> ByteString -> IO ([Pkt], Int)
+readBack r first way sh c d = do
+  initial <- readIORef (rInitial r)
+  let ourWrite = (rRole r == OurClient) == (way == Out)   -- the client's Initial key
+      parsed = parseDatagram 8 d
+  pkts <- forM parsed $ \(i, p') -> case p' of
+    Parsed p | Just lvl <- levelOf (packetType p) -> do
+      keys <- case lvl of
+        InitialSpace -> pure ((if ourWrite then fst else snd) <$> initial)
+        _ -> case (if way == Out then fst <$> K.writeKey lvl (connKeys c) else K.maskKey lvl (connKeys c)) of
+          Just k -> keyFor sh k
+          Nothing -> pure Nothing
+      case keys of
+        Nothing -> pure (Just (Pkt lvl Nothing Nothing))
+        Just ks -> do
+          largest <- M.lookup (way, lvl) <$> readIORef (rLargest r)
+          o <- openCopy ks largest d i p
+          case o of
+            Nothing -> pure (Just (Pkt lvl Nothing Nothing))
+            Just (pn, fs) -> do
+              when (first && way == Out) $ forM_ largest $ \prev -> when (pn <= prev) $
+                problem r ("we sent " ++ show lvl ++ " packet " ++ show pn ++ " after " ++ show prev)
+              modifyIORef (rLargest r) (M.insertWith max (way, lvl) pn)
+              pure (Just (Pkt lvl (Just pn) (Just fs)))
+    Parsed p | packetType p == Retry -> do
+      -- a Retry: the Initial keys from now on come from its Source
+      -- Connection ID (RFC 9001 Section 5.2)
+      when first $ writeIORef (rInitial r) . Just =<< initialKeys (packetScid p)
+      pure Nothing
+    Discarded FixedBitZero | B.all (== 0) (B.drop i d) -> pure Nothing
+    other -> do
+      when first $ problem r ("a datagram " ++ show way ++ " with " ++ show other)
+      pure Nothing
+  let pad = case [ i | (i, Discarded FixedBitZero) <- parsed, B.all (== 0) (B.drop i d) ] of
+        i : _ -> B.length d - i
+        [] -> 0
+  pure ([ p | Just p <- pkts ], pad)
+  where
+    levelOf t = case t of
+      Initial -> Just InitialSpace
+      Handshake -> Just HandshakeSpace
+      OneRtt -> Just ApplicationSpace
+      _ -> Nothing
+
+-- | Our connection's state after each entry point, in order.
+runStates :: Run -> IO [State]
+runStates r = reverse <$> readIORef (rStates r)
+
+runProblems :: Run -> IO [String]
+runProblems r = reverse <$> readIORef (rProblems r)
+
+-- | Ends a run: the peer waited for (up to 5 s), the socket closed; the
+-- keys left in our table after Shutdown and closeShell.
+finish :: Run -> Peer -> IO Int
+finish r peer = do
+  let wait n = do
+        e <- readIORef (pEnded peer)
+        unless (e || n <= (0 :: Int)) (threadDelay 10000 >> wait (n - 1))
+  wait 500
+  _ <- getProcessExitCode (pProc peer)
+  terminateProcess (pProc peer)
+  close (rSock r)
+  sh <- readIORef (rShell r)
+  case sh of
+    Nothing -> pure 0
+    Just s -> do
+      now <- now'
+      _ <- input s now (Shutdown noError)
+      live <- liveKeys s
+      closeShell s
+      pure live
+
+randomBytes :: Int -> IO ByteString
+randomBytes n = withBinaryFile "/dev/urandom" ReadMode (`B.hGet` n)

@@ -2,7 +2,8 @@
 # make-chain NAME BITS: a leaf (CN=localhost) and four intermediates,
 # RSA of BITS, for the 3x limit's tests (docs/quic-design.md, part
 # 3.3c): NAME.pem holds the leaf then the intermediates, NAME.key the
-# leaf's key. The root is thrown away. Valid for 100 years.
+# leaf's key, NAME.root.pem the root (aioquic's client needs it as its
+# CA file, part 3.4; an intermediate is not enough). Valid for 100 years.
 #   nix shell nixpkgs#openssl -c ./make-chain rsa5-2048 2048
 set -euo pipefail
 name=$1; bits=$2
@@ -28,4 +29,5 @@ openssl x509 -req -in leaf.csr -CA ca4.pem -CAkey ca4.key -CAcreateserial -days 
   -extfile <(printf 'subjectAltName=DNS:localhost\n') -out leaf.pem 2>/dev/null
 cat leaf.pem $chain > "$out/$name.pem"
 cp leaf.key "$out/$name.key"
+cp root.pem "$out/$name.root.pem"
 echo "$name: $(for f in leaf.pem $chain; do openssl x509 -in $f -outform DER | wc -c; done | paste -sd+ | bc) octets of DER"

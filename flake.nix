@@ -56,6 +56,9 @@
         postInstall = "mv $out/bin/bench-ntex $out/bin/bench-ntex-${reactor}";
       };
 
+      # Python with aioquic 1.3.0, the peer of part 3.4's interop tests
+      aioquicPython = pkgs: pkgs.python3.withPackages (p: [ p.aioquic ]);
+
       benchTools = pkgs: [
         (haskellPackages pkgs).hyperdrive-bench
         pkgs.wrk
@@ -104,6 +107,22 @@
         hyperdrive-quic-shell = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-quic-shell;
         hyperdrive-server = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-server;
         hyperdrive-tls = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-tls;
+
+        # the handshake against aioquic over loopback UDP
+        # (docs/quic-design.md, part 3.4): hyperdrive-quic-shell with its
+        # interop suite, Python with aioquic, and the peer script, which
+        # is outside the package's source
+        interop-aioquic = pkgs.haskell.lib.overrideCabal
+          self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-quic-shell (old: {
+            pname = "hyperdrive-quic-shell-interop";
+            configureFlags = (old.configureFlags or [ ]) ++ [ "-finterop" ];
+            # callCabal2nix read the suite's dependencies with the flag off
+            testHaskellDepends = (old.testHaskellDepends or [ ]) ++ [ (haskellPackages pkgs).network ];
+            testToolDepends = (old.testToolDepends or [ ]) ++ [ (aioquicPython pkgs) ];
+            preCheck = (old.preCheck or "") + ''
+              export AIOQUIC_PEER=${./scripts/aioquic-peer}
+            '';
+          });
 
         # hyperdrive-abnf's, -hpack-codec's, -http2's, -quic's, -quic-shell's and -tls's tests read RFCs from
         # their own copies, which must be the text duvet checks citations
@@ -164,6 +183,12 @@
             buildInputs = old.buildInputs ++ [ n.dev n ];
             NGTCP2_DERIVE = "${p.ngtcp2-derive}/bin/ngtcp2-derive";
           });
+        # the default shell with Python and aioquic, for the handshake
+        # against aioquic: scripts/interop-aioquic
+        interop = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
+          # first, so that its python3 is the one found
+          nativeBuildInputs = [ (aioquicPython pkgs) ] ++ old.nativeBuildInputs;
+        });
         # the default shell with h2spec, for conformance over h2c:
         # nix develop .#h2spec -c scripts/h2spec
         h2spec = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {

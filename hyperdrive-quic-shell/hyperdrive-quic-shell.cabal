@@ -17,6 +17,14 @@ extra-source-files: test/data/*.txt
                     test/data/*.key
                     test/data/make-chain
 
+-- The handshake against aioquic (docs/quic-design.md, part 3.4) needs
+-- Python with aioquic and AIOQUIC_PEER: scripts/interop-aioquic, or the
+-- flake check interop-aioquic
+flag interop
+  description: Build the interoperability tests against aioquic
+  default:     False
+  manual:      True
+
 common warnings
   ghc-options: -Wall
 
@@ -48,6 +56,30 @@ test-suite hyperdrive-quic-shell-tests
                   , hyperdrive-quic
                   , hyperdrive-quic-shell
                   , hyperdrive-tls
+                  , QuickCheck       >= 2.14 && < 2.18
+                  , tasty            >= 1.4  && < 1.6
+                  , tasty-quickcheck >= 0.10 && < 0.12
+
+test-suite hyperdrive-quic-shell-interop
+  import:           warnings
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   interop test
+  main-is:          Main.hs
+  other-modules:    Driver
+                    Harness
+  default-language: GHC2021
+  ghc-options:      -threaded
+  if !flag(interop)
+    buildable: False
+  build-depends:    base
+                  , bytestring
+                  , containers
+                  , directory
+                  , hyperdrive-quic
+                  , hyperdrive-quic-shell
+                  , hyperdrive-tls
+                  , network          >= 3.1  && < 3.3
+                  , process
                   , QuickCheck       >= 2.14 && < 2.18
                   , tasty            >= 1.4  && < 1.6
                   , tasty-quickcheck >= 0.10 && < 0.12

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# The handshake against aioquic 1.3.0 over loopback UDP
+# (docs/quic-design.md, "Part 3.4"): hyperdrive-quic-shell's interop
+# suite, behind the flag `interop`, in the shell with Python and aioquic.
+#
+#   scripts/interop-aioquic             the runs
+#   scripts/interop-aioquic --mutants   the mutants of hyperdrive-quic-shell/mutants-interop
+#
+# Other arguments are passed to the tests (tasty's). Each run's logs
+# (aioquic's keylog, qlog and datagram transcript) are kept under
+# $TMPDIR/hyperdrive-interop/.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export AIOQUIC_PEER="$PWD/scripts/aioquic-peer"
+if [ "${1:-}" = "--mutants" ]; then
+  shift
+  exec nix develop .#interop -c scripts/mutation-test -j 1 --mutants mutants-interop "$@" hyperdrive-quic-shell
+fi
+args=()
+for a in "$@"; do args+=("--test-option=$a"); done
+exec nix develop .#interop -c cabal test --offline \
+  --constraint='hyperdrive-quic-shell +interop' \
+  --test-show-details=streaming hyperdrive-quic-shell:test:hyperdrive-quic-shell-interop "${args[@]}"

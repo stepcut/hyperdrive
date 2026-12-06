@@ -56,6 +56,7 @@ module Harness
   , handshakeTypes
   , sealOneRtt
   , sealWith
+  , openCopy
   ) where
 
 import Control.Monad (forM, forM_, when)

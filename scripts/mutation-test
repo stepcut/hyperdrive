@@ -24,9 +24,14 @@ The working tree is never modified.
 
 Usage (from the repository root, inside `nix develop`):
 
-  scripts/mutation-test [-j N] [--only FILE ...] [PACKAGE-DIR ...]
+  scripts/mutation-test [-j N] [--only FILE ...] [--mutants NAME] [PACKAGE-DIR ...]
 
 PACKAGE-DIR defaults to every directory with a `mutants` file.
+
+--mutants NAME reads the mutants from the file NAME in each package
+directory instead of `mutants`: for a suite that needs a flag and tools
+of its own, such as hyperdrive-quic-shell's `mutants-interop`, run by
+`scripts/interop-aioquic --mutants`.
 
 --only FILE runs just the mutants of that source file (given as in the
 `file:` line, or by its name alone), and can be repeated. When only
@@ -57,6 +62,11 @@ Format of the `mutants` file:
 
   # comments and blank lines are ignored
   parallel: no        (optional, anywhere)
+  constraint: hyperdrive-quic-shell +interop
+                      (optional, repeatable: passed to every cabal command)
+  suites: hyperdrive-quic-shell-interop
+                      (optional: only these test suites are run, even
+                      one that is 'buildable: False' without a flag)
   file: src/Hyperdrive/Semantics/URI.hs
   why: an IPv6 address with "::" has at most 7 explicit pieces
   - guard (n <= 7)
@@ -99,15 +109,28 @@ class Mutant:
     line: int  # in the mutants file
 
 
+@dataclass
+class Settings:
+    parallel: bool
+    constraints: list
+    suites: list
+
+
 def parse_mutants(path):
-    """The mutants in a file, and whether they may run in parallel."""
-    mutants, file, why, old, parallel = [], None, "", None, True
+    """The mutants in a file, and its settings: whether they may run in
+    parallel, cabal constraints, the test suites to run."""
+    mutants, file, why, old = [], None, "", None
+    settings = Settings(True, [], [])
     for n, raw in enumerate(path.read_text().splitlines(), start=1):
         line = raw.rstrip()
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if line.startswith("parallel:"):
-            parallel = line[len("parallel:"):].strip() != "no"
+            settings.parallel = line[len("parallel:"):].strip() != "no"
+        elif line.startswith("constraint:"):
+            settings.constraints.append(line[len("constraint:"):].strip())
+        elif line.startswith("suites:"):
+            settings.suites.extend(line[len("suites:"):].split())
         elif line.startswith("file:"):
             file = line[len("file:"):].strip()
         elif line.startswith("why:"):
@@ -123,7 +146,7 @@ def parse_mutants(path):
             sys.exit(f"{path}:{n}: cannot parse: {line}")
     if old is not None:
         sys.exit(f"{path}:{old[1]}: '-' line without a following '+' line")
-    return mutants, parallel
+    return mutants, settings
 
 
 def run(cmd, cwd):
@@ -134,10 +157,12 @@ def selected(m, only):
     return not only or any(m.file == f or m.file.endswith("/" + f) for f in only)
 
 
-def test_suites(pkg_dir):
+def test_suites(pkg_dir, chosen=()):
     """The names of a package's test suites, from its .cabal file,
     without those that are only built with a flag (their stanza says
-    'buildable: False')."""
+    'buildable: False'); or the mutants file's own choice."""
+    if chosen:
+        return list(chosen)
     names = []
     for cabal in pkg_dir.glob("*.cabal"):
         for stanza in re.split(r"^(?=\S)", cabal.read_text(), flags=re.MULTILINE):
@@ -150,18 +175,20 @@ def test_suites(pkg_dir):
 class Copy:
     """One copy of the project, in which mutants are built and tested."""
 
-    def __init__(self, root, tmp, index):
+    def __init__(self, root, tmp, index, suites):
         self.work = Path(tmp) / f"repo-{index}"
-        shutil.copytree(root, self.work, ignore=shutil.ignore_patterns("dist-newstyle", "dist-llhttp", ".git", ".duvet"))
+        shutil.copytree(root, self.work, ignore=shutil.ignore_patterns("dist-*", ".git", ".duvet"))
         self.binaries = {}
+        self.suites = suites  # package -> the test suites its mutants file chose
 
     def build(self, pkg):
-        return run(CABAL + ["build", str(pkg)], self.work)
+        targets = [f"{pkg}:test:{s}" for s in self.suites.get(str(pkg), [])] or [str(pkg)]
+        return run(CABAL + ["build"] + targets, self.work)
 
     def test(self, pkg, stop_at_first_failure=True):
         """Run the package's test suites; True if they all pass. Each is
         stopped at its first failing test."""
-        for suite in test_suites(self.work / pkg):
+        for suite in test_suites(self.work / pkg, self.suites.get(str(pkg), [])):
             key = (str(pkg), suite)
             if key not in self.binaries:
                 found = run(CABAL + ["list-bin", "-v0", f"{pkg}:test:{suite}"], self.work)
@@ -220,6 +247,8 @@ def main():
                         help="only run the mutants of this source file (repeatable)")
     parser.add_argument("-j", "--jobs", type=int, default=None,
                         help="mutants to run at once, each in its own copy (default: one per four mutants, at most 6)")
+    parser.add_argument("--mutants", default="mutants", metavar="NAME",
+                        help="the mutants file's name in each package directory (default: mutants)")
     parser.add_argument("packages", nargs="*", metavar="PACKAGE-DIR")
     args = parser.parse_args()
 
@@ -228,17 +257,20 @@ def main():
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit("terminated"))
 
     root = Path(__file__).resolve().parent.parent
-    packages = [Path(p) for p in args.packages] or sorted(p.parent.relative_to(root) for p in root.glob("*/mutants"))
+    packages = [Path(p) for p in args.packages] or sorted(p.parent.relative_to(root) for p in root.glob(f"*/{args.mutants}"))
     if not packages:
-        sys.exit("no mutants files found")
+        sys.exit(f"no {args.mutants} files found")
 
-    parallel_mutants, serial_mutants = [], []
+    parallel_mutants, serial_mutants, suites = [], [], {}
     for pkg in packages:
-        ms, parallel = parse_mutants(root / pkg / "mutants")
-        (parallel_mutants if parallel else serial_mutants).extend((pkg, m) for m in ms if selected(m, args.only))
+        ms, settings = parse_mutants(root / pkg / args.mutants)
+        (parallel_mutants if settings.parallel else serial_mutants).extend((pkg, m) for m in ms if selected(m, args.only))
+        CABAL.extend(f"--constraint={c}" for c in settings.constraints)
+        if settings.suites:
+            suites[str(pkg)] = settings.suites
     mutants = parallel_mutants + serial_mutants
     if not mutants:
-        files = sorted({ m.file for pkg in packages for m in parse_mutants(root / pkg / "mutants")[0] })
+        files = sorted({ m.file for pkg in packages for m in parse_mutants(root / pkg / args.mutants)[0] })
         sys.exit("no mutants for " + ", ".join(args.only) + "; files with mutants:\n  " + "\n  ".join(files))
     jobs = args.jobs or max(1, min(6, len(parallel_mutants) // 4))
     jobs = max(1, min(jobs, len(parallel_mutants) or 1))
@@ -254,7 +286,7 @@ def main():
         # its default config is written once, before the copies use it
         run(["cabal", "user-config", "init"], tmp)
         print("copying, building and testing the unmodified project ...", flush=True)
-        copies = [Copy(root, tmp, i) for i in range(jobs)]
+        copies = [Copy(root, tmp, i, suites) for i in range(jobs)]
         targets = sorted({ pkg for pkg, _ in mutants }, key=str)
 
         # the first copy checks the unmodified project; the others only
@@ -292,7 +324,7 @@ def main():
         lock = threading.Lock()
 
         def report(pkg, m, status, note):
-            where = f"{pkg}/mutants:{m.line} {pkg}/{m.file}"
+            where = f"{pkg}/{args.mutants}:{m.line} {pkg}/{m.file}"
             with lock:
                 results[(str(pkg), m.line)] = (status, where, m, note)
                 print(f"{status:9} {where}" + (f" ({note})" if note else ""), flush=True)

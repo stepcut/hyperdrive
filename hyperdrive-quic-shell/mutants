@@ -6,6 +6,10 @@ why: a server reads with the client's Initial secret and writes with its own (RF
 - let (r, w) = if C.connRole (stConn st) == Server then (client, server) else (server, client)
 + let (r, w) = if C.connRole (stConn st) == Server then (server, client) else (client, server)
 
+why: TLS's read secrets are for reading. Caught here though both of our sides would swap alike: AWS-LC's server gets its 1-RTT write secret in its first step, and swapped it closes the Handshake level before the client's Finished (part 3.4 review E1). The Handshake-only swap is in mutants-interop
+- pure (TlsKeys lvl' (if w then Write else Read) kid : evs, st'')
++ pure (TlsKeys lvl' (if w then Read else Write) kid : evs, st'')
+
 why: each key gets a KeyId of its own
 - in (KeyId n, st { stKeys = IM.insert (fromIntegral n) k (stKeys st), stNextKey = n + 1 })
 + in (KeyId n, st { stKeys = IM.insert (fromIntegral n) k (stKeys st), stNextKey = n })

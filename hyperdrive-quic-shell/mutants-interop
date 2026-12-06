@@ -1,0 +1,13 @@
+# Deliberate bugs that only the handshake against aioquic catches
+# (docs/quic-design.md, part 3.4): mistakes both of our sides would make
+# alike, so every test between two of our shells passes. Run by
+# scripts/interop-aioquic --mutants (see scripts/mutation-test).
+
+constraint: hyperdrive-quic-shell +interop
+suites: hyperdrive-quic-shell-interop
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: TLS's Handshake read secret is for reading and its write secret for writing. Both arrive in one TLS step on both sides, so a swap at this level alone passes all of 3.3c's tests (part 3.4 review E1); against aioquic no handshake completes. The full swap, and the Initial role, are in mutants
+- pure (TlsKeys lvl' (if w then Write else Read) kid : evs, st'')
++ pure (TlsKeys lvl' (if w /= (lvl' == HandshakeSpace) then Write else Read) kid : evs, st'')

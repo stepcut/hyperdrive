@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""aioquic 1.3.0 as the other end of part 3.4's handshakes
+(docs/quic-design.md, "Part 3.4"). Run by hyperdrive-quic-shell's
+interop suite, which reads its report from standard output:
+
+  aioquic-peer client PORT CAFILE [--suite NAME] [--log-dir DIR]
+  aioquic-peer server CERT KEY [--suite NAME] [--retry] [--alpn A] [--log-dir DIR]
+
+A server prints `port=N` first. Then, at the end, `key=value` lines and
+`end`:
+  handshake    completed, failed or timeout
+  alpn, suite  as agreed
+  confirmed    the client's HANDSHAKE_DONE, polled for up to 1 s (part
+               3.4 review C2)
+  param.NAME   each transport parameter the peer sent, as aioquic
+               decoded it (bytes in hex)
+  param-ids    their identifiers, in the order sent
+  cids-issued  ConnectionIdIssued events
+  terminated   the close aioquic saw: code, frame type (none for an
+               application close), reason
+With --log-dir: transcript.txt (every datagram each way, its size and
+packet types), keylog.txt (SSLKEYLOGFILE) and a qlog.
+
+Connects to 127.0.0.1 with the server name "localhost": aioquic checks
+an IP literal against the certificate's IP addresses, which ours has
+none of (review G1).
+"""
+import argparse
+import asyncio
+import dataclasses
+import os
+import sys
+import time
+
+from aioquic import tls
+from aioquic.asyncio import QuicConnectionProtocol, connect, serve
+from aioquic.buffer import Buffer
+from aioquic.quic import connection as qc
+from aioquic.quic import events
+from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.logger import QuicFileLogger
+from aioquic.quic.packet import QuicPacketType, pull_quic_header, pull_quic_transport_parameters
+
+transcript = []
+peer_params = {}      # QuicConnection -> (identifiers, decoded)
+t_start = time.monotonic()
+
+
+def packet_types(data):
+    buf = Buffer(data=data)
+    out = []
+    while not buf.eof():
+        start = buf.tell()
+        try:
+            h = pull_quic_header(buf, host_cid_length=8)
+        except ValueError:
+            out.append("?")     # padding after the last packet, or not a packet
+            break
+        out.append(h.packet_type.name.lower())
+        if h.packet_type in (QuicPacketType.RETRY, QuicPacketType.VERSION_NEGOTIATION, QuicPacketType.ONE_RTT):
+            break
+        buf.seek(start + h.packet_length)
+    return out
+
+
+def note(conn, way, data):
+    who = "client" if conn._is_client else "server"
+    transcript.append(f"{1000 * (time.monotonic() - t_start):8.1f} ms {who} {way} {len(data):5} {packet_types(data)}")
+
+
+original_send = qc.QuicConnection.datagrams_to_send
+def datagrams_to_send(self, now):
+    out = original_send(self, now)
+    for data, _ in out:
+        note(self, "send", data)
+    return out
+qc.QuicConnection.datagrams_to_send = datagrams_to_send
+
+original_receive = qc.QuicConnection.receive_datagram
+def receive_datagram(self, data, addr, now):
+    note(self, "recv", data)
+    return original_receive(self, data, addr, now)
+qc.QuicConnection.receive_datagram = receive_datagram
+
+original_parse = qc.QuicConnection._parse_transport_parameters
+def parse_transport_parameters(self, data, from_session_ticket=False):
+    buf = Buffer(data=data)
+    ids = []
+    while not buf.eof():
+        pid = buf.pull_uint_var()
+        buf.pull_bytes(buf.pull_uint_var())
+        ids.append(pid)
+    peer_params[id(self)] = (ids, pull_quic_transport_parameters(Buffer(data=data)))
+    return original_parse(self, data, from_session_ticket)
+qc.QuicConnection._parse_transport_parameters = parse_transport_parameters
+
+
+def configure(conf, args):
+    if args.suite:
+        conf.cipher_suites = [tls.CipherSuite[args.suite.removeprefix("TLS_")]]
+    if args.log_dir:
+        os.makedirs(args.log_dir, exist_ok=True)
+        conf.secrets_log_file = open(os.path.join(args.log_dir, "keylog.txt"), "a")
+        conf.quic_logger = QuicFileLogger(args.log_dir)
+
+
+def show(v):
+    if isinstance(v, bytes):
+        return v.hex()
+    return str(v)
+
+
+def report(q, handshake, cids, extra=()):
+    lines = [f"handshake={handshake}"]
+    if q is not None:
+        lines.append(f"alpn={q.tls.alpn_negotiated}")
+        ks = q.tls.key_schedule
+        lines.append(f"suite={ks.cipher_suite.name if ks else None}")
+        lines.append(f"confirmed={q._handshake_confirmed}")
+        ids, tp = peer_params.get(id(q), ([], None))
+        lines.append("param-ids=" + ",".join(hex(i) for i in ids))
+        if tp is not None:
+            for f in dataclasses.fields(tp):
+                v = getattr(tp, f.name)
+                if v is not None and v is not False:
+                    lines.append(f"param.{f.name}={show(v)}")
+        ce = q._close_event
+        if ce is not None:
+            ft = "none" if ce.frame_type is None else hex(ce.frame_type)
+            lines.append(f"terminated={hex(ce.error_code)},{ft},{ce.reason_phrase}")
+    lines.append(f"cids-issued={cids}")
+    lines.extend(extra)
+    print("\n".join(lines), flush=True)
+
+
+class Counting(QuicConnectionProtocol):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.cids = 0
+        self.completed = False
+
+    def quic_event_received(self, event):
+        if isinstance(event, events.ConnectionIdIssued):
+            self.cids += 1
+        elif isinstance(event, events.HandshakeCompleted):
+            self.completed = True
+
+
+async def confirmed(q, limit):
+    end = time.monotonic() + limit
+    while not q._handshake_confirmed and time.monotonic() < end:
+        await asyncio.sleep(0.005)
+
+
+async def as_client(args):
+    conf = QuicConfiguration(is_client=True, alpn_protocols=["hq-interop"], server_name="localhost")
+    conf.load_verify_locations(cafile=args.cafile)
+    configure(conf, args)
+    proto = None
+    try:
+        async with connect("127.0.0.1", args.port, configuration=conf, create_protocol=Counting,
+                           wait_connected=False) as proto:
+            proto.transmit()   # without wait_connected, connect sends nothing
+            try:
+                await asyncio.wait_for(proto.wait_connected(), 5.0)
+            except asyncio.TimeoutError:
+                report(proto._quic, "timeout", proto.cids)
+                return
+            except ConnectionError:
+                report(proto._quic, "failed", proto.cids)
+                return
+            await confirmed(proto._quic, 1.0)
+            report(proto._quic, "completed", proto.cids)
+        # leaving the context closes: APPLICATION_CLOSE, code 0 (review C1)
+    except Exception as e:
+        report(proto._quic if proto else None, "failed", proto.cids if proto else 0, [f"error={type(e).__name__}: {e}"])
+
+
+async def as_server(args):
+    conf = QuicConfiguration(is_client=False, alpn_protocols=[args.alpn])
+    conf.load_cert_chain(args.cert, args.key)
+    configure(conf, args)
+    protos = []
+
+    def make(*a, **kw):
+        p = Counting(*a, **kw)
+        protos.append(p)
+        return p
+
+    server = await serve("127.0.0.1", 0, configuration=conf, create_protocol=make, retry=args.retry)
+    print(f"port={server._transport.get_extra_info('sockname')[1]}", flush=True)
+    end = time.monotonic() + 8.0
+    outcome = "timeout"
+    while time.monotonic() < end:
+        p = next((p for p in protos if p.completed or p._quic._close_event is not None), None)
+        if p is not None:
+            if p.completed:
+                # long enough for the client's ACK of HANDSHAKE_DONE (its
+                # ACK delay is 20 ms) to arrive
+                await asyncio.sleep(0.3)
+                outcome = "completed"
+            else:
+                outcome = "failed"
+            break
+        await asyncio.sleep(0.005)
+    p = protos[-1] if protos else None
+    report(p._quic if p else None, outcome, p.cids if p else 0)
+    server.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="mode", required=True)
+    c = sub.add_parser("client")
+    c.add_argument("port", type=int)
+    c.add_argument("cafile")
+    s = sub.add_parser("server")
+    s.add_argument("cert")
+    s.add_argument("key")
+    s.add_argument("--retry", action="store_true")
+    s.add_argument("--alpn", default="hq-interop")
+    for p in (c, s):
+        p.add_argument("--suite")
+        p.add_argument("--log-dir")
+    args = ap.parse_args()
+    try:
+        asyncio.run(as_client(args) if args.mode == "client" else as_server(args))
+    finally:
+        if args.log_dir:
+            with open(os.path.join(args.log_dir, "transcript.txt"), "w") as f:
+                f.write("\n".join(transcript) + "\n")
+        print("end", flush=True)
+
+
+if __name__ == "__main__":
+    main()
