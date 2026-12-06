@@ -11,17 +11,29 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    # a passing run takes about 25 minutes; some runs have gone silent
+    # partway (no build running, no error) until GitHub's 6-hour limit
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
       # builds the packages, runs their test suites, and checks that
-      # requirement coverage matches .duvet/snapshot.txt
-      - run: nix flake check -L
+      # requirement coverage matches .duvet/snapshot.txt. Alongside, for
+      # the silent runs: memory and the busiest processes every 5
+      # minutes, to show what nix is waiting on
+      - run: |
+          (while sleep 300; do
+             echo "::group::watchdog $(date -u +%T)"
+             free -m
+             ps -eo pid,etime,rss,pcpu,args --sort=-pcpu | head -15 | cut -c1-200
+             echo "::endgroup::"
+           done) &
+          nix flake check -L
 
   mutation:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
       - run: nix develop -c scripts/mutation-test
