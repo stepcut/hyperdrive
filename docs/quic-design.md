@@ -3655,3 +3655,561 @@ Where it differs from the plan and the review:
 - **The script calls `transmit()` after `connect(...,
   wait_connected=False)`.** Without that call nothing is sent until the
   context exits.
+
+## Part 4: the plan (2026-12-06)
+
+Part 4 ends connections the way RFC 9000 §10 says, and checks how they
+end against aioquic. Today every end is immediate: `close` discards
+every key, outputs `Closed` and `ConnClosed`, and sends nothing
+(`Connection.hs`, "Part 4 adds the CONNECTION_CLOSE and the closing
+states"). The only timer is the 1-RTT ACK timer. Part 4 adds:
+- the CONNECTION_CLOSE we send, at the levels §10.2.3 names;
+- the closing and draining states;
+- the idle timeout;
+- `Deadline` as the earliest of every timer.
+
+The step 2 plan's "Closing, draining, idle" section is the starting
+point. This plan fills it in against the code as built.
+
+### What was checked first (2026-12-06)
+
+These come from RFC 9000 and RFC 9002 as the repository holds them,
+and from aioquic 1.3.0's `quic/connection.py` as nixpkgs pins it.
+
+- **RFC 9000 §10.2.1, closing:** "An endpoint in the closing state
+  sends a packet containing a CONNECTION_CLOSE frame in response to any
+  incoming packet that it attributes to the connection." It "SHOULD
+  limit the rate", and "MAY send the exact same packet in response to
+  any received packet". "An endpoint MAY retain packet protection keys
+  for incoming packets to allow it to read and process a
+  CONNECTION_CLOSE frame."
+- **RFC 9000 §10.2.2, draining:** "an endpoint in the draining state
+  MUST NOT send any packets." From closing: "the draining state ends
+  when the closing state would have ended."
+- **RFC 9000 §10.2:** "These states SHOULD persist for at least three
+  times the current PTO interval".
+- **RFC 9000 §10.2.3:** "After the handshake is confirmed ... an
+  endpoint MUST send any CONNECTION_CLOSE frames in a 1-RTT packet."
+  Before that, "an endpoint SHOULD send a CONNECTION_CLOSE frame in both
+  Handshake and 1-RTT packets. A server SHOULD also send a
+  CONNECTION_CLOSE frame in an Initial packet." "A CONNECTION_CLOSE of
+  type 0x1d MUST be replaced by a CONNECTION_CLOSE of type 0x1c when
+  sending the frame in Initial or Handshake packets." "Endpoints MUST
+  clear the value of the Reason Phrase field and SHOULD use the
+  APPLICATION_ERROR code when converting".
+- **RFC 9000 §10.1, idle:** "the effective value at an endpoint is
+  computed as the minimum of the two advertised values (or the sole
+  advertised value, if only one endpoint advertises a non-zero value)".
+  The timer restarts "when a packet from its peer is received and
+  processed successfully", and "when sending an ack-eliciting packet if
+  no other ack-eliciting packets have been sent since last receiving
+  and processing a packet". "endpoints MUST increase the idle timeout
+  period to be at least three times the current Probe Timeout (PTO)."
+  The close is silent.
+- **RFC 9000 §14.1:** "A client MUST expand the payload of all UDP
+  datagrams carrying Initial packets to at least the smallest allowed
+  maximum datagram size of 1200 bytes". A server pads only
+  ack-eliciting Initials, and CONNECTION_CLOSE is not ack-eliciting.
+- **RFC 9002 §6.2.1:** "PTO = smoothed_rtt + max(4*rttvar,
+  kGranularity) + max_ack_delay", with max_ack_delay 0 for Initial and
+  Handshake. **§6.2.2:** "When no previous RTT is available, the initial
+  RTT SHOULD be set to 333 milliseconds." With no RTT sample until step
+  4, the PTO is 333 + 4 × 166.5 = 999 ms, plus the peer's max_ack_delay
+  once confirmed. Three PTOs are about 3 s.
+- **aioquic 1.3.0:**
+  - `close()` sends its CONNECTION_CLOSE once, then `_close_begin`:
+    closing (or draining, for a close it received) for 3 × its PTO.
+  - In closing and draining it reads nothing and sends nothing:
+    `receive_datagram` and `datagrams_to_send` return at once in its
+    `END_STATES`. So it never answers our packets while closing, and
+    never sends anything after our close reaches it.
+  - Before confirmation it sends its close at Initial and Handshake as
+    well as 1-RTT, at each level with keys. Its
+    `_write_connection_close_frame` turns an application close at
+    Initial or Handshake into 0x1c, APPLICATION_ERROR (0x0c), frame
+    type 0 (PADDING), and an empty phrase.
+  - A 0x1d at Initial or Handshake is a frame not allowed there
+    (`EPOCHS("01")`), which it treats as a protocol violation.
+  - Its idle timeout is min(its own, ours), and at least 3 × its PTO.
+    It ends silently, with a `ConnectionTerminated` of INTERNAL_ERROR,
+    frame type 0 and "Idle timeout" that it makes up itself.
+  - **It neither sends nor detects stateless resets.** It keeps the
+    tokens and never compares them. So the stateless-reset run proposed
+    before this plan is not possible against aioquic; resets stay in
+    step 5.
+
+### The core
+
+**How a close is described** (question 1). Today `CloseReason` holds a
+`TransportError`, `closeFrame :: Maybe Word64` and a phrase. `Nothing`
+stands for both an application close (0x1d) and our transport closes
+that name no frame. 3.4's C1 found this: aioquic's application close
+was kept as `TransportError 0`. Recommended:
+
+```haskell
+data CloseCode
+  = TransportCode !TransportError !Word64   -- 0x1c: the code, the frame type (0 when none)
+  | ApplicationCode !Word64                 -- 0x1d
+
+data CloseReason
+  = ClosedByUs !CloseCode !ByteString
+  | ClosedByPeer !CloseCode !ByteString
+  | IdleTimeout
+```
+
+`Side` goes. `HandshakeTimeout` arrives with part 5, and `StatelessReset`
+with step 5.
+
+**`Shutdown`** takes an application code (question 2), as the interface
+already has it: `Shutdown !Word64`, sent as 0x1d after confirmation
+with an empty phrase. HTTP/3 will close with H3_NO_ERROR (0x100). Our
+transport errors keep their phrases, which are short and say what was
+wrong.
+
+**The PTO before step 4:** `csInitialRtt :: Duration` in
+`ConnSettings`, defaulting to 333 ms (question 4). `pto` is
+`initialRtt + 4 × initialRtt / 2`, plus the peer's max_ack_delay once
+confirmed. Tests set 10 ms, so three PTOs take 90–165 ms rather than
+3 s. Step 4 replaces this with the RTT estimate.
+
+**States.** `State` gains `Closing` and `Draining` between `Confirmed`
+and `Ended`. Every comparison on `State` (`>= Complete`, `== Ended`) is
+checked by hand, since `Closing > Complete` would otherwise make a
+closing connection look complete. The connection keeps:
+- `cEnd :: Maybe Time` for closing and draining;
+- `cCloseDatagram :: Maybe OutDatagram`, the close we answer with;
+- `cAnswered` and `cSinceAnswer`, counting the closing state's answers;
+- `cIdleAt :: Maybe Time`, and a flag for "ack-eliciting sent since the
+  last packet processed".
+
+**Sending our close (entering closing).** Every way we close comes
+through here: `Shutdown`, a TLS alert or failure, and each violation
+`closeUs` raises today.
+- **Levels:** after confirmation, 1-RTT only. Before it, each level we
+  have write keys for, in the order Initial, Handshake, 1-RTT,
+  coalesced into one datagram. A client can still hold Initial keys
+  (before its first Handshake packet); a server's Initial keys stay
+  until the client's Handshake packet arrives.
+- **At Initial and Handshake:** an application close becomes 0x1c with
+  APPLICATION_ERROR, frame type 0 and an empty phrase. A transport
+  close is sent as it is, with its phrase.
+- **Padding:** a client's datagram with an Initial packet is padded to
+  1200 octets. A server's is not padded.
+- **The amplification limit** still holds before validation. The levels
+  go in, from Initial up, while they fit within `allowance`. If none
+  fits, nothing is sent now, and the first answer that fits carries
+  it. A server held at its 3× limit by a large flight (3.4's run 2) is
+  the case where this happens.
+- The datagram is kept as `cCloseDatagram`, and only its levels' write
+  keys are kept. Every other write key is discarded at once. Read keys
+  are kept, so that the peer's CONNECTION_CLOSE can be read.
+- **Outputs:** `Transmit` with the close, the `KeysDiscard`s, then
+  `Closing end` with `end = now + 3 × PTO` (question 3).
+- **Packets in closing:** `admitPacket` and `planOpen` work as before.
+  A packet that opens is decoded:
+  - a CONNECTION_CLOSE in it moves us to draining, keeping the same end;
+  - a payload that doesn't decode is dropped;
+  - otherwise no frame is acted on (no ACK, no CRYPTO), and the packet
+    counts toward an answer.
+  - The answers are the kept datagram, unchanged, after the 1st, 2nd,
+    4th, 8th, ... packet, within `allowance`. Sealing the same packet
+    numbers with the same keys gives the same octets, which §10.2.1
+    allows ("the exact same packet").
+  - Undecryptable packets aren't attributed to the connection, so they
+    get no answer.
+- `Shutdown`, `Probe` and `Tls` inputs are ignored in closing.
+
+**Receiving their close (entering draining).** This happens on a
+CONNECTION_CLOSE in any packet that opened, from any state before
+`Ended`:
+- every key is discarded, and the buffered packets are dropped;
+- `Draining end` is output: `now + 3 × PTO`, or closing's end when
+  coming from closing;
+- every later packet is `Refuse AfterClose`, and nothing is ever sent.
+
+We don't use §10.2.2's MAY of one NO_ERROR close before draining.
+aioquic doesn't send one either.
+
+**The end of closing or draining** comes as a `Timeout` at or after
+`cEnd`. The remaining keys are discarded; then `Closed reason` and
+`ToEndpoint ConnClosed` are output, and the state is `Ended`. The
+endpoint's routes stay until `ConnClosed`, so packets for a closing
+connection keep reaching it.
+
+**Idle.**
+- **The effective timeout:** ours (`tpMaxIdleTimeout` of
+  `csParameters`) and the peer's once its parameters are checked. The
+  smaller of the two if both are non-zero; the non-zero one if only one
+  is; none if neither is. It is at least 3 × PTO. Until the peer's
+  parameters arrive, ours alone is used.
+- **The timer restarts** on every `PacketOpened` processed without
+  closing, and on sending an ack-eliciting packet when none has been
+  sent since the last one processed.
+- **On expiry**, in a `Timeout`: every key is discarded, then
+  `Closed IdleTimeout` and `ConnClosed`, with no packet and no closing
+  state.
+- Idle runs only before closing and draining, which have their own end.
+
+**`Deadline`.** Every step whose connection isn't `Ended` ends with one
+`Deadline`: the earliest of the ACK timer, `cIdleAt` and `cEnd`. A
+step's `Deadline` replaces the one before it. `Timeout` acts on
+whichever timers have passed.
+
+### The shell
+
+- `Closing` and `Draining` pass to the owner, like `Closed`.
+- The shell seals the kept close datagram again each time the core
+  answers with it. Its keys stay alive because the core hasn't
+  discarded them.
+- `Closed` is the point where the shell frees TLS and the remaining
+  keys (`freeAll`), as now.
+- The shell tests' harness and the interop driver run until `Closed`
+  rather than stopping at the close.
+
+### Tests
+
+**Core, pure** (`ConnectionTests`, with packets made by the existing
+helpers):
+- **Levels:** after confirmation, 1-RTT only. Before it: a server at
+  Initial, Handshake and 1-RTT; a client at Handshake and 1-RTT; a
+  client with only Initial keys at Initial, padded to 1200.
+- **Conversion:** an application close at Initial or Handshake is 0x1c,
+  0x0c, frame type 0, empty phrase; at 1-RTT it is 0x1d with its code
+  and phrase.
+- **Amplification:** a server held at its limit sends no close, and
+  sends it in the first answer the next credit allows.
+- **Closing's answers** after the 1st, 2nd, 4th and 8th packets that
+  open, identical each time; none for packets that don't open.
+- **A CONNECTION_CLOSE in closing** moves to draining with the same end.
+- **Draining:** all keys discarded at entry; later packets
+  `Dropped AfterClose`; nothing sent.
+- **Ends:** at 3 × PTO, each end gives exactly one `Closed` and one
+  `ConnClosed`, and nothing after.
+- **The idle timeout's rules,** as a function of the two parameters and
+  the PTO: min, sole non-zero, none, the floor. Its restarts: on
+  receipt, and on the first ack-eliciting send after a receipt but not
+  on later ones (sent with `Probe`).
+- **`Deadline`** is the earliest timer, in every step.
+
+**Two shells** (the 3.3c harness):
+- **Client `Shutdown` after confirmation:** the server drains, sends
+  nothing, and ends at its 3 × PTO; the client ends at its own.
+- **Server `Shutdown` before the client's Finished:** one datagram with
+  Initial, Handshake and 1-RTT closes. The client drains on the
+  Initial, and drops the rest of the datagram.
+- **Both `Shutdown` in the same round:** each drains on the other's
+  close, keeping its closing end time.
+- **Idle:** silence after the handshake. Both sides close with
+  `IdleTimeout` at the effective time, and no datagram goes.
+
+**Against aioquic** (the 3.4 driver; `aioquic-peer` gains
+`--idle SECONDS` and `--wait-close SECONDS`, which waits for the
+connection to end instead of closing it, then reports when it ended):
+- **Runs 1, 3, 4 and 5 (aioquic closes):**
+  - our side drains on the datagram carrying aioquic's close, sends
+    nothing after it, and ends 3 × PTO later;
+  - runs 1, 3 and 4 end `ClosedByPeer (ApplicationCode 0) ""`;
+  - run 5 ends `ClosedByPeer (TransportCode 0x128 6) ...`.
+- **Run 6, our server closes after confirmation:** `Shutdown 0x100`
+  once the client is confirmed. aioquic reports `terminated=0x100,none,`.
+  Our datagram is one 1-RTT packet, and we end at 3 × PTO with nothing
+  sent after.
+- **Run 7, our client closes before the handshake completes,** with the
+  `interop-rsa5-4096` chain. aioquic's flight spans several datagrams,
+  so after the first one our client has Handshake keys but isn't
+  complete; the driver's stop predicate calls `Shutdown 0x100` there.
+  - Our datagram is an Initial (padded to 1200) and a Handshake packet,
+    each with 0x1c, 0x0c, frame type 0 and an empty phrase.
+  - aioquic reports `terminated=0xc,0x0,`.
+  - A missing conversion fails here: aioquic refuses a 0x1d at Initial
+    and closes with its own code.
+- **Run 8, our server closes during the handshake:** aioquic offers
+  only `h3`. Our server's TLS alert 120 becomes 0x0178 with frame type
+  6, in an Initial within the 3× allowance; aioquic reports
+  `terminated=0x178,0x6,...`. This is 3.4's run 5 the other way round.
+- **Run 9, idle, ours the larger:** our server at 30 s, aioquic's
+  client at 1 s, `csInitialRtt` 10 ms, aioquic waiting.
+  - Both sides go quiet after the handshake. We end with `IdleTimeout`
+    1 s (± 150 ms) after the last packet we processed, and send nothing
+    at the end.
+  - aioquic reports its own idle close. Had we sent a close, it would
+    report ours instead.
+- **Run 10, idle, ours the smaller:** our client at 1 s, aioquic's
+  server at 30 s. aioquic must take our max_idle_timeout and end at
+  about 1 s as well; its report gives when.
+  - This is the only check that our parameter is read as milliseconds
+    and used. 3.4 showed only that it is decoded.
+
+**Mutants** (each caught by a test above):
+- a close at Handshake after confirmation;
+- no conversion at Initial or Handshake (core, and run 7);
+- the phrase kept when converting;
+- the client's Initial close not padded;
+- the close sent past the allowance;
+- closing answering every packet;
+- closing answering an undecryptable packet;
+- draining sending;
+- draining from closing taking a new end;
+- the end at 1 × PTO;
+- idle taking max for min, ignoring the floor, or treating 0 as a value;
+- idle restarting on every ack-eliciting send;
+- idle sending a CONNECTION_CLOSE;
+- `Deadline` not the earliest.
+
+### Sub-parts, each committed when its tests and mutants pass
+
+- **4a, the core:**
+  - the types (with the user's answers below), closing, draining, idle,
+    `Deadline`, `csInitialRtt`;
+  - the core tests and mutants;
+  - `docs/quic-interface.hs` and `spike/quic-flows/Flows.hs` in the
+    same commit.
+- **4b, the shell:** the close datagram resealed, `Closing` and
+  `Draining` passed on; the two-shell tests; the harness running to
+  `Closed`.
+- **4c, against aioquic:**
+  - the script's options;
+  - runs 6–10, and the draining checks added to runs 1, 3, 4 and 5;
+  - the conversion mutant in `mutants-interop`.
+
+### Not in part 4
+
+- **Stateless resets:** step 5. aioquic can't take part.
+- **The handshake deadline (T4):** part 5, with the failure paths.
+- **The precedence of errors:** part 5.
+- **§10.2.2's MAY** of one NO_ERROR close before draining.
+- **Key updates while closing:** §10.2.1 doesn't expect them.
+  A packet in the other phase fails to open and gets no answer.
+
+### Questions for the user
+
+1. **`CloseReason` as a sum type** (`ClosedByUs` / `ClosedByPeer` with a
+   `CloseCode`, and `IdleTimeout`)? Recommended: yes. It removes the
+   ambiguity 3.4 found, and the made-up code an idle close would need.
+   The smaller change keeps the record and replaces `closeCode` and
+   `closeFrame` with a `CloseCode`.
+2. **`Shutdown` takes an application code** (0x1d), as the interface
+   has it? Recommended: yes. Only HTTP/3 and tests shut down, and both
+   speak application codes.
+3. **`Closed` at the end of closing or draining,** with `Closing t` or
+   `Draining t` at the start, as the interface has it? Recommended:
+   yes. The owner keeps the connection until `Closed`, and
+   `ConnClosed` keeps the endpoint's routes until then. The alternative
+   outputs `Closed` at once and the end separately.
+4. **`csInitialRtt` in `ConnSettings`?** Recommended: yes. RFC 9002
+   §6.2.2 makes 333 ms a SHOULD, so a setting is allowed, and it
+   shortens every close in the tests from about 3 s to under 0.2 s.
+
+### Part 4: changes after Fable's review (2026-12-06)
+
+Fable reviewed the plan above (`~/src/quic-survey/fable-step2-part4-review.md`)
+and found 5 errors, 9 concerns, 8 gaps and 7 suggestions. The
+experiments and logs are under the session scratchpad's `fable-part4/`.
+The plan's RFC quotations all match the repository's text, and its
+claims about aioquic hold, with one addition (C4). The design of closing
+and draining stands in outline. The errors were checked here against
+the code, the RFC text and Fable's probe log.
+
+Errors:
+- **E1, run 7 can't go as written.**
+  - At the stop point our client has already sent an Initial ACK and a
+    Handshake ACK, and has discarded its Initial keys. Fable's probe
+    showed `discarded: [InitialSpace]` and Handshake write keys only.
+  - So the close is one unpadded Handshake packet.
+  - aioquic's other two flight datagrams arrive while we close. Their
+    Handshake packets open, and each gets an answer.
+  - **Now run 7 asserts:**
+    - one Handshake packet with 0x1c, 0x0c, frame type 0 and an empty
+      phrase, in a datagram under 1200 octets;
+    - that datagram three times, with identical octets (C5);
+    - nothing else from us;
+    - aioquic reporting `terminated=0xc,0x0,`.
+  - The conversion mutant is still caught: aioquic refuses 0x1d at
+    Handshake as well, and Fable saw it answer with its own close (0x0a,
+    frame type 0x1d).
+  - **New run 7b:** `Shutdown` right after our ClientHello goes, before
+    anything arrives. The close is then an Initial alone, padded to
+    1200. aioquic's server reports `terminated=0xc,0x0,`; its own first
+    Initial, crossing ours, gets one answer.
+- **E2, frame type in run 8.** The code closes on a TLS alert with no
+  frame type (`Connection.hs:507`), so 0 goes out.
+  - Changed: the four closes that CRYPTO triggers give frame type 6
+    (CRYPTO): the TLS alert, TLS failing, the ALPN check and the
+    transport-parameter check. aioquic does the same, and the frame is
+    known; RFC 9000 §19.19 keeps 0 "when the frame type is unknown".
+  - Run 8 asserts `terminated=0x178,0x6,TLS alert`. The alert comes
+    while the ClientHello is processed, before any Handshake key, so the
+    close is in an Initial only.
+- **E3, two mutants can't be observed.**
+  - "A close at Handshake after confirmation": both roles discard
+    Handshake keys in the step that confirms, so that mutant behaves
+    exactly like the real code. It is replaced by "the conversion
+    applied at 1-RTT too", caught by the core test and by run 6.
+  - "The phrase kept when converting" needs an application close with
+    a phrase. `Shutdown` gains one (question 2), so the MUST becomes
+    testable.
+- **E4, `send` and anything owed must stop at closing.**
+  - `step` runs `send` after every input, so ACKs, CRYPTO,
+    HANDSHAKE_DONE and PING that are owed would go out after the close,
+    with new packet numbers.
+  - Now, on entering closing, everything owed is dropped: the ACK
+    bookkeeping, queued CRYPTO, `cSendDone` and `cPing`.
+  - `step` doesn't run `send` in closing or draining. The only thing
+    closing sends is the close datagram.
+  - New test: nothing but the close is sent while closing, under
+    `Timeout` and under packets. New mutant: `send` running in closing.
+- **E5, a client with Handshake keys must not send an Initial.** RFC
+  9001 §4.9.1: "Thus, a client MUST discard Initial keys when it first
+  sends a Handshake packet and a server MUST discard Initial keys when
+  it first successfully processes a Handshake packet. Endpoints MUST
+  NOT send Initial packets after this point."
+  - This can happen: the ALPN and transport-parameter checks close in
+    the step where a client has just got Handshake and 1-RTT keys.
+  - The rule is now: a client sends its close at Initial only if it has
+    no Handshake write key; otherwise at Handshake, and at 1-RTT if it
+    has that key.
+  - A server keeps Initial, Handshake and 1-RTT. §10.2.3 asks this of a
+    server because it can't know which keys the client has.
+
+Concerns:
+- **C1 and S1, the shell keeps the sealed close (question 5).**
+  - The plan kept the close's write keys in the core. `Keys` can't
+    discard one direction alone, and 1-RTT generations and
+    `KeysDerived` in closing were left open.
+  - Recommended instead:
+    - the shell seals the close once and keeps its octets;
+    - the core discards **every write key** on entering closing, and
+      answers with a new output, `ResendClose`, which the shell
+      performs by sending the kept octets.
+    - Read keys stay. At 1-RTT only the current generation is kept; the
+      previous and next go. A packet in the other key phase then finds
+      no key and gets no answer.
+  - This also removes E5's server half: the answers are octets already
+    sent, not new Initial packets. And it removes the resealing.
+  - In closing and draining, `KeysDerived` is ignored and the key it
+    names is discarded (G3).
+- **C2, the amplification limit: all or nothing.**
+  - The close datagram is built whole on entering closing. The server's
+    three-level close is about 125 octets.
+  - If it doesn't fit the allowance, it is kept unsent, and goes as the
+    first answer whose credit lets it (`DatagramArrived` comes before
+    the packets).
+  - A close that went partly could leave the peer unable to read it.
+- **C3, when each run stops.**
+  - Run 6's trigger is aioquic's ACK of our HANDSHAKE_DONE. Our server
+    can't see aioquic's confirmation, only that ACK.
+  - Every run stops on our `Closed`, not on the peer's report.
+    `finish` already waits for the peer's `end`.
+- **C4, aioquic's PTO:**
+  - 200 ms before an RTT sample (`recovery.py:164-166`, initial RTT
+    0.1 s), about 31 ms after one on loopback.
+  - So in runs 7, 7b and 8 its closing or draining lasts about 600 ms.
+  - The limit given to `--wait-close` is at least 1 s in runs 6–8, and
+    the idle time plus 1 s in runs 9 and 10.
+- **C5:** run 7's three identical datagrams are asserted (E1). They are
+  the schedule against a real peer.
+- **C6, the harness and the driver run to `Closed`.**
+  - `Harness.shutdown` and `Driver.finish` read `liveKeys` straight
+    after `Shutdown`. Until both run to `Closed`, all 28 shell tests
+    and all 9 interop tests would fail; they change in 4b and 4c.
+  - `flush` moves the clock to the earliest `Deadline`. The test
+    defaults keep idle at 0, so the 3.3c tests don't close themselves.
+- **C7, every comparison on `State`,** as Fable listed them:
+  - `Connection.hs:194`: `>= Draining` refuses; closing admits.
+  - `:217` buffers only while `Handshaking`.
+  - `:265` skips `send` from `Closing` on.
+  - `:306` and `:489` become `< Closing`.
+  - `:558` becomes `` `elem` [Complete, Confirmed] ``.
+  - `SendScenario.hs:152` mirrors `:217`.
+  - Three mutants in `hyperdrive-quic/mutants` (lines 684, 804-805,
+    850) are rewritten against the new expressions.
+  - `cBuffered` is cleared on entering closing too.
+- **C8, the packet-number checks:** the harness's and the driver's
+  "never reuse a packet number" checks accept a datagram whose octets
+  equal the close we sent (§10.2.1's exception). They also check the
+  opposite: no new packet number goes out after the close.
+- **C9, when the idle timer starts:**
+  - It starts at `newConn` or `newClient`, from `now`, with our value
+    alone until the peer's parameters are checked.
+  - "Processed successfully" means opened, with every frame handled.
+    That excludes a duplicate, a forgeable Initial, and a packet that
+    closed the connection. A packet carrying only an ACK counts.
+
+Gaps:
+- **G1:** the close packet is built by `packet`'s own rules: the next
+  packet number, recorded as sent; its length; the client's Initial
+  token; the key phase; and padding for the header-protection sample.
+  A 0x1d with code 0 is 3 octets and needs one octet of padding.
+- **G2, mutants that were missing:**
+  - read keys dropped on entering closing;
+  - answering the 3rd packet;
+  - `Closed` output twice;
+  - `Tls` acted on in closing;
+  - `cBuffered` not cleared.
+
+  **Tests that were missing:**
+  - the idle timer during the handshake, with our value alone;
+  - a close while a 1-RTT ACK is owed (E4).
+- **G3:** `KeysDerived` in closing and draining (C1).
+- **G4, the script's `--wait-close`:**
+  - At a server it awaits the protocol's `wait_closed()`, within its
+    limit, and reports before `server.close()`, which shuts the socket
+    at once.
+  - At a client it awaits `wait_closed()` inside the context.
+  - Both report when the connection ended, measured from the last
+    datagram received.
+- **G5, §10.2.1's unvalidated-address rule:** step 2 has one path, and
+  answers go to it, never to a new address. That meets the MUST.
+- **G6:** in the two-shell harness both `Shutdown`s go at the same
+  time, so the end times coincide. The test that draining keeps
+  closing's end is a core test: closing entered at `t`, the close
+  received at `t + d`, the end still `t + 3 × PTO`.
+- **G7, draining mid-datagram:**
+  - the rest of the datagram is dropped as `AfterClose`, and counted;
+  - frames before a CONNECTION_CLOSE in the same packet are not acted
+    on;
+  - a `Replay` queued earlier in the same step drains into `AfterClose`;
+  - TLS lives in the shell until `Closed`.
+- **G8:** the driver and the two-shell `Setup` set `csInitialRtt` to
+  10 ms.
+
+Suggestions taken:
+- **S1** (question 5) and **S2, run 7b;**
+- **S3,** frame type 6;
+- **S4,** aioquic's PTOs recorded (C4);
+- **S5, runs 9 and 10 strengthened:**
+  - no datagram of ours follows our ACK of the last one we received;
+  - aioquic's transcript shows nothing arriving after that ACK;
+  - both sides end within ±100 ms of 1 s after their last receipt.
+    That is what aioquic does against itself (`exp-idle-*.log`).
+- **S6:** the answer count starts after the datagram the close was
+  entered in, so a violation in a datagram's second packet doesn't send
+  two closes back to back;
+- **S7:** every run asserts its sequence of states, ending `Closing`
+  or `Draining` then `Ended`, with `Closed` and `ConnClosed` exactly
+  once, after it.
+
+Questions 1–4 are as before; Fable agreed with each recommendation.
+- **Question 2** now proposes `Shutdown !Word64 !ByteString`, so the
+  phrase rule can be tested (E3).
+- **Question 4** keeps `max(4 × rttvar, kGranularity)` in the formula,
+  so a test setting of 0 can't give a PTO of 0.
+
+5. **The shell keeps the sealed close, and `ResendClose` answers with
+   it (S1)?** Recommended: yes. It costs one output constructor and one
+   shell field. It saves discarding keys by direction, keeping track of
+   1-RTT generations in closing, and resealing. It also keeps a server
+   from sending new Initial packets after its Handshake ones.
+
+### Decided by the user (2026-12-06)
+
+The user took all five recommendations:
+- `CloseReason` becomes a sum type;
+- `Shutdown !Word64 !ByteString`;
+- `Closed` comes at the end, with `Closing t` or `Draining t` at the
+  start;
+- `csInitialRtt` is added;
+- the shell keeps the sealed close, re-sent through `ResendClose`.
+
+Built in three sub-parts: 4a, the core; 4b, the shell; 4c, against
+aioquic.
