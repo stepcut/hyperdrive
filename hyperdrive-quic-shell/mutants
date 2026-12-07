@@ -77,3 +77,15 @@ why: the plaintext is copied out of the receive buffer, which the next datagram 
 why: the core is given the datagram's size, for a server's short Initial (RFC 9000 Section 14.1)
 - | otherwise -> admitted now path buf (B.length bs) i firstDcid p st
 + | otherwise -> admitted now path buf 1200 i firstDcid p st
+
+# Part 4: the close, sealed once and sent as the core asks
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: the sealed close is kept, for every SendClose (part 4 review S1)
+- pure (out o st' { stClose = Just bytes })
++ pure (out o st')
+
+why: SendClose sends the kept close
+- Just bytes -> pure (out o st { stOut = (path, bytes) : stOut st })
++ Just _ -> pure (out o st)

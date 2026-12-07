@@ -4343,3 +4343,27 @@ aioquic.
   duplicated packet-number line was factored into `numbered`, so one
   mutant covers it.
 
+### As built: part 4b (2026-12-06)
+
+**`ClosingShellTests`,** four tests between two shells:
+- **The client closes after confirmation.** Its close is one 1-RTT
+  packet, 0x1d with its phrase, sent once. The server drains and sends
+  nothing. Both end 165 ms later (3 × (10 + 20 + 25)), the server with
+  `ClosedByPeer (ApplicationCode 0x100) "bye"`.
+- **The server closes after its first flight, which is lost.**
+  - One unpadded datagram holds an Initial, a Handshake and a 1-RTT
+    close, the first two converted.
+  - The client drains on the Initial and drops the two packets after it
+    as `AfterClose`.
+  - It ends with `ClosedByPeer (TransportCode APPLICATION_ERROR 0) ""`.
+- **Both close at once.** Each drains on the other's close, keeping
+  closing's end time, and each close is sent once.
+- **Silence with idle timeouts of 1 s and 2 s.** Both sides end with
+  `IdleTimeout` within 1 s of the last datagram, and no close is sent.
+
+**The harness:** `suIdle` sets each side's max_idle_timeout, and
+`linkNow` reads the clock.
+
+**Shell mutants:** two new ones, the sealed close not kept and
+`SendClose` sending nothing. All 21 are caught. The shell has 32 tests,
+and the aioquic suite still passes 9 of 9.

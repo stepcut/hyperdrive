@@ -38,6 +38,7 @@ module Harness
   , Link
   , lServer
   , lClient
+  , linkNow
   , Pkt(..)
   , Rec(..)
   , newLink
@@ -88,6 +89,7 @@ import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Shell
 import Hyperdrive.QUIC.Time
+import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
 import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
 import qualified Hyperdrive.TLS as T
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, openInPlace)
@@ -120,13 +122,15 @@ data Setup = Setup
   , suServerId     :: ByteString
   , suClientScid   :: ByteString
   , suClientDcid   :: ByteString
+  , suIdle         :: (Word64, Word64)     -- ^ the server's and the client's max_idle_timeout, ms; 0 is none
   } deriving (Show)
 
 defaultSetup :: Setup
 defaultSetup = Setup
   { suCert = "ec", suServerGroups = "X25519", suClientGroups = "X25519", suSuites = Nothing
   , suCap = Nothing, suClientAlpn = Nothing
-  , suServerId = B.replicate 8 0x11, suClientScid = B.replicate 8 0x33, suClientDcid = B.replicate 8 0x22 }
+  , suServerId = B.replicate 8 0x11, suClientScid = B.replicate 8 0x33, suClientDcid = B.replicate 8 0x22
+  , suIdle = (0, 0) }
 
 serverConfigFor :: Setup -> IO ShellConfig
 serverConfigFor su = do
@@ -135,17 +139,22 @@ serverConfigFor su = do
   either (fail . show) pure =<< newShellConfig
     (defaultConfigSettings T.Server)
       { csCertificate = Just (cert, key), csGroups = Just (suServerGroups su), csCiphersuites = suSuites su }
-    testSettings { csFlightCap = suCap su }
+    (idleOf (fst (suIdle su))) { csFlightCap = suCap su }
 
 clientConfigFor :: Setup -> IO ShellConfig
 clientConfigFor su = either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just (suClientGroups su) }
-  testSettings { csAlpn = fromMaybe (csAlpn defaultConnSettings) (suClientAlpn su) }
+  (idleOf (snd (suIdle su))) { csAlpn = fromMaybe (csAlpn defaultConnSettings) (suClientAlpn su) }
 
 -- | A 10 ms initial RTT, so that closing and draining last 90-165 ms
 -- of the fake clock rather than 3 s (part 4 review G8).
 testSettings :: ConnSettings
 testSettings = defaultConnSettings { csInitialRtt = milliseconds 10 }
+
+-- | The test settings with a max_idle_timeout. With none (the default),
+-- 'flush' never meets an idle timer.
+idleOf :: Word64 -> ConnSettings
+idleOf ms = testSettings { csParameters = (csParameters testSettings) { tpMaxIdleTimeout = ms } }
 
 clientStartFor :: Setup -> ClientStart
 clientStartFor su = ClientStart clientPath (ConnectionId (suClientDcid su)) (ConnectionId (suClientScid su)) "localhost"
@@ -231,6 +240,10 @@ data Link = Link
 
 shellOf :: Link -> End -> Shell
 shellOf l e = if e == TheServer then lServer l else lClient l
+
+-- | The link's clock.
+linkNow :: Link -> IO Time
+linkNow = readIORef . lNow
 
 connOf :: Link -> End -> IO Conn
 connOf l = shellConn . shellOf l
