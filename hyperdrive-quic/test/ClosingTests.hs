@@ -1,0 +1,524 @@
+{-# LANGUAGE OverloadedStrings #-}
+-- | Closing, draining and the idle timeout (step 2, part 4): the close
+-- we send and the levels it goes in, the closing state's answers,
+-- draining, each end, and 'Deadline'.
+module ClosingTests (closingTests) where
+
+import qualified Data.ByteString as B
+import Data.ByteString (ByteString)
+import Data.Word (Word64, Word8)
+import Hyperdrive.QUIC.Connection
+import Hyperdrive.QUIC.Connection.Types
+import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
+import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..))
+import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..))
+import Hyperdrive.QUIC.Space (SpaceKind(..))
+import Hyperdrive.QUIC.Time
+import Hyperdrive.QUIC.TransportParameters
+import Test.QuickCheck
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.QuickCheck (testProperty)
+
+closingTests :: TestTree
+closingTests = testGroup "Connection: closing, draining, idle (step 2, part 4)"
+  [ testGroup "our close"
+    [ testProperty "after confirmation, 1-RTT only, 0x1d with its phrase" (once confirmedClose)
+    , testProperty "a server before confirmation: Initial, Handshake and 1-RTT, converted below 1-RTT" (once serverEarlyClose)
+    , testProperty "a client with Handshake keys: Handshake and 1-RTT, no Initial" (once clientCompleteClose)
+    , testProperty "a client with Initial keys only: an Initial padded to 1200" (once clientInitialClose)
+    , testProperty "a transport close keeps its code, frame type and phrase at every level" (once transportClose)
+    , testProperty "every write key goes after the close is sealed; the read keys stay" (once closeKeys)
+    , testProperty "the amplification limit: held whole, sent with the first credit" (once amplification)
+    , testProperty "closing lasts three PTOs, each at least 1 ms" (once granularity)
+    , testProperty "closing once: a second close changes nothing" (once closeOnce)
+    ]
+  , testGroup "closing"
+    [ testProperty "answers after the 1st, 2nd, 4th and 8th packet" (once answers)
+    , testProperty "the rest of the entry datagram is not counted" (once entryDatagram)
+    , testProperty "an undecryptable packet gets no answer" (once undecryptable)
+    , testProperty "nothing but the close is sent, under Timeout or packets" (once onlyClose)
+    , testProperty "TLS, key derivations and 1-RTT before completion are not acted on" (once ignored)
+    , testProperty "the peer's close moves to draining, keeping closing's end" (once closingToDraining)
+    ]
+  , testGroup "draining"
+    [ testProperty "the peer's close: every key goes, nothing is sent, packets refused" (once draining)
+    , testProperty "from the handshake, on an Initial" (once drainingEarly)
+    ]
+  , testGroup "the end"
+    [ testProperty "at three PTOs: Closed and ConnClosed once, every key gone" (once ends)
+    ]
+  , testGroup "idle (RFC 9000 Section 10.1)"
+    [ testProperty "the effective timeout: the smaller, the sole non-zero, none, at least three PTOs" (once effective)
+    , testProperty "restarted by a packet processed, and by the first ack-eliciting packet after it" (once restarts)
+    , testProperty "during the handshake, our value alone" (once idleHandshake)
+    , testProperty "expiry closes silently" (once idleExpiry)
+    ]
+  , testProperty "Deadline is the earliest timer" (once deadlines)
+  ]
+
+------------------------------------------------------------------------
+-- Building
+
+t0 :: Time
+t0 = Time 1000000000
+
+at :: Word64 -> Time
+at ms = addDuration t0 (milliseconds ms)
+
+cid :: Word8 -> ConnectionId
+cid n = ConnectionId (B.replicate 8 n)
+
+bytesOf :: ConnectionId -> ByteString
+bytesOf (ConnectionId b) = b
+
+path :: PathInfo
+path = PathInfo (Address (IPv4 0x7f000001) 4433) (Address (IPv4 0x7f000001) 50000)
+
+ours, original, clientScid :: ConnectionId
+ours = cid 0x11
+original = cid 0x22
+clientScid = cid 0x33
+
+hq :: ByteString
+hq = "hq-interop"
+
+feed :: [Input] -> Conn -> (Conn, [Output])
+feed = feedAt t0
+
+feedAt :: Time -> [Input] -> Conn -> (Conn, [Output])
+feedAt t ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t i c in (c', outs ++ o)) (c0, []) ins
+
+-- | A server with its idle timeout, and whether the client's address is
+-- validated; Initial keys 1 (read) and 2 (write), Handshake 3 and 4.
+serverWith :: Word64 -> Bool -> Conn
+serverWith idle valid =
+  fst (feed [Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
+                 , TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3) ]]
+            (fst (newConn (settings idle) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid valid))))
+
+settings :: Word64 -> ConnSettings
+settings idle = defaultConnSettings { csParameters = defaultTransportParameters { tpMaxIdleTimeout = idle } }
+
+serverHs :: Conn
+serverHs = serverWith 0 True
+
+-- | Confirmed, with 1-RTT keys 5 (read) and 6 (write); the client's
+-- idle timeout given. The client's Handshake packet (its Finished) came
+-- first, so the Initial keys are gone, as in a real handshake.
+serverDoneWith :: Word64 -> Word64 -> Conn
+serverDoneWith idle peerIdle =
+  fst (feed [ opened HandshakeSpace 0 [Ping]
+            , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+                  , TlsDone hq (clientParams peerIdle) ] ] (serverWith idle True))
+
+serverDone :: Conn
+serverDone = serverDoneWith 0 0
+
+clientParams :: Word64 -> ByteString
+clientParams idle = encodeTransportParameters defaultTransportParameters
+  { tpInitialSourceConnectionId = Just (bytesOf clientScid), tpMaxIdleTimeout = idle } []
+
+client :: Conn
+client = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
+                   (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost"))))
+
+-- | A client with TLS complete, not yet confirmed.
+clientComplete :: Conn
+clientComplete = fst (feed
+  [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])
+  , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
+  , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
+        , TlsDone hq serverParams ] ] client)
+  where
+    serverParams = encodeTransportParameters defaultTransportParameters
+      { tpInitialSourceConnectionId = Just (bytesOf ours)
+      , tpOriginalDestinationConnectionId = Just (bytesOf original) } []
+
+opened :: Level -> Word64 -> [Frame] -> Input
+opened lvl pn fs = PacketOpened path (Opening lvl pn Current firstOctet clientScid) (encodeFrames fs)
+  where firstOctet = case lvl of
+          InitialSpace -> 0xc0
+          HandshakeSpace -> 0xe0
+          ApplicationSpace -> 0x40
+
+-- | A datagram's arrival, then one packet in it.
+datagram :: Level -> Word64 -> [Frame] -> [Input]
+datagram lvl pn fs = [DatagramArrived path 1200, opened lvl pn fs]
+
+------------------------------------------------------------------------
+-- Reading the outputs
+
+-- | Each packet of the close we sealed: its key, and its frames.
+sealed :: [Output] -> [(KeyId, [Frame])]
+sealed outs = [ (outKey p, filter (not . isPadding) fs)
+              | SealClose (OutDatagram ps) <- outs, p <- ps, Right fs <- [decodeFrames OneRtt (outPayload p)] ]
+  where isPadding f = case f of
+          Padding _ -> True
+          _ -> False
+
+sealedSize :: [Output] -> [Int]
+sealedSize outs = [ datagramSize d | SealClose d <- outs ]
+
+sends :: [Output] -> Int
+sends outs = length [ () | SendClose _ <- outs ]
+
+transmits :: [Output] -> Int
+transmits outs = length [ () | Transmit _ _ <- outs ]
+
+discarded :: [Output] -> [KeyId]
+discarded outs = [ k | KeysDiscard k <- outs ]
+
+closed :: [Output] -> [CloseReason]
+closed outs = [ r | Closed r <- outs ]
+
+deadlinesOf :: [Output] -> [Time]
+deadlinesOf outs = [ t | Deadline t <- outs ]
+
+lastDeadline :: [Output] -> Maybe Time
+lastDeadline outs = case deadlinesOf outs of
+  [] -> Nothing
+  ts -> Just (last ts)
+
+-- | Three PTOs before an RTT sample: 3 × 999 ms; once confirmed, the
+-- peer's max_ack_delay (25 ms) is added to each.
+threePto, threePtoConfirmed :: Word64
+threePto = 2997
+threePtoConfirmed = 3072
+
+------------------------------------------------------------------------
+-- Our close
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3
+-- # After the handshake is confirmed (see
+-- # Section 4.1.2 of [QUIC-TLS]), an endpoint MUST send any
+-- # CONNECTION_CLOSE frames in a 1-RTT packet.
+confirmedClose :: Property
+confirmedClose =
+  let (c, outs) = feed [Shutdown 0x100 "bye"] serverDone
+  in conjoin
+       [ sealed outs === [(KeyId 6, [ConnectionClose 0x100 Nothing "bye"])]
+       , sends outs === 1
+       , connState c === Closing
+       , [ t | ClosingUntil t <- outs ] === [at threePtoConfirmed] ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3
+-- # A CONNECTION_CLOSE of type 0x1d MUST be replaced by a
+-- # CONNECTION_CLOSE of type 0x1c when sending the frame in Initial or
+-- # Handshake packets.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3
+-- # Endpoints MUST clear the value of the
+-- # Reason Phrase field and SHOULD use the APPLICATION_ERROR code when
+-- # converting to a CONNECTION_CLOSE of type 0x1c.
+serverEarlyClose :: Property
+serverEarlyClose =
+  let s = fst (feed [Tls [TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)]] serverHs)
+      (_, outs) = feed [Shutdown 0x100 "bye"] s
+      converted = ConnectionClose 0x0c (Just 0) B.empty
+  in conjoin
+       [ sealed outs === [ (KeyId 2, [converted]), (KeyId 4, [converted])
+                         , (KeyId 6, [ConnectionClose 0x100 Nothing "bye"]) ]
+         -- a server pads only ack-eliciting Initials
+       , counterexample "not padded" (all (< 1200) (sealedSize outs))
+       , [ t | ClosingUntil t <- outs ] === [at threePto] ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-4.9.1
+-- # Endpoints MUST
+-- # NOT send Initial packets after this point.
+clientCompleteClose :: Property
+clientCompleteClose =
+  let (_, outs) = feed [Shutdown 0x100 "bye"] clientComplete
+  in sealed outs === [ (KeyId 4, [ConnectionClose 0x0c (Just 0) B.empty])
+                     , (KeyId 6, [ConnectionClose 0x100 Nothing "bye"]) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-14.1
+-- # A client MUST expand the payload of all UDP datagrams carrying
+-- # Initial packets to at least the smallest allowed maximum datagram
+-- # size of 1200 bytes by adding PADDING frames to the Initial packet or
+-- # by coalescing the Initial packet; see Section 12.2.
+clientInitialClose :: Property
+clientInitialClose =
+  let (_, outs) = feed [Shutdown 0x100 "bye"] client
+  in conjoin
+       [ sealed outs === [(KeyId 2, [ConnectionClose 0x0c (Just 0) B.empty])]
+       , sealedSize outs === [1200]
+       , sends outs === 1 ]
+
+-- a TLS alert in CRYPTO: 0x0100 + alert, frame type 6 (part 4 review E2)
+transportClose :: Property
+transportClose =
+  let (_, outs) = feed [Tls [TlsAlert 120]] serverHs
+      frame = ConnectionClose 0x178 (Just 0x06) "TLS alert"
+  in sealed outs === [(KeyId 2, [frame]), (KeyId 4, [frame])]
+
+closeKeys :: Property
+closeKeys =
+  let (c, outs) = feed [Shutdown 0 B.empty] serverHs
+      sealAt = length (takeWhile (not . isSeal) outs)
+      firstDiscard = length (takeWhile (not . isDiscard) outs)
+      isSeal o = case o of
+        SealClose _ -> True
+        _ -> False
+      isDiscard o = case o of
+        KeysDiscard _ -> True
+        _ -> False
+  in conjoin
+       [ discarded outs === [KeyId 2, KeyId 4]
+       , counterexample "sealed before its keys go" (sealAt < firstDiscard)
+         -- the read keys still open the peer's packets
+       , admitPacket c 1200 (bytesOf ours) (Packet Handshake (bytesOf ours) (bytesOf clientScid) B.empty 0 0) === Unmask (KeyId 3) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8
+-- # Therefore, after receiving packets from an address that is
+-- # not yet validated, an endpoint MUST limit the amount of data it sends
+-- # to the unvalidated address to three times the amount of data received
+-- # from that address.
+amplification :: Property
+amplification =
+  let s = serverWith 0 False   -- nothing received yet: no credit
+      (c, outs) = feed [Shutdown 0 B.empty] s
+      (c', outs') = feed (datagram HandshakeSpace 0 [Ping]) c
+  in conjoin
+       [ length (sealedSize outs) === 1
+       , sends outs === 0
+       , sends outs' === 1
+       , connSent c' === sum (sealedSize outs) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
+-- # The PTO period MUST be at least kGranularity to avoid the timer
+-- # expiring immediately.
+granularity :: Property
+granularity =
+  let s = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
+                    (fst (newConn defaultConnSettings { csInitialRtt = Duration 0 } t0
+                                  (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True))))
+  in [ t | ClosingUntil t <- snd (feed [Shutdown 0 B.empty] s) ] === [at 3]
+
+closeOnce :: Property
+closeOnce =
+  let (c, _) = feed [Shutdown 0 B.empty] serverDone
+      (_, outs) = feed [Shutdown 1 "again", Tls [TlsAlert 40]] c
+  in conjoin [ sealed outs === [], sends outs === 0 ]
+
+------------------------------------------------------------------------
+-- Closing
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint in the closing
+-- # state sends a packet containing a CONNECTION_CLOSE frame in response
+-- # to any incoming packet that it attributes to the connection.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint SHOULD limit the rate at which it generates packets in
+-- # the closing state.
+answers :: Property
+answers =
+  let (c, _) = feed [Shutdown 0 B.empty] serverDone
+      perPacket = scanl (\(cc, _) pn -> feed (datagram ApplicationSpace pn [Ping]) cc) (c, []) [1 .. 9]
+  in map (sends . snd) (drop 1 perPacket) === [1, 1, 0, 1, 0, 0, 0, 1, 0]
+
+entryDatagram :: Property
+entryDatagram =
+  let -- a HANDSHAKE_DONE from a client closes; the next packet of that
+      -- datagram is not counted, the next datagram's is
+      (_, outs) = feed ([DatagramArrived path 1200, opened ApplicationSpace 0 [HandshakeDone], opened ApplicationSpace 1 [Ping]]
+                        ++ datagram ApplicationSpace 2 [Ping]) serverDone
+  in conjoin [ length (sealedSize outs) === 1, sends outs === 2 ]
+
+undecryptable :: Property
+undecryptable =
+  let (c, _) = feed [Shutdown 0 B.empty] serverDone
+      (_, outs) = feed [DatagramArrived path 1200, PacketUndecryptable path (Opening ApplicationSpace 1 Current 0x40 clientScid)] c
+  in conjoin [ sends outs === 0, [ r | Dropped r <- outs ] === [Undecryptable] ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # In the closing state, an endpoint retains only enough information to
+-- # generate a packet containing a CONNECTION_CLOSE frame and to identify
+-- # packets as belonging to the connection.
+onlyClose :: Property
+onlyClose =
+  let -- a 1-RTT ACK is owed, due at +20 ms, and a PING asked for
+      (s, _) = feed [opened ApplicationSpace 0 [Ping], Probe] serverDone
+      (c, outs) = feed [Shutdown 0 B.empty] s
+      (c', outs') = feedAt (at 20) [Timeout] c
+      (_, outs'') = feedAt (at 21) (datagram ApplicationSpace 1 [Ping] ++ [Probe]) c'
+  in conjoin
+       [ transmits (outs ++ outs' ++ outs'') === 0
+       , lastDeadline outs === Just (at threePtoConfirmed) ]
+
+ignored :: Property
+ignored =
+  let (c, _) = feed [PacketBuffered path t0 "early", Shutdown 0 B.empty] serverHs
+      (c', outs) = feed [ Tls [TlsSend HandshakeSpace "x", TlsKeys ApplicationSpace Read (KeyId 5), TlsDone hq (clientParams 0)]
+                        , KeysDerived (KeyId 5) (KeyId 7) ] c
+  in conjoin
+       [ connState c' === Closing
+       , counterexample "buffered packets dropped on closing" (connBuffered c === 0)
+       , discarded outs === [KeyId 7]
+       , transmits outs === 0
+         -- no 1-RTT read key: refused, not buffered
+       , admitPacket c' 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Refuse NoKeysYet ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
+-- # In this case, the draining state ends
+-- # when the closing state would have ended.
+closingToDraining :: Property
+closingToDraining =
+  let (c, _) = feed [Shutdown 0 B.empty] serverDone
+      (c', outs) = feedAt (at 100) (datagram ApplicationSpace 1 [ConnectionClose 0 Nothing B.empty]) c
+      (_, end') = feedAt (at threePtoConfirmed) [Timeout] c'
+  in conjoin
+       [ counterexample "the 1-RTT read key kept while closing, to read it"
+           (admitPacket c 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Unmask (KeyId 5))
+       , connState c' === Draining
+       , [ t | DrainingUntil t <- outs ] === [at threePtoConfirmed]
+       , sends outs === 0
+       , discarded outs === [KeyId 5]
+         -- our close is what ended it
+       , closed end' === [ClosedByUs (ApplicationCode 0) B.empty] ]
+
+------------------------------------------------------------------------
+-- Draining
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
+-- # While otherwise identical to the closing state, an
+-- # endpoint in the draining state MUST NOT send any packets.
+draining :: Property
+draining =
+  let (c, outs) = feed (datagram ApplicationSpace 0 [ConnectionClose 0x100 Nothing "bye"]) serverDone
+      (c', outs') = feed (datagram ApplicationSpace 1 [Ping] ++ [Probe, Shutdown 0 B.empty, Timeout]) c
+      (_, end') = feedAt (at threePtoConfirmed) [Timeout] c'
+  in conjoin
+       [ connState c === Draining
+       , discarded outs === [KeyId 5, KeyId 6]
+       , [ t | DrainingUntil t <- outs ] === [at threePtoConfirmed]
+       , transmits (outs ++ outs') === 0
+       , sends (outs ++ outs') === 0
+       , sealed outs' === []
+       , [ r | Dropped r <- outs' ] === [AfterClose]
+       , closed end' === [ClosedByPeer (ApplicationCode 0x100) "bye"]
+       , admitPacket c 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Refuse AfterClose ]
+
+drainingEarly :: Property
+drainingEarly =
+  let (c, outs) = feed [opened InitialSpace 0 [ConnectionClose 0x128 (Just 6) "no"]] client
+  in conjoin
+       [ connState c === Draining
+       , [ t | DrainingUntil t <- outs ] === [at threePto]
+       , transmits outs === 0
+       , discarded outs === [KeyId 1, KeyId 2] ]
+
+------------------------------------------------------------------------
+-- The end
+
+ends :: Property
+ends =
+  let (c, _) = feed [Shutdown 7 "x"] serverDone
+      (c1, before) = feedAt (at (threePtoConfirmed - 1)) [Timeout] c
+      (c2, outs) = feedAt (at threePtoConfirmed) [Timeout] c1
+      (_, after) = feedAt (at (threePtoConfirmed + 1)) [Timeout, opened ApplicationSpace 9 [Ping]] c2
+  in conjoin
+       [ closed before === []
+       , connState c1 === Closing
+       , closed outs === [ClosedByUs (ApplicationCode 7) "x"]
+       , [ () | ToEndpoint ConnClosed <- outs ] === [()]
+       , discarded outs === [KeyId 5]
+       , deadlinesOf outs === []
+       , connState c2 === Ended
+       , after === [Dropped AfterClose] ]
+
+------------------------------------------------------------------------
+-- Idle
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+-- # Each endpoint advertises a max_idle_timeout, but the effective value
+-- # at an endpoint is computed as the minimum of the two advertised
+-- # values (or the sole advertised value, if only one endpoint advertises
+-- # a non-zero value).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+-- # To avoid excessively small idle timeout periods, endpoints MUST
+-- # increase the idle timeout period to be at least three times the
+-- # current Probe Timeout (PTO).
+effective :: Property
+effective =
+  let idleOf ourIdle theirIdle = lastDeadline (snd (feed [Timeout] (serverDoneWith ourIdle theirIdle)))
+  in conjoin
+       [ idleOf 0 0 === Nothing
+       , idleOf 5000 0 === Just (at 5000)
+       , idleOf 0 4000 === Just (at 4000)
+       , idleOf 5000 4000 === Just (at 4000)
+       , idleOf 4000 5000 === Just (at 4000)
+         -- under three PTOs: raised to them
+       , idleOf 1000 0 === Just (at threePtoConfirmed) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+-- # An endpoint restarts its idle timer when a packet from its peer is
+-- # received and processed successfully.  An endpoint also restarts its
+-- # idle timer when sending an ack-eliciting packet if no other ack-
+-- # eliciting packets have been sent since last receiving and processing
+-- # a packet.
+restarts :: Property
+restarts =
+  let s = serverDoneWith 5000 0
+      (s1, o1) = feedAt (at 100) [opened ApplicationSpace 0 [Ack 0 0 [(0, 0)] Nothing]] s
+      (s2, o2) = feedAt (at 200) [Probe] s1
+      (_, o3) = feedAt (at 300) [Probe] s2
+      (_, dup) = feedAt (at 400) [opened ApplicationSpace 0 [Ping]] s1
+  in conjoin
+       [ counterexample "a packet processed" (lastDeadline o1 === Just (at 5100))
+       , counterexample "the first ack-eliciting packet after it" (lastDeadline o2 === Just (at 5200))
+       , transmits o3 === 1
+       , counterexample "not a second" (lastDeadline o3 === Just (at 5200))
+       , counterexample "not a duplicate" (lastDeadline dup === Just (at 5100)) ]
+
+idleHandshake :: Property
+idleHandshake =
+  let c0 = either error fst (newClient defaultConnSettings { csParameters = defaultTransportParameters { tpMaxIdleTimeout = 4000 } }
+                                       t0 (ClientStart path original clientScid "localhost"))
+      (c, outs) = feedAt (at 10) [Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
+                                     , TlsSend InitialSpace (B.replicate 300 1) ]] c0
+      (c', outs') = feedAt (at 4010) [Timeout] c
+  in conjoin
+       [ transmits outs === 1
+         -- the ClientHello is the first ack-eliciting packet
+       , lastDeadline outs === Just (at 4010)
+       , closed outs' === [IdleTimeout]
+       , connState c' === Ended ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+-- # If a max_idle_timeout is specified by either endpoint in its
+-- # transport parameters (Section 18.2), the connection is silently
+-- # closed and its state is discarded when it remains idle for longer
+-- # than the minimum of the max_idle_timeout value advertised by both
+-- # endpoints.
+idleExpiry :: Property
+idleExpiry =
+  let s = serverDoneWith 5000 0
+      (_, early) = feedAt (at 4999) [Timeout] s
+      (c, outs) = feedAt (at 5000) [Timeout] s
+  in conjoin
+       [ closed early === []
+       , closed outs === [IdleTimeout]
+       , [ () | ToEndpoint ConnClosed <- outs ] === [()]
+       , sealed outs === [], transmits outs === 0, sends outs === 0
+       , discarded outs === [KeyId 5, KeyId 6]
+       , connState c === Ended ]
+
+------------------------------------------------------------------------
+-- Deadline
+
+deadlines :: Property
+deadlines =
+  let s = serverDoneWith 5000 0
+      -- a 1-RTT ACK owed at +20 ms, before the idle timeout
+      (s1, o1) = feed [opened ApplicationSpace 0 [Ping]] s
+      (_, o2) = feed [Shutdown 0 B.empty] s1
+      -- idle due at three PTOs from t0; closing at +1 s ends later, and
+      -- its end is the only timer
+      (_, o3) = feedAt (at 1000) [Shutdown 0 B.empty] (serverDoneWith 1000 0)
+  in conjoin
+       [ lastDeadline o1 === Just (at 20)
+       , lastDeadline o2 === Just (at threePtoConfirmed)
+       , lastDeadline o3 === Just (at (1000 + threePtoConfirmed))
+       , counterexample "one Deadline a step" (length (deadlinesOf o1) === 1) ]

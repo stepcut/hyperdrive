@@ -681,8 +681,8 @@ why: at a server, the Source Connection ID rule is for Initials only
 + && True
 
 why: 1-RTT before the handshake completes waits (RFC 9001 Section 5.7)
-- | lvl == ApplicationSpace, cState c < Complete || K.maskKey ApplicationSpace (cKeys c) == Nothing ->
-+ | lvl == ApplicationSpace, K.maskKey ApplicationSpace (cKeys c) == Nothing ->
+- | lvl == ApplicationSpace, cState c == Handshaking ->
++ | lvl == ApplicationSpace, cState c == Handshaking && K.maskKey ApplicationSpace (cKeys c) == Nothing ->
 
 why: at most csBufferedMax early packets are admitted to wait (Q9)
 - if length (cBuffered c) >= csBufferedMax (cSettings c) then Refuse BufferedKeysFull else Buffer
@@ -745,7 +745,7 @@ why: an empty NEW_TOKEN is FRAME_ENCODING_ERROR at a client (RFC 9000 Section 19
 + | False -> Left (Fail frameEncodingError (Just 0x07) "an empty NEW_TOKEN")
 
 why: the peer's CONNECTION_CLOSE ends the connection
-- F.ConnectionClose e ft why -> Left (PeerClosed (CloseReason Peer (TransportError e) ft why))
+- F.ConnectionClose e ft why -> Left (PeerClosed (peerClose e ft why))
 + F.ConnectionClose _ _ _ -> Right (c, [])
 
 why: a server validates the address on a client's Handshake packet (RFC 9000 Section 8.1)
@@ -773,8 +773,8 @@ why: unread CRYPTO when TLS moves on is PROTOCOL_VIOLATION (RFC 9001 Section 4.1
 + Left _ -> pure ()
 
 why: an ALPN we did not offer closes with 0x0178 (RFC 9001 Section 8.1)
-- | alpn `notElem` csAlpn (cSettings c) -> closeUs (cryptoError 120) Nothing "no application protocol"
-+ | False -> closeUs (cryptoError 120) Nothing "no application protocol"
+- | alpn `notElem` csAlpn (cSettings c) -> closeUs (cryptoError 120) (Just 0x06) "no application protocol"
++ | False -> closeUs (cryptoError 120) (Just 0x06) "no application protocol"
 
 why: the peer's parameters are checked against the connection IDs used (RFC 9000 Section 7.3)
 - | otherwise -> case decodeTransportParameters peerRole raw >>= \tp -> tp <$ checkConnectionIds peerRole ids tp of
@@ -793,16 +793,20 @@ why: a server sends HANDSHAKE_DONE once it confirms (RFC 9001 Section 4.1.2)
 + modify (\c' -> c' { cState = Confirmed, cTlsFreed = True })
 
 why: a TLS alert closes with 0x0100 + alert (RFC 9001 Section 4.8)
-- TlsAlert a -> closeUs (cryptoError a) Nothing "TLS alert"
-+ TlsAlert a -> closeUs (cryptoError (a + 1)) Nothing "TLS alert"
+- TlsAlert a -> closeUs (cryptoError a) (Just 0x06) "TLS alert"
++ TlsAlert a -> closeUs (cryptoError (a + 1)) (Just 0x06) "TLS alert"
+
+why: what TLS refuses came in a CRYPTO frame: frame type 6 (part 4 review E2)
+- TlsAlert a -> closeUs (cryptoError a) (Just 0x06) "TLS alert"
++ TlsAlert a -> closeUs (cryptoError a) Nothing "TLS alert"
 
 why: a TLS failure without an alert is handshake_failure, 0x0128
-- TlsFailed -> closeUs (cryptoError 0x28) Nothing "TLS failed"
+- TlsFailed -> closeUs (cryptoError 0x28) (Just 0x06) "TLS failed"
 + TlsFailed -> pure ()
 
 why: buffered packets wait until the handshake completes (RFC 9001 Section 5.7)
-- when (cState c >= Complete && cState c /= Ended && not (null (cBuffered c))
-+ when (cState c /= Ended && not (null (cBuffered c))
+- when (cState c `elem` [Complete, Confirmed] && not (null (cBuffered c))
++ when (not (null (cBuffered c))
 
 why: buffered packets are replayed in the order they came
 - emit (Replay (reverse (cBuffered c)))
@@ -833,8 +837,8 @@ why: closing frees every key (review G7)
 + pure ()
 
 why: datagram octets are counted for the amplification limit (RFC 9000 Section 8.1)
-- DatagramArrived _ n -> modify (\c -> c { cReceived = cReceived c + n })
-+ DatagramArrived _ _ -> pure ()
+- DatagramArrived _ n -> modify (\c -> c { cReceived = cReceived c + n, cEntryDatagram = False })
++ DatagramArrived _ _ -> modify (\c -> c { cEntryDatagram = False })
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -847,12 +851,12 @@ why: a client keeps the ClientHello it sent, for a Retry (review E5)
 + in c''
 
 why: a step that asks TLS sends nothing (review E4)
-- in if cState c1 == Ended || any asksTls outs then (c1, outs)
-+ in if cState c1 == Ended then (c1, outs)
+- when (cState c1 < Closing && not (any asksTls outs)) (send now)
++ when (cState c1 < Closing) (send now)
 
 why: the 1-RTT ACK timer is announced
-- S.AckAt t | t > now, not (ApplicationSpace `elem` cDiscarded c) -> emit (Deadline t)
-+ S.AckAt _ | False -> pure ()
+- S.AckAt t | t > now, ApplicationSpace `notElem` cDiscarded c -> Just t
++ S.AckAt _ | False -> Nothing
 
 why: a client has no amplification limit; a validated address neither
 - | cRole c == Client || cValidated c = maxBound
@@ -907,8 +911,8 @@ why: a client's Initial carries its token
 + token = B.empty
 
 why: the packet number's length from the largest acknowledged (RFC 9000 Section 17.1)
-- pnLen = packetNumberLengthFor pn (S.largestAcked sp)
-+ pnLen = packetNumberLengthFor pn Nothing
+- numbered sp = let pn = S.nextPacketNumber sp in (pn, packetNumberLengthFor pn (S.largestAcked sp))
++ numbered sp = let pn = S.nextPacketNumber sp in (pn, packetNumberLengthFor pn Nothing)
 
 why: the frames' room leaves the tag
 - frameRoom = room - B.length (header (pnLen + 2)) - tagLength
@@ -967,3 +971,161 @@ why: a Probe's PING goes at the highest level with keys (as quinn's ping)
 why: a Probe's PING in an Initial only if the datagram may be padded (part 3.3c review C2)
 - ping = cPing c && cryptoAllowed && Just lvl == highestWritable c
 + ping = cPing c && Just lvl == highestWritable c
+
+# Part 4: closing, draining, idle (ClosingTests)
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: an application close at 1-RTT is 0x1d, with its code and phrase (RFC 9000 Section 10.2.3)
+- | lvl == ApplicationSpace -> F.ConnectionClose e Nothing phrase
++ | False -> F.ConnectionClose e Nothing phrase
+
+why: at Initial and Handshake an application close becomes 0x1c (RFC 9000 Section 10.2.3)
+- | otherwise -> let TransportError a = applicationError in F.ConnectionClose a (Just 0) B.empty
++ | otherwise -> F.ConnectionClose e Nothing phrase
+
+why: converting clears the reason phrase (RFC 9000 Section 10.2.3)
+- | otherwise -> let TransportError a = applicationError in F.ConnectionClose a (Just 0) B.empty
++ | otherwise -> let TransportError a = applicationError in F.ConnectionClose a (Just 0) phrase
+
+why: converting uses APPLICATION_ERROR (RFC 9000 Section 10.2.3)
+- | otherwise -> let TransportError a = applicationError in F.ConnectionClose a (Just 0) B.empty
++ | otherwise -> let TransportError a = noError in F.ConnectionClose a (Just 0) B.empty
+
+why: a server closes at Initial too, not knowing the client's keys (RFC 9000 Section 10.2.3)
+- | cRole c == Server = filter has [InitialSpace, HandshakeSpace, ApplicationSpace]
++ | cRole c == Server = filter has [HandshakeSpace, ApplicationSpace]
+
+why: a client with Handshake keys sends no Initial (RFC 9001 Section 4.9.1; part 4 review E5)
+- | has HandshakeSpace = filter has [HandshakeSpace, ApplicationSpace]
++ | has HandshakeSpace = filter has [InitialSpace, HandshakeSpace, ApplicationSpace]
+
+why: a client with Initial keys only closes in an Initial
+- | otherwise = filter has [InitialSpace]
++ | otherwise = filter has []
+
+why: the close goes only within the amplification limit (RFC 9000 Section 8.1; part 4 review C2)
+- when (cCloseSize c > 0 && cCloseSize c <= allowance c) $ do
++ when (cCloseSize c > 0) $ do
+
+why: closing answers at a falling rate (RFC 9000 Section 10.2.1)
+- when (n .&. (n - 1) == 0) sendClose
++ sendClose
+
+why: closing answers after the 1st, 2nd, 4th, 8th, ... packet
+- when (n .&. (n - 1) == 0) sendClose
++ when (n .&. (n - 1) == 0 || n == 3) sendClose
+
+why: the packets of the datagram closing began in are not counted (part 4 review S6)
+- else unless (cEntryDatagram c) $ do
++ else do
+
+why: an undecryptable packet is not attributed to the connection: no answer
+- emit (Dropped Undecryptable)
++ emit (Dropped Undecryptable) >> sendClose
+
+why: the peer's close in closing moves to draining (RFC 9000 Section 10.2.2)
+- | (r : _) <- [ peerClose e ft why | F.ConnectionClose e ft why <- fs ] -> enterDraining r
++ | (_ : _) <- [ peerClose e ft why | F.ConnectionClose e ft why <- fs ] -> pure ()
+
+why: draining sends nothing (RFC 9000 Section 10.2.2)
+- emit (DrainingUntil until')
++ emit (DrainingUntil until') >> sendClose
+
+why: draining from closing ends when closing would have (RFC 9000 Section 10.2.2)
+- until' = if fromClosing then fromMaybe (cNow c) (cEnd c) else addDuration (cNow c) (threePto c)
++ until' = addDuration (cNow c) (threePto c)
+
+why: draining keys our own close as the reason, once we closed first
+- , cEndReason = if fromClosing then cEndReason c' else Just reason })
++ , cEndReason = Just reason })
+
+why: draining frees every key at once
+- mapM_ keyAction actions   -- every key, at once
++ pure ()
+
+why: closing frees the write keys once the close is sealed (part 4 review S1)
+- mapM_ keyAction actions   -- the write keys, after the close is sealed
++ pure ()
+
+why: buffered packets go when closing begins (part 4 review C7)
+- modify (\c'' -> c'' { cState = Closing, cKeys = keys', cBuffered = [], cEnd = Just until'
++ modify (\c'' -> c'' { cState = Closing, cKeys = keys', cEnd = Just until'
+
+why: closing and draining last three PTOs (RFC 9000 Section 10.2)
+- threePto c = let Duration d = pto c in Duration (3 * d)
++ threePto c = let Duration d = pto c in Duration d
+
+why: once confirmed, the PTO adds the peer's max_ack_delay (RFC 9002 Section 6.2.1)
+- | cState c == Confirmed = milliseconds (maybe 25 tpMaxAckDelay (cPeerParams c))
++ | False = milliseconds (maybe 25 tpMaxAckDelay (cPeerParams c))
+
+why: the PTO is at least kGranularity (RFC 9002 Section 6.2.1)
+- in Duration (rtt + max (4 * (rtt `div` 2)) granularity + ackDelay)
++ in Duration (rtt + 4 * (rtt `div` 2) + ackDelay)
+
+why: the end comes at, not after, its time
+- st | st == Closing || st == Draining, Just e <- cEnd c, now >= e ->
++ st | st == Closing || st == Draining, Just e <- cEnd c, now > e ->
+
+why: the end is once: the connection is then Ended
+- modify (\c' -> c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing })
++ modify (\c' -> c' { cKeys = keys', cBuffered = [] })
+
+why: TLS is not acted on while closing
+- when (cState c < Closing) $ case ev of
++ when (cState c /= Ended) $ case ev of
+
+why: a next generation derived while closing is freed (part 4 review G3)
+- if st >= Closing then emit (KeysDiscard new)
++ if False then emit (KeysDiscard new)
+
+why: the peer's close keeps its kind: 0x1d is an application code
+- peerClose e ft why = ClosedByPeer (maybe (ApplicationCode e) (TransportCode (TransportError e)) ft) why
++ peerClose e ft why = ClosedByPeer (TransportCode (TransportError e) (fromMaybe 0 ft)) why
+
+why: the idle timeout is the smaller of the two (RFC 9000 Section 10.1)
+- ms -> Just (max (milliseconds (minimum ms)) (threePto c))
++ ms -> Just (max (milliseconds (maximum ms)) (threePto c))
+
+why: the idle timeout is at least three PTOs (RFC 9000 Section 10.1)
+- ms -> Just (max (milliseconds (minimum ms)) (threePto c))
++ ms -> Just (milliseconds (minimum ms))
+
+why: a max_idle_timeout of 0 is none (RFC 9000 Section 10.1)
+- case filter (/= 0) [tpMaxIdleTimeout (csParameters (cSettings c)), maybe 0 tpMaxIdleTimeout (cPeerParams c)] of
++ case filter (const True) [tpMaxIdleTimeout (csParameters (cSettings c)), maybe 0 tpMaxIdleTimeout (cPeerParams c)] of
+
+why: the idle timeout is the peer's too, once its parameters are in (RFC 9000 Section 10.1)
+- case filter (/= 0) [tpMaxIdleTimeout (csParameters (cSettings c)), maybe 0 tpMaxIdleTimeout (cPeerParams c)] of
++ case filter (/= 0) [tpMaxIdleTimeout (csParameters (cSettings c))] of
+
+why: a packet processed restarts the idle timer (RFC 9000 Section 10.1)
+- modify (const c' { cIdleFrom = now, cElicitingSent = False })
++ modify (const c')
+
+why: only the first ack-eliciting packet after a receipt restarts the idle timer (RFC 9000 Section 10.1)
+- when (any bEliciting built && not (cElicitingSent c)) $
++ when (any bEliciting built) $
+
+why: the idle timeout ends the connection at its time
+- | st < Closing, Just t <- idleAt c, now >= t -> end IdleTimeout
++ | st < Closing, Just t <- idleAt c, now > t -> end IdleTimeout
+
+why: the idle timeout closes silently (RFC 9000 Section 10.1)
+- | st < Closing, Just t <- idleAt c, now >= t -> end IdleTimeout
++ | st < Closing, Just t <- idleAt c, now >= t -> enterClosing (TransportCode noError 0) B.empty
+
+why: Deadline is the earliest timer
+- ts -> emit (Deadline (minimum ts))
++ ts -> emit (Deadline (maximum ts))
+
+why: closing's only timer is its end
+- | cState c >= Closing = [cEnd c]
++ | cState c >= Closing = [cEnd c, idleAt c]
+
+file: src/Hyperdrive/QUIC/Keys.hs
+
+why: closing keeps the current 1-RTT read key, to read the peer's close (RFC 9000 Section 10.2.1)
+- , kOneRtt = o { rPrevious = Nothing, rNext = Nothing, wCurrent = Nothing, wNext = Nothing } }
++ , kOneRtt = o { rPrevious = Nothing, rCurrent = Nothing, rNext = Nothing, wCurrent = Nothing, wNext = Nothing } }

@@ -88,9 +88,11 @@ toOurServer suite = do
   sc <- serverConfig "ec" (Just (BC.pack suite))
   (r, peer) <- runServer ("server-" ++ suite) sc
     (\dir port -> startPeer dir (PeerClient port "test/data/ec.pem" (Just suite)))
-    (\peer r -> (||) <$> closed r <*> peerExited peer)
+    (\_ r -> closed r)
   ourServer r peer suite
 
+-- | Every run stops on our own Closed (part 4 review C3): aioquic's
+-- close drains our connection, which ends three PTOs later.
 closed :: Run -> IO Bool
 closed r = any isClosed <$> runOutputs r
   where isClosed o = case o of
@@ -135,10 +137,9 @@ ourServer r peer suite = do
     , counterexample "the client's parameters taken" (connPeerParameters c /= Nothing)
     , counterexample ("the 1-RTT packet after aioquic's Finished taken in the same receive (review C8): " ++ show coalesced)
         (not (null coalesced) && all snd coalesced && connBuffered c == 0)
-    -- review C1: aioquic's close is an APPLICATION_CLOSE (0x1d), code 0;
-    -- the core keeps it as a transport code, marked only by no frame type
+    -- review C1: aioquic's close is an APPLICATION_CLOSE (0x1d), code 0
     , counterexample "aioquic's application close, code 0"
-        ([ (closedBy x, closeCode x, closeFrame x) | Closed x <- outs ] === [(Peer, TransportError 0, Nothing)])
+        ([ code | Closed (ClosedByPeer code _) <- outs ] === [ApplicationCode 0])
     , common live outs ]
 
 ------------------------------------------------------------------------
@@ -149,7 +150,7 @@ chain = do
   sc <- serverConfig "interop-rsa5-4096" Nothing
   (r, peer) <- runServer "server-chain" sc
     (\dir port -> startPeer dir (PeerClient port "test/data/interop-rsa5-4096.root.pem" (Just "TLS_AES_128_GCM_SHA256")))
-    (\peer r -> (||) <$> closed r <*> peerExited peer)
+    (\_ r -> closed r)
   ds <- runDgrams r
   base <- ourServer r peer "TLS_AES_128_GCM_SHA256"
   -- review E4: held at 3 x 1200 until aioquic's first reply, which
@@ -176,7 +177,7 @@ toTheirServer suite retry = do
   cc <- clientConfig ["hq-interop"]
   (r, peer) <- runClient ("client-" ++ suite ++ (if retry then "-retry" else "")) cc
     (\dir -> startPeer dir (PeerServer "test/data/ec.pem" "test/data/ec.key" (Just suite) retry))
-    (\peer r -> (||) <$> closed r <*> peerExited peer)
+    (\_ r -> closed r)
   Just sh <- runShell r
   c <- shellConn sh
   outs <- runOutputs r
@@ -197,7 +198,7 @@ toTheirServer suite retry = do
     -- the script's server.close() at its end: an application close
     -- in 1-RTT, code 0, as aioquic's client sends (review C1)
     , counterexample "aioquic's application close, code 0"
-        ([ (closedBy x, closeCode x, closeFrame x) | Closed x <- outs ] === [(Peer, TransportError 0, Nothing)])
+        ([ code | Closed (ClosedByPeer code _) <- outs ] === [ApplicationCode 0])
     , if retry
         then conjoin
           [ counterexample "one Retry from aioquic" (length retries === 1)
@@ -214,7 +215,7 @@ noAlpn = do
   cc <- clientConfig ["h3"]
   (r, peer) <- runClient "client-no-alpn" cc
     (\dir -> startPeer dir (PeerServer "test/data/ec.pem" "test/data/ec.key" Nothing False))
-    (\peer r -> (||) <$> closed r <*> peerExited peer)
+    (\_ r -> closed r)
   outs <- runOutputs r
   ds <- runDgrams r
   problems <- runProblems r
@@ -227,7 +228,7 @@ noAlpn = do
   pure $ withLogs r problems $ conjoin
     [ says rep "handshake" "failed"
     , counterexample "handshake_failure (0x0128) from aioquic, for its CRYPTO frame"
-        ([ (closedBy x, closeCode x, closeFrame x) | Closed x <- outs ] === [(Peer, TransportError 0x128, Just 6)])
+        ([ code | Closed (ClosedByPeer code _) <- outs ] === [TransportCode (TransportError 0x128) 6])
     , counterexample ("in an Initial under 1200 octets: " ++ show closeIn) (any (< 1200) closeIn)
     , counterexample "nothing dropped" ([ d | Dropped d <- outs ] === [])
     , counterexample "no key left after Shutdown" (live === 0) ]

@@ -438,7 +438,7 @@ wrongOriginal = ioProperty $ do
   co <- outputsOf l TheClient
   ps <- linkProblems l
   _ <- shutdown l
-  pure $ map closeCode (closedWith co) === [transportParameterError] .&&. counterexample (unlines ps) (null ps)
+  pure $ endedBy co === [transportParameterError] .&&. counterexample (unlines ps) (null ps)
 
 -- | The client's key share is for P-256, the server takes only X25519.
 helloRetry :: Property
@@ -483,7 +483,7 @@ noAlpn = ioProperty $ do
   live <- liveKeys (lServer l)
   ps <- linkProblems l
   _ <- shutdown l
-  pure $ map closeCode (closedWith so) === [cryptoError 120]
+  pure $ endedBy so === [cryptoError 120]
     .&&. counterexample "its keys freed" (live === 0)
     .&&. counterexample (unlines ps) (null ps)
 
@@ -503,10 +503,11 @@ keyUpdateRefused = ioProperty $ do
   packet <- sealOneRtt keys phase (suClientScid defaultSetup) pn
               (encodeFrames [Crypto 0 (B.pack [0x18, 0x00, 0x00, 0x01, 0x00])])
   deliver l TheClient packet
+  flush l
   co <- outputsOf l TheClient
   ps <- linkProblems l
   _ <- shutdown l
-  pure $ map closeCode (closedWith co) === [cryptoError 10] .&&. counterexample (unlines ps) (null ps)
+  pure $ endedBy co === [cryptoError 10] .&&. counterexample (unlines ps) (null ps)
 
 ------------------------------------------------------------------------
 -- The property

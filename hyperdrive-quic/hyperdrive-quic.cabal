@@ -50,7 +50,8 @@ test-suite hyperdrive-quic-tests
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    ConnectionTests
+  other-modules:    ClosingTests
+                    ConnectionTests
                     FrameTests
                     KeysTests
                     PacketTests

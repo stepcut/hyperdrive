@@ -31,7 +31,7 @@ module Hyperdrive.QUIC.Connection.Types
   , Output(..)
   , EndpointEvent(..)
   , CloseReason(..)
-  , Side(..)
+  , CloseCode(..)
   , State(..)
   ) where
 
@@ -79,6 +79,8 @@ data ConnSettings = ConnSettings
   , csAckDelay        :: !Duration              -- ^ the 1-RTT ACK timer (Q11: 20 ms)
   , csAmplification   :: !Int                   -- ^ before validation, at most this times what was received (3)
   , csFlightCap       :: !(Maybe Int)           -- ^ for tests only: a lower cap on unvalidated sending
+  , csInitialRtt      :: !Duration              -- ^ the RTT before any sample (RFC 9002 Section 6.2.2: 333 ms);
+                                                --   tests shorten it, and with it every PTO
   } deriving (Eq, Show)
 
 defaultConnSettings :: ConnSettings
@@ -88,7 +90,8 @@ defaultConnSettings = ConnSettings
   , csBufferedMax = 10
   , csAckDelay = milliseconds 20
   , csAmplification = 3
-  , csFlightCap = Nothing }
+  , csFlightCap = Nothing
+  , csInitialRtt = milliseconds 333 }
 
 -- | A server connection, from the endpoint's acceptance.
 data NewConn = NewConn
@@ -195,7 +198,7 @@ data Input
   | Tls ![TlsEvent]
   | KeysDerived !KeyId !KeyId                         -- ^ the old, the next
   | Timeout
-  | Shutdown !TransportError
+  | Shutdown !Word64 !ByteString                      -- ^ an application close (0x1d): its code and reason
   | Probe                                             -- ^ the application's PING: one ack-eliciting packet at the
                                                       --   highest level with keys (as quinn's @ping@), not
                                                       --   loss recovery's probe
@@ -212,7 +215,12 @@ data Output
   | Replay ![(PathInfo, Time, ByteString)]            -- ^ buffered 1-RTT packets, through the shell's 'replay'
   | ToEndpoint !EndpointEvent
   | Dropped !DropReason
-  | Closed !CloseReason
+  | SealClose !OutDatagram                           -- ^ our CONNECTION_CLOSE: sealed by the shell and kept,
+                                                     --   not sent; every write key is discarded after it
+  | SendClose !PathInfo                              -- ^ send the kept close (RFC 9000 Section 10.2.1)
+  | ClosingUntil !Time                               -- ^ we closed; the connection ends then
+  | DrainingUntil !Time                              -- ^ the peer closed; the connection ends then
+  | Closed !CloseReason                              -- ^ the end: every key gone
   deriving (Eq, Show)
 
 data EndpointEvent
@@ -220,17 +228,23 @@ data EndpointEvent
   | ConnClosed
   deriving (Eq, Show)
 
-data CloseReason = CloseReason
-  { closedBy    :: !Side
-  , closeCode   :: !TransportError
-  , closeFrame  :: !(Maybe Word64)
-  , closePhrase :: !ByteString
-  } deriving (Eq, Show)
+-- | Why a connection ended. 'HandshakeTimeout' comes with part 5, a
+-- stateless reset with step 5.
+data CloseReason
+  = ClosedByUs !CloseCode !ByteString     -- ^ the code and reason we sent
+  | ClosedByPeer !CloseCode !ByteString   -- ^ the peer's CONNECTION_CLOSE
+  | IdleTimeout                           -- ^ silently (RFC 9000 Section 10.1)
+  deriving (Eq, Show)
 
-data Side = Us | Peer | Idle | Stateless
+-- | A CONNECTION_CLOSE's code: of type 0x1c, with the frame type that
+-- caused it (0 when none), or of type 0x1d.
+data CloseCode
+  = TransportCode !TransportError !Word64
+  | ApplicationCode !Word64
   deriving (Eq, Show)
 
 -- | RFC 9001 Section 4.1.1 and 4.1.2: a server confirms when TLS
 -- completes; a client completes then, and confirms on HANDSHAKE_DONE.
-data State = Handshaking | Complete | Confirmed | Ended
+-- Closing and draining (RFC 9000 Section 10.2) last until the end.
+data State = Handshaking | Complete | Confirmed | Closing | Draining | Ended
   deriving (Eq, Ord, Show)

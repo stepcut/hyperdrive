@@ -38,7 +38,8 @@ module Hyperdrive.QUIC.Connection
 import Control.Monad (forM_, unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
-import Data.Maybe (isJust)
+import Data.Bits ((.&.))
+import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error
@@ -82,6 +83,15 @@ data Conn = Conn
   , cSendDone      :: !Bool                  -- ^ a server's HANDSHAKE_DONE still to send
   , cGotDone       :: !Bool                  -- ^ a client received HANDSHAKE_DONE
   , cPing          :: !Bool                  -- ^ a 'Probe''s PING still to send
+  , cNow           :: !Time                  -- ^ the step's time
+  , cIdleFrom      :: !Time                  -- ^ when the idle timer last restarted (RFC 9000 Section 10.1)
+  , cElicitingSent :: !Bool                  -- ^ an ack-eliciting packet sent since the last packet processed
+  , cEnd           :: !(Maybe Time)          -- ^ when closing or draining ends
+  , cEndReason     :: !(Maybe CloseReason)   -- ^ what 'Closed' will say
+  , cCloseSize     :: !Int                   -- ^ the sealed close's size; 0 if none
+  , cCloseSent     :: !Bool                  -- ^ it has gone at least once
+  , cEntryDatagram :: !Bool                  -- ^ still in the datagram that closing was entered in
+  , cAnswerCount   :: !Int                   -- ^ packets counted toward the closing state's answers
   }
 
 ------------------------------------------------------------------------
@@ -118,23 +128,25 @@ held (S g) = S $ \c -> let (a, c', o) = g c in ((a, o []), c', id)
 ------------------------------------------------------------------------
 -- Starting
 
-blank :: Role -> ConnSettings -> PathInfo -> ConnectionId -> ConnectionId -> ConnectionId -> Conn
-blank role settings path ours peer original = Conn
+blank :: Role -> ConnSettings -> Time -> PathInfo -> ConnectionId -> ConnectionId -> ConnectionId -> Conn
+blank role settings now path ours peer original = Conn
   { cRole = role, cSettings = settings, cState = Handshaking, cPath = path
   , cInitial = S.newSpace InitialSpace, cHandshake = S.newSpace HandshakeSpace
   , cApplication = S.newSpace ApplicationSpace, cKeys = K.noKeys, cDiscarded = []
   , cOurId = ours, cPeerId = peer, cOriginalDcid = original, cRetryScid = Nothing
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
   , cClientHello = B.empty, cReceived = 0, cSent = 0, cValidated = False, cBuffered = []
-  , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cGotDone = False, cPing = False }
+  , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cGotDone = False, cPing = False
+  , cNow = now, cIdleFrom = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
+  , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0 }
 
 -- | A server connection. Its Initial keys come from the client's
 -- original Destination Connection ID, or after a Retry from the Retry's
 -- Source Connection ID (RFC 9001 Section 5.2).
 newConn :: ConnSettings -> Time -> NewConn -> (Conn, [Output])
-newConn settings _ nc =
+newConn settings now nc =
   let (ours, token) = ncOurId nc
-      c = (blank Server settings (ncPath nc) ours (ncClientScid nc) (ncOriginalDcid nc))
+      c = (blank Server settings now (ncPath nc) ours (ncClientScid nc) (ncOriginalDcid nc))
             { cRetryScid = ncRetryScid nc, cResetToken = Just token
             , cPeerKnown = True, cValidated = ncValidated nc }
   in (c, [InitialKeys (maybe (ncOriginalDcid nc) id (ncRetryScid nc))])
@@ -145,10 +157,10 @@ newConn settings _ nc =
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-7.2
 -- # This Destination Connection ID MUST be at least 8 bytes in length.
 newClient :: ConnSettings -> Time -> ClientStart -> Either String (Conn, [Output])
-newClient settings _ cs
+newClient settings now cs
   | let ConnectionId d = clDcid cs, B.length d < 8 = Left "a Destination Connection ID under 8 octets"
   | otherwise = Right
-      ( blank Client settings (clPath cs) (clScid cs) (clDcid cs) (clDcid cs)
+      ( blank Client settings now (clPath cs) (clScid cs) (clDcid cs) (clDcid cs)
       , [InitialKeys (clDcid cs), TlsProvide InitialSpace B.empty] )
 
 -- | Our transport parameters, for the shell to give TLS before the
@@ -191,7 +203,7 @@ packetTypeOf l = case l of
 -- its first packet, and the packet as parsed (review G5, S3).
 admitPacket :: Conn -> Int -> ByteString -> Packet -> Admit
 admitPacket c size firstDcid p
-  | cState c == Ended = Refuse AfterClose
+  | cState c >= Draining = Refuse AfterClose
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-12.2
   -- # Receivers
   -- # SHOULD ignore any subsequent packets with a different Destination
@@ -214,7 +226,7 @@ admitPacket c size firstDcid p
         -- # connection error of type PROTOCOL_VIOLATION.
         | cRole c == Client, lvl == InitialSpace, not (B.null (packetToken p)) -> Refuse TokenFromServer
         | wrongSource lvl -> Refuse WrongConnectionId
-        | lvl == ApplicationSpace, cState c < Complete || K.maskKey ApplicationSpace (cKeys c) == Nothing ->
+        | lvl == ApplicationSpace, cState c == Handshaking ->
             if length (cBuffered c) >= csBufferedMax (cSettings c) then Refuse BufferedKeysFull else Buffer
         | otherwise -> maybe (Refuse NoKeysYet) Unmask (K.maskKey lvl (cKeys c))
   where
@@ -260,11 +272,20 @@ planOpen c p first truncated pnLen = case levelOf (packetType p) of
 step :: Time -> Input -> Conn -> (Conn, [Output])
 step now input c
   | cState c == Ended = (c, [ Dropped AfterClose | isPacket input ])
-  | otherwise =
-      let (c1, outs) = run (input' now input) c
-      in if cState c1 == Ended || any asksTls outs then (c1, outs)
-         else let (c2, sent) = run (send now) c1 in (c2, outs ++ sent)
+  | otherwise = run steps c { cNow = now }
   where
+    steps = do
+      expire now
+      ended <- (== Ended) . cState <$> get
+      if ended then when (isPacket input) (emit (Dropped AfterClose)) else do
+        ((), outs) <- held (input' now input)
+        mapM_ emit outs
+        c1 <- get
+        -- closing sends only its close, from the packet path (part 4
+        -- review E4); draining sends nothing
+        when (cState c1 < Closing && not (any asksTls outs)) (send now)
+        c2 <- get
+        unless (cState c2 == Ended) (deadline now)
     isPacket i = case i of
       PacketOpened {} -> True
       _ -> False
@@ -278,41 +299,304 @@ step now input c
 
 input' :: Time -> Input -> S ()
 input' now input = case input of
-  DatagramArrived _ n -> modify (\c -> c { cReceived = cReceived c + n })
-  PacketOpened path op payload -> opened now path op payload
+  DatagramArrived _ n -> modify (\c -> c { cReceived = cReceived c + n, cEntryDatagram = False })
+  PacketOpened path op payload -> do
+    st <- cState <$> get
+    case st of
+      Closing -> closingPacket op payload
+      Draining -> emit (Dropped AfterClose)
+      _ -> opened now path op payload
   PacketUndecryptable _ _ -> do
     modify (\c -> c { cKeys = K.failedDecryption (cKeys c) })
     emit (Dropped Undecryptable)
   PacketDropped r -> emit (Dropped r)
   PacketBuffered path t bs -> do
     c <- get
-    if length (cBuffered c) >= csBufferedMax (cSettings c)
+    if cState c >= Closing then emit (Dropped AfterClose)
+    else if length (cBuffered c) >= csBufferedMax (cSettings c)
       then emit (Dropped BufferedKeysFull)
       else modify (\c' -> c' { cBuffered = (path, t, bs) : cBuffered c' })
-  RetryReceived scid token -> retry scid token
+  RetryReceived scid token -> do
+    st <- cState <$> get
+    if st >= Closing then emit (Dropped RetryDiscarded) else retry scid token
   Tls events -> do
     mapM_ tlsEvent events
     replayIfReady
-  KeysDerived old new -> modify (\c -> c { cKeys = K.keysDerived old new (cKeys c) })
-  Timeout -> pure ()
+  KeysDerived old new -> do
+    st <- cState <$> get
+    -- the next generation is not wanted once closing has begun
+    if st >= Closing then emit (KeysDiscard new)
+    else modify (\c -> c { cKeys = K.keysDerived old new (cKeys c) })
+  Timeout -> pure ()   -- the timers are 'expire''s
   Probe -> modify (\c -> c { cPing = True })
-  Shutdown code -> close (CloseReason Us code Nothing B.empty)
-
--- | Ends the connection: every key freed (review G7), the endpoint
--- told. Part 4 adds the CONNECTION_CLOSE and the closing states.
-close :: CloseReason -> S ()
-close reason = do
-  c <- get
-  unless (cState c == Ended) $ do
-    let (keys', actions) = K.discardAll (cKeys c)
-    modify (\c' -> c' { cState = Ended, cKeys = keys', cBuffered = [] })
-    mapM_ keyAction actions   -- every key freed
-    emit (Closed reason)
-    emit (ToEndpoint ConnClosed)
+  Shutdown code phrase -> enterClosing (ApplicationCode code) phrase
 
 closeUs :: TransportError -> Maybe Word64 -> String -> S ()
-closeUs code ft why = close (CloseReason Us code ft (bytes why))
+closeUs code ft why = enterClosing (TransportCode code (fromMaybe 0 ft)) (bytes why)
   where bytes = B.pack . map (fromIntegral . fromEnum)
+
+------------------------------------------------------------------------
+-- Closing, draining, idle (part 4)
+
+-- | The probe timeout before step 4's RTT estimate: the initial RTT as
+-- the smoothed RTT, half of it as the variance, and the peer's
+-- max_ack_delay once confirmed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
+-- # PTO = smoothed_rtt + max(4*rttvar, kGranularity) + max_ack_delay
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
+-- # When the PTO is armed for Initial or Handshake packet number spaces,
+-- # the max_ack_delay in the PTO period computation is set to 0, since
+-- # the peer is expected to not delay these packets intentionally; see
+-- # Section 13.2.1 of [QUIC-TRANSPORT].
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
+-- # The PTO period MUST be at least kGranularity to avoid the timer
+-- # expiring immediately.
+pto :: Conn -> Duration
+pto c =
+  let Duration rtt = csInitialRtt (cSettings c)
+      Duration granularity = milliseconds 1
+      Duration ackDelay
+        | cState c == Confirmed = milliseconds (maybe 25 tpMaxAckDelay (cPeerParams c))
+        | otherwise = Duration 0
+  in Duration (rtt + max (4 * (rtt `div` 2)) granularity + ackDelay)
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2
+-- # These states SHOULD persist for at least three
+-- # times the current PTO interval as defined in [QUIC-RECOVERY].
+threePto :: Conn -> Duration
+threePto c = let Duration d = pto c in Duration (3 * d)
+
+-- | The effective idle timeout, if any.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+-- # Each endpoint advertises a max_idle_timeout, but the effective value
+-- # at an endpoint is computed as the minimum of the two advertised
+-- # values (or the sole advertised value, if only one endpoint advertises
+-- # a non-zero value).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+-- # To avoid excessively small idle timeout periods, endpoints MUST
+-- # increase the idle timeout period to be at least three times the
+-- # current Probe Timeout (PTO).
+idleTimeout :: Conn -> Maybe Duration
+idleTimeout c =
+  case filter (/= 0) [tpMaxIdleTimeout (csParameters (cSettings c)), maybe 0 tpMaxIdleTimeout (cPeerParams c)] of
+    [] -> Nothing
+    ms -> Just (max (milliseconds (minimum ms)) (threePto c))
+
+idleAt :: Conn -> Maybe Time
+idleAt c = addDuration (cIdleFrom c) <$> idleTimeout c
+
+-- | The timers that have passed: closing's or draining's end, or the
+-- idle timeout, which closes silently.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+-- # If a max_idle_timeout is specified by either endpoint in its
+-- # transport parameters (Section 18.2), the connection is silently
+-- # closed and its state is discarded when it remains idle for longer
+-- # than the minimum of the max_idle_timeout value advertised by both
+-- # endpoints.
+expire :: Time -> S ()
+expire now = do
+  c <- get
+  case cState c of
+    st | st == Closing || st == Draining, Just e <- cEnd c, now >= e ->
+           end (fromMaybe IdleTimeout (cEndReason c))
+       | st < Closing, Just t <- idleAt c, now >= t -> end IdleTimeout
+       | otherwise -> pure ()
+
+-- | The connection's end: every key freed (review G7), then 'Closed'
+-- and the endpoint told.
+end :: CloseReason -> S ()
+end reason = do
+  c <- get
+  let (keys', actions) = K.discardAll (cKeys c)
+  modify (\c' -> c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing })
+  mapM_ keyAction actions   -- every key freed
+  emit (Closed reason)
+  emit (ToEndpoint ConnClosed)
+
+-- | Our CONNECTION_CLOSE, and the closing state. The close is built at
+-- every level it goes in, sealed once by the shell ('SealClose'), and
+-- every write key is discarded after it; it is sent now if the
+-- amplification limit lets the whole datagram go, else with the first
+-- answer that does (part 4 review C2).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2
+-- # After sending a CONNECTION_CLOSE frame, an endpoint immediately
+-- # enters the closing state; see Section 10.2.1.
+enterClosing :: CloseCode -> ByteString -> S ()
+enterClosing code phrase0 = do
+  c <- get
+  when (cState c < Closing) $ do
+    let phrase = B.take maxPhrase phrase0
+    built <- catMaybes <$> mapM (closePacket code phrase) (closeLevels c)
+    if null built then end (ClosedByUs code phrase) else do
+      c' <- get
+      let dg = OutDatagram (map finish (pad (cRole c') built))
+          until' = addDuration (cNow c') (threePto c)
+          (keys', actions) = K.discardForClosing (cKeys c')
+      emit (SealClose dg)
+      modify (\c'' -> c'' { cState = Closing, cKeys = keys', cBuffered = [], cEnd = Just until'
+                          , cEndReason = Just (ClosedByUs code phrase), cCloseSize = datagramSize dg
+                          , cEntryDatagram = True, cAnswerCount = 0 })
+      mapM_ keyAction actions   -- the write keys, after the close is sealed
+      sendClose
+      emit (ClosingUntil until')
+
+-- | A reason phrase is for people; it is cut so that the close fits.
+maxPhrase :: Int
+maxPhrase = 200
+
+-- | The levels our close goes in.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3
+-- # After the handshake is confirmed (see
+-- # Section 4.1.2 of [QUIC-TLS]), an endpoint MUST send any
+-- # CONNECTION_CLOSE frames in a 1-RTT packet.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3
+-- # Prior to confirming the handshake, a peer might be unable to
+-- # process 1-RTT packets, so an endpoint SHOULD send a
+-- # CONNECTION_CLOSE frame in both Handshake and 1-RTT packets.  A
+-- # server SHOULD also send a CONNECTION_CLOSE frame in an Initial
+-- # packet.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3
+-- # Under these circumstances, a server SHOULD send a CONNECTION_CLOSE
+-- # frame in both Handshake and Initial packets to ensure that at least
+-- # one of them is processable by the client.
+--
+-- A client with Handshake keys sends no Initial (part 4 review E5):
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-4.9.1
+-- # Endpoints MUST
+-- # NOT send Initial packets after this point.
+closeLevels :: Conn -> [Level]
+closeLevels c
+  | cState c == Confirmed = filter has [ApplicationSpace]
+  | cRole c == Server = filter has [InitialSpace, HandshakeSpace, ApplicationSpace]
+  | has HandshakeSpace = filter has [HandshakeSpace, ApplicationSpace]
+  | otherwise = filter has [InitialSpace]
+  where has l = isJust (K.writeKey l (cKeys c)) && l `notElem` cDiscarded c
+
+-- | The close at one level.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3
+-- # A CONNECTION_CLOSE of type 0x1d MUST be replaced by a
+-- # CONNECTION_CLOSE of type 0x1c when sending the frame in Initial or
+-- # Handshake packets.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3
+-- # Endpoints MUST clear the value of the
+-- # Reason Phrase field and SHOULD use the APPLICATION_ERROR code when
+-- # converting to a CONNECTION_CLOSE of type 0x1c.
+closeFrame :: CloseCode -> ByteString -> Level -> Frame
+closeFrame code phrase lvl = case code of
+  ApplicationCode e
+    | lvl == ApplicationSpace -> F.ConnectionClose e Nothing phrase
+    | otherwise -> let TransportError a = applicationError in F.ConnectionClose a (Just 0) B.empty
+  TransportCode (TransportError e) ft -> F.ConnectionClose e (Just ft) phrase
+
+closePacket :: CloseCode -> ByteString -> Level -> S (Maybe Built)
+closePacket code phrase lvl = do
+  c <- get
+  case K.writeKey lvl (cKeys c) of
+    Nothing -> pure Nothing
+    Just (key, phase) -> do
+      let sp = spaceOf lvl c
+          (pn, pnLen) = numbered sp
+          frames = encodeFrame (closeFrame code phrase lvl)
+          payload = frames <> B.replicate (4 - pnLen - B.length frames) 0
+          sp' = S.packetSent (cNow c) False (if lvl == ApplicationSpace then Just phase else Nothing) sp
+      modify $ \c' -> (setSpace lvl sp' c')
+        { cKeys = (if lvl == ApplicationSpace then K.sealed else id) (cKeys c') }
+      pure (Just (Built lvl key pn pnLen (packetHeader c lvl phase pnLen pn) payload False))
+
+-- | The kept close, if it has been built and the amplification limit
+-- lets it go.
+sendClose :: S ()
+sendClose = do
+  c <- get
+  when (cCloseSize c > 0 && cCloseSize c <= allowance c) $ do
+    modify (\c' -> c' { cSent = cSent c' + cCloseSize c', cCloseSent = True })
+    emit (SendClose (cPath c))
+
+-- | A packet that opened while we are closing: the peer's close moves us
+-- to draining; anything else counts toward an answer, which goes after
+-- the 1st, 2nd, 4th, 8th, ... packet counted. The packets of the
+-- datagram closing began in are not counted (part 4 review S6), and
+-- nothing in the packet is acted on.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint in the closing
+-- # state sends a packet containing a CONNECTION_CLOSE frame in response
+-- # to any incoming packet that it attributes to the connection.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint SHOULD limit the rate at which it generates packets in
+-- # the closing state.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
+-- # An endpoint MAY enter the draining state from the closing state if it
+-- # receives a CONNECTION_CLOSE frame, which indicates that the peer is
+-- # also closing or draining.
+closingPacket :: Opening -> ByteString -> S ()
+closingPacket op payload =
+  case decodeFrames (packetTypeOf (opLevel op)) payload of
+    Left _ -> emit (Dropped AfterClose)
+    Right fs
+      | (r : _) <- [ peerClose e ft why | F.ConnectionClose e ft why <- fs ] -> enterDraining r
+      | otherwise -> do
+          c <- get
+          if not (cCloseSent c) then sendClose
+          else unless (cEntryDatagram c) $ do
+            let n = cAnswerCount c + 1
+            modify (\c' -> c' { cAnswerCount = n })
+            when (n .&. (n - 1) == 0) sendClose
+
+peerClose :: Word64 -> Maybe Word64 -> ByteString -> CloseReason
+peerClose e ft why = ClosedByPeer (maybe (ApplicationCode e) (TransportCode (TransportError e)) ft) why
+
+-- | The peer's CONNECTION_CLOSE: every key goes, nothing more is sent.
+-- From closing, the end stays closing's.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
+-- # While otherwise identical to the closing state, an
+-- # endpoint in the draining state MUST NOT send any packets.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
+-- # In this case, the draining state ends
+-- # when the closing state would have ended.
+enterDraining :: CloseReason -> S ()
+enterDraining reason = do
+  c <- get
+  when (cState c < Draining) $ do
+    let fromClosing = cState c == Closing
+        until' = if fromClosing then fromMaybe (cNow c) (cEnd c) else addDuration (cNow c) (threePto c)
+        (keys', actions) = K.discardAll (cKeys c)
+    modify (\c' -> c' { cState = Draining, cKeys = keys', cBuffered = [], cEnd = Just until'
+                      , cEndReason = if fromClosing then cEndReason c' else Just reason })
+    mapM_ keyAction actions   -- every key, at once
+    emit (DrainingUntil until')
+
+-- | The earliest timer: closing's or draining's end; otherwise the ACK
+-- timer and the idle timeout.
+deadline :: Time -> S ()
+deadline now = do
+  c <- get
+  let ackAt = case S.ackOwed (csAckDelay (cSettings c)) (cApplication c) of
+        S.AckAt t | t > now, ApplicationSpace `notElem` cDiscarded c -> Just t
+        _ -> Nothing
+      timers
+        | cState c >= Closing = [cEnd c]
+        | otherwise = [ackAt, idleAt c]
+  case [ t | Just t <- timers ] of
+    [] -> pure ()
+    ts -> emit (Deadline (minimum ts))
 
 keyAction :: KeyAction -> S ()
 keyAction a = emit $ case a of
@@ -355,7 +639,7 @@ opened now _ op payload = do
   let lvl = opLevel op
   if lvl `elem` cDiscarded c then emit (Dropped KeysDiscarded) else
     case received now op payload c of
-      Left (PeerClosed reason) -> close reason
+      Left (PeerClosed reason) -> enterDraining reason
       Left (Fail code ft why)
         -- an Initial is not authenticated: dropped, so a forged one cannot
         -- end the connection (step 2's precedence; review C3)
@@ -363,7 +647,10 @@ opened now _ op payload = do
         | otherwise -> closeUs code ft why
       Right Nothing -> emit (Dropped DuplicatePacket)
       Right (Just (c', outs)) -> do
-        modify (const c')
+        -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+        -- # An endpoint restarts its idle timer when a packet from its peer is
+        -- # received and processed successfully.
+        modify (const c' { cIdleFrom = now, cElicitingSent = False })
         mapM_ emit outs
         -- = https://www.rfc-editor.org/rfc/rfc9001#section-4.9.1
         -- # Thus, a client MUST discard Initial keys when it first sends a
@@ -461,7 +748,7 @@ frame lvl f c = case f of
     -- # error of type FRAME_ENCODING_ERROR.
     | B.null t -> Left (Fail frameEncodingError (Just 0x07) "an empty NEW_TOKEN")
     | otherwise -> Right (c, [])   -- kept by step 5
-  F.ConnectionClose e ft why -> Left (PeerClosed (CloseReason Peer (TransportError e) ft why))
+  F.ConnectionClose e ft why -> Left (PeerClosed (peerClose e ft why))
   -- Streams, flow control, connection IDs and paths are later steps'
   -- (docs/quic-design.md, step 2 part 3, D4): checked by the decoder,
   -- acknowledged, otherwise ignored until then.
@@ -486,7 +773,7 @@ confirmIfDone = do
 tlsEvent :: TlsEvent -> S ()
 tlsEvent ev = do
   c <- get
-  unless (cState c == Ended) $ case ev of
+  when (cState c < Closing) $ case ev of
     TlsSend lvl d -> modify $ \c' ->
       let c'' = setSpace lvl (S.cryptoQueue d (spaceOf lvl c')) c'
       in if cRole c' == Client && lvl == InitialSpace then c'' { cClientHello = cClientHello c'' <> d } else c''
@@ -504,8 +791,9 @@ tlsEvent ev = do
     -- TLS completes once: a second would set a confirmed client back to
     -- Complete (step 2 part 3.3 review G2)
     TlsDone alpn raw -> unless (cTlsDone c) (handshakeDone alpn raw)
-    TlsAlert a -> closeUs (cryptoError a) Nothing "TLS alert"
-    TlsFailed -> closeUs (cryptoError 0x28) Nothing "TLS failed"
+    -- what TLS refuses came in CRYPTO frames (part 4 review E2)
+    TlsAlert a -> closeUs (cryptoError a) (Just 0x06) "TLS alert"
+    TlsFailed -> closeUs (cryptoError 0x28) (Just 0x06) "TLS failed"
   where
     below lvl = case lvl of
       HandshakeSpace -> [InitialSpace]
@@ -531,9 +819,9 @@ handshakeDone alpn raw = do
     -- # Section 10.2 of [QUIC-TRANSPORT]) with a no_application_protocol TLS
     -- # alert (QUIC error code 0x0178; see Section 4.8) if an application
     -- # protocol is not negotiated.
-    | alpn `notElem` csAlpn (cSettings c) -> closeUs (cryptoError 120) Nothing "no application protocol"
+    | alpn `notElem` csAlpn (cSettings c) -> closeUs (cryptoError 120) (Just 0x06) "no application protocol"
     | otherwise -> case decodeTransportParameters peerRole raw >>= \tp -> tp <$ checkConnectionIds peerRole ids tp of
-        Left (TransportParameterError why) -> closeUs transportParameterError Nothing why
+        Left (TransportParameterError why) -> closeUs transportParameterError (Just 0x06) why
         Right tp -> do
           modify (\c' -> c' { cPeerParams = Just tp, cTlsDone = True, cState = Complete })
           when (cRole c == Server) $ do
@@ -555,7 +843,7 @@ handshakeDone alpn raw = do
 replayIfReady :: S ()
 replayIfReady = do
   c <- get
-  when (cState c >= Complete && cState c /= Ended && not (null (cBuffered c))
+  when (cState c `elem` [Complete, Confirmed] && not (null (cBuffered c))
         && K.maskKey ApplicationSpace (cKeys c) /= Nothing) $ do
     modify (\c' -> c' { cBuffered = [] })
     emit (Replay (reverse (cBuffered c)))
@@ -610,7 +898,7 @@ tagLength :: Int
 tagLength = 16
 
 -- | Everything owed, in as many datagrams as it takes and the
--- amplification limit allows; then the ACK timer.
+-- amplification limit allows.
 send :: Time -> S ()
 send now = do
   -- the key actions of building (a client's Initial keys discarded with
@@ -620,9 +908,6 @@ send now = do
   c <- get
   unless (null sent) $ emit (Transmit (cPath c) sent)
   mapM_ emit keyActions
-  case S.ackOwed (csAckDelay (cSettings c)) (cApplication c) of
-    S.AckAt t | t > now, not (ApplicationSpace `elem` cDiscarded c) -> emit (Deadline t)
-    _ -> pure ()
   where
     datagrams acc = do
       d <- datagram now
@@ -665,6 +950,13 @@ datagram now = do
     let built = pad (cRole c) packets
         dg = OutDatagram (map finish built)
     modify (\c' -> c' { cSent = cSent c' + datagramSize dg })
+    -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+    -- # An endpoint also restarts its
+    -- # idle timer when sending an ack-eliciting packet if no other ack-
+    -- # eliciting packets have been sent since last receiving and processing
+    -- # a packet.
+    when (any bEliciting built && not (cElicitingSent c)) $
+      modify (\c' -> c' { cIdleFrom = now, cElicitingSent = True })
     -- = https://www.rfc-editor.org/rfc/rfc9001#section-4.9.1
     -- # Thus, a client MUST discard Initial keys when it first sends a
     -- # Handshake packet and a server MUST discard Initial keys when it first
@@ -736,17 +1028,8 @@ packet now lvl room cryptoAllowed = do
     Just (key, phase)
       | lvl `elem` cDiscarded c -> pure Nothing
       | otherwise -> do
-          let pn = S.nextPacketNumber sp
-              pnLen = packetNumberLengthFor pn (S.largestAcked sp)
-              ConnectionId peer = cPeerId c
-              ConnectionId ours = cOurId c
-              token = if cRole c == Client then cToken c else B.empty
-              -- given the payload's length, tag included; the Length
-              -- adds the packet number's octets
-              header len = case lvl of
-                InitialSpace -> longHeader Initial peer ours token pnLen pn len
-                HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn len
-                ApplicationSpace -> shortHeader peer False phase pnLen pn
+          let (pn, pnLen) = numbered sp
+              header = packetHeader c lvl phase pnLen pn
               -- room for frames: the header (its Length takes two
               -- octets) and the tag
               frameRoom = room - B.length (header (pnLen + 2)) - tagLength
@@ -781,6 +1064,23 @@ packet now lvl room cryptoAllowed = do
               , cSendDone = cSendDone c' && not done
               , cPing = cPing c' && not ping }
             pure (Just (Built lvl key pn pnLen header payload eliciting))
+
+-- | The next packet's number, and its encoded length from the largest
+-- acknowledged (RFC 9000 Section 17.1).
+numbered :: Space -> (Word64, Int)
+numbered sp = let pn = S.nextPacketNumber sp in (pn, packetNumberLengthFor pn (S.largestAcked sp))
+
+-- | A packet's header, given the payload's length, tag included; the
+-- Length adds the packet number's octets.
+packetHeader :: Conn -> Level -> Bool -> Int -> Word64 -> Int -> ByteString
+packetHeader c lvl phase pnLen pn len = case lvl of
+  InitialSpace -> longHeader Initial peer ours token pnLen pn len
+  HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn len
+  ApplicationSpace -> shortHeader peer False phase pnLen pn
+  where
+    ConnectionId peer = cPeerId c
+    ConnectionId ours = cOurId c
+    token = if cRole c == Client then cToken c else B.empty
 
 -- | The highest level we can send at: write keys, not discarded.
 highestWritable :: Conn -> Maybe Level

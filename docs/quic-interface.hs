@@ -174,7 +174,9 @@ data ClientStart = ClientStart
   , clServerName :: ByteString
   } deriving (Show)
 
--- | Settings the core needs (limits, windows, timeouts of Q9, Q13).
+-- | Settings the core needs (limits, windows, timeouts of Q9, Q13),
+-- and the initial RTT, 333 ms unless a test shortens it (RFC 9002
+-- §6.2.2; part 4).
 data ConnSettings = ConnSettings deriving (Show)
 
 -- | A server connection. Its first output is `InitialKeys`.
@@ -316,7 +318,7 @@ data Input
   -- From the driver
   | Sent PathId Int                              -- datagrams of the last Transmit written; the rest count as lost
   | SendFailed PathId SendError
-  | Shutdown ErrorCode
+  | Shutdown ErrorCode ByteString                -- an application close (0x1d): its code and reason (part 4)
   deriving (Show)
 
 data SendError = MessageTooLarge | OtherSendError deriving (Eq, Show)
@@ -357,20 +359,33 @@ data Output
   | Dropped DropReason
   -- To the endpoint, through the dispatcher's inbox
   | ToEndpoint EndpointEvent
-  -- Closing (RFC 9000 §10.2): the owner keeps running until `Closed`
-  | Closing Time
-  | Draining Time
-  | Closed CloseReason
+  -- Closing (RFC 9000 §10.2): the owner keeps running until `Closed`.
+  -- Our close is built once, sealed by the shell, which keeps its
+  -- octets, then every write key is discarded; each answer in the
+  -- closing state is those octets again (part 4 review S1)
+  | SealClose OutDatagram
+  | SendClose PathId
+  | ClosingUntil Time                            -- we closed; the connection ends then
+  | DrainingUntil Time                           -- the peer closed; the connection ends then
+  | Closed CloseReason                           -- the end: every key gone
   deriving (Show)
 
-data CloseReason = CloseReason
-  { closedBy    :: Side
-  , closeCode   :: ErrorCode
-  , closeFrame  :: Maybe Word64
-  , closePhrase :: ByteString
-  } deriving (Show)
+-- | Why a connection ended (part 4: a sum, so that an application close
+-- is not taken for a transport one).
+data CloseReason
+  = ClosedByUs CloseCode ByteString
+  | ClosedByPeer CloseCode ByteString
+  | IdleTimeout                                  -- silently (RFC 9000 §10.1)
+  | HandshakeTimeout                             -- T4 (part 5)
+  | ResetByPeer                                  -- the client's reset token matched (step 5)
+  deriving (Show)
 
-data Side = Us | Peer | Idle | Stateless deriving (Eq, Show)
+-- | A CONNECTION_CLOSE's code: of type 0x1c, with the frame type that
+-- caused it (0 when none), or of type 0x1d.
+data CloseCode
+  = TransportCode ErrorCode Word64
+  | ApplicationCode ErrorCode
+  deriving (Show)
 
 data DropReason
   = NoKeysYet

@@ -17,6 +17,7 @@ module Hyperdrive.QUIC.Keys
   , discardLevel
   , discardPrevious
   , discardAll
+  , discardForClosing
   , maskKey
     -- * Reading
   , Generation(..)
@@ -132,6 +133,21 @@ discardAll ks = (noKeys { kFailed = kFailed ks }, map Discard (initial ++ handsh
     handshake = pair (kHandshake ks)
     o = kOneRtt ks
     oneRtt = concatMap (maybe [] pure) [rPrevious o, rCurrent o, rNext o, wCurrent o, wNext o]
+
+-- | On entering the closing state: every write key, since the close is
+-- already sealed (docs/quic-design.md, part 4, S1), and the previous
+-- and next 1-RTT read keys. The current read keys stay, to read the
+-- peer's CONNECTION_CLOSE; a packet in the other key phase finds no key.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint MAY retain packet protection keys for incoming packets to
+-- # allow it to read and process a CONNECTION_CLOSE frame.
+discardForClosing :: Keys -> (Keys, [KeyAction])
+discardForClosing ks =
+  ( ks { kInitial = (fst (kInitial ks), Nothing), kHandshake = (fst (kHandshake ks), Nothing)
+       , kOneRtt = o { rPrevious = Nothing, rNext = Nothing, wCurrent = Nothing, wNext = Nothing } }
+  , map Discard (concatMap (maybe [] pure) [snd (kInitial ks), snd (kHandshake ks), rPrevious o, rNext o, wCurrent o, wNext o]) )
+  where o = kOneRtt ks
 
 ------------------------------------------------------------------------
 -- Reading

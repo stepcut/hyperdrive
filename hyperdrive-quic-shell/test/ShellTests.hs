@@ -18,8 +18,8 @@ import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Hyperdrive.QUIC.Connection (connKeys, connReceived)
 import Hyperdrive.QUIC.Connection.Types
 import qualified Hyperdrive.QUIC.Keys as K
-import Hyperdrive.QUIC.Error (cryptoError)
-import Hyperdrive.QUIC.Frame (Frame(Ping), encodeFrames)
+import Hyperdrive.QUIC.Error (TransportError(..), cryptoError)
+import Hyperdrive.QUIC.Frame (Frame(ConnectionClose, Ping), encodeFrames)
 import Hyperdrive.QUIC.Packet (Discard(FixedBitZero), Packet(..), PacketType(Initial), Parsed(..), longHeader, parseDatagram, retryPacket, retryPseudoPacket)
 import Hyperdrive.QUIC.Shell
 import Hyperdrive.QUIC.Time
@@ -198,10 +198,10 @@ a2Received rfc = ioProperty $ do
     .&&. counterexample "nothing dropped" (dropsOf outs === [])
     -- the RFC's ClientHello offers no ALPN, so TLS ends it with
     -- no_application_protocol (RFC 9001 Section 8.1): it read it
-    .&&. counterexample "TLS answered" (not (null sent) || any isAlpnClose outs)
+    .&&. counterexample "TLS answered" (not (null sent) || any isAlpnClose (closesSent outs))
   where
-    isAlpnClose o = case o of
-      Closed r -> closeCode r == cryptoError 120
+    isAlpnClose (_, f) = case f of
+      ConnectionClose e _ _ -> TransportError e == cryptoError 120
       _ -> False
 
 -- a client given Retries: one not for it, one with a bad tag, then a

@@ -40,6 +40,7 @@ module Hyperdrive.QUIC.Shell
   , liveKeys
   , keyFor
   , wipedAtFree
+  , sealedClose
   , unmaskInPlace
   , sealPacket
   , ShellBug(..)
@@ -109,11 +110,14 @@ data St = St
   , stOut       :: ![(PathInfo, ByteString)]   -- ^ datagrams to send, newest first
   , stOutputs   :: ![Output]                   -- ^ for the caller, newest first
   , stWiped     :: !(Maybe Bool)               -- ^ whether TLS's secrets were all wiped when it was freed
+  , stClose     :: !(Maybe ByteString)         -- ^ our CONNECTION_CLOSE, sealed once, sent on each 'SendClose'
   }
 
 -- | What an entry point gives back: the datagrams to send, in order,
 -- and the outputs the shell does not consume ('Deadline', 'ToEndpoint',
--- 'Dropped', 'Closed').
+-- 'Dropped', 'ClosingUntil', 'DrainingUntil', 'Closed'), with
+-- 'SealClose' and 'SendClose', which it performs, for the caller to see
+-- what the close holds and when it went.
 type Sent = ([(PathInfo, ByteString)], [Output])
 
 -- | A mistake in the core or the shell, never the peer's: a 'KeyId' not
@@ -137,7 +141,7 @@ newSt c s = do
   w <- mallocForeignPtrBytes sendStart
   pure St { stConn = c, stTls = Just s, stTlsDone = False, stKeys = IM.empty, stNextKey = 1
           , stRecv = r, stRecvCap = recvStart, stSend = w, stSendCap = sendStart
-          , stReplays = [], stOut = [], stOutputs = [], stWiped = Nothing }
+          , stReplays = [], stOut = [], stOutputs = [], stWiped = Nothing, stClose = Nothing }
 
 ------------------------------------------------------------------------
 -- Entry points
@@ -245,10 +249,21 @@ handle now outs st0 = go outs st0
             Nothing -> pure st
         | otherwise -> pure st
       Transmit path ds -> foldIO (\s d -> sealDatagram path d s) st ds
+      -- the close is sealed while its keys are still here, and kept: an
+      -- answer in the closing state is the same octets (RFC 9000 Section
+      -- 10.2.1; part 4 review S1)
+      SealClose d -> do
+        (bytes, st') <- seal d st
+        pure (out o st' { stClose = Just bytes })
+      SendClose path -> case stClose st of
+        Just bytes -> pure (out o st { stOut = (path, bytes) : stOut st })
+        Nothing -> bug "a close sent before it was sealed"
       Replay ps -> pure st { stReplays = stReplays st ++ ps }
       Deadline _ -> pure (out o st)
       ToEndpoint _ -> pure (out o st)
       Dropped _ -> pure (out o st)
+      ClosingUntil _ -> pure (out o st)
+      DrainingUntil _ -> pure (out o st)
       Closed _ -> pure (out o st)
     out o st = st { stOutputs = o : stOutputs st }
 
@@ -482,10 +497,16 @@ sealPacket keys p cap op = do
         protected <- Q.protectHeader keys p (hl + n) (outPnOffset op)
         pure (if protected then Just (hl + n) else Nothing)
 
+-- | A datagram the core built, sealed and queued to send.
+sealDatagram :: PathInfo -> OutDatagram -> St -> IO St
+sealDatagram path d st = do
+  (bytes, st1) <- seal d st
+  pure st1 { stOut = (path, bytes) : stOut st1 }
+
 -- | A datagram the core built, sealed packet by packet into the scratch
 -- buffer and copied out whole.
-sealDatagram :: PathInfo -> OutDatagram -> St -> IO St
-sealDatagram path d@(OutDatagram ps) st = do
+seal :: OutDatagram -> St -> IO (ByteString, St)
+seal d@(OutDatagram ps) st = do
   st1 <- if datagramSize d <= stSendCap st then pure st else do
     w <- mallocForeignPtrBytes (datagramSize d)
     pure st { stSend = w, stSendCap = datagramSize d }
@@ -496,7 +517,7 @@ sealDatagram path d@(OutDatagram ps) st = do
                      maybe (bug ("a packet that cannot be sealed: " ++ show (outNumber op))) (pure . (at +)) r)
                   0 ps
     BI.create end $ \dst -> copyBytes dst buf end
-  pure st1 { stOut = (path, bytes) : stOut st1 }
+  pure (bytes, st1)
 
 ------------------------------------------------------------------------
 -- For tests
@@ -512,6 +533,10 @@ liveKeys (Shell ref) = IM.size . stKeys <$> readIORef ref
 -- | The keys behind a 'KeyId', for a test that seals as the peer would.
 keyFor :: Shell -> KeyId -> IO (Maybe PacketKeys)
 keyFor (Shell ref) (KeyId k) = IM.lookup (fromIntegral k) . stKeys <$> readIORef ref
+
+-- | Our CONNECTION_CLOSE as sealed, once the connection is closing.
+sealedClose :: Shell -> IO (Maybe ByteString)
+sealedClose (Shell ref) = stClose <$> readIORef ref
 
 -- | At a server, once TLS was freed: whether every secret it gave had
 -- been wiped.

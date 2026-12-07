@@ -10,8 +10,11 @@
 -- 3.3 review C1); every packet read back (part 3.3c review C7); a
 -- client's datagrams with an Initial, and a server's with an
 -- ack-eliciting Initial, at least 1200 octets; before validation the
--- server's octets at most three times what it received; and nothing
--- sent at a level after the entry point that discarded its keys.
+-- server's octets at most three times what it received; nothing sent
+-- at a level after the entry point that discarded its keys; and once a
+-- side has sealed its CONNECTION_CLOSE, nothing but that close, whose
+-- repeats are the one exception to new packet numbers (RFC 9000
+-- Section 10.2.1; part 4 review C8).
 module Harness
   ( -- * Fixtures
     t0
@@ -27,6 +30,9 @@ module Harness
   , serverFor
   , dropsOf
   , closedWith
+  , endedBy
+  , closesSent
+  , levelOfHeader
     -- * The link
   , End(..)
   , Link
@@ -59,21 +65,22 @@ module Harness
   , openCopy
   ) where
 
-import Control.Monad (forM, forM_, when)
+import Control.Monad (forM, forM_, unless, when)
+import Data.Bits (shiftR, testBit)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.IORef
 import Data.List (sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isNothing)
-import Data.Word (Word64)
+import Data.Word (Word64, Word8)
 import qualified Data.ByteString.Unsafe as BU
 import Foreign.ForeignPtr (mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (castPtr, plusPtr)
 import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connPeerId, connReceived, connValidated)
 import Hyperdrive.QUIC.Connection.Types
-import Hyperdrive.QUIC.Error (noError)
+import Hyperdrive.QUIC.Error (TransportError)
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), decodePacketNumber, parseDatagram, shortHeader)
@@ -128,12 +135,17 @@ serverConfigFor su = do
   either (fail . show) pure =<< newShellConfig
     (defaultConfigSettings T.Server)
       { csCertificate = Just (cert, key), csGroups = Just (suServerGroups su), csCiphersuites = suSuites su }
-    defaultConnSettings { csFlightCap = suCap su }
+    testSettings { csFlightCap = suCap su }
 
 clientConfigFor :: Setup -> IO ShellConfig
 clientConfigFor su = either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just (suClientGroups su) }
-  defaultConnSettings { csAlpn = fromMaybe (csAlpn defaultConnSettings) (suClientAlpn su) }
+  testSettings { csAlpn = fromMaybe (csAlpn defaultConnSettings) (suClientAlpn su) }
+
+-- | A 10 ms initial RTT, so that closing and draining last 90-165 ms
+-- of the fake clock rather than 3 s (part 4 review G8).
+testSettings :: ConnSettings
+testSettings = defaultConnSettings { csInitialRtt = milliseconds 10 }
 
 clientStartFor :: Setup -> ClientStart
 clientStartFor su = ClientStart clientPath (ConnectionId (suClientDcid su)) (ConnectionId (suClientScid su)) "localhost"
@@ -155,6 +167,24 @@ dropsOf outs = [ r | Dropped r <- outs ]
 
 closedWith :: [Output] -> [CloseReason]
 closedWith outs = [ r | Closed r <- outs ]
+
+-- | The transport errors our side closed with, once it has ended.
+endedBy :: [Output] -> [TransportError]
+endedBy outs = [ e | Closed (ClosedByUs (TransportCode e _) _) <- outs ]
+
+-- | The CONNECTION_CLOSE frames in the close a side sealed, by level.
+closesSent :: [Output] -> [(Level, Frame)]
+closesSent outs = [ (lvl, f) | SealClose (OutDatagram ps) <- outs, p <- ps
+                             , let (lvl, ty) = levelOfHeader (B.head (outHeader p))
+                             , Right fs <- [decodeFrames ty (outPayload p)], f@ConnectionClose {} <- fs ]
+
+-- | A packet's level and type from its first octet, header protection
+-- removed.
+levelOfHeader :: Word8 -> (Level, PacketType)
+levelOfHeader b
+  | not (b `testBit` 7) = (ApplicationSpace, OneRtt)
+  | (b `shiftR` 4) `mod` 4 == 0 = (InitialSpace, Initial)
+  | otherwise = (HandshakeSpace, Handshake)
 
 ------------------------------------------------------------------------
 -- The link
@@ -196,6 +226,7 @@ data Link = Link
   , lDiscards  :: IORef [(Int, End, [Level])]          -- ^ after each entry point
   , lProblems  :: IORef [String]
   , lInitial   :: (PacketKeys, PacketKeys)            -- ^ the client's and the server's Initial keys
+  , lCloses    :: IORef (M.Map End (OutDatagram, Bool)) -- ^ each side's close as built, and whether it has gone
   }
 
 shellOf :: Link -> End -> Shell
@@ -214,7 +245,7 @@ newLink now initialId server client firstSent = do
   sk <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM ss
   l <- Link server client <$> newIORef now <*> newIORef [] <*> newIORef M.empty <*> newIORef []
          <*> newIORef M.empty <*> newIORef 0 <*> newIORef M.empty <*> newIORef [] <*> newIORef []
-         <*> pure (ck, sk)
+         <*> pure (ck, sk) <*> newIORef M.empty
   record l TheClient firstSent
   pure l
 
@@ -243,11 +274,18 @@ record l e (dgrams, outs) = do
   now <- readIORef (lNow l)
   c <- connOf l e
   modifyIORef (lOuts l) (M.insertWith (flip (++)) e outs)
-  case [ t | Deadline t <- outs ] of
-    [] -> pure ()
-    ts -> modifyIORef (lDeadlines l) (M.insert e (last ts))
+  -- an entry's last Deadline is the side's timer; none, no timer
+  modifyIORef (lDeadlines l) $ case [ t | Deadline t <- outs ] of
+    [] -> M.delete e
+    ts -> M.insert e (last ts)
+  closedBefore <- M.member e <$> readIORef (lCloses l)
+  forM_ [ d | SealClose d <- outs ] $ \d -> modifyIORef (lCloses l) (M.insert e (d, False))
+  sealedBytes <- sealedClose (shellOf l e)
   forM_ dgrams $ \(_, d) -> do
-    pkts <- readBack l e c d
+    pkts <- if Just d == sealedBytes then closeBack l e
+            else do
+              when closedBefore $ problem l (show e ++ " sent something other than its close after closing")
+              readBack l e c d
     modifyIORef (lRecs l) (Rec e now n d pkts :)
     modifyIORef (lQueue l) (++ [(other e, d)])
   modifyIORef (lDiscards l) ((n, e, connDiscarded c) :)
@@ -292,6 +330,26 @@ readBack l e c d = do
       Handshake -> Just HandshakeSpace
       OneRtt -> Just ApplicationSpace
       _ -> Nothing
+
+-- | Our close, read from what the core built: its write keys went in the
+-- entry that sealed it. Its packet numbers are new the first time, and
+-- the same octets after.
+closeBack :: Link -> End -> IO [Pkt]
+closeBack l e = do
+  closes <- readIORef (lCloses l)
+  case M.lookup e closes of
+    Nothing -> problem l (show e ++ " sent a close it never built") >> pure []
+    Just (OutDatagram ps, gone) -> do
+      modifyIORef (lCloses l) (M.insert e (OutDatagram ps, True))
+      forM ps $ \p -> do
+        let (lvl, ty) = levelOfHeader (B.head (outHeader p))
+            pn = outNumber p
+        unless gone $ do
+          largest <- M.lookup (e, lvl) <$> readIORef (lLargest l)
+          forM_ largest $ \prev -> when (pn <= prev) $
+            problem l (show e ++ " closed at " ++ show lvl ++ " with packet " ++ show pn ++ " after " ++ show prev)
+          modifyIORef (lLargest l) (M.insertWith max (e, lvl) pn)
+        pure (Pkt lvl (Just pn) (either (const Nothing) Just (decodeFrames ty (outPayload p))))
 
 -- | A packet unmasked and opened in a copy: its number and frames.
 openCopy :: PacketKeys -> Maybe Word64 -> ByteString -> Int -> Packet -> IO (Maybe (Word64, [Frame]))
@@ -404,24 +462,27 @@ linkProblems l = do
   where
     eliciting p = any S.isAckEliciting (fromMaybe [] (pkFrames p))
 
--- | Both sides shut down: whether the server's TLS was wiped when freed
+-- | Both sides shut down, and the link run until both have ended
+-- (part 4 review C6): whether the server's TLS was wiped when freed
 -- (Nothing if it never was), and the keys left in each table.
 shutdown :: Link -> IO (Maybe Bool, (Int, Int))
 shutdown l = do
   wiped <- wipedAtFree (lServer l)
-  now <- readIORef (lNow l)
-  _ <- input (lServer l) (later now 1) (Shutdown noError)
-  _ <- input (lClient l) (later now 1) (Shutdown noError)
+  modifyIORef (lNow l) (`later` 1)
+  inputAt l TheServer (Shutdown 0 B.empty)
+  inputAt l TheClient (Shutdown 0 B.empty)
+  flush l
   live <- (,) <$> liveKeys (lServer l) <*> liveKeys (lClient l)
   closeShell (lServer l)
   closeShell (lClient l)
   pure (wiped, live)
 
--- | The invariants, then both sides shut down with no key left.
+-- | Both sides shut down, then the invariants on everything sent, the
+-- closes included, with no key left.
 linkOk :: Link -> IO Property
 linkOk l = do
-  ps <- linkProblems l
   (_, live) <- shutdown l
+  ps <- linkProblems l
   pure (counterexample (unlines ps) (null ps) .&&. counterexample "no key left after Shutdown" (live === (0, 0)))
 
 ------------------------------------------------------------------------

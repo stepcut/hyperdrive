@@ -60,7 +60,7 @@ deriving instance Data OutPacket
 deriving instance Data OutDatagram
 deriving instance Data SendError
 deriving instance Data DropReason
-deriving instance Data Side
+deriving instance Data CloseCode
 deriving instance Data CloseReason
 deriving instance Data ConnHandle
 deriving instance Data IncomingId
@@ -104,6 +104,7 @@ data Owner = Owner
   , oValidated :: IORef (S.Set PathId)
   , oAlive     :: IORef Bool
   , oReplays   :: IORef [(PathInfo, Time, B.ByteString)]   -- waiting for the datagram being read
+  , oClose     :: IORef (Maybe B.ByteString)          -- our CONNECTION_CLOSE, sealed once
   }
 
 data OwnerMsg = MDatagram PathInfo B.ByteString | MInput Input
@@ -277,6 +278,15 @@ output w h o = \case
   KeysDiscard k -> freeKeys (crypto w) k
   HandshakeConfirmed -> tlsFree (crypto w)
   Replay ps -> modifyIORef' (oReplays o) (++ ps)
+  SealClose (OutDatagram ps) -> do
+    b <- B.concat <$> mapM (seal (crypto w)) ps
+    writeIORef (oClose o) (Just b)
+  SendClose pid -> do
+    paths <- readIORef (oPaths o)
+    cl <- readIORef (oClose o)
+    case (M.lookup pid paths, cl) of
+      (Just p, Just b) -> modifyIORef' (wSocket w) (++ [(p, b)])
+      _ -> note w ("SendClose with no path or no close: " ++ show pid)
   -- the owner's
   Deadline t -> modifyIORef' (oDeadline o) (\(_, b) -> (Just t, b))
   PathNew pid p -> modifyIORef' (oPaths o) (M.insert pid p)
@@ -291,10 +301,10 @@ output w h o = \case
   x@StreamStopSending{} -> toH3 w h o (FromQuic x)
   Dropped r -> count w ("Dropped " ++ show r)
   ToEndpoint e -> toEndpoint w h e
-  Closing _ -> note w "closing"
-  Draining _ -> note w "draining"
+  ClosingUntil _ -> note w "closing"
+  DrainingUntil _ -> note w "draining"
   Closed r -> do
-    note w ("closed by " ++ show (closedBy r))
+    note w ("closed: " ++ show r)
     writeIORef (oAlive o) False
     toEndpoint w h ConnClosed
 
@@ -404,7 +414,7 @@ shutdown w = do
   owners <- M.toList <$> readIORef (wOwners w)
   forM_ owners $ \(h, o) -> do
     toH3 w h o H3Shutdown
-    deliver w h (Shutdown (ErrorCode 0))
+    deliver w h (Shutdown (ErrorCode 0) B.empty)
   settle w
 
 ------------------------------------------------------------------------
@@ -434,7 +444,7 @@ newWorld f ep = do
 mkOwner :: CoreStub -> H3Stub -> (H3Output -> IO [H3Input]) -> IO Owner
 mkOwner c h3 hd = Owner c h3 hd <$> newIORef [] <*> newIORef (Nothing, Nothing)
   <*> newIORef M.empty <*> newIORef Nothing <*> newIORef S.empty <*> newIORef True
-  <*> newIORef []
+  <*> newIORef [] <*> newIORef Nothing
 
 levelOf :: B.ByteString -> Level
 levelOf d = case B.take 1 d of
@@ -661,7 +671,9 @@ scenarios failures allSeen = do
            { csStep = \i -> do
                modifyIORef' got (showConstr (toConstr i) :)
                pure $ case i of
-                 Shutdown _ -> [Closing (Time 10), Draining (Time 20), Closed (CloseReason Us (ErrorCode 0) Nothing B.empty)]
+                 Shutdown _ _ -> [ SealClose (OutDatagram [OutPacket (KeyId 6) 0 (B.pack "S") 1 (B.pack "close")])
+                                 , SendClose (PathId 0), ClosingUntil (Time 10), DrainingUntil (Time 20)
+                                 , Closed (ClosedByUs (ApplicationCode (ErrorCode 0)) B.empty) ]
                  _ -> [] }
          h3 = H3Stub $ \case
            H3Shutdown -> pure [ToQuic Probe, H3Deadline (Time 5)]

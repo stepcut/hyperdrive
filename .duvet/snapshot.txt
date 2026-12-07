@@ -1210,17 +1210,34 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    validated path on which it can send packets; see Section 8.2.
 
   SECTION: [Idle Timeout](#section-10.1)
-    TEXT[!MUST]:    To avoid excessively small idle timeout periods, endpoints MUST
-    TEXT[!MUST]:    increase the idle timeout period to be at least three times the
-    TEXT[!MUST]:    current Probe Timeout (PTO).
+    TEXT[implementation,test]:    If a max_idle_timeout is specified by either endpoint in its
+    TEXT[implementation,test]:    transport parameters (Section 18.2), the connection is silently
+    TEXT[implementation,test]:    closed and its state is discarded when it remains idle for longer
+    TEXT[implementation,test]:    than the minimum of the max_idle_timeout value advertised by both
+    TEXT[implementation,test]:    endpoints.
+    TEXT[implementation,test]:    Each endpoint advertises a max_idle_timeout, but the effective value
+    TEXT[implementation,test]:    at an endpoint is computed as the minimum of the two advertised
+    TEXT[implementation,test]:    values (or the sole advertised value, if only one endpoint advertises
+    TEXT[implementation,test]:    a non-zero value).
+    TEXT[implementation,test]:    An endpoint restarts its idle timer when a packet from its peer is
+    TEXT[implementation,test]:    received and processed successfully.
+    TEXT[implementation,test]: An endpoint also restarts its
+    TEXT[implementation,test]:    idle timer when sending an ack-eliciting packet if no other ack-
+    TEXT[implementation,test]:    eliciting packets have been sent since last receiving and processing
+    TEXT[implementation,test]:    a packet.
+    TEXT[!MUST,implementation,test]:    To avoid excessively small idle timeout periods, endpoints MUST
+    TEXT[!MUST,implementation,test]:    increase the idle timeout period to be at least three times the
+    TEXT[!MUST,implementation,test]:    current Probe Timeout (PTO).
 
   SECTION: [Deferring Idle Timeout](#section-10.1.2)
     TEXT[!SHOULD,exception]:    Application protocols that use QUIC SHOULD provide guidance on when
     TEXT[!SHOULD,exception]:    deferring an idle timeout is appropriate.
 
   SECTION: [Immediate Close](#section-10.2)
-    TEXT[!SHOULD]: These states SHOULD persist for at least three
-    TEXT[!SHOULD]:    times the current PTO interval as defined in [QUIC-RECOVERY].
+    TEXT[implementation]:    After sending a CONNECTION_CLOSE frame, an endpoint immediately
+    TEXT[implementation]:    enters the closing state; see Section 10.2.1.
+    TEXT[!SHOULD,implementation]: These states SHOULD persist for at least three
+    TEXT[!SHOULD,implementation]:    times the current PTO interval as defined in [QUIC-RECOVERY].
     TEXT[!MAY]:    Endpoints that have some alternative means to ensure that late-
     TEXT[!MAY]:    arriving packets do not induce a response, such as those that are
     TEXT[!MAY]:    able to close the UDP socket, MAY end these states earlier to allow
@@ -1235,14 +1252,20 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    connection.
 
   SECTION: [Closing Connection State](#section-10.2.1)
-    TEXT[!SHOULD]:    An endpoint SHOULD limit the rate at which it generates packets in
-    TEXT[!SHOULD]:    the closing state.
+    TEXT[test]:    In the closing state, an endpoint retains only enough information to
+    TEXT[test]:    generate a packet containing a CONNECTION_CLOSE frame and to identify
+    TEXT[test]:    packets as belonging to the connection.
+    TEXT[implementation,test]: An endpoint in the closing
+    TEXT[implementation,test]:    state sends a packet containing a CONNECTION_CLOSE frame in response
+    TEXT[implementation,test]:    to any incoming packet that it attributes to the connection.
+    TEXT[!SHOULD,implementation,test]:    An endpoint SHOULD limit the rate at which it generates packets in
+    TEXT[!SHOULD,implementation,test]:    the closing state.
     TEXT[!MAY]:    An endpoint's selected connection ID and the QUIC version are
     TEXT[!MAY]:    sufficient information to identify packets for a closing connection;
     TEXT[!MAY]:    the endpoint MAY discard all other connection state.
-    TEXT[!MAY]: An
-    TEXT[!MAY]:    endpoint MAY retain packet protection keys for incoming packets to
-    TEXT[!MAY]:    allow it to read and process a CONNECTION_CLOSE frame.
+    TEXT[!MAY,implementation]: An
+    TEXT[!MAY,implementation]:    endpoint MAY retain packet protection keys for incoming packets to
+    TEXT[!MAY,implementation]:    allow it to read and process a CONNECTION_CLOSE frame.
     TEXT[!MAY]:    An endpoint MAY drop packet protection keys when entering the closing
     TEXT[!MAY]:    state and send a packet containing a CONNECTION_CLOSE frame in
     TEXT[!MAY]:    response to any UDP datagram that is received.
@@ -1259,41 +1282,45 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    size of packets it receives from that address.
 
   SECTION: [Draining Connection State](#section-10.2.2)
-    TEXT[!MUST]: While otherwise identical to the closing state, an
-    TEXT[!MUST]:    endpoint in the draining state MUST NOT send any packets.
+    TEXT[!MUST,implementation,test]: While otherwise identical to the closing state, an
+    TEXT[!MUST,implementation,test]:    endpoint in the draining state MUST NOT send any packets.
     TEXT[!MAY]:    An endpoint that receives a CONNECTION_CLOSE frame MAY send a single
     TEXT[!MAY]:    packet containing a CONNECTION_CLOSE frame before entering the
     TEXT[!MAY]:    draining state, using a NO_ERROR code if appropriate.
     TEXT[!MUST]: An endpoint
     TEXT[!MUST]:    MUST NOT send further packets.
-    TEXT[!MAY]:    An endpoint MAY enter the draining state from the closing state if it
-    TEXT[!MAY]:    receives a CONNECTION_CLOSE frame, which indicates that the peer is
-    TEXT[!MAY]:    also closing or draining.
+    TEXT[!MAY,implementation]:    An endpoint MAY enter the draining state from the closing state if it
+    TEXT[!MAY,implementation]:    receives a CONNECTION_CLOSE frame, which indicates that the peer is
+    TEXT[!MAY,implementation]:    also closing or draining.
+    TEXT[implementation,test]: In this case, the draining state ends when
+    TEXT[implementation,test]:    the closing state would have ended.
 
   SECTION: [Immediate Close during the Handshake](#section-10.2.3)
-    TEXT[!MUST]: After the handshake is confirmed (see
-    TEXT[!MUST]:    Section 4.1.2 of [QUIC-TLS]), an endpoint MUST send any
-    TEXT[!MUST]:    CONNECTION_CLOSE frames in a 1-RTT packet.
+    TEXT[!MUST,implementation,test]: After the handshake is confirmed (see
+    TEXT[!MUST,implementation,test]:    Section 4.1.2 of [QUIC-TLS]), an endpoint MUST send any
+    TEXT[!MUST,implementation,test]:    CONNECTION_CLOSE frames in a 1-RTT packet.
     TEXT[!MAY]: However, prior to
     TEXT[!MAY]:    confirming the handshake, it is possible that more advanced packet
     TEXT[!MAY]:    protection keys are not available to the peer, so another
     TEXT[!MAY]:    CONNECTION_CLOSE frame MAY be sent in a packet that uses a lower
     TEXT[!MAY]:    packet protection level.
-    TEXT[!SHOULD]: Under these
-    TEXT[!SHOULD]:       circumstances, a server SHOULD send a CONNECTION_CLOSE frame in
-    TEXT[!SHOULD]:       both Handshake and Initial packets to ensure that at least one of
-    TEXT[!SHOULD]:       them is processable by the client.
-    TEXT[!SHOULD]:    *  Prior to confirming the handshake, a peer might be unable to
-    TEXT[!SHOULD]:       process 1-RTT packets, so an endpoint SHOULD send a
-    TEXT[!SHOULD]:       CONNECTION_CLOSE frame in both Handshake and 1-RTT packets.
-    TEXT[!SHOULD]:       server SHOULD also send a CONNECTION_CLOSE frame in an Initial
-    TEXT[!SHOULD]:       packet.
-    TEXT[!MUST]: A CONNECTION_CLOSE of type 0x1d MUST be replaced by a
-    TEXT[!MUST]:    CONNECTION_CLOSE of type 0x1c when sending the frame in Initial or
-    TEXT[!MUST]:    Handshake packets.
-    TEXT[!MUST]: Endpoints MUST clear the value of the
-    TEXT[!MUST]:    Reason Phrase field and SHOULD use the APPLICATION_ERROR code when
-    TEXT[!MUST]:    converting to a CONNECTION_CLOSE of type 0x1c.
+    TEXT[!SHOULD,implementation,test]: Under these
+    TEXT[!SHOULD,implementation,test]:       circumstances, a server SHOULD send a CONNECTION_CLOSE frame in
+    TEXT[!SHOULD,implementation,test]:       both Handshake and Initial packets to ensure that at least one of
+    TEXT[!SHOULD,implementation,test]:       them is processable by the client.
+    TEXT[!SHOULD]:    *
+    TEXT[!SHOULD,implementation]: Prior to confirming the handshake, a peer might be unable to
+    TEXT[!SHOULD,implementation]:       process 1-RTT packets, so an endpoint SHOULD send a
+    TEXT[!SHOULD,implementation]:       CONNECTION_CLOSE frame in both Handshake and 1-RTT packets.
+    TEXT[implementation]:   A
+    TEXT[!SHOULD,implementation]:       server SHOULD also send a CONNECTION_CLOSE frame in an Initial
+    TEXT[!SHOULD,implementation]:       packet.
+    TEXT[!MUST,implementation,test]: A CONNECTION_CLOSE of type 0x1d MUST be replaced by a
+    TEXT[!MUST,implementation,test]:    CONNECTION_CLOSE of type 0x1c when sending the frame in Initial or
+    TEXT[!MUST,implementation,test]:    Handshake packets.
+    TEXT[!MUST,implementation,test]: Endpoints MUST clear the value of the
+    TEXT[!MUST,implementation,test]:    Reason Phrase field and SHOULD use the APPLICATION_ERROR code when
+    TEXT[!MUST,implementation,test]:    converting to a CONNECTION_CLOSE of type 0x1c.
     TEXT[!MAY]: For this
     TEXT[!MAY]:    reason, endpoints MAY discard packets rather than immediately close
     TEXT[!MAY]:    if errors are detected in packets that lack authentication.
@@ -2340,8 +2367,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MUST,implementation,test]:    Thus, a client MUST discard Initial keys when it first sends a
     TEXT[!MUST,implementation,test]:    Handshake packet and a server MUST discard Initial keys when it first
     TEXT[!MUST,implementation,test]:    successfully processes a Handshake packet.
-    TEXT[!MUST]: Endpoints MUST NOT send
-    TEXT[!MUST]:    Initial packets after this point.
+    TEXT[!MUST,implementation,test]: Endpoints MUST NOT send
+    TEXT[!MUST,implementation,test]:    Initial packets after this point.
 
   SECTION: [Discarding Handshake Keys](#section-4.9.2)
     TEXT[!MUST,implementation,test]:    An endpoint MUST discard its Handshake keys when the TLS handshake is
@@ -2742,8 +2769,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MUST]:    NOT cause prior unacknowledged packets to be marked as lost.
 
   SECTION: [Computing PTO](#section-6.2.1)
-    TEXT[!MUST]:    The PTO period MUST be at least kGranularity to avoid the timer
-    TEXT[!MUST]:    expiring immediately.
+    TEXT[implementation]:    PTO = smoothed_rtt + max(4*rttvar, kGranularity) + max_ack_delay
+    TEXT[implementation]:    When the PTO is armed for Initial or Handshake packet number spaces,
+    TEXT[implementation]:    the max_ack_delay in the PTO period computation is set to 0, since
+    TEXT[implementation]:    the peer is expected to not delay these packets intentionally; see
+    TEXT[implementation]:    Section 13.2.1 of [QUIC-TRANSPORT].
+    TEXT[!MUST,implementation,test]:    The PTO period MUST be at least kGranularity to avoid the timer
+    TEXT[!MUST,implementation,test]:    expiring immediately.
     TEXT[!MUST]:    When ack-eliciting packets in multiple packet number spaces are in
     TEXT[!MUST]:    flight, the timer MUST be set to the earlier value of the Initial and
     TEXT[!MUST]:    Handshake packet number spaces.

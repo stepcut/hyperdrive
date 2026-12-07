@@ -11,7 +11,7 @@ import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error
-import Hyperdrive.QUIC.Frame (Frame(..), encodeFrames)
+import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
 import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..))
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..))
 import qualified Hyperdrive.QUIC.Space as S
@@ -19,7 +19,7 @@ import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters
 import Test.QuickCheck
-import Test.Tasty
+import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.QuickCheck (testProperty)
 
 connectionTests :: TestTree
@@ -127,8 +127,11 @@ opening lvl pn = Opening lvl pn Current (first (case lvl of InitialSpace -> Init
 opened :: Level -> Word64 -> [Frame] -> Input
 opened lvl pn fs = PacketOpened path (opening lvl pn) (encodeFrames fs)
 
-closedWith :: [Output] -> Maybe (Side, TransportError)
-closedWith outs = case [ (closedBy r, closeCode r) | Closed r <- outs ] of
+-- | The transport error of the close we sealed, read from its packets.
+closedWith :: [Output] -> Maybe TransportError
+closedWith outs = case [ TransportError e | SealClose (OutDatagram ps) <- outs, p <- ps
+                                          , Right fs <- [decodeFrames OneRtt (outPayload p)]
+                                          , ConnectionClose e (Just _) _ <- fs ] of
   x : _ -> Just x
   [] -> Nothing
 
@@ -300,7 +303,7 @@ reservedBits =
        [ dropped outI === [ForgeableInitial]
        , provided outI === []
        , S.largestReceived (connSpace InitialSpace sI) === Nothing
-       , closedWith outH === Just (Us, protocolViolation) ]
+       , closedWith outH === Just (protocolViolation) ]
 
 duplicate :: Property
 duplicate =
@@ -313,7 +316,7 @@ crypto =
                        , opened InitialSpace 1 [Crypto 0 (B.pack [1, 2, 3])]
                        , opened InitialSpace 2 [Crypto 0 (B.pack [1, 2, 3, 4])] ] server
   in provided outs === [(InitialSpace, B.pack [1, 2, 3, 4, 5])]
-       .&&. closedWith (snd (feed [opened HandshakeSpace 0 [Crypto 20000 (B.pack [1])]] serverHs)) === Just (Us, cryptoBufferExceeded)
+       .&&. closedWith (snd (feed [opened HandshakeSpace 0 [Crypto 20000 (B.pack [1])]] serverHs)) === Just (cryptoBufferExceeded)
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.1
 -- # An endpoint SHOULD treat receipt of an acknowledgment for a packet it
@@ -326,7 +329,7 @@ ackUnsent =
   in conjoin
        [ dropped outI === [ForgeableInitial], provided outI === []
        , closedWith outI === Nothing, connState sI === Handshaking
-       , closedWith outH === Just (Us, protocolViolation) ]
+       , closedWith outH === Just (protocolViolation) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-19.20
 -- # A
@@ -345,20 +348,26 @@ ackUnsent =
 refused :: Property
 refused = conjoin
   [ -- not permitted in a Handshake packet: the decoder refuses it
-    closedWith (snd (feed [opened HandshakeSpace 0 [HandshakeDone]] serverHs)) === Just (Us, protocolViolation)
-  , closedWith (snd (feed [onConfirmed [HandshakeDone]] serverDone)) === Just (Us, protocolViolation)
-  , closedWith (snd (feed [onConfirmed [NewToken (B.pack [1])]] serverDone)) === Just (Us, protocolViolation)
-  , closedWith (snd (feed [onConfirmedC [NewToken B.empty]] clientDone)) === Just (Us, frameEncodingError)
+    closedWith (snd (feed [opened HandshakeSpace 0 [HandshakeDone]] serverHs)) === Just (protocolViolation)
+  , closedWith (snd (feed [onConfirmed [HandshakeDone]] serverDone)) === Just (protocolViolation)
+  , closedWith (snd (feed [onConfirmed [NewToken (B.pack [1])]] serverDone)) === Just (protocolViolation)
+  , closedWith (snd (feed [onConfirmedC [NewToken B.empty]] clientDone)) === Just (frameEncodingError)
   , closedWith (snd (feed [onConfirmedC [NewToken (B.pack [1])]] clientDone)) === Nothing ]
 
+-- the peer's close drains (part 4): every key freed at once, the end
+-- three PTOs later (999 ms each before an RTT sample)
 peerClose :: Property
 peerClose =
   let (c, outs) = feed [opened HandshakeSpace 0 [ConnectionClose 0x0a (Just 0) (B.pack [7])]] serverHs
+      (c', outs') = step (addDuration t0 (milliseconds 2997)) Timeout c
   in conjoin
-       [ [ r | Closed r <- outs ] === [CloseReason Peer protocolViolation (Just 0) (B.pack [7])]
-       , connState c === Ended
+       [ connState c === Draining
        , discarded outs === [KeyId 1, KeyId 2, KeyId 3, KeyId 4]
-       , [ () | ToEndpoint ConnClosed <- outs ] === [()] ]
+       , [ t | DrainingUntil t <- outs ] === [addDuration t0 (milliseconds 2997)]
+       , [ () | Closed _ <- outs ] === []
+       , [ r | Closed r <- outs' ] === [ClosedByPeer (TransportCode protocolViolation 0) (B.pack [7])]
+       , connState c' === Ended
+       , [ () | ToEndpoint ConnClosed <- outs' ] === [()] ]
 
 keyUpdate :: Property
 keyUpdate =
@@ -366,17 +375,18 @@ keyUpdate =
   let s = fst (feed [onConfirmed [Ping] ] serverDone)
       s2 = fst (feed [PacketOpened path (Opening ApplicationSpace 20 Current 0x40 (ConnectionId B.empty)) (encodeFrames [Ping])] s)
       (_, outs) = feed [PacketOpened path (Opening ApplicationSpace 10 Next 0x44 (ConnectionId B.empty)) (encodeFrames [Ping])] s2
-  in closedWith outs === Just (Us, keyUpdateError)
+  in closedWith outs === Just (keyUpdateError)
 
 afterEnd :: Property
 afterEnd =
-  let ended = fst (feed [Shutdown noError] serverHs)
+  let closing = fst (feed [Shutdown 0 B.empty] serverHs)
+      (ended, outs) = step (addDuration t0 (milliseconds 2997)) Timeout closing
   in conjoin
        [ dropped (snd (feed [opened HandshakeSpace 0 [Ping]] ended)) === [AfterClose]
        , admitPacket ended 1200 (bytesOf ours) (fromClient Handshake) === Refuse AfterClose
-       , [ r | Closed r <- snd (feed [Shutdown noError] serverHs) ] === [CloseReason Us noError Nothing B.empty]
-         -- after confirmation: the Initial keys and both 1-RTT keys
-       , discarded (snd (feed [Shutdown noError] serverDone)) === [KeyId 1, KeyId 2, KeyId 5, KeyId 6] ]
+       , [ r | Closed r <- outs ] === [ClosedByUs (ApplicationCode 0) B.empty]
+         -- the read keys the closing state kept go at the end
+       , discarded outs === [KeyId 1, KeyId 3] ]
 
 ------------------------------------------------------------------------
 -- Keys and the handshake
@@ -415,7 +425,9 @@ firstHandshake =
        , connDiscarded s === [InitialSpace]
        , dropped (snd (feed [opened InitialSpace 0 [Ping]] s)) === [KeysDiscarded]
          -- not if the Handshake packet fails
-       , discarded failed === [KeyId 1, KeyId 2, KeyId 3, KeyId 4]   -- the close's, not the Initial discard's
+         -- the close's write keys, not the Initial discard's; the read
+         -- keys stay while closing
+       , discarded failed === [KeyId 2, KeyId 4]
        , counterexample "a client does not discard on receiving one"
            (InitialSpace `notElem` connDiscarded (fst (feed [opened HandshakeSpace 0 [Ping]] (fst (feed [Tls [TlsKeys HandshakeSpace Read (KeyId 3)]] client))))) ]
 
@@ -423,7 +435,7 @@ cryptoCloses :: Property
 cryptoCloses =
   let held = fst (feed [opened InitialSpace 0 [Crypto 5 (B.pack [1])]] server)
   in conjoin
-       [ closedWith (snd (feed [Tls [TlsKeys HandshakeSpace Read (KeyId 3)]] held)) === Just (Us, protocolViolation)
+       [ closedWith (snd (feed [Tls [TlsKeys HandshakeSpace Read (KeyId 3)]] held)) === Just (protocolViolation)
        , closedWith (snd (feed [Tls [TlsKeys HandshakeSpace Write (KeyId 4)]] held)) === Nothing
          -- the 1-RTT write key comes before the client's Finished: the
          -- Finished still goes to TLS (review E2)
@@ -432,7 +444,7 @@ cryptoCloses =
            === [(HandshakeSpace, B.pack [9])]
        , closedWith (snd (feed [ Tls [TlsKeys ApplicationSpace Read (KeyId 5)]
                                , opened HandshakeSpace 0 [Crypto 0 (B.pack [9])] ] serverHs))
-           === Just (Us, protocolViolation) ]
+           === Just (protocolViolation) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9001#section-8.1
 -- # When using ALPN, endpoints MUST immediately close a connection (see
@@ -447,11 +459,11 @@ tlsChecks =
                          { tpInitialSourceConnectionId = Just (bytesOf ours), tpOriginalDestinationConnectionId = Just (bytesOf (cid 9)) } [])]]
                          (fst (feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])] client)))
   in conjoin
-       [ closedWith (done (B.pack [1, 2]) (paramsOf Client)) === Just (Us, cryptoError 120)
-       , closedWith (done hq (B.pack [0x01])) === Just (Us, transportParameterError)
-       , closedWith (done hq badIds) === Just (Us, transportParameterError)
-       , closedWith (done hq (paramsOf Server)) === Just (Us, transportParameterError)   -- server-only parameters from a client
-       , closedWith clientBadIds === Just (Us, transportParameterError)
+       [ closedWith (done (B.pack [1, 2]) (paramsOf Client)) === Just (cryptoError 120)
+       , closedWith (done hq (B.pack [0x01])) === Just (transportParameterError)
+       , closedWith (done hq badIds) === Just (transportParameterError)
+       , closedWith (done hq (paramsOf Server)) === Just (transportParameterError)   -- server-only parameters from a client
+       , closedWith clientBadIds === Just (transportParameterError)
        , closedWith (done hq (paramsOf Client)) === Nothing
        , fmap tpInitialSourceConnectionId (connPeerParameters serverDone) === Just (Just (bytesOf clientScid)) ]
 
@@ -482,9 +494,9 @@ clientConfirms =
 
 alerts :: Property
 alerts = conjoin
-  [ closedWith (snd (feed [Tls [TlsAlert 40]] serverHs)) === Just (Us, TransportError 0x0128)
-  , closedWith (snd (feed [Tls [TlsAlert 47]] serverHs)) === Just (Us, TransportError 0x012f)
-  , closedWith (snd (feed [Tls [TlsFailed]] serverHs)) === Just (Us, TransportError 0x0128) ]
+  [ closedWith (snd (feed [Tls [TlsAlert 40]] serverHs)) === Just (TransportError 0x0128)
+  , closedWith (snd (feed [Tls [TlsAlert 47]] serverHs)) === Just (TransportError 0x012f)
+  , closedWith (snd (feed [Tls [TlsFailed]] serverHs)) === Just (TransportError 0x0128) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9001#section-6
 -- # Endpoints MUST treat the
@@ -493,7 +505,7 @@ alerts = conjoin
 -- # Section 4.8.
 oneRttCrypto :: Property
 oneRttCrypto = conjoin
-  [ closedWith (snd (feed [onConfirmed [Crypto 0 (B.pack [1])]] serverDone)) === Just (Us, cryptoError 0x0a)
+  [ closedWith (snd (feed [onConfirmed [Crypto 0 (B.pack [1])]] serverDone)) === Just (cryptoError 0x0a)
   , provided (snd (feed [onConfirmedC [Crypto 0 (B.pack [1])]] clientDone)) === [(ApplicationSpace, B.pack [1])] ]
 
 replayed :: Property

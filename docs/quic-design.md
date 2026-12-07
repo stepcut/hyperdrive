@@ -4213,3 +4213,133 @@ The user took all five recommendations:
 
 Built in three sub-parts: 4a, the core; 4b, the shell; 4c, against
 aioquic.
+
+### As built: part 4a (2026-12-06)
+
+**The core** (`Connection.hs`, `Connection/Types.hs`, `Keys.hs`):
+- **The types the user chose:**
+  - `CloseReason` is `ClosedByUs` or `ClosedByPeer` with a `CloseCode`
+    (`TransportCode err frameType` or `ApplicationCode code`), or
+    `IdleTimeout`;
+  - `Shutdown !Word64 !ByteString`;
+  - `csInitialRtt` (333 ms);
+  - `State` gains `Closing` and `Draining`.
+- **Outputs:**
+  - `SealClose`, our close as built, which the shell seals and keeps;
+  - `SendClose path`, which sends those octets;
+  - `ClosingUntil t` and `DrainingUntil t` at the start, and `Closed`
+    at the end.
+- **The PTO** is the initial RTT + max(4 × half of it, 1 ms), plus the
+  peer's max_ack_delay once confirmed. Closing and draining last three
+  of them.
+- **Entering closing:**
+  - the close goes at the levels review E5 settled;
+  - an application close becomes 0x1c / APPLICATION_ERROR / frame type
+    0 / no phrase below 1-RTT;
+  - a client's Initial-only close is padded to 1200;
+  - the datagram is sealed once (`SealClose`), and sent whole if the
+    amplification allowance takes it, else with the first packet whose
+    credit does (C2);
+  - every write key goes after the seal (`K.discardForClosing`), and
+    with them the 1-RTT previous and next read keys; the current read
+    keys stay;
+  - buffered packets are dropped.
+- **Packets in closing** are decoded and not acted on:
+  - a CONNECTION_CLOSE in one moves us to draining with closing's end;
+  - any other packet counts toward the answers, which go after the 1st,
+    2nd, 4th, 8th, ... packet counted, the entry datagram's packets not
+    counted (S6);
+  - undecryptable packets get no answer.
+- **Entering draining,** on the peer's close from any state before it,
+  frees every key at once; every later packet is `AfterClose`. From
+  closing, the reason stays ours.
+- **The idle timer:**
+  - it starts at `newConn` or `newClient`, and restarts on each packet
+    processed and on the first ack-eliciting packet sent after one
+    (C9);
+  - its time is worked out from when it last restarted, so the peer's
+    parameters change it as soon as they are checked;
+  - on expiry the connection ends with `Closed IdleTimeout`, sending
+    nothing.
+- **Timers:** `expire` runs at the start of every step, so a timer that
+  has passed ends the connection before the input is looked at. Every
+  step of a connection that hasn't ended gives one `Deadline`, the
+  earliest timer: closing's or draining's end alone once closing.
+- **CRYPTO-triggered closes give frame type 6** (E2): a TLS alert, TLS
+  failing, the ALPN check and the transport-parameter check.
+- **The State comparisons** were changed as C7 lists.
+
+**The shell:**
+- it seals `SealClose`, keeps the octets (`stClose`), and sends them
+  on each `SendClose`;
+- it passes `SealClose`, `SendClose`, `ClosingUntil` and
+  `DrainingUntil` on to the caller.
+
+**Tests:**
+- **`ClosingTests`,** 24 properties on the core:
+  - the levels, the conversion, the client's padding and E2's frame
+    type;
+  - the keys, the amplification hold, closing once;
+  - the answer schedule, the entry datagram, undecryptable packets;
+  - nothing sent but the close, and nothing acted on;
+  - draining from closing, from 1-RTT, and from an Initial during the
+    handshake;
+  - the end, the PTO's 1 ms floor;
+  - the idle rules, restarts, the handshake, expiry;
+  - `Deadline`.
+- **`ConnectionTests`:** three tests changed with the behaviour: the
+  peer's close drains, the end comes at three PTOs, and a Handshake
+  packet that closes discards only the write keys.
+- **The shell harness** (`Harness.hs`):
+  - `shutdown` runs both sides until they end (C6), and `linkOk` checks
+    the invariants after it, so every test's close traffic is checked;
+  - the close is read back from `SealClose`, whose write keys have
+    gone; its repeats are exempt from the packet-number check, and
+    anything else a side sends after closing is a problem (C8);
+  - an entry with no `Deadline` clears the side's timer;
+  - the tests run with a 10 ms initial RTT (G8);
+  - new helpers: `endedBy`, `closesSent`, `levelOfHeader`.
+- **The interop driver:** the same read-back of the close, the same
+  timers and the same initial RTT. Each run stops on our own `Closed`
+  (C3); `finish` runs `Shutdown` and its timers to the end. The runs'
+  close assertions use the new types, so run 1's application close is
+  now `ApplicationCode 0`, which settles 3.4's C1.
+- **`docs/quic-interface.hs` and `spike/quic-flows/Flows.hs`** carry the
+  new inputs and outputs. In the interface, `CloseReason` also has
+  `HandshakeTimeout` (part 5) and `ResetByPeer` (step 5), which the core
+  doesn't build yet. The flows spike passes with no flow check failing
+  and every input delivered.
+
+**Results:**
+- hyperdrive-quic 159 tests, the shell 28, the aioquic interop 9: all
+  pass.
+- duvet `--ci` passes with the new snapshot. It covers §10.1's floor,
+  §10.2's three PTOs, §10.2.1's rate limit and kept keys, §10.2.2,
+  §10.2.3's levels and conversion, RFC 9001 §4.9.1's "no Initial
+  after", and RFC 9002 §6.2.1's formula and floor.
+
+**Where it differs from the plan:**
+- **Two outputs, not `ResendClose`.**
+  - The close may have to wait for credit, so it is sealed at once
+    (`SealClose`) and sent separately (`SendClose`), the first time as
+    well as for every answer.
+  - The state constructors keep the names `Closing` and `Draining`, so
+    the outputs are `ClosingUntil` and `DrainingUntil`.
+- **E4's mutant "send runs in closing" behaves exactly like the real
+  code.** With every write key gone, `send` has nothing to seal. `step`
+  skips it all the same, and the test of nothing but the close being
+  sent stays.
+- **With no write key at all, our close ends the connection at once,**
+  with `Closed`, and no closing state. RFC 9000 §10.2.3: "An endpoint
+  that has no state for the connection does not enter a closing or
+  draining period on sending a CONNECTION_CLOSE frame."
+- **A reason phrase is cut to 200 octets,** so that the close fits in
+  one datagram.
+
+**Mutation testing:**
+- hyperdrive-quic's `Connection.hs` and `Keys.hs` mutants: 150 of 150
+  caught.
+- 11 stale mutants were rewritten against the new code, and the
+  duplicated packet-number line was factored into `numbered`, so one
+  mutant covers it.
+

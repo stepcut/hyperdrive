@@ -51,13 +51,13 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
-import Harness (Pkt(..), load, openCopy)
+import Harness (Pkt(..), levelOfHeader, load, openCopy)
 import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connReceived, connSpace, connState, connValidated)
 import Hyperdrive.QUIC.Connection.Types
-import Hyperdrive.QUIC.Error (noError)
+import Hyperdrive.QUIC.Frame (decodeFrames)
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Discard(..), Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import qualified Hyperdrive.QUIC.Space as S
@@ -160,14 +160,19 @@ serverConfig cert suite = do
   k <- load (cert ++ ".key")
   either (fail . show) pure =<< newShellConfig
     (defaultConfigSettings T.Server) { csCertificate = Just (c, k), csCiphersuites = suite }
-    defaultConnSettings { csParameters = q13 }
+    interopSettings
 
 -- | X25519 first: AWS-LC's default would work too (review E3), but this
 -- keeps the ClientHello in one Initial.
 clientConfig :: [ByteString] -> IO ShellConfig
 clientConfig alpn = either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just "X25519:P-256" }
-  defaultConnSettings { csParameters = q13, csAlpn = alpn }
+  interopSettings { csAlpn = alpn }
+
+-- | Q13's parameters, and a 10 ms initial RTT, so that closing and
+-- draining last 90-165 ms (part 4 review G8).
+interopSettings :: ConnSettings
+interopSettings = defaultConnSettings { csParameters = q13, csInitialRtt = milliseconds 10 }
 
 ------------------------------------------------------------------------
 -- A run
@@ -207,6 +212,7 @@ data Run = Run
   , rEntry     :: IORef Int
   , rProblems  :: IORef [String]
   , rStates    :: IORef [State]                            -- ^ after each entry point, newest first
+  , rClose     :: IORef (Maybe (OutDatagram, Bool))        -- ^ our close as built, and whether it has gone
   , rLogDir    :: FilePath
   }
 
@@ -245,7 +251,7 @@ newRun role name = do
   dir <- logDirFor name
   Run role sock (Address (IPv4 0x7f000001) (fromIntegral port)) <$> newIORef Nothing <*> newIORef Nothing
     <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
-    <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> pure dir
+    <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> pure dir
 
 addressOf :: SockAddr -> IO Address
 addressOf a = case a of
@@ -378,12 +384,19 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
   c <- shellConn sh
   modifyIORef (rStates r) (connState c :)
   modifyIORef (rOuts r) (reverse outs ++)
-  case [ t | Deadline t <- outs ] of
-    [] -> pure ()
-    ts -> writeIORef (rDeadline r) (Just (last ts))
+  -- the entry's last Deadline is the timer; none, no timer
+  writeIORef (rDeadline r) $ case [ t | Deadline t <- outs ] of
+    [] -> Nothing
+    ts -> Just (last ts)
+  closedBefore <- isJust <$> readIORef (rClose r)
+  forM_ [ d | SealClose d <- outs ] $ \d -> writeIORef (rClose r) (Just (d, False))
+  sealedBytes <- sealedClose sh
   dest <- readIORef (rPeerAddr r)
   forM_ dgrams $ \(_, d) -> do
-    (pkts, pad) <- readBack r True Out sh c d
+    (pkts, pad) <- if Just d == sealedBytes then (\ps -> (ps, 0)) <$> closeBack r
+                   else do
+                     when closedBefore $ problem r "we sent something other than our close after closing"
+                     readBack r True Out sh c d
     when (pad > 0) $ problem r ("we sent " ++ show pad ++ " octets after our last packet")
     forM_ pkts $ \p -> when (isNothing (pkFrames p)) $ problem r ("a packet of ours not read: " ++ show (pkLevel p))
     discarded <- readIORef (rDiscarded r)
@@ -401,6 +414,26 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
     let sent = sum [ B.length (dBytes x) | x <- ds, dWay x == Out ]
     when (sent > 3 * connReceived c) $
       problem r ("before validation, " ++ show sent ++ " sent for " ++ show (connReceived c) ++ " received")
+
+-- | Our close, read from what the core built: its write keys went in the
+-- entry that sealed it. Its packet numbers are new the first time, and
+-- the same octets after (RFC 9000 Section 10.2.1; part 4 review C8).
+closeBack :: Run -> IO [Pkt]
+closeBack r = do
+  cl <- readIORef (rClose r)
+  case cl of
+    Nothing -> problem r "we sent a close we never built" >> pure []
+    Just (OutDatagram ps, gone) -> do
+      writeIORef (rClose r) (Just (OutDatagram ps, True))
+      forM ps $ \p -> do
+        let (lvl, ty) = levelOfHeader (B.head (outHeader p))
+            pn = outNumber p
+        unless gone $ do
+          largest <- M.lookup (Out, lvl) <$> readIORef (rLargest r)
+          forM_ largest $ \prev -> when (pn <= prev) $
+            problem r ("we closed at " ++ show lvl ++ " with packet " ++ show pn ++ " after " ++ show prev)
+          modifyIORef (rLargest r) (M.insertWith max (Out, lvl) pn)
+        pure (Pkt lvl (Just pn) (either (const Nothing) Just (decodeFrames ty (outPayload p))))
 
 -- | A datagram's packets read with the keys of the side that sent it
 -- (for 'Out', our write keys; for 'In', our read keys), and the
@@ -458,8 +491,10 @@ runStates r = reverse <$> readIORef (rStates r)
 runProblems :: Run -> IO [String]
 runProblems r = reverse <$> readIORef (rProblems r)
 
--- | Ends a run: the peer waited for (up to 5 s), the socket closed; the
--- keys left in our table after Shutdown and closeShell.
+-- | Ends a run: the peer waited for (up to 5 s), the socket closed; if
+-- our connection has not ended, Shutdown and its timers run to the end,
+-- what it would send going nowhere; the keys left in our table after
+-- that and closeShell.
 finish :: Run -> Peer -> IO Int
 finish r peer = do
   let wait n = do
@@ -473,8 +508,21 @@ finish r peer = do
   case sh of
     Nothing -> pure 0
     Just s -> do
+      let toEnd :: Int -> [Output] -> IO ()
+          toEnd n outs = do
+            c <- shellConn s
+            unless (connState c == Ended || n <= 0) $ case [ t | Deadline t <- outs ] of
+              [] -> pure ()
+              ts -> do
+                Time due <- pure (last ts)
+                Time t <- now'
+                when (due > t) $ threadDelay (fromIntegral ((due - t) `div` 1000))
+                now <- now'
+                (_, outs') <- input s now Timeout
+                toEnd (n - 1) outs'
       now <- now'
-      _ <- input s now (Shutdown noError)
+      (_, outs) <- input s now (Shutdown 0 B.empty)
+      toEnd 10 outs
       live <- liveKeys s
       closeShell s
       pure live
