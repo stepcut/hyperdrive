@@ -105,6 +105,7 @@ data NewConn = NewConn
   , ncRetryScid    :: !(Maybe ConnectionId)        -- ^ our Retry's Source Connection ID, after a Retry
   , ncClientScid   :: !ConnectionId
   , ncValidated    :: !Bool                        -- ^ the address came with a valid Retry token
+  , ncSpin         :: !Bool                        -- ^ the spin bit, random: see 'clSpin'
   } deriving (Eq, Show)
 
 -- | A client connection (for tests).
@@ -113,6 +114,9 @@ data ClientStart = ClientStart
   , clDcid       :: !ConnectionId   -- ^ random, at least 8 octets (RFC 9000 Section 7.2)
   , clScid       :: !ConnectionId
   , clServerName :: !ByteString
+  , clSpin       :: !Bool           -- ^ the spin bit of every 1-RTT packet: random, drawn by the
+                                    --   caller for the connection ID (the spin bit disabled, RFC 9000
+                                    --   Section 17.4)
   } deriving (Eq, Show)
 
 ------------------------------------------------------------------------

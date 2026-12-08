@@ -1263,7 +1263,8 @@ excluded feature, a deviation, a gap or a conflict.
   - a NEW_CONNECTION_ID that repeats an ID with a different token or
     sequence (§19.15);
   - a RETIRE_CONNECTION_ID for the ID its own packet used (§19.16).
-- **The spin bit, disabled:** random per connection ID (§17.4).
+- **The spin bit, disabled:** random per connection ID (§17.4). (Built
+  2026-12-08; see "The spin bit, random".)
 - **The closing state (§10.2.1, §10.2.2):**
   - Read keys are kept, so the client's CONNECTION_CLOSE moves us to
     draining.
@@ -4787,3 +4788,25 @@ still open.
   state built from the frames before it is dropped, so it has no
   one-line mutant.
 - **Mutants:** seventeen, all caught.
+
+## The spin bit, random (2026-12-08)
+
+The decision was to disable the spin bit and send a random value for
+each connection ID (RFC 9000 §17.4 RECOMMENDS a random value, per packet
+or per connection ID). The code sent 0 on every packet, which §17.4
+allows but which marks the connection as not spinning; the coverage
+audit listed the disagreement.
+- **Where the bit comes from:** the core is pure, so the endpoint draws
+  it, as it draws our connection ID and reset token. `NewConn` and
+  `ClientStart` gain `ncSpin` and `clSpin` (decided, the user,
+  2026-12-08). The interop driver draws it from `/dev/urandom`; the
+  tests give it.
+- Until connection IDs change (migration, NEW_CONNECTION_ID), a
+  connection has one ID for its peer, so one bit for the connection is
+  one bit for the ID. A new ID will need a new bit.
+- The peer's spin bits are never read, as §17.4 requires of a disabled
+  spin bit.
+- **Test:** a confirmed server and a completed client, each with each
+  bit, given 1-RTT packets with both spin values: every 1-RTT packet
+  they send carries their own bit.
+- **Mutants:** a constant 0 and a constant 1; both caught.

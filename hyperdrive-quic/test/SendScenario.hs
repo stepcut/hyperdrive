@@ -89,7 +89,7 @@ data Run = Run
 -- every step recorded, and the octets TLS gave per level.
 runScenario :: [Event] -> ([Recorded], M.Map Level ByteString)
 runScenario events =
-  let (c0, _) = newConn defaultConnSettings t0 (NewConn path (ours, ResetToken (B.replicate 16 5)) original Nothing clientScid False)
+  let (c0, _) = newConn defaultConnSettings t0 (NewConn path (ours, ResetToken (B.replicate 16 5)) original Nothing clientScid False False)
       r0 = Run c0 t0 M.empty M.empty [] M.empty []
       r1 = foldl' feed r0
              [ Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]

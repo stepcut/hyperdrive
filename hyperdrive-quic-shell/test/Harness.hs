@@ -157,7 +157,7 @@ idleOf :: Word64 -> ConnSettings
 idleOf ms = testSettings { csParameters = (csParameters testSettings) { tpMaxIdleTimeout = ms } }
 
 clientStartFor :: Setup -> ClientStart
-clientStartFor su = ClientStart clientPath (ConnectionId (suClientDcid su)) (ConnectionId (suClientScid su)) "localhost"
+clientStartFor su = ClientStart clientPath (ConnectionId (suClientDcid su)) (ConnectionId (suClientScid su)) "localhost" False
 
 -- | A server for a client's Initial, as the endpoint would make it (step
 -- 3's): the original Destination Connection ID, and after a Retry the
@@ -168,7 +168,7 @@ serverFor sc su now dgram odcid retryScid = case parseDatagram 8 dgram of
   (_, Parsed p) : _ -> fst <$> newServer sc now NewConn
     { ncPath = path, ncOurId = (ConnectionId (suServerId su), ResetToken (B.replicate 16 0x55))
     , ncOriginalDcid = ConnectionId odcid, ncRetryScid = ConnectionId <$> retryScid
-    , ncClientScid = ConnectionId (packetScid p), ncValidated = retryScid /= Nothing }
+    , ncClientScid = ConnectionId (packetScid p), ncValidated = retryScid /= Nothing, ncSpin = False }
   bad -> fail ("the client's datagram: " ++ show (take 1 bad))
 
 dropsOf :: [Output] -> [DropReason]
@@ -487,8 +487,8 @@ shutdown l = do
   inputAt l TheClient (Shutdown 0 B.empty)
   flush l
   live <- (,) <$> liveKeys (lServer l) <*> liveKeys (lClient l)
-  held <- (,) <$> tlsHeld (lServer l) <*> tlsHeld (lClient l)
-  when (held /= (False, False)) $ problem l ("TLS held after the end (server, client): " ++ show held)
+  tlsLeft <- (,) <$> tlsHeld (lServer l) <*> tlsHeld (lClient l)
+  when (tlsLeft /= (False, False)) $ problem l ("TLS held after the end (server, client): " ++ show tlsLeft)
   closeShell (lServer l)
   closeShell (lClient l)
   pure (wiped, live)

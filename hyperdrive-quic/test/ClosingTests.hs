@@ -4,6 +4,7 @@
 -- draining, each end, and 'Deadline'.
 module ClosingTests (closingTests) where
 
+import Data.Bits (testBit)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Data.Word (Word64, Word8)
@@ -57,7 +58,31 @@ closingTests = testGroup "Connection: closing, draining, idle (step 2, part 4)"
     , testProperty "expiry closes silently" (once idleExpiry)
     ]
   , testProperty "Deadline is the earliest timer" (once deadlines)
+  , testProperty "the spin bit, disabled: the connection's random bit on every 1-RTT packet, the peer's ignored (RFC 9000 Section 17.4)" (once spinBit)
   ]
+
+------------------------------------------------------------------------
+-- The spin bit
+
+-- | Each side, with each bit: the 1-RTT packets it sends after packets
+-- from the peer whose spin bits are both values all carry its own.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-17.4
+-- # When the spin bit is disabled, endpoints MAY set the spin bit to any
+-- # value and MUST ignore any incoming value.
+spinBit :: Property
+spinBit = conjoin [ counterexample (show (side, spin)) (check side spin) | side <- ["server", "client"], spin <- [False, True] ]
+  where
+    -- two packets from the peer, one with each spin bit, then a third:
+    -- ACKs owed, and sent
+    peer pn bit = PacketOpened path (Opening ApplicationSpace pn Current (if bit then 0x60 else 0x40) clientScid) (encodeFrames [Ping])
+    check side spin =
+      let (c, before) = if side == "server" then confirmedSpinning 0 0 spin else (clientCompleteSpinning spin, [])
+          (_, after) = feed [peer 0 True, peer 1 False, peer 2 True, Probe] c
+          bits = [ testBit (B.head (outHeader p)) 5
+                 | Transmit _ ds <- before ++ after, OutDatagram ps <- ds, p <- ps
+                 , not (testBit (B.head (outHeader p)) 7) ]
+      in counterexample (show bits) (not (null bits) .&&. all (== spin) bits)
 
 ------------------------------------------------------------------------
 -- Building
@@ -94,10 +119,14 @@ feedAt t ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t i c in (c', outs 
 -- | A server with its idle timeout, and whether the client's address is
 -- validated; Initial keys 1 (read) and 2 (write), Handshake 3 and 4.
 serverWith :: Word64 -> Bool -> Conn
-serverWith idle valid =
+serverWith idle valid = serverSpinning idle valid False
+
+-- | The same, with the spin bit given.
+serverSpinning :: Word64 -> Bool -> Bool -> Conn
+serverSpinning idle valid spin =
   fst (feed [Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
                  , TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3) ]]
-            (fst (newConn (settings idle) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid valid))))
+            (fst (newConn (settings idle) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid valid spin))))
 
 settings :: Word64 -> ConnSettings
 settings idle = defaultConnSettings { csParameters = defaultTransportParameters { tpMaxIdleTimeout = idle } }
@@ -109,10 +138,14 @@ serverHs = serverWith 0 True
 -- idle timeout given. The client's Handshake packet (its Finished) came
 -- first, so the Initial keys are gone, as in a real handshake.
 serverDoneWith :: Word64 -> Word64 -> Conn
-serverDoneWith idle peerIdle =
-  fst (feed [ opened HandshakeSpace 0 [Ping]
-            , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
-                  , TlsDone hq (clientParams peerIdle) ] ] (serverWith idle True))
+serverDoneWith idle peerIdle = fst (confirmedSpinning idle peerIdle False)
+
+-- | The same, with the spin bit given, and what the confirmation sent.
+confirmedSpinning :: Word64 -> Word64 -> Bool -> (Conn, [Output])
+confirmedSpinning idle peerIdle spin =
+  feed [ opened HandshakeSpace 0 [Ping]
+       , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+             , TlsDone hq (clientParams peerIdle) ] ] (serverSpinning idle True spin)
 
 serverDone :: Conn
 serverDone = serverDoneWith 0 0
@@ -122,16 +155,22 @@ clientParams idle = encodeTransportParameters defaultTransportParameters
   { tpInitialSourceConnectionId = Just (bytesOf clientScid), tpMaxIdleTimeout = idle } []
 
 client :: Conn
-client = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
-                   (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost"))))
+client = clientSpinning False
+
+clientSpinning :: Bool -> Conn
+clientSpinning spin = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
+                   (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost" spin))))
 
 -- | A client with TLS complete, not yet confirmed.
 clientComplete :: Conn
-clientComplete = fst (feed
+clientComplete = clientCompleteSpinning False
+
+clientCompleteSpinning :: Bool -> Conn
+clientCompleteSpinning spin = fst (feed
   [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])
   , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
   , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
-        , TlsDone hq serverParams ] ] client)
+        , TlsDone hq serverParams ] ] (clientSpinning spin))
   where
     serverParams = encodeTransportParameters defaultTransportParameters
       { tpInitialSourceConnectionId = Just (bytesOf ours)
@@ -242,7 +281,7 @@ longPhrase =
       early = fst (feed [Tls [TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)]] serverHs)
       (_, unconfirmed) = feed [Shutdown 0x100 long] early
       converted = ConnectionClose 0x0c (Just 0) B.empty
-      fresh = fst (newConn (settings 0) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True))
+      fresh = fst (newConn (settings 0) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False))
       (_, noKeys) = feed [Shutdown 0x100 long] fresh
   in conjoin
        [ sealed confirmed === [(KeyId 6, [ConnectionClose 0x100 Nothing cut])]
@@ -322,7 +361,7 @@ granularity :: Property
 granularity =
   let s = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
                     (fst (newConn defaultConnSettings { csInitialRtt = Duration 0 } t0
-                                  (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True))))
+                                  (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False))))
   in [ t | ClosingUntil t <- snd (feed [Shutdown 0 B.empty] s) ] === [at 3]
 
 closeOnce :: Property
@@ -541,7 +580,7 @@ notProcessed =
 idleHandshake :: Property
 idleHandshake =
   let c0 = either error fst (newClient defaultConnSettings { csParameters = defaultTransportParameters { tpMaxIdleTimeout = 4000 } }
-                                       t0 (ClientStart path original clientScid "localhost"))
+                                       t0 (ClientStart path original clientScid "localhost" False))
       (c, outs) = feedAt (at 10) [Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
                                      , TlsSend InitialSpace (B.replicate 300 1) ]] c0
       (c', outs') = feedAt (at 4010) [Timeout] c

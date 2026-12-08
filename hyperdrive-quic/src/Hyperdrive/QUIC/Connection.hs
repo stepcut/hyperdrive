@@ -76,6 +76,7 @@ data Conn = Conn
   , cReceived      :: !Int                   -- ^ octets received, for the amplification limit
   , cSent          :: !Int                   -- ^ octets sent, likewise
   , cValidated     :: !Bool                  -- ^ the peer's address (RFC 9000 Section 8.1)
+  , cSpin          :: !Bool                  -- ^ the spin bit we send, random for the connection ID
   , cBuffered      :: ![(PathInfo, Time, ByteString)]   -- ^ early 1-RTT packets, newest first
   , cPeerParams    :: !(Maybe TransportParameters)
   , cTlsDone       :: !Bool
@@ -128,14 +129,14 @@ held (S g) = S $ \c -> let (a, c', o) = g c in ((a, o []), c', id)
 ------------------------------------------------------------------------
 -- Starting
 
-blank :: Role -> ConnSettings -> Time -> PathInfo -> ConnectionId -> ConnectionId -> ConnectionId -> Conn
-blank role settings now path ours peer original = Conn
+blank :: Role -> ConnSettings -> Time -> PathInfo -> ConnectionId -> ConnectionId -> ConnectionId -> Bool -> Conn
+blank role settings now path ours peer original spin = Conn
   { cRole = role, cSettings = settings, cState = Handshaking, cPath = path
   , cInitial = S.newSpace InitialSpace, cHandshake = S.newSpace HandshakeSpace
   , cApplication = S.newSpace ApplicationSpace, cKeys = K.noKeys, cDiscarded = []
   , cOurId = ours, cPeerId = peer, cOriginalDcid = original, cRetryScid = Nothing
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
-  , cClientHello = B.empty, cReceived = 0, cSent = 0, cValidated = False, cBuffered = []
+  , cClientHello = B.empty, cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
   , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cGotDone = False, cPing = False
   , cNow = now, cIdleFrom = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
   , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0 }
@@ -146,7 +147,7 @@ blank role settings now path ours peer original = Conn
 newConn :: ConnSettings -> Time -> NewConn -> (Conn, [Output])
 newConn settings now nc =
   let (ours, token) = ncOurId nc
-      c = (blank Server settings now (ncPath nc) ours (ncClientScid nc) (ncOriginalDcid nc))
+      c = (blank Server settings now (ncPath nc) ours (ncClientScid nc) (ncOriginalDcid nc) (ncSpin nc))
             { cRetryScid = ncRetryScid nc, cResetToken = Just token
             , cPeerKnown = True, cValidated = ncValidated nc }
   in (c, [InitialKeys (maybe (ncOriginalDcid nc) id (ncRetryScid nc))])
@@ -160,7 +161,7 @@ newClient :: ConnSettings -> Time -> ClientStart -> Either String (Conn, [Output
 newClient settings now cs
   | let ConnectionId d = clDcid cs, B.length d < 8 = Left "a Destination Connection ID under 8 octets"
   | otherwise = Right
-      ( blank Client settings now (clPath cs) (clScid cs) (clDcid cs) (clDcid cs)
+      ( blank Client settings now (clPath cs) (clScid cs) (clDcid cs) (clDcid cs) (clSpin cs)
       , [InitialKeys (clDcid cs), TlsProvide InitialSpace B.empty] )
 
 -- | Our transport parameters, for the shell to give TLS before the
@@ -1081,7 +1082,15 @@ packetHeader :: Conn -> Level -> Bool -> Int -> Word64 -> Int -> ByteString
 packetHeader c lvl phase pnLen pn len = case lvl of
   InitialSpace -> longHeader Initial peer ours token pnLen pn len
   HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn len
-  ApplicationSpace -> shortHeader peer False phase pnLen pn
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.4
+  -- # It is RECOMMENDED that
+  -- # endpoints set the spin bit to a random value either chosen
+  -- # independently for each packet or chosen independently for each
+  -- # connection ID.
+  --
+  -- Disabled (docs/quic-design.md, "The spin bit, disabled"): the connection's
+  -- random bit, while it has one connection ID for its peer.
+  ApplicationSpace -> shortHeader peer (cSpin c) phase pnLen pn
   where
     ConnectionId peer = cPeerId c
     ConnectionId ours = cOurId c

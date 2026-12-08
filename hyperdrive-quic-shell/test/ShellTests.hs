@@ -174,7 +174,7 @@ acceptFirst sc now dgram = case parseDatagram 8 dgram of
   (_, Parsed p) : _ -> newServer sc now NewConn
     { ncPath = path, ncOurId = (ourId, ResetToken (B.replicate 16 0x55))
     , ncOriginalDcid = ConnectionId (packetDcid p), ncRetryScid = Nothing
-    , ncClientScid = ConnectionId (packetScid p), ncValidated = False }
+    , ncClientScid = ConnectionId (packetScid p), ncValidated = False, ncSpin = False }
   other -> fail ("the client's first datagram: " ++ show (take 1 other))
 
 clientStart :: ClientStart
@@ -214,7 +214,7 @@ retries :: Property
 retries = ioProperty $ do
   cc <- clientConfig
   Right (sh, (first : _, _)) <- newClient cc t0 clientStart
-  let ClientStart _ (ConnectionId odcid) (ConnectionId scid) _ = clientStart
+  let ClientStart _ (ConnectionId odcid) (ConnectionId scid) _ _ = clientStart
       newScid = B.replicate 8 0x44
       token = "a token from the server"
       retryFor dcid = do
@@ -245,7 +245,7 @@ tooShort = ioProperty $ do
   Right (sh, _) <- newClient cc t0 clientStart
   -- a short header to our ID, 19 octets from where the packet number
   -- would start
-  let ClientStart _ _ (ConnectionId scid) _ = clientStart
+  let ClientStart _ _ (ConnectionId scid) _ _ = clientStart
       dgram = B.cons 0x40 scid <> B.replicate 19 0
   (_, outs) <- receive sh t0 clientPath dgram
   c <- shellConn sh
@@ -277,7 +277,7 @@ otherVersion :: Property
 otherVersion = ioProperty $ do
   cc <- clientConfig
   Right (sh, _) <- newClient cc t0 clientStart
-  let ClientStart _ _ (ConnectionId scid) _ = clientStart
+  let ClientStart _ _ (ConnectionId scid) _ _ = clientStart
       dgram = B.pack [0xc0, 0x6b, 0x33, 0x43, 0xcf, 8] <> scid <> B.pack [8] <> B.replicate 8 0x11 <> B.replicate 50 0
   (sent, outs) <- receive sh t0 clientPath dgram
   c <- shellConn sh
@@ -295,7 +295,7 @@ shortInitial = ioProperty $ do
   cc <- clientConfig
   Right (_, ((_, first) : _, _)) <- newClient cc t0 clientStart
   (sh, _) <- acceptFirst sc t0 first
-  let ClientStart _ (ConnectionId odcid) (ConnectionId scid) _ = clientStart
+  let ClientStart _ (ConnectionId odcid) (ConnectionId scid) _ _ = clientStart
       ConnectionId sid = ourId
       payload = encodeFrames [Ping] <> B.replicate 40 0
       header = longHeader Initial odcid scid B.empty 2 1 (B.length payload + 16)

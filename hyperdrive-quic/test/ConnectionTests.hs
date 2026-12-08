@@ -92,7 +92,7 @@ token :: ResetToken
 token = ResetToken (B.replicate 16 0x55)
 
 newConnInfo :: NewConn
-newConnInfo = NewConn path (ours, token) original Nothing clientScid False
+newConnInfo = NewConn path (ours, token) original Nothing clientScid False False
 
 feed :: [Input] -> Conn -> (Conn, [Output])
 feed ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t0 i c in (c', outs ++ o)) (c0, []) ins
@@ -108,7 +108,7 @@ serverHs = fst (feed [Tls [TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys Hands
 
 client :: Conn
 client = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
-                   (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost"))))
+                   (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost" False))))
 
 packet :: PacketType -> ConnectionId -> ConnectionId -> ByteString -> Packet
 packet ty dcid scid tok = Packet ty (bytesOf dcid) (if ty == OneRtt then B.empty else bytesOf scid) tok 0 0
@@ -172,11 +172,11 @@ serverStart = conjoin
 -- # This Destination Connection ID MUST be at least 8 bytes in length.
 clientStart :: Property
 clientStart = conjoin
-  [ fmap snd (newClient defaultConnSettings t0 (ClientStart path original clientScid "x"))
+  [ fmap snd (newClient defaultConnSettings t0 (ClientStart path original clientScid "x" False))
       === Right [InitialKeys original, TlsProvide InitialSpace B.empty]
-  , either (const True) (const False) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 7 1)) clientScid "x"))
+  , either (const True) (const False) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 7 1)) clientScid "x" False))
       === True
-  , either (const False) (const True) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 8 1)) clientScid "x"))
+  , either (const False) (const True) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 8 1)) clientScid "x" False))
       === True ]
 
 -- | The core's defaults, each written out: a change to one is a change

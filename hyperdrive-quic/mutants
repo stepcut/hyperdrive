@@ -1289,3 +1289,13 @@ why: max_ack_delay absent: 25 ms (Section 18.2)
 why: active_connection_id_limit absent: 2 (Section 18.2)
 - , tpActiveConnectionIdLimit = 2
 + , tpActiveConnectionIdLimit = 3
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: the spin bit, disabled, is the connection's random bit (RFC 9000 Section 17.4), not a constant 0
+- ApplicationSpace -> shortHeader peer (cSpin c) phase pnLen pn
++ ApplicationSpace -> shortHeader peer False phase pnLen pn
+
+why: nor a constant 1
+- ApplicationSpace -> shortHeader peer (cSpin c) phase pnLen pn
++ ApplicationSpace -> shortHeader peer True phase pnLen pn

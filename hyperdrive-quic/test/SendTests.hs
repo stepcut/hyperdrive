@@ -124,7 +124,7 @@ feed = feedAt t0
 
 serverWith :: ConnSettings -> Conn
 serverWith settings = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
-  (fst (newConn settings t0 (NewConn path (ours, ResetToken (B.replicate 16 5)) original Nothing clientScid False))))
+  (fst (newConn settings t0 (NewConn path (ours, ResetToken (B.replicate 16 5)) original Nothing clientScid False False))))
 
 -- | A server that has the client's first Initial (1200 octets, a
 -- ClientHello) and has given it to TLS.
@@ -146,7 +146,7 @@ answer = Tls [ TlsSend InitialSpace serverHello
 
 client :: Conn
 client = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
-  (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost"))))
+  (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost" False))))
 
 -- | The shell's answer to 'InitialKeys' after a Retry.
 newInitialKeys :: Input

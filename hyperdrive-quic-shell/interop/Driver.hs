@@ -313,12 +313,13 @@ runServer name sc startIt stop = do
       _ -> fail "aioquic's first datagram does not parse"
     ours <- randomBytes 8
     token <- randomBytes 16
+    spin <- randomBit
     path <- pathFor r from
     writeIORef (rInitial r) . Just =<< initialKeys (packetDcid p0)
     (sh, sent) <- newServer sc now NewConn
       { ncPath = path, ncOurId = (ConnectionId ours, ResetToken token)
       , ncOriginalDcid = ConnectionId (packetDcid p0), ncRetryScid = Nothing
-      , ncClientScid = ConnectionId (packetScid p0), ncValidated = False }
+      , ncClientScid = ConnectionId (packetScid p0), ncValidated = False, ncSpin = spin }
     writeIORef (rShell r) (Just sh)
     entryPoint r now sent)
 
@@ -333,9 +334,10 @@ runClient name cc startIt stop = do
   path <- pathFor r server
   dcid <- randomBytes 8
   scid <- randomBytes 8
+  spin <- randomBit
   writeIORef (rInitial r) . Just =<< initialKeys dcid
   now <- now'
-  res <- newClient cc now (ClientStart path (ConnectionId dcid) (ConnectionId scid) "localhost")
+  res <- newClient cc now (ClientStart path (ConnectionId dcid) (ConnectionId scid) "localhost" spin)
   case res of
     Left e -> fail e
     Right (sh, sent) -> do
@@ -566,3 +568,7 @@ finish r peer = do
 
 randomBytes :: Int -> IO ByteString
 randomBytes n = withBinaryFile "/dev/urandom" ReadMode (`B.hGet` n)
+
+-- | The spin bit for a connection ID (RFC 9000 Section 17.4).
+randomBit :: IO Bool
+randomBit = odd . B.head <$> randomBytes 1
