@@ -496,9 +496,33 @@ why: a piece starting before delivery is trimmed to where delivery reached
 - off' = max off delivered
 + off' = off
 
-why: a piece at an offset already held keeps the longer
-- longer new old = if B.length new >= B.length old then new else old
-+ longer new old = new
+why: only the octets not already held are kept, so pieces never overlap (Q9; coverage audit Q-1)
+- pieces = foldr joined (spCryptoPieces sp) [ (o, B.copy b) | (o, b) <- uncovered off' d' (spCryptoPieces sp) ]
++ pieces = foldr joined (spCryptoPieces sp) [ (o, B.copy b) | (o, b) <- [(off', d')] ]
+
+why: the first copy of an octet is the one kept
+- | otherwise = case spans of
++ | otherwise = case [] of
+
+why: at most 4096 pieces are held (Q9)
+- | M.size rest > maxCryptoPieces = Left CryptoBufferExceeded
++ | False = Left CryptoBufferExceeded
+
+why: exactly 4096 pieces are held (Q9)
+- | M.size rest > maxCryptoPieces = Left CryptoBufferExceeded
++ | M.size rest >= maxCryptoPieces = Left CryptoBufferExceeded
+
+why: the cap is 4096 pieces (Q9)
+- maxCryptoPieces = 4096
++ maxCryptoPieces = 8192
+
+why: a piece joins the run that ends where it starts
+- Just (po, p) | po + fromIntegral (B.length p) == o -> (po, p, M.delete po held)
++ Just (po, p) | False -> (po, p, M.delete po held)
+
+why: a piece joins the run that starts where it ends
+- Just n -> (n, M.delete end held')
++ Just _ -> (B.empty, held')
 
 why: a piece starting exactly where delivery reached is delivered
 - Just (o, piece) | o <= at ->

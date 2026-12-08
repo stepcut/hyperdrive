@@ -40,6 +40,8 @@ spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
     [ testProperty "pieces in any order are delivered in order, once" prop_cryptoReassembled
     , testProperty "a shorter piece at an offset already held does not replace it" (once cryptoShorterRepeat)
     , testProperty "16 KiB past what was delivered is held, one octet more is CRYPTO_BUFFER_EXCEEDED" (once cryptoCap)
+    , testProperty "overlapping pieces hold each octet once: never more than 16 KiB" (once cryptoOverlap)
+    , testProperty "4096 pieces held apart, one more is CRYPTO_BUFFER_EXCEEDED" (once cryptoPieces)
     , testProperty "data at a closed level past what was received is PROTOCOL_VIOLATION" (once cryptoClosed)
     , testProperty "closing a level with data not delivered is PROTOCOL_VIOLATION" (once cryptoUnconsumed)
     , testProperty "data to send is cut into frames at increasing offsets" prop_cryptoSend
@@ -264,6 +266,34 @@ cryptoCap =
        , fmap fst (cryptoReceived 101 (B.replicate 16384 2) sp) === Left CryptoBufferExceeded
        , fmap fst (cryptoReceived 100 (B.replicate 16384 2) sp) === Right (B.replicate 16384 2)
        , fmap fst (cryptoReceived 0 (B.replicate 100 1) sp) === Right B.empty ]
+
+-- | 16,284 pieces of 100 octets, each one octet past the last, over a
+-- gap at 0 (the coverage audit of 2026-12-07, Q-1): held as one run of
+-- 16,383 octets, not 1.6 MB, and delivered whole once the gap fills.
+cryptoOverlap :: Property
+cryptoOverlap =
+  let stream = B.pack [ fromIntegral (i `mod` 251) | i <- [0 .. 16383 :: Int] ]
+      piece k = cryptoReceived (fromIntegral k) (B.take 100 (B.drop k stream))
+      held = foldl (\acc k -> acc >>= \(_, sp) -> piece k sp) (Right (B.empty, newSpace InitialSpace)) [1 .. 16284]
+  in case held of
+       Left e -> counterexample (show e) False
+       Right (_, sp) -> conjoin
+         [ cryptoHeld sp === 16383
+         , fmap fst (cryptoReceived 0 (B.take 1 stream) sp) === Right stream ]
+
+-- | Q9's 4096 pieces: one-octet pieces with a gap before each. Filling
+-- the gaps joins them into one run, which makes room again.
+cryptoPieces :: Property
+cryptoPieces =
+  let put o acc = acc >>= cryptoReceived o (B.singleton 7) . snd
+      start = Right (B.empty, newSpace HandshakeSpace)
+      held n = foldr put start [ 2 * k | k <- [1 .. n] ]
+      filled = foldr put (held 4096) [ 2 * k + 1 | k <- [1 .. 4095] ]
+  in conjoin
+       [ fmap (cryptoHeld . snd) (held 4096) === Right 4096
+       , fmap fst (held 4097) === Left CryptoBufferExceeded
+       , counterexample "the gaps filled: one run" (fmap (cryptoHeld . snd) filled === Right 8191)
+       , counterexample "then room for more" (fmap fst (put 9000 filled) === Right B.empty) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9001#section-4.1.3
 -- # *  If the packet is from a previously installed encryption level, it

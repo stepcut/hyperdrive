@@ -4577,3 +4577,35 @@ the ones Fable's probes used.
 - `mutants-interop`: 1 of 1 caught. duvet `--ci` passes.
 
 **Where it differs from the plan:** none, beyond the review's changes.
+
+## CRYPTO reassembly held to Q9 (2026-12-07)
+
+The coverage audit (`docs/independent-review/coverage-2026-12-07.md`,
+Q-1) found that Q9's CRYPTO limits were not what the code did.
+- **The problem:** `cryptoReceived` capped only how far past what was
+  delivered a piece could reach (16 KiB). It kept every piece by its
+  offset, so overlapping pieces at different offsets were each held:
+  about 16,000 pieces of 100 octets, 1.6 MB in one level, from
+  Initials no one need authenticate.
+- **The 4096-piece cap** Q9 decided had not been built.
+- **The fix:**
+  - **No overlap:** only the octets no piece holds are kept
+    (`uncovered`), and a piece joins any run it touches (`joined`). So
+    the pieces held are runs separated by gaps, and the octets held are
+    at most the 16 KiB span.
+  - **The piece cap:** more than 4096 pieces is CRYPTO_BUFFER_EXCEEDED
+    (`maxCryptoPieces`). Q9 counts pieces for the whole connection,
+    shared with streams; until streams exist (step 3), the count is per
+    level.
+  - **The first copy of an octet is the one kept.** Before, a longer
+    piece at the same offset replaced a shorter one.
+  - **Each piece held is a copy** (`B.copy`), not a slice of its
+    packet's plaintext. Otherwise 4096 one-octet pieces would keep about
+    5 MB of packets alive (space-leak review L-4). No test or mutant
+    observes this; only a heap measurement can.
+- **Tests:** 16,284 overlapping pieces are held as one run of 16,383
+  octets and delivered whole. The test of 4096 pieces held apart shows
+  that one more is refused, and that filling the gaps joins them into
+  one run, which makes room again.
+- **Mutants:** seven replace the old one on `longer`. All 34 of
+  `Space.hs` are caught.

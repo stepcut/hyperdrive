@@ -27,6 +27,7 @@ module Hyperdrive.QUIC.Space
   , AckError(..)
     -- * CRYPTO
   , maxCryptoBuffer
+  , maxCryptoPieces
   , CryptoError(..)
   , cryptoReceived
   , cryptoClose
@@ -34,6 +35,7 @@ module Hyperdrive.QUIC.Space
   , cryptoResend
   , cryptoNextFrame
   , cryptoUnsent
+  , cryptoHeld
   ) where
 
 import Data.ByteString (ByteString)
@@ -229,9 +231,18 @@ ackReceived ranges sp = case ranges of
 ------------------------------------------------------------------------
 -- CRYPTO
 
--- | Q9: at most 16 KiB of CRYPTO data held out of order per level.
+-- | Q9: at most 16 KiB of CRYPTO data held out of order per level. The
+-- pieces held never overlap, so this bounds the octets held as well as
+-- how far past what was delivered a piece may reach (the coverage audit
+-- of 2026-12-07, Q-1).
 maxCryptoBuffer :: Word64
 maxCryptoBuffer = 16384
+
+-- | Q9: at most 4096 pieces held out of order. Q9 counts them for the
+-- whole connection, with streams' (step 3); until streams exist, per
+-- level.
+maxCryptoPieces :: Int
+maxCryptoPieces = 4096
 
 data CryptoError
   = CryptoBufferExceeded   -- ^ CRYPTO_BUFFER_EXCEEDED
@@ -241,7 +252,8 @@ data CryptoError
 
 -- | CRYPTO data at an offset: the octets now contiguous with what was
 -- delivered (for TLS, in order, once), and the space. Data below what
--- was delivered is a duplicate and gives nothing.
+-- was delivered is a duplicate and gives nothing; of the rest, only the
+-- octets not already held are kept, so that pieces never overlap.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9001#section-4.1.3
 -- # *  If the packet is from a previously installed encryption level, it
@@ -258,17 +270,18 @@ cryptoReceived off d sp
   | end <= delivered = Right (B.empty, sp)
   | spCryptoClosed sp = Left CryptoPastOldLevel
   | end - delivered > maxCryptoBuffer = Left CryptoBufferExceeded
-  | otherwise =
-      let -- trim what was already delivered
-          d' = if off < delivered then B.drop (fromIntegral (delivered - off)) d else d
-          off' = max off delivered
-          pieces = M.insertWith longer off' d' (spCryptoPieces sp)
-          (out, rest, newDelivered) = drain delivered pieces []
-      in Right (B.concat (reverse out), sp { spCryptoIn = newDelivered, spCryptoPieces = rest })
+  | M.size rest > maxCryptoPieces = Left CryptoBufferExceeded
+  | otherwise = Right (B.concat (reverse out), sp { spCryptoIn = newDelivered, spCryptoPieces = rest })
   where
     delivered = spCryptoIn sp
     end = off + fromIntegral (B.length d)
-    longer new old = if B.length new >= B.length old then new else old
+    -- trim what was already delivered
+    d' = if off < delivered then B.drop (fromIntegral (delivered - off)) d else d
+    off' = max off delivered
+    -- copied, so that a piece held does not keep its packet's whole
+    -- plaintext alive (space-leak review L-4)
+    pieces = foldr joined (spCryptoPieces sp) [ (o, B.copy b) | (o, b) <- uncovered off' d' (spCryptoPieces sp) ]
+    (out, rest, newDelivered) = drain delivered pieces []
     drain at ps acc = case M.lookupMin ps of
       Just (o, piece) | o <= at ->
         let skip = fromIntegral (at - o)
@@ -277,6 +290,47 @@ cryptoReceived off d sp
         in if B.null usable then drain at ps' acc
            else drain (at + fromIntegral (B.length usable)) ps' (usable : acc)
       _ -> (acc, ps, at)
+
+-- | The parts of data at an offset that no piece held covers, each at
+-- its own offset. What is held stays as it is: the first copy of an
+-- octet is the one kept.
+uncovered :: Word64 -> ByteString -> M.Map Word64 ByteString -> [(Word64, ByteString)]
+uncovered off d held = go off d overlapping
+  where
+    -- the pieces that might cover part of [off, end), in order: the one
+    -- starting at or before off, and those starting inside
+    before = maybe [] pure (M.lookupLE off held)
+    inside = M.toAscList (fst (M.split (off + fromIntegral (B.length d)) (snd (M.split off held))))
+    overlapping = [ (o, o + fromIntegral (B.length p)) | (o, p) <- before ++ inside ]
+    go at rest spans
+      | B.null rest = []
+      | otherwise = case spans of
+          [] -> [(at, rest)]
+          (s, e) : more
+            | e <= at -> go at rest more
+            | s > at ->
+                let gap = fromIntegral (min s (at + fromIntegral (B.length rest)) - at)
+                in (at, B.take gap rest) : go (at + fromIntegral gap) (B.drop gap rest) spans
+            | otherwise ->
+                let skip = fromIntegral (min e (at + fromIntegral (B.length rest)) - at)
+                in go (at + fromIntegral skip) (B.drop skip rest) more
+
+-- | A piece held, joined to the pieces it touches, so that the pieces
+-- counted are the runs of octets held, separated by gaps.
+joined :: (Word64, ByteString) -> M.Map Word64 ByteString -> M.Map Word64 ByteString
+joined (o, b) held =
+  let end = o + fromIntegral (B.length b)
+      (start, front, held') = case M.lookupLT o held of
+        Just (po, p) | po + fromIntegral (B.length p) == o -> (po, p, M.delete po held)
+        _ -> (o, B.empty, held)
+      (back, held'') = case M.lookup end held' of
+        Just n -> (n, M.delete end held')
+        Nothing -> (B.empty, held')
+  in M.insert start (B.concat [front, b, back]) held''
+
+-- | The octets held out of order, for the tests.
+cryptoHeld :: Space -> Int
+cryptoHeld = sum . map B.length . M.elems . spCryptoPieces
 
 -- | TLS gave keys for a higher level: no more CRYPTO data is taken at
 -- this one. Everything received was delivered, so data past it is now
