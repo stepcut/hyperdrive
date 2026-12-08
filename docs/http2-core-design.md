@@ -1262,3 +1262,23 @@ none; after RFC 9218 (2026-11-27), 50,000 showed none.
 - **D11.** The pseudo-header mapping in `hyperdrive-semantics`; a differing `Host` and an invalid `:authority` malformed; other schemes and `https` on cleartext 421 unless the peer is a trusted gateway; whitespace around values stripped (after the survey).
 - **D12.** HPACK, frames, D11, `step`, h2c driver, RFC 9218, TLS (HTTP/1.1 first).
 - **C1-C13.** The connection core, after the author's and an independent review.
+
+## Field blocks and the dynamic table copied (2026-12-07)
+
+The space-leak review found two ways a request's fields kept the receive
+buffer they arrived in, outside C3's rule of copying below a quarter.
+- **L-13, the request's fields:** a field block of one fragment was a
+  slice of the receive buffer, and the request's fields (non-Huffman
+  literals) are slices of the block, so a header the handler kept pinned
+  the whole buffer, 16 to 64 KiB, while the handler ran. `fieldBlock`
+  now copies a single fragment under a quarter of its buffer, as DATA
+  is copied. Several fragments are joined into a fresh buffer already.
+- **L-3, the dynamic table:** `insertEntry` copied each name and value,
+  but `Data.Sequence` is lazy in its elements, so the copy was stored
+  unevaluated and held the slices until the entry was read. The entry
+  is now evaluated before it is inserted. No test can observe this, so
+  it has no test or mutant.
+- **Tests and mutants:** a test checks that a small field's value is
+  not shared with a large input of 16,000 octets of DATA, and is shared
+  when the block arrives alone. Two mutants, never copying and always
+  copying; both are caught.

@@ -168,8 +168,13 @@ insertEntry :: ByteString -> ByteString -> DynamicTable -> DynamicTable
 insertEntry n v t
   | size > dtMaxSize t = t { dtEntries = Seq.empty, dtSize = 0 }
   | otherwise =
+      -- evaluated before it goes in: Data.Sequence is lazy in its
+      -- elements, and an entry left unevaluated would keep the field
+      -- block, and with it the receive buffer, that n and v are slices
+      -- of (space-leak review L-3)
       let t' = evictTo (dtMaxSize t - size) t
-      in t' { dtEntries = Entry (B.copy n) (B.copy v) <| dtEntries t'
+          !e = Entry (B.copy n) (B.copy v)
+      in t' { dtEntries = e <| dtEntries t'
             , dtSize = dtSize t' + size }
   where
     size = entrySize n v

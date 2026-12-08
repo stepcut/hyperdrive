@@ -35,6 +35,7 @@ streamTests = testGroup "The connection core: streams and field blocks (C4, C6, 
   , testProperty "credit: windows, Consumed, WINDOW_UPDATE at half, credit given back (C3, D6)" prop_credit
   , testProperty "100 (Continue) on the first read with nothing queued (C9)" prop_continue
   , testProperty "small slices of a large buffer are copied (C3)" prop_copy
+  , testProperty "a small field block in a large buffer is copied (C3, L-13)" prop_copyFields
   , testProperty "MadeYouReset (CVE-2025-8671): streams the server resets keep their slots and cost budget" prop_madeYouReset
   ]
 
@@ -601,6 +602,29 @@ prop_copy = once $
       address bs = let (fp, _) = BI.toForeignPtr0 bs in unsafeForeignPtrToPtr fp
       shares d = let off = address d `minusPtr` address input in off >= 0 && off < B.length input
   in map (shares . snd) (content outs) === [False, True]
+
+-- A request's field values are slices of its field block (literals that
+-- Huffman would make longer, such as tildes, are not decoded into a new
+-- buffer). Received in one frame among 16 KB of DATA, the block is under
+-- a quarter of the buffer, so it is copied: the handler's fields keep
+-- none of the input alive (space-leak review L-13). Received alone, the
+-- block is the buffer's whole content and is kept as it is.
+prop_copyFields :: Property
+prop_copyFields = once $
+  let [b] = blocks [post ++ [("x-a", "~~~~~~~~~~")]]
+      big = clientStart <> headers 1 False b <> dataFrames 1 False (B.replicate 16000 0x61)
+      address bs = let (fp, _) = BI.toForeignPtr0 bs in unsafeForeignPtrToPtr fp
+      shares input d = let off = address d `minusPtr` address input in off >= 0 && off < B.length input
+      values outs = [ fieldValueBytes v | NewRequest _ h <- outs
+                    , (n, v) <- fieldsToList (controlFields (requestControl h)), fieldNameBytes n == "x-a" ]
+      (c0, _) = run [(0, Received clientStart)]
+      alone = headers 1 False b
+      outsAlone = snd (step 0 (Received alone) c0)
+  in conjoin
+       [ counterexample "in a large buffer: copied"
+           (map (shares big) (values (snd (run [(0, Received big)]))) === [False])
+       , counterexample "the buffer's whole content: kept"
+           (map (shares alone) (values outsAlone) === [True]) ]
 
 ------------------------------------------------------------------------------
 -- responses and the scheduler

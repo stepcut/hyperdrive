@@ -1040,3 +1040,13 @@ why: a PRIORITY_UPDATE too short for its stream ID is a frame size error (RFC 91
 why: a prioritized stream of 0, the reserved bit aside, is a connection error (RFC 9218 Section 7.1)
 - else if word31 p 0 == 0 then err ProtocolError PrioritizesConnection
 + else if word32 p 0 == 0 then err ProtocolError PrioritizesConnection
+
+file: src/Hyperdrive/HTTP2/Connection.hs
+
+why: a field block under a quarter of its buffer is copied (C3; space-leak review L-13)
+- [f] | 4 * B.length f < cSource c -> B.copy f
++ [f] | False -> B.copy f
+
+why: a field block that is most of its buffer is kept as it is
+- | otherwise -> f
++ | otherwise -> B.copy f

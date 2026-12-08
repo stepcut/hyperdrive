@@ -1142,7 +1142,14 @@ fieldBlock now c b acc =
           (c2, outs) = forStream c1 (bStream b) (bEndStream b) decoded
       in advance now c2 (outs : acc)
   where
-    block = B.concat (reverse (bFragments b))
+    -- several fragments are joined into a fresh buffer; a single one is a
+    -- slice of the buffer received, and the request's fields are slices
+    -- of it, kept while the handler runs: under a quarter of that buffer
+    -- it is copied, as DATA is (C3; space-leak review L-13)
+    block = case bFragments b of
+      [f] | 4 * B.length f < cSource c -> B.copy f
+          | otherwise -> f
+      fs -> B.concat (reverse fs)
 
 -- A decoded field block, by the state of its stream (C4).
 forStream :: Conn -> Word32 -> Bool -> Decoded -> (Conn, [Output])
