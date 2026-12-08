@@ -892,7 +892,8 @@ the end is already known, else an empty DATA carries it.)
   budget, C10, which bounds how many such frames a client can draw. Until
   2026-12-07 only a stream's window was charged, so a client could draw
   one-octet frames through the connection's window for free; coverage
-  audit H2-1.)
+  audit H2-1. A window left at 1 KiB exactly is not charged, on a
+  stream or the connection; tests pin that boundary from 2026-12-08.)
 - The peer's windows may go negative (Section 6.9.2). A WINDOW_UPDATE
   that takes a window above 2^31-1 is RST_STREAM FLOW_CONTROL_ERROR
   for a stream and GOAWAY FLOW_CONTROL_ERROR for the connection
@@ -1282,12 +1283,21 @@ buffer they arrived in, outside C3's rule of copying below a quarter.
   the whole buffer, 16 to 64 KiB, while the handler ran. `fieldBlock`
   now copies a single fragment under a quarter of its buffer, as DATA
   is copied. Several fragments are joined into a fresh buffer already.
+  - Empty fragments are left out first (2026-12-08, Fable's review of
+    the fixes). An empty HEADERS without END_HEADERS, then the whole
+    block in one CONTINUATION, made two fragments, and `B.concat`,
+    which skips empty pieces, gave back the one slice uncopied.
 - **L-3, the dynamic table:** `insertEntry` copied each name and value,
   but `Data.Sequence` is lazy in its elements, so the copy was stored
   unevaluated and held the slices until the entry was read. The entry
-  is now evaluated before it is inserted. No test can observe this, so
-  it has no test or mutant.
-- **Tests and mutants:** a test checks that a small field's value is
-  not shared with a large input of 16,000 octets of DATA, and is shared
-  when the block arrives alone. Two mutants, never copying and always
-  copying; both are caught.
+  is now evaluated before it is inserted.
+- **Tests and mutants:**
+  - A small field's value is not shared with a large input of 16,000
+    octets of DATA, whether its block comes in a HEADERS or after an
+    empty one, in a CONTINUATION; it is shared when the block arrives
+    alone. Three mutants: never copying, always copying, and keeping
+    the empty fragments.
+  - An entry inserted from slices of a 64 KiB buffer, whose finalizer
+    says when it is freed: with the table all that is left, the buffer
+    is freed. The mutant dropping the entry's bang is caught. (Until
+    2026-12-08 this said no test could observe it.)

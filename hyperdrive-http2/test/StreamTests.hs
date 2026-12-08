@@ -634,9 +634,14 @@ prop_copyFields = once $
       (c0, _) = run [(0, Received clientStart)]
       alone = headers 1 False b
       outsAlone = snd (step 0 (Received alone) c0)
+      -- an empty HEADERS, then the whole block in one CONTINUATION
+      emptyFirst = clientStart <> rawFrame 1 0 1 "" <> rawFrame 9 4 1 b
+                   <> dataFrames 1 False (B.replicate 16000 0x61)
   in conjoin
        [ counterexample "in a large buffer: copied"
            (map (shares big) (values (snd (run [(0, Received big)]))) === [False])
+       , counterexample "after an empty HEADERS, in a large buffer: copied"
+           (map (shares emptyFirst) (values (snd (run [(0, Received emptyFirst)]))) === [False])
        , counterexample "the buffer's whole content: kept"
            (map (shares alone) (values outsAlone) === [True]) ]
 
@@ -895,6 +900,14 @@ prop_sendWindows = once $ conjoin
       in closed (snd (serve [InitialWindowSize 0] (headers 1 True b <> tiny 999))) === False
          .&&. closed (snd (serve [InitialWindowSize 0] (headers 1 True b <> tiny 1000))) === True
          .&&. closed (snd (serve [InitialWindowSize 1024] (headers 1 True b <> tiny 1000))) === False
+         -- updates of 1 KiB to a spent window, each landing on 1 KiB
+         -- exactly and drawn down again: free (Fable review W1); in
+         -- receives of 50, within the pacing
+         .&&. let (drawn, _) = feedAll (serve [InitialWindowSize 0] (headers 1 True b))
+                                       [ respondOn 1 (ok Nothing), write 1 (B.replicate 1200000 0x61)
+                                       , Received (renderWindowUpdate (StreamId 0) 2000000000) ]
+                  kib = from (drawn, []) (replicate 20 (Received (B.concat (replicate 50 (renderWindowUpdate (StreamId 1) 1024)))))
+              in closed kib === False .&&. map (\(_, d, _) -> B.length d) (datas kib) === replicate 1000 1024
   , counterexample "and the connection's: each draws a DATA frame of one octet (coverage audit H2-1)" $
       let [b] = blocks [base]
           tiny n = Received (B.concat (replicate n (renderWindowUpdate (StreamId 0) 1)))
@@ -906,6 +919,13 @@ prop_sendWindows = once $ conjoin
          .&&. length (datas (from (spent, []) [tiny 999])) === 999
          .&&. closed (from (spent, []) [tiny 1000]) === True
          .&&. closed (from (open', []) [tiny 1000]) === False
+         -- updates of 1 KiB to a spent window, each landing on 1 KiB
+         -- exactly and drawn down again: free (Fable review W1)
+         -- (in receives of 50, within the pacing)
+         .&&. let (drawn, _) = feedAll (serve [InitialWindowSize 2147483647] (headers 1 True b))
+                                       [respondOn 1 (ok Nothing), write 1 (B.replicate 1200000 0x61)]
+                  kib = from (drawn, []) (replicate 20 (Received (B.concat (replicate 50 (renderWindowUpdate (StreamId 0) 1024)))))
+              in closed kib === False .&&. map (\(_, d, _) -> B.length d) (datas kib) === replicate 1000 1024
   ]
 
 prop_scheduler :: Property

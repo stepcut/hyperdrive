@@ -1149,8 +1149,10 @@ fieldBlock now c b acc =
     -- several fragments are joined into a fresh buffer; a single one is a
     -- slice of the buffer received, and the request's fields are slices
     -- of it, kept while the handler runs: under a quarter of that buffer
-    -- it is copied, as DATA is (C3; space-leak review L-13)
-    block = case bFragments b of
+    -- it is copied, as DATA is (C3; space-leak review L-13); empty
+    -- fragments are left out first, or an empty HEADERS and one
+    -- CONTINUATION would be joined by B.concat into the slice itself
+    block = case filter (not . B.null) (bFragments b) of
       [f] | 4 * B.length f < cSource c -> B.copy f
           | otherwise -> f
       fs -> B.concat (reverse fs)

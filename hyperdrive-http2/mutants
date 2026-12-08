@@ -1051,6 +1051,10 @@ why: a field block that is most of its buffer is kept as it is
 - | otherwise -> f
 + | otherwise -> B.copy f
 
+why: empty fragments are left out before a single one is copied (Fable review H1)
+- block = case filter (not . B.null) (bFragments b) of
++ block = case bFragments b of
+
 file: src/Hyperdrive/HTTP2/Connection.hs
 
 why: a WINDOW_UPDATE leaving the connection's window under 1 KiB costs one (C5, C10; coverage audit H2-1)
@@ -1126,3 +1130,19 @@ why: a WWW-Authenticate challenge is never indexed (H2)
 why: access-control-allow-origin reflects the request's Origin and stays out of the table (H1, amended)
 - , "cross-origin-resource-policy", "accept-ranges" ]
 + , "cross-origin-resource-policy", "accept-ranges", "access-control-allow-origin" ]
+
+file: src/Hyperdrive/HTTP2/Connection.hs
+
+why: a WINDOW_UPDATE leaving the connection's window at 1 KiB exactly is free (Fable review W1)
+- in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1 { cSendWindow = w })
++ in (if w <= dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1 { cSendWindow = w })
+
+why: a WINDOW_UPDATE leaving a stream's window at 1 KiB exactly is free (Fable review W1)
+- else (if w < dataFloor then charge 1 c else ($ c)) $ \c1 ->
++ else (if w <= dataFloor then charge 1 c else ($ c)) $ \c1 ->
+
+file: src/Hyperdrive/HPACK/Table.hs
+
+why: an entry is evaluated before it goes in, holding copies, not the slices of the receive buffer (space-leak review L-3)
+- !e = Entry (B.copy n) (B.copy v)
++ e = Entry (B.copy n) (B.copy v)

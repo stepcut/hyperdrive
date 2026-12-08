@@ -1,9 +1,17 @@
 {-# LANGUAGE OverloadedStrings #-}
 module DecodeTests (decodeTests, Rep(..), Kind(..), NameRep(..), encodeRep, Model(..), genBlock) where
 
+import Control.Concurrent (threadDelay)
+import Control.Exception (evaluate)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
+import qualified Data.ByteString.Internal as BI
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import qualified Foreign.Concurrent as FC
+import Foreign.Marshal.Alloc (free, mallocBytes)
+import Foreign.Marshal.Utils (fillBytes)
+import System.Mem (performGC)
 import Data.Word (Word8)
 import Hyperdrive.HPACK.Decode
 import Hyperdrive.HPACK.Huffman (HuffmanError(..), decodeHuffman, encodeHuffman)
@@ -22,7 +30,37 @@ decodeTests text = testGroup "Decoding field blocks (RFC 7541 Sections 2 to 6)"
   , testProperty "agrees with a reference decoder on damaged blocks" prop_damaged
   , testProperty "a list over the limit is refused, and the table updated as without a limit" prop_listLimit
   , testProperty "errors and limits, by example" prop_errors
+  , testProperty "an entry keeps none of the buffer it was read from (L-3)" prop_entryCopied
   ]
+
+-- | An entry inserted from slices of a receive buffer holds copies, not
+-- the slices: Data.Sequence is lazy in its elements, and an entry
+-- stored unevaluated would keep the buffer until it was read (space-leak
+-- review L-3). The buffer is freed once the table is all that is left.
+prop_entryCopied :: Property
+prop_entryCopied = once $ ioProperty $ do
+  freed <- newIORef False
+  t <- insertFromBuffer freed
+  r <- waitFreed (1000 :: Int) freed
+  pure $ counterexample "the buffer still held" r .&&. tableEntries t === [("aaa", "aaaaa")]
+  where
+    waitFreed 0 _ = pure False
+    waitFreed n freed = do
+      performGC
+      threadDelay 1000
+      done <- readIORef freed
+      if done then pure True else waitFreed (n - 1) freed
+
+-- a table with one entry, its name and value slices of a 64 KiB buffer
+-- that says when it is freed
+{-# NOINLINE insertFromBuffer #-}
+insertFromBuffer :: IORef Bool -> IO DynamicTable
+insertFromBuffer freed = do
+  p <- mallocBytes 65536
+  fillBytes p 0x61 65536
+  fp <- FC.newForeignPtr p (writeIORef freed True >> free p)
+  let buf = BI.fromForeignPtr0 fp 65536
+  evaluate (insertEntry (B.take 3 buf) (B.take 5 (B.drop 100 buf)) (emptyTable 4096))
 
 prop_static :: String -> Property
 prop_static text = once $
