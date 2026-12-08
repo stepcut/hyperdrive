@@ -28,6 +28,7 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     [ testProperty "a server asks for Initial keys from the client's ID, or the Retry's" (once serverStart)
     , testProperty "a client asks for Initial keys and starts TLS; refuses a short ID" (once clientStart)
     , testProperty "our transport parameters, by role" (once ourParameters)
+    , testProperty "every default, written out (Q9, Q11, Q13; coverage audit)" (once settingsDefaults)
     ]
   , testGroup "admitted, before header protection"
     [ testProperty "a packet not for the datagram's first ID, or not ours, is refused" (once wrongIds)
@@ -178,17 +179,39 @@ clientStart = conjoin
   , either (const False) (const True) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 8 1)) clientScid "x"))
       === True ]
 
+-- | The core's defaults, each written out: a change to one is a change
+-- to a decision, made here too.
+settingsDefaults :: Property
+settingsDefaults = defaultConnSettings === ConnSettings
+  { csAlpn = ["hq-interop"]
+  , csParameters = defaultTransportParameters { tpMaxIdleTimeout = 30000 }   -- Q13
+  , csBufferedMax = 10                                                       -- Q9
+  , csAckDelay = milliseconds 20                                             -- Q11
+  , csAmplification = 3                                                      -- RFC 9000 Section 8.1
+  , csFlightCap = Nothing
+  , csInitialRtt = milliseconds 333 }                                        -- RFC 9002 Section 6.2.2
+
 ourParameters :: Property
 ourParameters =
   let s = decodeTransportParameters Server (ourTransportParameters (fst (newConn defaultConnSettings t0 newConnInfo { ncRetryScid = Just retryId })))
       c = decodeTransportParameters Client (ourTransportParameters client)
+      -- under the defaults, all of them: the idle timeout Q13's, the
+      -- rest absent or the RFC's defaults (no disable_active_migration,
+      -- no preferred_address)
+      ours' = TransportParameters
+        { tpOriginalDestinationConnectionId = Nothing, tpMaxIdleTimeout = 30000
+        , tpStatelessResetToken = Nothing, tpMaxUdpPayloadSize = 65527, tpInitialMaxData = 0
+        , tpInitialMaxStreamDataBidiLocal = 0, tpInitialMaxStreamDataBidiRemote = 0
+        , tpInitialMaxStreamDataUni = 0, tpInitialMaxStreamsBidi = 0, tpInitialMaxStreamsUni = 0
+        , tpAckDelayExponent = 3, tpMaxAckDelay = 25, tpDisableActiveMigration = False
+        , tpPreferredAddress = Nothing, tpActiveConnectionIdLimit = 2
+        , tpInitialSourceConnectionId = Nothing, tpRetrySourceConnectionId = Nothing }
   in conjoin
-       [ fmap tpOriginalDestinationConnectionId s === Right (Just (bytesOf original))
-       , fmap tpInitialSourceConnectionId s === Right (Just (bytesOf ours))
-       , fmap tpStatelessResetToken s === Right (Just (B.replicate 16 0x55))
-       , fmap tpRetrySourceConnectionId s === Right (Just (bytesOf retryId))
-       , fmap tpInitialSourceConnectionId c === Right (Just (bytesOf clientScid))
-       , fmap tpMaxIdleTimeout s === Right 30000 ]
+       [ s === Right ours' { tpOriginalDestinationConnectionId = Just (bytesOf original)
+                           , tpInitialSourceConnectionId = Just (bytesOf ours)
+                           , tpStatelessResetToken = Just (B.replicate 16 0x55)
+                           , tpRetrySourceConnectionId = Just (bytesOf retryId) }
+       , c === Right ours' { tpInitialSourceConnectionId = Just (bytesOf clientScid) } ]
 
 ------------------------------------------------------------------------
 -- Admitted

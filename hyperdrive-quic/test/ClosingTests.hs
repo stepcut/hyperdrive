@@ -44,6 +44,7 @@ closingTests = testGroup "Connection: closing, draining, idle (step 2, part 4)"
   , testGroup "draining"
     [ testProperty "the peer's close: every key goes, nothing is sent, packets refused" (once draining)
     , testProperty "from the handshake, on an Initial" (once drainingEarly)
+    , testProperty "frames before the close in its packet are not acted on (G7)" (once closeFirst)
     ]
   , testGroup "the end"
     [ testProperty "at three PTOs: Closed and ConnClosed once, every key gone" (once ends)
@@ -428,6 +429,16 @@ draining =
        , [ r | Dropped r <- outs' ] === [AfterClose]
        , closed end' === [ClosedByPeer (ApplicationCode 0x100) "bye"]
        , admitPacket c 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Refuse AfterClose ]
+
+-- | CRYPTO, then the peer's CONNECTION_CLOSE, in one Handshake packet:
+-- draining, and nothing given to TLS (part 4, G7).
+closeFirst :: Property
+closeFirst =
+  let (c, outs) = feed [opened HandshakeSpace 0 [Crypto 0 "x", Ping, ConnectionClose 0x0a (Just 0) "no"]] serverHs
+  in conjoin
+       [ connState c === Draining
+       , counterexample "CRYPTO given to TLS" (null [ () | TlsProvide {} <- outs ])
+       , counterexample "something sent" (transmits outs === 0) ]
 
 drainingEarly :: Property
 drainingEarly =

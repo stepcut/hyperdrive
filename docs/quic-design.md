@@ -4734,3 +4734,43 @@ Tests for Q-6, Q-7, SH-1 and SH-3 of the coverage audit
     after every other test (tasty runs them concurrently).
   - Two mutants, not freeing the session at confirmation and not
     freeing discarded keys; both caught.
+
+## The defaults pinned, and the copies of peer data mutated (2026-12-08)
+
+The rest of the coverage audit's QUIC items, short of the decisions
+still open.
+- **The core's defaults.** A test writes out `defaultConnSettings`
+  whole: Q13's idle timeout, Q9's 10 early packets, Q11's 20 ms ACK
+  timer, three times the octets received before validation, and RFC
+  9002's 333 ms initial RTT. Mutants on each, on `maxDatagram`'s 1200,
+  and on `datagramSize`'s 16-octet tag.
+- **The transport parameters' defaults** were tested against
+  `defaultTransportParameters`, which the decoder starts from: circular.
+  The test now writes out RFC 9000 Section 18.2's values: 0, 65527 for
+  max_udp_payload_size, 3 for ack_delay_exponent, 25 ms for
+  max_ack_delay, 2 for active_connection_id_limit. One mutant on each
+  value that is not 0.
+- **What we send.** The parameters each role sends under the defaults
+  are now checked in full, not only the IDs and the token: there is no
+  disable_active_migration and no preferred_address. Q12's advertised
+  max_udp_payload_size of 1472 is still not sent; that disagreement is
+  listed in the audit and waits on a decision.
+- **Copies of the peer's data.** Mutants for the shell's copies out of
+  the receive buffer, which is reused for the next datagram:
+  - the peer's Source Connection ID;
+  - a Retry's Source Connection ID and token;
+  - a packet buffered for later keys.
+
+  The token's survived. Only the first Initial after the Retry was
+  checked, and it is built before the buffer is reused. The test now
+  checks that every Initial the client sends afterwards still carries
+  the token. The mutant is caught.
+- **`newShellConfig`** forces QUIC, TLS 1.3 and the core's ALPN list:
+  a mutant on each, all caught.
+- **G7.** Frames before a CONNECTION_CLOSE in its packet are not acted
+  on. A test sends CRYPTO, PING and the close in one Handshake packet:
+  draining, nothing given to TLS, nothing sent. It holds by
+  construction, since `received` gives the close as `Left` and the
+  state built from the frames before it is dropped, so it has no
+  one-line mutant.
+- **Mutants:** seventeen, all caught.

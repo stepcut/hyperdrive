@@ -420,6 +420,11 @@ retried = ioProperty $ do
   first <- maybe (fail "nothing sent") pure (headMaybe recs)
   p <- completes l
   c <- connOf l TheClient
+  -- every Initial the client sends from then on, after the receive
+  -- buffer has held other datagrams, still carries the token as it was
+  everyInitial <- (\rs -> [ packetToken pk | r <- rs, rFrom r == TheClient
+                                            , (_, Parsed pk) <- parseDatagram 8 (rBytes r)
+                                            , packetType pk == Initial ]) <$> records l
   let firstCrypto = [ o | pk <- rPkts first, Crypto o _ <- fromMaybe [] (pkFrames pk) ]
   pure $
     dropsOf o2 === [RetryDiscarded]
@@ -428,6 +433,7 @@ retried = ioProperty $ do
     .&&. counterexample "to the Retry's ID, with its token"
            ([ (packetDcid pk, packetToken pk) | (_, Parsed pk) <- take 1 (parseDatagram 8 (rBytes first)) ] === [(B.replicate 8 0x44, "a token")])
     .&&. counterexample "then to the server's own ID" (connPeerId c === ConnectionId (suServerId su))
+    .&&. counterexample "the token in every later Initial" (length everyInitial > 1 .&&. all (== "a token") everyInitial)
     .&&. p
 
 headMaybe :: [a] -> Maybe a

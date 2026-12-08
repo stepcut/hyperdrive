@@ -112,9 +112,50 @@ minimal role = defaultTransportParameters
   { tpInitialSourceConnectionId = Just (B.pack [1, 2, 3])
   , tpOriginalDestinationConnectionId = if role == Server then Just (B.pack [4, 5]) else Nothing }
 
+-- | Each parameter absent takes the RFC's default, written out here
+-- rather than taken from 'defaultTransportParameters', which the
+-- decoder starts from (coverage audit, the defaults).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
+-- # Transport parameters have a
+-- # default value of 0 if the transport parameter is absent, unless
+-- # otherwise stated.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
+-- # The default for this parameter is the maximum permitted UDP
+-- # payload of 65527.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
+-- # If this value is absent, a
+-- # default value of 3 is assumed (indicating a multiplier of 8).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
+-- # If this value is absent, a default of 25 milliseconds is
+-- # assumed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
+-- # If
+-- # this transport parameter is absent, a default of 2 is assumed.
 defaults :: Property
 defaults = decodeTransportParameters Client (one idInitialSourceConnectionId (B.pack [1, 2, 3]))
-             === Right (minimal Client)
+             === Right TransportParameters
+                   { tpOriginalDestinationConnectionId = Nothing
+                   , tpMaxIdleTimeout = 0
+                   , tpStatelessResetToken = Nothing
+                   , tpMaxUdpPayloadSize = 65527
+                   , tpInitialMaxData = 0
+                   , tpInitialMaxStreamDataBidiLocal = 0
+                   , tpInitialMaxStreamDataBidiRemote = 0
+                   , tpInitialMaxStreamDataUni = 0
+                   , tpInitialMaxStreamsBidi = 0
+                   , tpInitialMaxStreamsUni = 0
+                   , tpAckDelayExponent = 3
+                   , tpMaxAckDelay = 25
+                   , tpDisableActiveMigration = False
+                   , tpPreferredAddress = Nothing
+                   , tpActiveConnectionIdLimit = 2
+                   , tpInitialSourceConnectionId = Just (B.pack [1, 2, 3])
+                   , tpRetrySourceConnectionId = Nothing }
 
 one :: Word64 -> B.ByteString -> B.ByteString
 one pid value = B.concat [encodeVarint pid, encodeVarint (fromIntegral (B.length value)), value]

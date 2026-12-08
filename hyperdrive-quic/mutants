@@ -1243,3 +1243,49 @@ why: a forged Initial does not restart the idle timer (Q-7)
 why: a packet at a discarded level does not restart the idle timer (Q-7)
 - if lvl `elem` cDiscarded c then emit (Dropped KeysDiscarded) else
 + if lvl `elem` cDiscarded c then modify (\c' -> c' { cIdleFrom = now }) >> emit (Dropped KeysDiscarded) else
+
+file: src/Hyperdrive/QUIC/Connection/Types.hs
+
+why: early 1-RTT packets held: Q9's 10 (coverage audit, the defaults)
+- , csBufferedMax = 10
++ , csBufferedMax = 11
+
+why: the 1-RTT ACK timer: Q11's 20 ms
+- , csAckDelay = milliseconds 20
++ , csAckDelay = milliseconds 25
+
+why: before validation, three times what was received (RFC 9000 Section 8.1)
+- , csAmplification = 3
++ , csAmplification = 4
+
+why: the RTT before any sample: 333 ms (RFC 9002 Section 6.2.2)
+- , csInitialRtt = milliseconds 333 }
++ , csInitialRtt = milliseconds 300 }
+
+why: a datagram's size counts each packet's 16-octet tag
+- datagramSize (OutDatagram ps) = sum [ B.length (outHeader p) + B.length (outPayload p) + 16 | p <- ps ]
++ datagramSize (OutDatagram ps) = sum [ B.length (outHeader p) + B.length (outPayload p) | p <- ps ]
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: we send datagrams of 1200 octets at most
+- maxDatagram = 1200
++ maxDatagram = 1252
+
+file: src/Hyperdrive/QUIC/TransportParameters.hs
+
+why: max_udp_payload_size absent: 65527 (RFC 9000 Section 18.2)
+- , tpMaxUdpPayloadSize = 65527
++ , tpMaxUdpPayloadSize = 65000
+
+why: ack_delay_exponent absent: 3 (Section 18.2)
+- , tpAckDelayExponent = 3
++ , tpAckDelayExponent = 2
+
+why: max_ack_delay absent: 25 ms (Section 18.2)
+- , tpMaxAckDelay = 25
++ , tpMaxAckDelay = 20
+
+why: active_connection_id_limit absent: 2 (Section 18.2)
+- , tpActiveConnectionIdLimit = 2
++ , tpActiveConnectionIdLimit = 3
