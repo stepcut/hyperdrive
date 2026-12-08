@@ -68,3 +68,9 @@ why: the encoded length rounds the bits up to whole octets
 - huffmanLength bs = (B.foldl' (\t c -> t + fromIntegral (unsafeAt lengthArray (fromIntegral c))) 0 bs + 7)
 + huffmanLength bs = (B.foldl' (\t c -> t + fromIntegral (unsafeAt lengthArray (fromIntegral c))) 0 bs + 8)
 
+
+file: src/Hyperdrive/HPACK/Integer.hs
+
+why: the limit is 2^62 - 1 (RFC 9204 Section 4.1.1; coverage audit)
+- maxInteger = 2 ^ (62 :: Int) - 1
++ maxInteger = 2 ^ (61 :: Int) - 1

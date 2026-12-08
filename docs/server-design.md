@@ -290,3 +290,13 @@ untested, or tested without a mutant:
   counts from the ticker's last clock, so a deadline can be early by as
   much as the ticker is late, which makes T4's test flaky (audit,
   "Where the docs and the code disagree", item 14).
+
+## TCP_NODELAY untested (2026-12-08)
+
+The server sets `TCP_NODELAY` on each socket it accepts (`Server.hs`),
+so that small writes are not held back by Nagle's algorithm. The
+coverage audit found no test. None is written. The socket is made and
+used inside the accept loop, which no test reaches. Testing it would
+need either a hook exported from `Server.hs`, or a timing test of the
+delay Nagle adds, which needs a quiet machine. The line stays as it is,
+read in review.

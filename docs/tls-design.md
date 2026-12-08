@@ -585,3 +585,28 @@ The coverage audit's T-1, T-2 and TLS-Q1, in `hyperdrive-tls`.
 - **T10.** A TLS test client and the robustness cases, h2spec over TLS,
   the shim brought up to standard, RFC 9113 Section 9.2 and RFC 7301 in
   duvet.
+
+## The lower-priority items tested (2026-12-08)
+
+The coverage audit's last TLS items.
+- **The buffer for each session:** a receive that finds nothing
+  allocates almost nothing, and a small record is copied out of the
+  buffer rather than handed over with a new buffer made. 1,000 empty
+  receives and 400 records of 100 octets each allocate under 1 MB,
+  where a buffer each call would cost 16 and 6.5 MB. Two mutants, never
+  copying and a buffer each call; both caught.
+- **T1's bound on encrypting:** one `transportTrySend` encrypts at most
+  64 KiB of plaintext, though the socket takes all. Offered 200,000
+  octets, the calls report 65,536 three times, then 3,392. A mutant at
+  128 KiB; caught.
+- **T1's input bound,** `maxBuffered` (128 KiB), must hold part of a
+  record and then HTTP/2's largest receive, 64 KiB: under it, an upload
+  is cut off. An end-to-end upload cannot make that happen at will,
+  since the server reads as fast as the client writes and its receives
+  stay small. So a test checks the bound against `largeReceive` and a
+  record at its largest, AWS-LC's `SSL3_RT_MAX_PACKET_SIZE` (16,709
+  octets); both are exported for it. The mutant lowering it to 64 KiB
+  survived the upload and is caught by that test.
+- **An HTTP/2 upload over TLS,** 1 MiB echoed whole, had no end-to-end
+  test. The tests' HTTP/2 client now runs over TLS as well
+  (`connectTLS`), holding a lock for each call into the session.

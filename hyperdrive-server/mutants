@@ -380,3 +380,13 @@ why: content not as declared is IncompleteBody to the handler (D5)
 # started (`when hasStarted (post env [Abort sid])`). The core's
 # handlerDone resets a stream whose content was not ended (D10 case 4),
 # so without it the stream is reset all the same: the mutant survived.
+
+file: src/Hyperdrive/Server/TLS.hs
+
+why: one trySend encrypts 64 KiB at most (T1; coverage audit)
+- maxEncrypted = 65536
++ maxEncrypted = 131072
+
+why: ciphertext buffered: a receive of 64 KiB and a record (T1)
+- maxBuffered = 131072
++ maxBuffered = 65536

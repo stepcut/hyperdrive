@@ -137,9 +137,16 @@ prop_reference (Prefix n) = forAll input $ \os ->
 -- = https://www.rfc-editor.org/rfc/rfc7541#section-5.1
 -- # Integer encodings that exceed implementation limits -- in
 -- # value or octet length -- MUST be treated as decoding errors.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-4.1.1
+-- # QPACK implementations MUST be able to decode integers up to and
+-- # including 62 bits long.
 prop_limits :: Property
 prop_limits = once $ conjoin
-  [ decodeInteger 8 (encodeInteger 8 0 maxInteger) 0 === Decoded maxInteger 10
+  -- the limit itself, written out: the cases below are relative to it
+  -- (coverage audit)
+  [ maxInteger === 4611686018427387903
+  , decodeInteger 8 (encodeInteger 8 0 maxInteger) 0 === Decoded maxInteger 10
   , decodeInteger 1 (encodeInteger 1 0 maxInteger) 0 === Decoded maxInteger 10
     -- one more than the limit, with every prefix
   , conjoin [decodeInteger n (encodeInteger n 0 (maxInteger + 1)) 0 === TooLarge | n <- [1 .. 8]]

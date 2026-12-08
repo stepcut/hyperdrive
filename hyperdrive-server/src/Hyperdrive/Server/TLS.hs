@@ -11,6 +11,7 @@ module Hyperdrive.Server.TLS
   , handshakeTLS
   , openTLSSessions
   , handshakeSteps
+  , maxBuffered
   , tlsTransport
   ) where
 

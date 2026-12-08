@@ -51,6 +51,7 @@ h2Tests = testGroup "HTTP/2 over h2c (docs/http2-driver-design.md)"
   , testProperty "a dead connection's handlers are killed after the grace period (C2)" prop_deadHandlers
   , testProperty "which protocol: the preface in pieces; h2c off" prop_choice
   , testProperty "a client that stops reading: the connection ends after the write timeout" prop_stopReading
+  , testProperty "over TLS, a 1 MiB upload echoed whole" (once prop_tlsUpload)
   , knownAttacks
   ]
 
@@ -214,6 +215,24 @@ status = lookup ":status" . resHeaders
 ------------------------------------------------------------------------------
 -- the properties
 ------------------------------------------------------------------------------
+
+-- | An upload over HTTP/2 on TLS, echoed whole. (The session's input
+-- bound is checked against HTTP/2's largest receive in TLSTests: here the
+-- server reads as fast as the client writes, and its receives stay
+-- small.)
+prop_tlsUpload :: Property
+prop_tlsUpload = monadicIO $ do
+  let tls s = s { settingsTLS = Just (defaultTLSSettings (FromFile "test/data/ec.pem") (FromFile "test/data/ec.key")) }
+      body = B.pack (take 1048576 (cycle [0 .. 250]))
+  (r, errs) <- run $ withH2 tls $ \_ srv errs -> do
+    c <- connectTLS (serverPort srv)
+    sendRequest c 1 (request "POST" "/echo") False
+    _ <- forkIO (sendData c 1 body True)
+    (rs, _) <- collect c [1]
+    closeClient c
+    (,) (M.lookup 1 rs) <$> readIORef errs
+  monitor (counterexample (show (fmap (B.length . resBody) r, errs)))
+  assert (fmap resBody r == Just body && null errs)
 
 prop_kinds :: Property
 prop_kinds = once $ monadicIO $ do

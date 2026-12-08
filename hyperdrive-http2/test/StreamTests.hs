@@ -419,6 +419,19 @@ prop_streams = once $ conjoin
   , counterexample "trailers with pseudo-header fields: malformed" $
       let [b, t] = blocks [post, [(":path", "/")]]
       in aborted (snd (run (received (headers 1 False b <> headers 1 True t)))) === [(1, ResetByServer ProtocolError)]
+  -- = https://www.rfc-editor.org/rfc/rfc9113#section-10.5.1
+  -- # This setting is only advisory, so endpoints MAY choose to send field
+  -- # blocks that exceed this limit and risk the request or response being
+  -- # treated as malformed.
+  --
+  -- No 431 can answer trailers, which come after the request was given to
+  -- the application: the request is malformed, a stream error, and the
+  -- connection goes on (coverage audit)
+  , counterexample "trailers over SETTINGS_MAX_HEADER_LIST_SIZE: malformed, the connection kept" $
+      let [b, t] = blocks [post, [("x-big", B.replicate 33000 0x61)]]
+          outs = snd (run (received (headers 1 False b <> headers 1 True t)))
+      in aborted outs === [(1, ResetByServer ProtocolError)] .&&. seen outs === [SeenReset 1 ProtocolError]
+         .&&. not (closed outs)
   , counterexample "trailers before the declared length has come: content not as declared" $
       let [b, t] = blocks [post ++ [("content-length", "5")], [("x-sum", "abc")]]
       in aborted (snd (run (received (headers 1 False b <> headers 1 True t)))) === [(1, ContentNotAsDeclared)]
@@ -1231,7 +1244,11 @@ pingAnswer = Received (renderPing True "shutdown")
 
 prop_streamTimers :: Property
 prop_streamTimers = once $ conjoin
-  [ counterexample "a response the client's window holds up: CANCEL when the 5 s grace has gone without progress" $
+  [ counterexample "time given out of order does not run backwards: a timer set at an earlier time runs from the latest (coverage audit)" $
+      let [b] = blocks [base]
+          (c, _) = feedAt (serveWith defaultConfig [] "") [(5000, Received (renderPing False "12345678")), (1000, Received (rawFrame 1 1 1 (B.take 2 b)))]
+      in nextDeadline c === Just (5000 + configBlockTimeout defaultConfig)
+  , counterexample "a response the client's window holds up: CANCEL when the 5 s grace has gone without progress" $
       let [b] = blocks [base]
           (c, _) = feedAll (serveWith defaultConfig [InitialWindowSize 0] (headers 1 True b)) [respondOn 1 (ok Nothing), write 1 "abc"]
           (_, o) = feedAt (c, []) [(5000, TimedOut)]

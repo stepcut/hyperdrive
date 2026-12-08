@@ -16,7 +16,8 @@ import Hyperdrive.Semantics.Message
 import Hyperdrive.Semantics.Status (mkStatus)
 import Hyperdrive.Server
 import Control.Concurrent.QSem (signalQSem, waitQSem)
-import Hyperdrive.Server.TLS (TLSServer, handshakeSteps, newTLSServer, openTLSSessions, tlsTransport)
+import Hyperdrive.Server.HTTP2 (largeReceive)
+import Hyperdrive.Server.TLS (TLSServer, handshakeSteps, maxBuffered, newTLSServer, openTLSSessions, tlsTransport)
 import qualified Hyperdrive.TLS as TLS
 import MemoryTransport
 import Network.Socket
@@ -43,6 +44,8 @@ tlsTests = testGroup "TLS (docs/tls-design.md)"
   , testProperty "handshake steps wait for the cap's semaphore (T5; coverage audit S-1)" (once prop_handshakeCap)
   , testProperty "every connection's TLS session freed at its end: served by HTTP/1.1 or HTTP/2, failed, left or timed out mid-handshake (L-5)" (once prop_sessionsFreed)
   , testProperty "trySend over a socket that takes little: only what left reported, nothing stranded" prop_trySend
+  , testProperty "trySend encrypts 64 KiB at most a call, though the socket takes all (T1)" (once prop_trySendBound)
+  , testProperty "a session's input bound takes HTTP/2's largest receive and a record (T1)" (once prop_inputBound)
   ]
 
 tlsSettings :: Settings
@@ -481,6 +484,36 @@ sessionPair = do
 -- (what the client can decrypt covers it), never more than was offered,
 -- so the driver waits for writability while anything is held; once the
 -- socket takes everything, all of it is reported and arrives once.
+-- | One 'transportTrySend' encrypts at most 64 KiB of plaintext, so a
+-- writer offering much is not held encrypting it all before the socket
+-- is tried again (T1; coverage audit). The socket takes everything: each
+-- call reports 64 KiB, the last the rest.
+prop_trySendBound :: Property
+prop_trySendBound = ioProperty $ do
+  (s, _) <- sessionPair
+  (t, pipe) <- memoryTransport
+  tt <- tlsTransport s t
+  clientTakes pipe maxBound
+  let go offered acc
+        | all B.null offered = pure (reverse acc)
+        | length acc > 10 = pure (reverse acc)
+        | otherwise = do
+            n <- transportTrySend tt offered
+            go (dropOctets n offered) (n : acc)
+  ns <- go [B.replicate 100000 0x61, B.replicate 100000 0x62] []
+  pure (ns === [65536, 65536, 65536, 3392])
+
+-- | The session's input bound holds what a connection can have buffered
+-- at once: part of a record, and then HTTP/2's largest receive (HTTP/1.1
+-- receives 16 KiB). A record at its largest is AWS-LC's
+-- SSL3_RT_MAX_PACKET_SIZE: 16,384 octets of plaintext, 320 of overhead
+-- and a 5-octet header. Under it, an upload over HTTP/2 is cut off when
+-- a 64 KiB receive comes while part of a record is held, which an
+-- end-to-end test cannot make happen at will (T1; coverage audit).
+prop_inputBound :: Property
+prop_inputBound = counterexample (show (maxBuffered, largeReceive)) $
+  maxBuffered >= largeReceive + 16709
+
 prop_trySend :: Property
 prop_trySend =
   forAll (listOf1 piece) $ \pieces ->

@@ -1156,3 +1156,13 @@ why: Shutdown after the preface, before the client's SETTINGS: GOAWAY NO_ERROR, 
 why: with NO_ERROR
 - (AwaitingSettings, _) -> goAway c NoError
 + (AwaitingSettings, _) -> goAway c ProtocolError
+
+file: src/Hyperdrive/HTTP2/Connection.hs
+
+why: trailers over SETTINGS_MAX_HEADER_LIST_SIZE: malformed, PROTOCOL_ERROR (RFC 9113 Section 10.5.1; coverage audit)
+- ListTooLarge -> streamError c sid st ProtocolError
++ ListTooLarge -> streamError c sid st InternalError
+
+why: time never runs backwards for the core (coverage audit)
+- now = max time (cNow c0)
++ now = time

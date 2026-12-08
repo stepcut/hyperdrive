@@ -1303,3 +1303,21 @@ buffer they arrived in, outside C3's rule of copying below a quarter.
     says when it is freed: with the table all that is left, the buffer
     is freed. The mutant dropping the entry's bang is caught. (Until
     2026-12-08 this said no test could observe it.)
+
+## The coverage audit's lower-priority items (2026-12-08)
+
+- **Trailers over SETTINGS_MAX_HEADER_LIST_SIZE** reset the stream with
+  PROTOCOL_ERROR and keep the connection. No 431 can answer them: the
+  request went to the application with its head. Section 10.5.1 says a
+  field block over the limit risks "being treated as malformed", and a
+  malformed request is a stream error of that type (Section 8.1.1).
+  This was built but not written down; now it is, with a test and a
+  mutant on the code.
+- **Time never runs backwards for the core** (`now = max time (cNow
+  c0)`): a timer set by an input given an earlier time than the last
+  runs from the latest. A test, and the mutant taking the time given;
+  caught.
+- **HPACK's integer limit** is written out in its test,
+  4611686018427387903 (2^62 - 1, QPACK's limit, RFC 9204 Section
+  4.1.1). Its other cases are relative to `maxInteger`, so a change to
+  it passed them. A mutant at 2^61 - 1; caught.

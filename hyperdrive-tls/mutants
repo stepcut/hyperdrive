@@ -320,3 +320,13 @@ file: src/Hyperdrive/TLS.hs
 why: TCP output is taken whole, however long (TLS-Q1; Fable's review, GAP-3)
 - n <- fromIntegral <$> C.pendingOut s
 + n <- min 65536 . fromIntegral <$> C.pendingOut s
+
+file: src/Hyperdrive/TLS.hs
+
+why: a small record is copied out of the session's buffer, not handed over with a new one made
+- _ | n > 0 -> if fromIntegral n * 2 < size
++ _ | n > 0 -> if False
+
+why: the session's receive buffer is reused, not made for each call
+- scratch <- readIORef scratchRef
++ scratch <- BI.mallocByteString recordSize

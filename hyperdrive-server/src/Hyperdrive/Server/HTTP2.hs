@@ -9,6 +9,7 @@
 -- through the stream's own box and 'MVar'.
 module Hyperdrive.Server.HTTP2
   ( serveHTTP2
+  , largeReceive
   ) where
 
 import Control.Concurrent

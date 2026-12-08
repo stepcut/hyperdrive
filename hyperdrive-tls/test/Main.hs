@@ -9,6 +9,7 @@ import Data.Maybe (isJust)
 import Data.Word (Word16, Word8)
 import qualified Data.ByteString as B
 import Data.IORef (modifyIORef, newIORef, readIORef)
+import GHC.Conc (getAllocationCounter)
 import Data.List (sort)
 import Hyperdrive.TLS.QUIC (Suite(..), newPacketKeys, packetKeysSecret)
 import Hyperdrive.TLS
@@ -36,6 +37,7 @@ main = do
   , testProperty "a session freed: counted, freed once, unusable after (L-5)" (once prop_free)
   , testProperty "garbage after the handshake: an error and an alert" (once prop_garbage)
   , testProperty "input buffered beyond the bound is refused" (once prop_bound)
+  , testProperty "receive reuses its buffer: nothing waiting, or a small record, allocates little" (once prop_receiveAllocation)
   , testProperty "a client's KeyUpdate is answered" (once prop_keyUpdate)
   , testProperty "the server's name (SNI)" (once prop_sni)
   , testProperty "nothing in common: a no_application_protocol alert" (once prop_noProtocolAlert)
@@ -140,6 +142,31 @@ receiveAll s = go []
 ------------------------------------------------------------------------------
 -- the properties
 ------------------------------------------------------------------------------
+
+-- | A session's 16 KiB receive buffer is reused: a receive that finds
+-- nothing allocates almost nothing, and a small record's plaintext is
+-- copied out of it (an allocation of its own size), not handed over with
+-- a new buffer made (docs/tls-design.md, "a buffer for each session";
+-- coverage audit). 1,000 receives with nothing waiting, and 400 small
+-- records (all the input bound holds at once), each under 1 MB, against
+-- the 16 and 6.5 MB a buffer per call would cost.
+prop_receiveAllocation :: Property
+prop_receiveAllocation = ioProperty $ do
+  scs <- server "ec.pem" "ec.key"
+  p <- pairOrFail scs client
+  _ <- receiveAll (pServer p)
+  let measure act = do
+        start <- getAllocationCounter
+        r <- act
+        end <- getAllocationCounter
+        pure (start - end, r)
+  (idle, _) <- measure (mapM_ (const (receive (pServer p) 16384)) [1 .. 1000 :: Int])
+  mapM_ (const (send (pClient p) (B.replicate 100 0x61) >>= either (fail . show) pure)) [1 .. 400 :: Int]
+  pass (pClient p) (pServer p) []
+  (small, got) <- measure (mapM (const (receive (pServer p) 16384)) [1 .. 400 :: Int])
+  pure $ counterexample (show (idle, small)) $
+    idle < 1000000 .&&. small < 1000000
+      .&&. got === replicate 400 (Plain (B.replicate 100 0x61))
 
 prop_free :: Property
 prop_free = ioProperty $ do
