@@ -305,3 +305,78 @@ file: src/Hyperdrive/Server/Connection.hs
 why: a TLS connection's end closes the TLS transport, freeing the session (L-5)
 - writeIORef closing tls
 + pure ()
+
+file: src/Hyperdrive/Server/TLS.hs
+
+why: each handshake step waits for the cap's semaphore (T5; coverage audit S-1)
+- r <- bracket_ (waitQSem (tsSteps server)) (signalQSem (tsSteps server)) (TLS.handshake sess)
++ r <- bracket_ (pure ()) (pure ()) (TLS.handshake sess)
+
+why: the cap is the setting, not more (T5; S-1)
+- TLSServer config <$> newQSem (max 1 steps)
++ TLSServer config <$> newQSem (max 2 steps)
+
+why: a cap of 0 is taken as 1, not a server that never shakes hands (S-1)
+- TLSServer config <$> newQSem (max 1 steps)
++ TLSServer config <$> newQSem steps
+
+why: the lowest version served is TLS 1.2 (T2; coverage audit T-4)
+- , tlsMinVersion = TLS.TLS12
++ , tlsMinVersion = TLS.TLS13
+
+file: src/Hyperdrive/Server/Connection.hs
+
+why: HTTP/2 over TLS only when ALPN agreed h2: no ALPN is HTTP/1.1 (T2; coverage audit T-3)
+- (Just "h2", Just config) -> serveHTTP2 settings config timer wake tls context' app first
++ (_, Just config) -> serveHTTP2 settings config timer wake tls context' app first
+
+why: never h2c on TLS (D2, RFC 9113 Section 3.3; T-3)
+- chooseProtocol settings { settingsHTTP2 = Nothing } timer wake tls >>= \case
++ chooseProtocol settings timer wake tls >>= \case
+
+why: the first octets are awaited within the idle timeout (T-3)
+- deadline <- deadlineIn timer (timeoutIdle (settingsTimeouts settings))
++ deadline <- deadlineIn timer (timeoutHandshake (settingsTimeouts settings))
+
+why: the body timer restarts on progress (S7; coverage audit S-3)
+- | ph' == ph, ph `elem` [ReadingHead, DiscardingBody] = deadline'
++ | ph' == ph, ph `elem` [ReadingHead, ReadingBody, DiscardingBody] = deadline'
+
+why: the discard timer is total (S7; S-3)
+- | ph' == ph, ph `elem` [ReadingHead, DiscardingBody] = deadline'
++ | ph' == ph, ph `elem` [ReadingHead] = deadline'
+
+file: src/Hyperdrive/Server.hs
+
+why: at the connection limit, accepting waits (coverage audit S-2)
+- Just n -> atomically (readTVar live >>= check . (< n))
++ Just n -> atomically (readTVar live >>= check . const True)
+
+file: src/Hyperdrive/Server/Settings.hs
+
+why: S7's discard timeout is 5 s
+- , timeoutDiscard = 5 * second, timeoutWrite = 30 * second, timeoutLinger = 2 * second
++ , timeoutDiscard = 6 * second, timeoutWrite = 30 * second, timeoutLinger = 2 * second
+
+why: the connection limit is 10,000 by default
+- , settingsMaxConnections = Just 10000
++ , settingsMaxConnections = Just 1000
+
+why: a dead connection's handlers are killed after 5 s (C2, V4)
+- , settingsHandlerGrace = 5000000
++ , settingsHandlerGrace = 500000
+
+file: src/Hyperdrive/Server/HTTP2.hs
+
+why: the handler time limit after the response started resets the stream (V4)
+- | hasStarted -> post env [Abort sid]
++ | False -> post env [Abort sid]
+
+why: content not as declared is IncompleteBody to the handler (D5)
+- Failed ContentNotAsDeclared -> throwIO IncompleteBody
++ Failed ContentNotAsDeclared -> throwIO ConnectionClosed
+
+# Not mutated: the driver's Abort when a handler fails after its response
+# started (`when hasStarted (post env [Abort sid])`). The core's
+# handlerDone resets a stream whose content was not ended (D10 case 4),
+# so without it the stream is reset all the same: the mutant survived.

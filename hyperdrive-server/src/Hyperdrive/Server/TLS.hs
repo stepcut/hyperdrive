@@ -10,6 +10,7 @@ module Hyperdrive.Server.TLS
   , newTLSServer
   , handshakeTLS
   , openTLSSessions
+  , handshakeSteps
   , tlsTransport
   ) where
 
@@ -68,6 +69,11 @@ data TLSServer = TLSServer
 -- connection's end frees its session, space-leak review L-5).
 openTLSSessions :: TLSServer -> IO Int
 openTLSSessions = TLS.openSessions . tsConfig
+
+-- | The semaphore that bounds the handshake steps running at once (T5;
+-- for the tests, coverage audit S-1).
+handshakeSteps :: TLSServer -> QSem
+handshakeSteps = tsSteps
 
 -- | Load and check the listener's TLS configuration; throws if it is
 -- wrong (a key that is not the certificate's, an encrypted key). With

@@ -24,6 +24,7 @@ import Hyperdrive.Semantics.Status (mkStatus)
 import Hyperdrive.Server
 import Hyperdrive.Server.Date (formatHttpDate)
 import Hyperdrive.Server.Timer
+import qualified Hyperdrive.TLS as TLS
 import Hyperdrive.Testing.Client
 import Hyperdrive.Testing.Model
 import Hyperdrive.Testing.Session
@@ -41,6 +42,7 @@ serverTests = testGroup "hyperdrive-server"
   [ testProperty "in memory: agrees with the reference model, split at random points" prop_memory
   , testProperty "over loopback sockets: agrees with the reference model" prop_sockets
   , testProperty "timeouts by phase" prop_timeouts
+  , testProperty "the defaults are the design's (coverage audit)" (once prop_defaults)
   , testProperty "shutdown: idle at once, busy after the response, stuck ones killed" prop_shutdown
   , testProperty "handler failures and the time limit" prop_failures
   , testProperty "request bodies: 100 (Continue) on the wire, and bodies cut short" prop_bodies
@@ -243,6 +245,24 @@ prop_pinned = once $ monadicIO $ do
 -- # The 408 (Request Timeout) status code indicates that the server did
 -- # not receive a complete request message within the time that it was
 -- # prepared to wait.
+-- | The defaults, written out from the design rather than read from the
+-- code: S7's timeouts, T4's handshake, the shutdown grace (30 s), the
+-- connection limit (10,000), C2's and V4's handler grace (5 s), T2's
+-- groups and versions.
+prop_defaults :: Property
+prop_defaults = conjoin
+  [ defaultTimeouts === Timeouts { timeoutIdle = 60000000, timeoutHead = 30000000, timeoutBody = 30000000
+                                 , timeoutDiscard = 5000000, timeoutWrite = 30000000, timeoutLinger = 2000000
+                                 , timeoutHandshake = 10000000 }
+  , settingsShutdownGrace defaultSettings === 30000000
+  , settingsMaxConnections defaultSettings === Just 10000
+  , settingsHandlerGrace defaultSettings === 5000000
+  , settingsHandlerTimeLimit defaultSettings === Nothing
+  , tlsGroups tls === "X25519MLKEM768:X25519:P-256"
+  , tlsMinVersion tls === TLS.TLS12
+  , tlsMaxHandshakeSteps tls === Nothing ]
+  where tls = defaultTLSSettings (FromFile "") (FromFile "")
+
 prop_timeouts :: Property
 prop_timeouts = once $ monadicIO $ do
   results <- run $ do
@@ -274,10 +294,32 @@ prop_timeouts = once $ monadicIO $ do
         SB.sendAll s "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
         threadDelay 1000000
         B.length <$> recvAll s
-    pure (idle, partial, trickle, body, stalled)
-  let (idle, partial, trickle, body, stalled) = results
-  monitor (counterexample (show (idle, partial, trickle, body, stalled)))
+    -- a body that keeps coming, an octet each 40 ms for 0.4 s: the body
+    -- timer (0.1 s) restarts at each, so it is read whole (coverage
+    -- audit S-3)
+    let readAll' _ req = do
+          let loop = readChunk (requestBody req) >>= \c -> unless (B.null c) loop
+          loop >> ok undefined req
+    bodyTrickle <- withServer settings readAll' $ \srv -> withClient (serverPort srv) $ \s -> do
+      SB.sendAll s "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n"
+      forM_ [1 .. 10 :: Int] $ \_ -> threadDelay 40000 >> send' s "x"
+      recvAll s
+    -- a body nobody reads, discarded after the response, an octet each
+    -- 30 ms for 0.6 s: the discard timer (0.1 s) is total, so the
+    -- connection closes long before the body ends (S-3)
+    discardTrickle <- withServer settings ok $ \srv -> withClient (serverPort srv) $ \s -> do
+      SB.sendAll s "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\nx"
+      _ <- forkIO $ forM_ [1 .. 19 :: Int] $ \_ -> threadDelay 30000 >> send' s "x"
+      start <- getMonotonicSeconds
+      r <- recvAll s
+      end <- getMonotonicSeconds
+      pure (statusOf r, end - start)
+    pure (idle, partial, trickle, body, stalled, bodyTrickle, discardTrickle)
+  let (idle, partial, trickle, body, stalled, bodyTrickle, discardTrickle) = results
+  monitor (counterexample (show (idle, partial, trickle, body, stalled, bodyTrickle, discardTrickle)))
   assert (stalled > 0 && stalled < 64 * 1048576)
+  assert (statusOf bodyTrickle == "200")
+  assert (fst discardTrickle == "200" && snd discardTrickle < 0.4)
   assert (idle == "")
   assert (statusOf partial == "408")
   assert (statusOf trickle == "408")

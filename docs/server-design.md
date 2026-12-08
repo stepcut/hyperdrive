@@ -265,3 +265,28 @@ worth measuring on the machine and the load it will have.
   benchmarks. Recommended.
 - **S7.** The timeout defaults in the table above (close to nginx's and
   warp's). Recommended.
+
+## Timers, limits and defaults tested (2026-12-07)
+
+The coverage audit (S-2, S-3, and its list of defaults) found these
+untested, or tested without a mutant:
+- **S7's phases:** a body trickled for four times the body timeout is
+  read whole, since that timer restarts on progress. An unread body
+  trickled after the response is cut off at the discard timeout, since
+  that timer is total.
+- **The connection limit** has a mutant: accepting without waiting is
+  caught by the existing test.
+- **The defaults:** S7's timeouts, T4's handshake timeout, the shutdown
+  grace (30 s), the connection limit (10,000), the handler grace (5 s,
+  C2 and V4), and T2's groups and versions are written out in a test
+  from this document and tls-design.md.
+- **The HTTP/2 driver:** the handler time limit answers 503 on that
+  stream alone, or resets it once its response has started (V4).
+  Content shorter than declared is `IncompleteBody` to the handler.
+- **Not mutated:** the driver's Abort when a handler fails after its
+  response started. The core's `handlerDone` resets such a stream all
+  the same (D10 case 4), so the mutant survived and was removed.
+- **Still open, the user's call:** the timer resolution. `deadlineIn`
+  counts from the ticker's last clock, so a deadline can be early by as
+  much as the ticker is late, which makes T4's test flaky (audit,
+  "Where the docs and the code disagree", item 14).

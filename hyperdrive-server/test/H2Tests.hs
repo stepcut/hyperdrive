@@ -43,6 +43,8 @@ h2Tests = testGroup "HTTP/2 over h2c (docs/http2-driver-design.md)"
   , testProperty "many streams at once: each request's content comes back on its own stream" prop_concurrent
   , testProperty "handler failures: 500 before the response, RST_STREAM after" prop_failures
   , testProperty "a client's reset: the handler's read throws ConnectionClosed; the connection goes on" prop_reset
+  , testProperty "the handler time limit: 503, or a reset once started, on that stream alone (V4; coverage audit)" prop_timeLimit
+  , testProperty "content shorter than declared: the handler's read throws IncompleteBody (coverage audit)" prop_shortContent
   , testProperty "graceful shutdown: GOAWAY, PING, the final GOAWAY, the response, the close" prop_shutdown
   , testProperty "the core's timers: a shutdown PING unanswered, the final GOAWAY after 1 s" prop_coreTimer
   , testProperty "the grace period's end: CANCEL, GOAWAY, the handler killed" prop_forced
@@ -163,6 +165,8 @@ app lg _ req = case (methodBytes (requestMethod req), path (requestTarget req)) 
   ("GET", "/fail-after") -> respond 200 [] (ContentStream Nothing []
     (\write _ -> write "partial" >> throwIO (userError "failed after responding")))
   ("GET", "/slow") -> threadDelay 300000 >> respond 200 [] (ContentBytes "slow")
+  ("GET", "/slow-after") -> respond 200 [] (ContentStream Nothing []
+    (\write _ -> write "partial" >> threadDelay 300000 >> pure emptyFields))
   ("GET", "/stuck") -> (putMVar (logStuck lg) () >> forever (threadDelay 1000000))
                          `finally` putMVar (logKilled lg) ()
   ("POST", "/read-until-reset") -> do
@@ -287,6 +291,33 @@ prop_reset = once $ monadicIO $ do
   monitor (counterexample (show (failure, r3)))
   assert (failure == Just "ConnectionClosed")
   assert (resBody r3 == "hello")
+
+prop_timeLimit :: Property
+prop_timeLimit = once $ monadicIO $ do
+  rs <- run $ withH2 (\s -> s { settingsHandlerTimeLimit = Just 100000 }) $ \_ srv _ -> do
+    c <- connect (serverPort srv)
+    sendRequest c 1 (request "GET" "/slow") True
+    sendRequest c 3 (request "GET" "/slow-after") True
+    sendRequest c 5 (request "GET" "/") True
+    (rs, _) <- collect c [1, 3, 5]
+    closeClient c
+    pure rs
+  monitor (counterexample (show rs))
+  assert (status (rs M.! 1) == Just "503")
+  assert (status (rs M.! 3) == Just "200" && resReset (rs M.! 3) == Just InternalError)
+  assert (resBody (rs M.! 5) == "hello")
+
+prop_shortContent :: Property
+prop_shortContent = once $ monadicIO $ do
+  failure <- run $ withH2 id $ \lg srv _ -> do
+    c <- connect (serverPort srv)
+    sendRequest c 1 (request "POST" "/read-until-reset" ++ [("content-length", "10")]) False
+    sendData c 1 "abcde" True
+    failure <- waitFor 2000000 (readIORef (logReadFailure lg))
+    closeClient c
+    pure failure
+  monitor (counterexample (show failure))
+  assert (failure == Just "IncompleteBody")
 
 -- = https://www.rfc-editor.org/rfc/rfc9113#section-6.8
 -- # A server that is attempting to gracefully shut down a

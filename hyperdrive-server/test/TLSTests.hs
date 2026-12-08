@@ -3,7 +3,7 @@
 -- hyperdrive-tls over a real socket.
 module TLSTests (tlsTests) where
 
-import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay, tryReadMVar)
 import Control.Exception hiding (assert)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
@@ -15,7 +15,8 @@ import Hyperdrive.Semantics.Field (emptyFields)
 import Hyperdrive.Semantics.Message
 import Hyperdrive.Semantics.Status (mkStatus)
 import Hyperdrive.Server
-import Hyperdrive.Server.TLS (TLSServer, newTLSServer, openTLSSessions, tlsTransport)
+import Control.Concurrent.QSem (signalQSem, waitQSem)
+import Hyperdrive.Server.TLS (TLSServer, handshakeSteps, newTLSServer, openTLSSessions, tlsTransport)
 import qualified Hyperdrive.TLS as TLS
 import MemoryTransport
 import Network.Socket
@@ -38,6 +39,8 @@ tlsTests = testGroup "TLS (docs/tls-design.md)"
   , testProperty "TLS 1.3: a client with Nagle on is not held 40 ms after the handshake" (once prop_firstRequestNagle)
   , testProperty "a client's flights an octet at a time, or each after a pause: served (T10)" (once prop_slowClients)
   , testProperty "a burst of handshakes, one step at a time: all served, none refused (T5)" (once prop_burst)
+  , testProperty "the server's paths: no ALPN, no h2c on http/1.1, alerts, close_notify, shutdown, the first plaintext's timer, TLS 1.2 (coverage audit T-3, T-4)" (once prop_serverPaths)
+  , testProperty "handshake steps wait for the cap's semaphore (T5; coverage audit S-1)" (once prop_handshakeCap)
   , testProperty "every connection's TLS session freed at its end: served, failed, or left mid-handshake (L-5)" (once prop_sessionsFreed)
   , testProperty "trySend over a socket that takes little: only what left reported, nothing stranded" prop_trySend
   ]
@@ -257,6 +260,126 @@ prop_sessionsFreed = ioProperty $ do
       , counterexample "the bad record answered with an alert" (B.take 1 failed === "\x15")
       , gone === ()
       , counterexample "sessions not freed" (open === 0) ]
+
+-- The server's side of T1, T2 and T10 that the shim's tests cannot see.
+prop_serverPaths :: Property
+prop_serverPaths = ioProperty $ do
+  let get s sess = sendPlain s sess request >> B.take 15 . fst <$> recvPlainEnd 0 s sess
+  base <- withServer tlsSettings secureApp $ \server -> do
+    let port = serverPort server
+    -- (a) a client that offers no ALPN: HTTP/1.1
+    noAlpn <- withTLSClient port [] get
+    -- (b) http/1.1 agreed, then HTTP/2's preface: never HTTP/2 (D2)
+    preface <- withTLSClient port ["http/1.1"] $ \s sess -> do
+      sendPlain s sess "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+      fst <$> recvPlainEnd 0 s sess
+    -- (c) a record that does not decrypt, after the handshake: the
+    -- server's alert, which the client's session reports
+    garbage <- withTLSClient port ["http/1.1"] $ \s sess -> do
+      SB.sendAll s (B.pack ([0x17, 0x03, 0x03, 0x00, 0x20] ++ replicate 32 0xEE))
+      back <- recvToClose s
+      _ <- TLS.feed sess back
+      r <- TLS.receive sess 16384
+      pure (B.null back, isFailure r)
+    -- (e) the client's close_notify after a request it lets keep the
+    -- connection: the end of input, so the server closes at once
+    notified <- withTLSClient port ["http/1.1"] $ \s sess -> do
+      sendPlain s sess "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+      _ <- TLS.closeNotify sess
+      TLS.takeOutput sess >>= SB.sendAll s
+      (body, _) <- recvPlainEnd 0 s sess
+      pure (B.take 15 body)
+    pure (noAlpn, preface, garbage, notified)
+  -- (f) shutdown during a handshake ends it, long before its deadline
+  shutdownMid <- withServer tlsSettings secureApp $ \server -> do
+    hello <- clientHello
+    timed $ withPlainClient (serverPort server) $ \s -> do
+      SB.sendAll s (B.take 20 hello)
+      threadDelay 100000
+      _ <- forkIO (serverShutdown server)
+      recvToClose s
+  -- (g) after the handshake, the first plaintext within the idle
+  -- timeout, not the handshake's
+  let idleShort = tlsSettings { settingsTimeouts = (settingsTimeouts tlsSettings) { timeoutIdle = 200000, timeoutHandshake = 5000000 } }
+  firstPlain <- withServer idleShort secureApp $ \server ->
+    timed (withTLSClient (serverPort server) ["http/1.1"] $ \s sess -> recvPlainEnd 0 s sess)
+  -- (b) again: the start of HTTP/2's preface, then nothing, is a slow
+  -- HTTP/1.1 head (408 at the head timeout), not a preface awaited
+  let headShort = tlsSettings { settingsTimeouts = (settingsTimeouts tlsSettings) { timeoutHead = 200000, timeoutIdle = 5000000 } }
+  stalledPreface <- withServer headShort secureApp $ \server ->
+    withTLSClient (serverPort server) ["http/1.1"] $ \s sess -> do
+      sendPlain s sess "PRI * HTTP/2.0\r\n"
+      B.take 12 . fst <$> recvPlainEnd 0 s sess
+  -- (h) a ClientHello, then nothing: the server's flight, then at the
+  -- deadline the close with no alert after it
+  let shortHandshake = tlsSettings { settingsTimeouts = (settingsTimeouts tlsSettings) { timeoutHandshake = 300000 } }
+  quietEnd <- withServer shortHandshake secureApp $ \server -> withPlainClient (serverPort server) $ \s -> do
+    cfg <- TLS.newConfig (TLS.defaultConfigSettings TLS.Client) >>= either (fail . show) pure
+    sess <- TLS.newSession cfg (Just "localhost") 65536
+    _ <- TLS.handshake sess
+    TLS.takeOutput sess >>= SB.sendAll s
+    back <- recvToClose s
+    _ <- TLS.feed sess back
+    _ <- TLS.handshake sess
+    r <- TLS.receive sess 16384
+    pure (B.null back, isFailure r)
+  -- T-4: the lowest version served, TLS 1.2, end to end
+  tls12 <- withServer tlsSettings secureApp $ \server -> do
+    cfg <- TLS.newConfig (TLS.defaultConfigSettings TLS.Client) { TLS.csALPN = ["http/1.1"], TLS.csVersions = (TLS.TLS12, TLS.TLS12) }
+             >>= either (fail . show) pure
+    withPlainClient (serverPort server) $ \s -> do
+      sess <- TLS.newSession cfg (Just "localhost") 1048576
+      let shake = do
+            r <- TLS.handshake sess
+            TLS.takeOutput sess >>= SB.sendAll s
+            case r of
+              Right TLS.WantInput -> SB.recv s 65536 >>= TLS.feed sess >> shake
+              other -> pure other
+      done <- shake
+      v <- TLS.agreedVersion <$> TLS.agreed sess
+      body <- get s sess
+      pure (done, v, body)
+  let (noAlpn, preface, garbage, notified) = base
+  pure $ conjoin
+    [ counterexample "(a) no ALPN" (noAlpn === Right "HTTP/1.1 200 OK")
+    , counterexample "(b) no h2c over TLS: an HTTP/1.1 answer, not SETTINGS" (fmap (B.isPrefixOf "HTTP/1.1") preface === Right True)
+    , counterexample "(b) a stalled preface is a slow HTTP/1.1 head" (stalledPreface === Right "HTTP/1.1 408")
+    , counterexample "(c) an alert for a bad record" (garbage === Right (False, True))
+    , counterexample "(e) close_notify is the end" (notified === Right "HTTP/1.1 200 OK")
+    , counterexample "(f) shutdown mid-handshake" (snd shutdownMid < 1)
+    , counterexample "(g) the first plaintext's timer is the idle timeout" (snd firstPlain < 1.5)
+    , counterexample "(h) no alert at the handshake's deadline" (quietEnd === (False, False))
+    , counterexample "T-4: TLS 1.2" (tls12 === (Right TLS.Done, TLS.TLS12, "HTTP/1.1 200 OK")) ]
+  where
+    isFailure r = case r of
+      TLS.ReceiveFailed _ -> True
+      _ -> False
+
+-- With a cap of one step and the test holding it, a client's handshake
+-- waits; let go, it is served. A cap of 0 is taken as 1.
+prop_handshakeCap :: Property
+prop_handshakeCap = ioProperty $ do
+  let settings n = (defaultTLSSettings (FromFile "test/data/ec.pem") (FromFile "test/data/ec.key")) { tlsMaxHandshakeSteps = Just n }
+      fetch port = withTLSClient port ["http/1.1"] $ \s sess -> do
+        sendPlain s sess request
+        B.take 15 . fst <$> recvPlainEnd 0 s sess
+  one <- newTLSServer (settings 1) False
+  zero <- newTLSServer (settings 0) False
+  withTimers 10000 $ \timers -> do
+    waitQSem (handshakeSteps one)
+    (early, later) <- withOneConnection timers one $ \port -> do
+      done <- newEmptyMVar
+      _ <- forkIO (fetch port >>= putMVar done)
+      threadDelay 300000
+      early <- tryReadMVar done
+      signalQSem (handshakeSteps one)
+      later <- timeout 5000000 (takeMVar done)
+      pure (early, later)
+    fromZero <- timeout 5000000 (withOneConnection timers zero fetch)
+    pure $ conjoin
+      [ counterexample "served while the step was held" (fmap (const ()) early === Nothing)
+      , later === Just (Right "HTTP/1.1 200 OK")
+      , counterexample "a cap of 0" (fromZero === Just (Right "HTTP/1.1 200 OK")) ]
 
 -- | One connection accepted on a port of its own and served with
 -- 'serveConnectionTLS', the client given the port; done when both are.

@@ -476,6 +476,34 @@ many short connections held dead sessions between major GCs.
   are caught. The exception path has no test or mutant: no test can
   raise one mid-handshake.
 
+## The server's TLS paths tested (2026-12-07)
+
+The coverage audit found the server's side of T1, T2, T4, T5 and T10
+tested only in the shim, or not at all (T-3, T-4, S-1). Now tested end
+to end:
+- **ALPN:** a client offering none is served HTTP/1.1. With http/1.1
+  agreed, HTTP/2's preface gets an HTTP/1.1 answer. The start of the
+  preface followed by nothing is a slow HTTP/1.1 head (408 at the head
+  timeout), not a preface awaited.
+- **Alerts:** a record that does not decrypt, after the handshake, is
+  answered with an alert the client's session reports. A ClientHello
+  answered and then left at the handshake's deadline gets the close and
+  no alert.
+- **The ends:** the client's close_notify is the end of input. Shutdown
+  during a handshake ends it at once. After the handshake the first
+  plaintext must come within the idle timeout, not the handshake's.
+- **TLS 1.2,** the lowest version served, end to end.
+- **T5's cap:** with a cap of one step held by the test, a client's
+  handshake waits, and is served once it is let go; a cap of 0 is taken
+  as 1. `handshakeSteps` exports the semaphore for the test.
+- **Not tested:** a client's KeyUpdate answered through the server's
+  transport (T-3 d). The shim's test covers the answer, which leaves
+  with the next record the transport sends in any case.
+- **Mutants:** nine, on the cap, the version, ALPN, h2c and the first
+  plaintext's timer; all are caught. The alert, close_notify and
+  shutdown paths have tests but no mutant: their lines occur twice in
+  the transport, or a plausible slip there is not one line.
+
 ## Decisions in short
 
 - **T1.** TLS as a `Transport` over the socket's: decrypt what is held
