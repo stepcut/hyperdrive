@@ -1,8 +1,9 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE OverloadedStrings, ScopedTypeVariables #-}
 -- | hyperdrive-tls against itself: a client and a server session in one
 -- process, ciphertext passed between them (docs/tls-design.md, T10).
 module Main (main) where
 
+import Control.Exception (IOException, catch)
 import Data.ByteString (ByteString)
 import Data.Maybe (isJust)
 import Data.Word (Word16, Word8)
@@ -32,6 +33,7 @@ main = do
   , testProperty "data both ways, ciphertext cut anywhere" prop_data
   , testProperty "pieces gathered into records" prop_gathered
   , testProperty "close_notify is the end, not an error" (once prop_close)
+  , testProperty "a session freed: counted, freed once, unusable after (L-5)" (once prop_free)
   , testProperty "garbage after the handshake: an error and an alert" (once prop_garbage)
   , testProperty "input buffered beyond the bound is refused" (once prop_bound)
   , testProperty "a client's KeyUpdate is answered" (once prop_keyUpdate)
@@ -127,6 +129,25 @@ receiveAll s = go []
 ------------------------------------------------------------------------------
 -- the properties
 ------------------------------------------------------------------------------
+
+prop_free :: Property
+prop_free = ioProperty $ do
+  cc <- config client
+  a <- newSession cc (Just "localhost") 65536
+  b <- newSession cc (Just "localhost") 65536
+  two <- openSessions cc
+  freeSession a
+  freeSession a
+  one' <- openSessions cc
+  used <- (Right <$> handshake a) `catch` \(e :: IOException) -> pure (Left (show e))
+  stillUsable <- handshake b
+  freeSession b
+  none <- openSessions cc
+  pure $ conjoin
+    [ counterexample "two open, then one, freed twice" ((two, one') === (2, 1))
+    , counterexample "used after it was freed" (either (const True) (const False) used)
+    , counterexample "the other unaffected" (stillUsable === Right WantInput)
+    , none === 0 ]
 
 prop_handshakes :: Property
 prop_handshakes = ioProperty $ do

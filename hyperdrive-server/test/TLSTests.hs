@@ -15,7 +15,7 @@ import Hyperdrive.Semantics.Field (emptyFields)
 import Hyperdrive.Semantics.Message
 import Hyperdrive.Semantics.Status (mkStatus)
 import Hyperdrive.Server
-import Hyperdrive.Server.TLS (tlsTransport)
+import Hyperdrive.Server.TLS (TLSServer, newTLSServer, openTLSSessions, tlsTransport)
 import qualified Hyperdrive.TLS as TLS
 import MemoryTransport
 import Network.Socket
@@ -38,6 +38,7 @@ tlsTests = testGroup "TLS (docs/tls-design.md)"
   , testProperty "TLS 1.3: a client with Nagle on is not held 40 ms after the handshake" (once prop_firstRequestNagle)
   , testProperty "a client's flights an octet at a time, or each after a pause: served (T10)" (once prop_slowClients)
   , testProperty "a burst of handshakes, one step at a time: all served, none refused (T5)" (once prop_burst)
+  , testProperty "every connection's TLS session freed at its end: served, failed, or left mid-handshake (L-5)" (once prop_sessionsFreed)
   , testProperty "trySend over a socket that takes little: only what left reported, nothing stranded" prop_trySend
   ]
 
@@ -232,6 +233,50 @@ prop_large = ioProperty $ withServer tlsSettings largeApp $ \server -> do
     let (_, rest) = B.breakSubstring "\r\n\r\n" body
     pure (B.length rest - 4)
   pure (r === Right 1048576)
+
+prop_sessionsFreed :: Property
+prop_sessionsFreed = ioProperty $ do
+  server <- newTLSServer (defaultTLSSettings (FromFile "test/data/ec.pem") (FromFile "test/data/ec.key")) False
+  withTimers 10000 $ \timers -> do
+    served <- withOneConnection timers server $ \port ->
+      withTLSClient port ["http/1.1"] $ \s sess -> do
+        sendPlain s sess request
+        B.take 15 . fst <$> recvPlainEnd 0 s sess
+    -- a handshake record that does not parse
+    failed <- withOneConnection timers server $ \port -> withPlainClient port $ \s ->
+      SB.sendAll s (B.pack ([0x16, 0x03, 0x01, 0x00, 0x08] ++ replicate 8 0xEE)) >> recvToClose s
+    -- a ClientHello, then the client goes
+    gone <- withOneConnection timers server $ \port -> withPlainClient port $ \s -> do
+      cfg <- TLS.newConfig (TLS.defaultConfigSettings TLS.Client) >>= either (fail . show) pure
+      sess <- TLS.newSession cfg (Just "localhost") 65536
+      _ <- TLS.handshake sess
+      TLS.takeOutput sess >>= SB.sendAll s
+    open <- openTLSSessions server
+    pure $ conjoin
+      [ served === Right "HTTP/1.1 200 OK"
+      , counterexample "the bad record answered with an alert" (B.take 1 failed === "\x15")
+      , gone === ()
+      , counterexample "sessions not freed" (open === 0) ]
+
+-- | One connection accepted on a port of its own and served with
+-- 'serveConnectionTLS', the client given the port; done when both are.
+withOneConnection :: Timers -> TLSServer -> (PortNumber -> IO a) -> IO a
+withOneConnection timers server client = do
+  addr : _ <- getAddrInfo (Just defaultHints { addrSocketType = Stream, addrFlags = [AI_PASSIVE] }) (Just "127.0.0.1") (Just "0")
+  bracket (openSocket addr) close $ \l -> do
+    bind l (addrAddress addr)
+    listen l 1
+    port <- socketPort l
+    done <- newEmptyMVar
+    _ <- forkIO $ (do
+      (c, peer) <- accept l
+      t <- socketTransport c
+      local <- getSocketName c
+      serveConnectionTLS tlsSettings timers server t (Context peer local False) secureApp)
+      `finally` putMVar done ()
+    r <- client port
+    takeMVar done
+    pure r
 
 withPlainClient :: PortNumber -> (Socket -> IO a) -> IO a
 withPlainClient port act = do

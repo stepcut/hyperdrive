@@ -441,6 +441,41 @@ for each TLS session"): `TLS.receive` allocated 16 KiB a call, found or
 not, so the collector ran seven times as often. A buffer for each
 session, reused: HTTP/2 m1 over TLS +87%, HTTP/1.1 over TLS +40-45%.
 
+## Sessions freed at the connection's end (2026-12-07)
+
+A TLS session on TCP was freed only by its ForeignPtr's finalizer, after
+a major GC found it dead (space-leak review L-5). Its C side (the `SSL`,
+the memory BIOs at their largest, up to 128 KiB in and 64 KiB out) is
+invisible to GHC's heap accounting, so a server with a small heap and
+many short connections held dead sessions between major GCs.
+- **The fix:**
+  - `handshakeTLS` frees the session when the handshake fails, the
+    client goes, the deadline passes, or an exception ends it.
+  - The TLS transport's `transportClose` closes the socket and then
+    frees the session. `serveConnectionTLS` closes the TLS transport
+    once the handshake has given it, and the socket before.
+  - Nothing uses the session after: the HTTP/1.1 driver runs in the
+    connection's thread, and HTTP/2's handlers never touch the
+    transport.
+  - The finalizer stays as the backstop, for an asynchronous exception
+    in the moment between the handshake's end and the transport's
+    taking it.
+- **In `hyperdrive-tls`:**
+  - `freeSession` is idempotent.
+  - A session used after it was freed throws, instead of reaching
+    freed C memory.
+  - `openSessions` gives a configuration's sessions not yet freed with
+    `freeSession`. The server's tests read it through
+    `openTLSSessions`.
+- **Tests:** in `hyperdrive-tls`, two sessions are counted, freeing one
+  twice counts once, and using it afterwards throws. In the server, one
+  connection is served, one sends a bad record, and one leaves after its
+  ClientHello; no session is left open.
+- **Mutants:** three in `hyperdrive-tls` (the count, freeing twice, use
+  after freeing) and three in the server (each path that frees); all
+  are caught. The exception path has no test or mutant: no test can
+  raise one mid-handshake.
+
 ## Decisions in short
 
 - **T1.** TLS as a `Transport` over the socket's: decrypt what is held

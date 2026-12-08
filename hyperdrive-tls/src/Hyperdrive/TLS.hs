@@ -12,6 +12,7 @@ module Hyperdrive.TLS
   , defaultConfigSettings
   , Config
   , newConfig
+  , openSessions
   , TLSError(..)
     -- * Sessions
   , Session
@@ -43,7 +44,8 @@ module Hyperdrive.TLS
   ) where
 
 import Data.ByteString (ByteString)
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Control.Monad (when)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Internal as BI
 import qualified Data.ByteString.Unsafe as BU
@@ -103,7 +105,9 @@ defaultConfigSettings role = ConfigSettings
   , csCiphersuites = Nothing
   }
 
-newtype Config = Config (ForeignPtr C.Config)
+-- | The C configuration, and how many of its sessions are open: made
+-- and not yet freed with 'freeSession'.
+data Config = Config !(ForeignPtr C.Config) !(IORef Int)
 
 -- | What the library said went wrong.
 newtype TLSError = TLSError String
@@ -159,34 +163,51 @@ newConfig cs = allocaBytes errorCap $ \err -> do
           Nothing -> pure (Right ())
           Just l -> B.useAsCString l $ \lp -> withError (\e -> C.configSetCiphersuites c lp e (fromIntegral errorCap))
       ]
-    pure (Config fp <$ r)
+    open <- newIORef 0
+    pure (Config fp open <$ r)
   where
     runAll [] = pure (Right ())
     runAll (a : rest) = a >>= either (pure . Left) (const (runAll rest))
 
 -- | A session; its configuration is kept alive with it.
--- | The C session, its configuration, and the buffer 'receive' reads
--- into (one record's worth, reused until a record large enough to keep
--- it whole takes it).
-data Session = Session !(ForeignPtr C.Session) !Config !(IORef (ForeignPtr Word8))
+-- | The C session, its configuration, the buffer 'receive' reads into
+-- (one record's worth, reused until a record large enough to keep it
+-- whole takes it), and whether 'freeSession' has freed it.
+data Session = Session !(ForeignPtr C.Session) !Config !(IORef (ForeignPtr Word8)) !(IORef Bool)
 
 -- | A new session: for a client, the server's name (SNI); the bound on
 -- ciphertext received and not yet processed (T1).
 newSession :: Config -> Maybe ByteString -> Int -> IO Session
-newSession cfg@(Config cfp) name maxBuffered = withForeignPtr cfp $ \c -> do
+newSession cfg@(Config cfp open) name maxBuffered = withForeignPtr cfp $ \c -> do
   p <- maybe ($ nullPtr) B.useAsCString name $ \np -> C.sessionNew c np (fromIntegral maxBuffered)
   if p == nullPtr then ioError (userError "TLS session: out of memory") else do
     fp <- newForeignPtr C.p_sessionFree p
     scratch <- BI.mallocByteString recordSize >>= newIORef
-    pure (Session fp cfg scratch)
+    freed <- newIORef False
+    atomicModifyIORef' open (\n -> (n + 1, ()))
+    pure (Session fp cfg scratch freed)
 
 -- | Frees the session now (its secrets wiped), not when the collector
--- finds it: a QUIC server's at confirmation. It must not be used after.
+-- finds it: a QUIC server's at confirmation, any session at the end of
+-- its connection (space-leak review L-5, L-6). Freeing it again does
+-- nothing; using it after throws.
 freeSession :: Session -> IO ()
-freeSession (Session fp _ _) = finalizeForeignPtr fp
+freeSession (Session fp (Config _ open) _ freed) = do
+  first <- atomicModifyIORef' freed (\f -> (True, not f))
+  when first $ do
+    finalizeForeignPtr fp
+    atomicModifyIORef' open (\n -> (n - 1, ()))
+
+-- | The configuration's sessions made and not yet freed with
+-- 'freeSession' (those the collector frees are still counted): for
+-- tests that a connection's end frees its session.
+openSessions :: Config -> IO Int
+openSessions (Config _ open) = readIORef open
 
 withSession :: Session -> (Ptr C.Session -> IO a) -> IO a
-withSession (Session fp (Config cfp) _) act =
+withSession (Session fp (Config cfp _) _ freed) act = do
+  f <- readIORef freed
+  when f $ ioError (userError "TLS session: used after it was freed")
   -- the configuration's ALPN list is read by a callback during the
   -- handshake: alive for every call
   withForeignPtr cfp $ \_ -> withForeignPtr fp act
@@ -243,7 +264,7 @@ data Received
 -- over TLS allocated a request): a small record is copied out, one of at
 -- least half the buffer keeps it, and the session takes a new one.
 receive :: Session -> Int -> IO Received
-receive sess@(Session _ _ scratchRef) cap = withSession sess $ \s -> do
+receive sess@(Session _ _ scratchRef _) cap = withSession sess $ \s -> do
   scratch <- readIORef scratchRef
   let size = min cap recordSize
   n <- withForeignPtr scratch $ \p -> C.readPlain s p (fromIntegral size)

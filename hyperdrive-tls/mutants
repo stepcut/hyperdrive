@@ -276,3 +276,17 @@ why: csCiphersuites reaches the shim
 why: a negative alert is none
 - pure (if a < 0 then Nothing else Just (fromIntegral a))
 + pure (Just (fromIntegral a))
+
+file: src/Hyperdrive/TLS.hs
+
+why: a session freed twice is counted once (space-leak review L-5)
+- when first $ do
++ when True $ do
+
+why: a session is counted when made
+- atomicModifyIORef' open (\n -> (n + 1, ()))
++ pure ()
+
+why: a session used after it was freed throws, not reaching freed memory
+- when f $ ioError (userError "TLS session: used after it was freed")
++ when False $ ioError (userError "TLS session: used after it was freed")

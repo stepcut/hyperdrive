@@ -289,3 +289,19 @@ file: src/Hyperdrive/Server/Transport.hs
 why: TCP_QUICKACK is what sends the pending ACK at once
 - , transportAckNow        = when (os == "linux") $
 + , transportAckNow        = when False $
+
+file: src/Hyperdrive/Server/TLS.hs
+
+why: closing the TLS transport frees its session (space-leak review L-5)
+- transportClose = transportClose sock `finally` TLS.freeSession sess
++ transportClose = transportClose sock
+
+why: a handshake that fails, or a client that goes, frees its session (L-5)
+- r <$ when (isNothing r) (TLS.freeSession sess)
++ pure r
+
+file: src/Hyperdrive/Server/Connection.hs
+
+why: a TLS connection's end closes the TLS transport, freeing the session (L-5)
+- writeIORef closing tls
++ pure ()

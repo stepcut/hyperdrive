@@ -9,16 +9,18 @@ module Hyperdrive.Server.TLS
   , TLSServer
   , newTLSServer
   , handshakeTLS
+  , openTLSSessions
   , tlsTransport
   ) where
 
 import Control.Concurrent.MVar
 import Control.Concurrent.QSem
-import Control.Exception (bracket_, throwIO)
+import Control.Exception (bracket_, finally, onException, throwIO)
 import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.IORef
+import Data.Maybe (isNothing)
 import Data.Sequence (Seq, ViewL(..), viewl, (|>))
 import qualified Data.Sequence as Seq
 import Data.Word (Word64)
@@ -61,6 +63,11 @@ data TLSServer = TLSServer
   { tsConfig :: !TLS.Config
   , tsSteps  :: !QSem
   }
+
+-- | The listener's TLS sessions not yet freed (for the tests: a
+-- connection's end frees its session, space-leak review L-5).
+openTLSSessions :: TLSServer -> IO Int
+openTLSSessions = TLS.openSessions . tsConfig
 
 -- | Load and check the listener's TLS configuration; throws if it is
 -- wrong (a key that is not the certificate's, an encrypted key). With
@@ -111,9 +118,13 @@ handshakeTLS server timer wake sock deadline = firstInput
       Nothing -> wait True False >>= \case
         WakeReadable -> receive got
         _ -> pure Nothing
+    -- the session freed unless the handshake gives it to the transport
+    -- (space-leak review L-5)
     firstInput = receive $ \bs -> do
       sess <- TLS.newSession (tsConfig server) Nothing maxBuffered
-      TLS.feed sess bs >>= either (const (pure Nothing)) (const (shake sess))
+      r <- (TLS.feed sess bs >>= either (const (pure Nothing)) (const (shake sess)))
+             `onException` TLS.freeSession sess
+      r <$ when (isNothing r) (TLS.freeSession sess)
     shake sess = step
       where
         -- all of the session's output, without blocking past the deadline
@@ -140,7 +151,8 @@ handshakeTLS server timer wake sock deadline = firstInput
             Right TLS.WantInput -> flush >> receive (\bs -> TLS.feed sess bs >>= either (const (pure Nothing)) (const step))
 
 -- | The plaintext transport over the socket's, once the handshake is done
--- (exported for the tests).
+-- (exported for the tests). Closing it closes the socket, then frees the
+-- session (space-leak review L-5).
 tlsTransport :: TLS.Session -> Transport -> IO Transport
 tlsTransport sess sock = do
   -- ciphertext the socket has not taken yet, each piece with the plaintext
@@ -243,7 +255,7 @@ tlsTransport sess sock = do
         pushAll
         transportShutdownWrite sock
     , transportAbort = transportAbort sock
-    , transportClose = transportClose sock
+    , transportClose = transportClose sock `finally` TLS.freeSession sess
     }
 
 -- the pieces after the first n octets
