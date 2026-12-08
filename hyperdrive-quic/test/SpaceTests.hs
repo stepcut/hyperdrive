@@ -4,6 +4,9 @@
 module SpaceTests (spaceTests) where
 
 import qualified Data.ByteString as B
+import qualified Data.ByteString.Internal as BI
+import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
+import Foreign.Ptr (minusPtr)
 import Data.List (nub, sort, sortOn)
 import qualified Data.Set as S
 import Data.Word (Word64)
@@ -43,6 +46,7 @@ spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
     , testProperty "16 KiB past what was delivered is held, one octet more is CRYPTO_BUFFER_EXCEEDED" (once cryptoCap)
     , testProperty "overlapping pieces hold each octet once: never more than 16 KiB" (once cryptoOverlap)
     , testProperty "4096 pieces held apart, one more is CRYPTO_BUFFER_EXCEEDED" (once cryptoPieces)
+    , testProperty "each piece is a copy, holding none of its packet (space-leak review L-4)" (once cryptoCopied)
     , testProperty "data at a closed level past what was received is PROTOCOL_VIOLATION" (once cryptoClosed)
     , testProperty "closing a level with data not delivered is PROTOCOL_VIOLATION" (once cryptoUnconsumed)
     , testProperty "data to send is cut into frames at increasing offsets" prop_cryptoSend
@@ -296,6 +300,18 @@ cryptoOverlap =
        Right (_, sp) -> conjoin
          [ cryptoHeld sp === 16383
          , fmap fst (cryptoReceived 0 (B.take 1 stream) sp) === Right stream ]
+
+-- | A piece is copied as it is taken in, so that, held, it does not keep
+-- its packet's plaintext alive (L-4). Copied before it is delivered, as
+-- every piece is, a piece delivered alone is the copy itself: it shares
+-- no octet with the packet.
+cryptoCopied :: Property
+cryptoCopied =
+  let packet = B.replicate 1200 0x61
+      address bs = let (fp, _) = BI.toForeignPtr0 bs in unsafeForeignPtrToPtr fp
+      shares d = let off = address d `minusPtr` address packet in off >= 0 && off < B.length packet
+      (out, _) = unwrap (cryptoReceived 0 (B.take 100 (B.drop 50 packet)) (newSpace HandshakeSpace))
+  in out === B.replicate 100 0x61 .&&. counterexample "shares the packet" (not (shares out))
 
 -- | Q9's 4096 pieces: one-octet pieces with a gap before each. Filling
 -- the gaps joins them into one run, which makes room again.

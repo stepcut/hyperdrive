@@ -1093,8 +1093,8 @@ why: the end comes at, not after, its time
 + st | st == Closing || st == Draining, Just e <- cEnd c, now > e ->
 
 why: the end is once: the connection is then Ended
-- modify (\c' -> c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing })
-+ modify (\c' -> c' { cKeys = keys', cBuffered = [] })
+- c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing }
++ c' { cKeys = keys', cBuffered = [] }
 
 why: TLS is not acted on while closing
 - when (cState c < Closing) $ case ev of
@@ -1205,3 +1205,15 @@ file: src/Hyperdrive/QUIC/Connection/Types.hs
 why: by default a silent peer's connection ends after Q13's 30 s (space-leak review L-7)
 - csParameters = defaultTransportParameters { tpMaxIdleTimeout = 30000 }
 + csParameters = defaultTransportParameters
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: each CRYPTO piece is a copy, holding none of its packet (space-leak review L-4)
+- pieces = foldr joined (spCryptoPieces sp) [ (o, B.copy b) | (o, b) <- uncovered off' d' (spCryptoPieces sp) ]
++ pieces = foldr joined (spCryptoPieces sp) [ (o, b) | (o, b) <- uncovered off' d' (spCryptoPieces sp) ]
+
+file: src/Hyperdrive/QUIC/Keys.hs
+
+why: a packet-number bound is a number, never a chain of min and max (space-leak review L-1)
+- data Bound = Unseen | Seen {-# UNPACK #-} !Word64
++ data Bound = Unseen | Seen Word64

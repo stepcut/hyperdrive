@@ -64,6 +64,7 @@ test-suite hyperdrive-quic-tests
   build-depends:    base
                   , bytestring
                   , containers
+                  , ghc-heap
                   , hyperdrive-quic
                   , QuickCheck       >= 2.14 && < 2.18
                   , tasty            >= 1.4  && < 1.6

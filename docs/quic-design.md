@@ -4601,8 +4601,11 @@ Q-1) found that Q9's CRYPTO limits were not what the code did.
     piece at the same offset replaced a shorter one.
   - **Each piece held is a copy** (`B.copy`), not a slice of its
     packet's plaintext. Otherwise 4096 one-octet pieces would keep about
-    5 MB of packets alive (space-leak review L-4). No test or mutant
-    observes this; only a heap measurement can.
+    5 MB of packets alive (space-leak review L-4). A test sees the
+    copy: a piece delivered alone is the copy itself, and shares no
+    octet with its packet; the mutant not copying is caught. (Until
+    2026-12-08 this said no test could observe it; Fable's review of the
+    fixes pointed to the address comparison HTTP/2's test uses.)
 - **Tests:** 16,284 overlapping pieces are held as one run of 16,383
   octets and delivered whole. The test of 4096 pieces held apart shows
   that one more is refused, and that filling the gaps joins them into
@@ -4628,8 +4631,10 @@ current phase, and the highest opened with the previous keys, as
 unpacked `Word64`, so they can only ever hold a number. The reviewer's
 program measured 2,896 bytes live after 1,000, 100,000 and 1,000,000
 packets alike.
-- **Tests:** no test can see an unevaluated value, so the type is the
-  guarantee.
+- **Tests:** 100,000 packets opened, then the keys' heap walked with
+  `ghc-heap` (2026-12-08, after Fable's review of the fixes): no thunk
+  is reachable from them. The mutant making `Seen`'s field lazy is
+  caught.
 - **Mutants:** the nine mutants on these lines were rewritten for
   `below`, `lowest` and `highest`, and three were added. All 30 of
   `Keys.hs` are caught.

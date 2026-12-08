@@ -3,7 +3,10 @@
 -- and packet number, and key updates started by either side.
 module KeysTests (keysTests) where
 
+import Control.Exception (evaluate)
+import Data.List (foldl')
 import Data.Word (Word64)
+import GHC.Exts.Heap (Box(..), GenClosure(..), asBox, getClosureData)
 import Hyperdrive.QUIC.Keys
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Test.QuickCheck hiding (Discard)
@@ -34,6 +37,7 @@ keysTests = testGroup "Keys (RFC 9001 Section 6)"
   , testGroup "counters (Section 6.6)"
     [ testProperty "packets sealed count per write generation" (once sealedCount)
     , testProperty "failed decryptions count for the connection" (once failedCount)
+    , testProperty "100,000 packets opened leave no thunk in the keys (space-leak review L-1)" (once noThunks)
     ]
   ]
 
@@ -50,6 +54,27 @@ oneRtt =
 -- | 1-RTT with packets 10 to 20 opened in phase 0.
 received :: Keys
 received = foldr (\pn ks -> right (opened Current pn ks)) oneRtt [10 .. 20]
+
+-- | The lowest and highest packet numbers of a phase are updated with
+-- every packet for the connection's life; a field left lazy would grow
+-- a chain of min and max as long as the connection (L-1). No thunk is
+-- reachable from the keys, each forced as it is kept.
+noThunks :: Property
+noThunks = ioProperty $ do
+  ks <- evaluate (foldl' (\s pn -> right (opened Current pn s)) oneRtt [100000, 99999 .. 1])
+  n <- thunksIn (asBox ks)
+  pure (n === (0 :: Int))
+  where
+    thunksIn (Box a) = do
+      c <- getClosureData a
+      case c of
+        ThunkClosure{}    -> pure 1
+        APClosure{}       -> pure 1
+        SelectorClosure{} -> pure 1
+        IndClosure{indirectee = b}        -> thunksIn b
+        BlackholeClosure{indirectee = b}  -> thunksIn b
+        ConstrClosure{ptrArgs = bs}       -> sum <$> mapM thunksIn bs
+        _                 -> pure 0
 
 right :: Show e => Either e (a, b) -> a
 right = either (error . show) fst
