@@ -571,36 +571,36 @@ why: the current phase's bit uses the current keys
 + | phase /= rPhase o -> current (rCurrent o)
 
 why: previous keys only below every packet of the current phase (RFC 9001 Section 6.5)
-- | maybe False (pn <) (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
-+ | maybe False (pn <=) (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
+- | below pn (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
++ | below (pn + 1) (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
 
 why: with no packet of the current phase yet, the other bit is the next keys
-- | maybe False (pn <) (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
-+ | maybe True (pn <) (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
+- | below pn (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
++ | rLowest o == Unseen || below pn (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
 
 why: a peer's update is followed only when we could answer it
 - | wPhase o == rPhase o, Nothing <- wNext o -> NoReadKey
 + | wPhase o /= rPhase o, Nothing <- wNext o -> NoReadKey
 
 why: the highest packet opened with previous keys is kept, not the last
-- Previous -> Right (ks { kOneRtt = o { rPrevHighest = Just (maybe pn (max pn) (rPrevHighest o)) } }, [])
-+ Previous -> Right (ks { kOneRtt = o { rPrevHighest = Just pn } }, [])
+- Previous -> Right (ks { kOneRtt = o { rPrevHighest = highest pn (rPrevHighest o) } }, [])
++ Previous -> Right (ks { kOneRtt = o { rPrevHighest = Seen pn } }, [])
 
 why: a current packet below one opened with previous keys is KEY_UPDATE_ERROR (RFC 9001 Section 6.4)
-- | maybe False (pn <) (rPrevHighest o) -> Left OlderKeysAbove
+- | below pn (rPrevHighest o) -> Left OlderKeysAbove
 + | False -> Left OlderKeysAbove
 
 why: the lowest packet of the current phase is kept
-- | otherwise -> Right (ks { kOneRtt = o { rLowest = Just (maybe pn (min pn) (rLowest o))
-+ | otherwise -> Right (ks { kOneRtt = o { rLowest = Just (maybe pn (max pn) (rLowest o))
+- | otherwise -> Right (ks { kOneRtt = o { rLowest = lowest pn (rLowest o)
++ | otherwise -> Right (ks { kOneRtt = o { rLowest = highest pn (rLowest o)
 
 why: the highest packet of the current phase is kept
-- , rHighest = Just (maybe pn (max pn) (rHighest o)) } }, [])
-+ , rHighest = Just (maybe pn (min pn) (rHighest o)) } }, [])
+- , rHighest = highest pn (rHighest o) } }, [])
++ , rHighest = lowest pn (rHighest o) } }, [])
 
 why: next keys below a packet of the current phase is KEY_UPDATE_ERROR; at it, a duplicate
-- | maybe False (pn <) (rHighest o) -> Left OlderKeysAbove
-+ | maybe False (pn <=) (rHighest o) -> Left OlderKeysAbove
+- | below pn (rHighest o) -> Left OlderKeysAbove
++ | below (pn + 1) (rHighest o) -> Left OlderKeysAbove
 
 why: a second update by the peer before our ACK is KEY_UPDATE_ERROR (RFC 9001 Section 6.2)
 - | not (rAcked o), wPhase o == rPhase o -> Left ConsecutiveUpdate
@@ -611,12 +611,12 @@ why: the peer answering our update is not a second update
 + | not (rAcked o) -> Left ConsecutiveUpdate
 
 why: the old phase's packets are the ones opened with the previous keys
-- , rLowest = Just pn, rHighest = Just pn, rPrevHighest = rHighest o, rAcked = False }
-+ , rLowest = Just pn, rHighest = Just pn, rPrevHighest = Nothing, rAcked = False }
+- , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = False }
++ , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = Unseen, rAcked = False }
 
 why: after an update, the next ACK we send is still owed
-- , rLowest = Just pn, rHighest = Just pn, rPrevHighest = rHighest o, rAcked = False }
-+ , rLowest = Just pn, rHighest = Just pn, rPrevHighest = rHighest o, rAcked = True }
+- , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = False }
++ , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = True }
 
 why: an update we started is not advanced again when the peer answers
 - | wPhase o == phase' = (read', [])
@@ -1153,3 +1153,19 @@ file: src/Hyperdrive/QUIC/Keys.hs
 why: closing keeps the current 1-RTT read key, to read the peer's close (RFC 9000 Section 10.2.1)
 - , kOneRtt = o { rPrevious = Nothing, rNext = Nothing, wCurrent = Nothing, wNext = Nothing } }
 + , kOneRtt = o { rPrevious = Nothing, rCurrent = Nothing, rNext = Nothing, wCurrent = Nothing, wNext = Nothing } }
+
+# The 1-RTT bounds kept strict (space-leak review L-1)
+
+file: src/Hyperdrive/QUIC/Keys.hs
+
+why: the lowest packet number of the phase is the minimum (RFC 9001 Section 6.5)
+- Seen x -> min pn x
++ Seen x -> max pn x
+
+why: the highest is the maximum (RFC 9001 Section 6.4)
+- Seen x -> max pn x
++ Seen x -> min pn x
+
+why: below the bound is strictly below
+- Seen x -> pn < x
++ Seen x -> pn <= x

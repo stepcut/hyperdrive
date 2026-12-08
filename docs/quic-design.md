@@ -4609,3 +4609,27 @@ Q-1) found that Q9's CRYPTO limits were not what the code did.
   one run, which makes room again.
 - **Mutants:** seven replace the old one on `longer`. All 34 of
   `Space.hs` are caught.
+
+## The 1-RTT bounds kept strict (2026-12-07)
+
+The space-leak review (`docs/independent-review/space-leaks-2026-12-07.md`,
+L-1) found that `Keys` kept the lowest and highest packet numbers of the
+current phase, and the highest opened with the previous keys, as
+`Just (maybe pn (min pn) old)`.
+- The field was strict, but only the `Just` was evaluated. The number
+  inside stayed a thunk referring to the one before it, and nothing on
+  the common path forced it.
+- So every 1-RTT packet a connection received added 112 bytes, for the
+  connection's whole life: 112 MB after a million packets.
+- The first packet of the next key phase would then evaluate the whole
+  chain at once.
+
+**The fix:** the three are now a `Bound`, `Unseen` or `Seen` with a strict,
+unpacked `Word64`, so they can only ever hold a number. The reviewer's
+program measured 2,896 bytes live after 1,000, 100,000 and 1,000,000
+packets alike.
+- **Tests:** no test can see an unevaluated value, so the type is the
+  guarantee.
+- **Mutants:** the nine mutants on these lines were rewritten for
+  `below`, `lowest` and `highest`, and three were added. All 30 of
+  `Keys.hs` are caught.

@@ -67,9 +67,9 @@ data OneRtt = OneRtt
   , rPrevious :: !(Maybe KeyId)
   , rCurrent  :: !(Maybe KeyId)
   , rNext     :: !(Maybe KeyId)
-  , rLowest   :: !(Maybe Word64)   -- ^ the lowest packet number opened in the current phase
-  , rHighest  :: !(Maybe Word64)   -- ^ the highest
-  , rPrevHighest :: !(Maybe Word64) -- ^ the highest opened with the previous keys
+  , rLowest   :: !Bound            -- ^ the lowest packet number opened in the current phase
+  , rHighest  :: !Bound            -- ^ the highest
+  , rPrevHighest :: !Bound         -- ^ the highest opened with the previous keys
   , rAcked    :: !Bool             -- ^ we sent an ACK in a 1-RTT packet since the read phase advanced
   , wPhase    :: !Bool
   , wCurrent  :: !(Maybe KeyId)
@@ -77,9 +77,29 @@ data OneRtt = OneRtt
   , wSealed   :: !Word64           -- ^ packets sealed with the current write key
   } deriving (Eq, Show)
 
+-- | A packet number seen so far, or none. Its number is strict, so a
+-- bound updated with every packet for a connection's life is always a
+-- number, never a chain of 'min' and 'max' (space-leak review L-1).
+data Bound = Unseen | Seen {-# UNPACK #-} !Word64
+  deriving (Eq, Show)
+
+-- | Whether a packet number is below the bound; never, with none.
+below :: Word64 -> Bound -> Bool
+below pn b = case b of
+  Seen x -> pn < x
+  Unseen -> False
+
+lowest, highest :: Word64 -> Bound -> Bound
+lowest pn b = Seen (case b of
+  Seen x -> min pn x
+  Unseen -> pn)
+highest pn b = Seen (case b of
+  Seen x -> max pn x
+  Unseen -> pn)
+
 noKeys :: Keys
 noKeys = Keys (Nothing, Nothing) (Nothing, Nothing)
-              (OneRtt False Nothing Nothing Nothing Nothing Nothing Nothing True False Nothing Nothing 0) 0
+              (OneRtt False Nothing Nothing Nothing Unseen Unseen Unseen True False Nothing Nothing 0) 0
 
 ------------------------------------------------------------------------
 -- Installing and discarding
@@ -184,7 +204,7 @@ chooseRead lvl phase pn ks = case lvl of
   HandshakeSpace -> current (fst (kHandshake ks))
   ApplicationSpace
     | phase == rPhase o -> current (rCurrent o)
-    | maybe False (pn <) (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
+    | below pn (rLowest o) -> maybe NoReadKey (`ReadWith` Previous) (rPrevious o)
     -- the peer's update is only followed once we could answer it
     | wPhase o == rPhase o, Nothing <- wNext o -> NoReadKey
     | otherwise -> maybe NoReadKey (`ReadWith` Next) (rNext o)
@@ -219,19 +239,19 @@ data KeyUpdateError
 -- # KEY_UPDATE_ERROR.
 opened :: Generation -> Word64 -> Keys -> Either KeyUpdateError (Keys, [KeyAction])
 opened gen pn ks = case gen of
-  Previous -> Right (ks { kOneRtt = o { rPrevHighest = Just (maybe pn (max pn) (rPrevHighest o)) } }, [])
+  Previous -> Right (ks { kOneRtt = o { rPrevHighest = highest pn (rPrevHighest o) } }, [])
   Current
-    | maybe False (pn <) (rPrevHighest o) -> Left OlderKeysAbove
-    | otherwise -> Right (ks { kOneRtt = o { rLowest = Just (maybe pn (min pn) (rLowest o))
-                                           , rHighest = Just (maybe pn (max pn) (rHighest o)) } }, [])
+    | below pn (rPrevHighest o) -> Left OlderKeysAbove
+    | otherwise -> Right (ks { kOneRtt = o { rLowest = lowest pn (rLowest o)
+                                           , rHighest = highest pn (rHighest o) } }, [])
   Next
-    | maybe False (pn <) (rHighest o) -> Left OlderKeysAbove
+    | below pn (rHighest o) -> Left OlderKeysAbove
     -- only when the peer starts it: answering ours is not an update
     | not (rAcked o), wPhase o == rPhase o -> Left ConsecutiveUpdate
     | otherwise ->
         let phase' = not (rPhase o)
             read' = o { rPhase = phase', rPrevious = rCurrent o, rCurrent = rNext o, rNext = Nothing
-                      , rLowest = Just pn, rHighest = Just pn, rPrevHighest = rHighest o, rAcked = False }
+                      , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = False }
             -- the peer started it: we answer under new keys too (RFC 9001
             -- Section 6.2), before any packet acknowledging this one
             (o', writeActions)
