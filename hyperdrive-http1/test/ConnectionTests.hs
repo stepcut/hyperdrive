@@ -5,7 +5,11 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
 import Data.Char (toLower)
-import Data.List (isPrefixOf)
+import Control.Exception (evaluate)
+import Data.List (isPrefixOf, sort)
+import GHC.Conc (getAllocationCounter)
+import HeadTests (genInput, tight)
+import Hyperdrive.HTTP1.Head (Limits(..), defaultLimits)
 import Data.Maybe (fromJust)
 import Hyperdrive.HTTP1.Connection
 import Hyperdrive.Semantics.Field
@@ -27,6 +31,9 @@ connectionTests = testGroup "Connection (step)"
   , testProperty "the same however the input is split" prop_splitting
   , testProperty "damaged input: responses stay well formed, and splitting does not matter" prop_damaged
   , testProperty "agrees with a reference model reading the whole input at once" prop_model
+  , testProperty "heads in pieces: the same at every piece as all of it at once (L-14)" (prop_heldHeads defaultLimits)
+  , testProperty "the same with tight limits, where a limit and a bad octet compete" (prop_heldHeads tight)
+  , testProperty "a 32 KiB head an octet at a time: allocation linear, not quadratic (L-14)" (once prop_dripAllocation)
   , testProperty "persistence and closing" prop_persistence
   , testProperty "100 (Continue)" prop_continue
   , testProperty "requests the core rejects itself" prop_rejections
@@ -35,6 +42,49 @@ connectionTests = testGroup "Connection (step)"
   , testProperty "responses" prop_responses
   , testProperty "timeouts, shutdown and misuse" prop_events
   ]
+
+-- | The core given a head in pieces, against the core given all of it
+-- so far in one receive (which never holds octets, and so joins them
+-- all), after every piece: the same outputs and phase, up to the first
+-- piece at which the head ends or is refused. Pieces of one octet are
+-- common, as a client dripping its head sends them.
+prop_heldHeads :: Limits -> Property
+prop_heldHeads limits = withMaxSuccess 2000 $ forAll genInput $ \s ->
+  forAll (frequency [ (2, sort <$> listOf (choose (1, B.length s)))
+                    , (1, pure [1 .. B.length s]) ]) $ \cuts ->
+    let config = defaultConfig { configHeadLimits = limits }
+        ends = dedupe (filter (> 0) cuts ++ [B.length s])
+        pieces = zipWith (\a b -> B.take (b - a) (B.drop a s)) (0 : ends) ends
+        observe (c, outs) = (show outs, phase c)
+        inPieces = drop 1 (scanl (\(c, _) p -> step (Received p) c) (newConn config, []) pieces)
+        atOnce = [ step (Received (B.take e s)) (newConn config) | e <- ends ]
+        upToEnd = takeUntil ((/= show [NeedInput]) . fst) (map observe atOnce)
+    in counterexample (show (s, ends)) $
+         take (length upToEnd) (map observe inPieces) === upToEnd
+  where
+    dedupe (a : b : rest) | a == b = dedupe (b : rest)
+    dedupe (a : rest) = a : dedupe rest
+    dedupe [] = []
+    takeUntil p xs = let (before, rest) = break p xs in before ++ take 1 rest
+
+-- | Before L-14 the buffer was copied on every receive: this head cost
+-- 534 MB here. Held, and joined once a line, it costs 19 MB, about 580
+-- octets for each octet received (a step, its outputs, the piece's copy
+-- and its merges); the bound leaves room above that and far below the
+-- quadratic cost.
+prop_dripAllocation :: Property
+prop_dripAllocation = ioProperty $ do
+  let s = "GET / HTTP/1.1\r\nHost: a\r\nX-Long: " <> B.replicate 32000 0x61 <> "\r\n\r\n"
+      octets = [ B.singleton (B.index s i) | i <- [0 .. B.length s - 1] ]
+  _ <- evaluate (sum (map B.length octets))
+  start <- getAllocationCounter
+  (c, outs) <- evaluate (foldl' (\(c0, _) o -> let r@(c1, outs1) = step (Received o) c0 in c1 `seq` length outs1 `seq` r)
+                                (newConn defaultConfig, []) octets)
+  _ <- evaluate (length (show outs))
+  end <- getAllocationCounter
+  let used = start - end
+  pure $ counterexample (show used) $
+    (used < 64000000) .&&. phase c === WaitingForApplication .&&. take 10 (show outs) === "[NewReques"
 
 
 ------------------------------------------------------------------------------

@@ -171,6 +171,13 @@ data Conn = Conn
 
 data RequestSide
   = AwaitingHead !Int        -- ^ how far the buffer has been searched for the end of a head
+  | HeadHeld !Int !Int ![ByteString] !Int
+    -- ^ a head found incomplete, and octets received since, held
+    -- without joining them to the buffer, since none of them can end it
+    -- or show an error (space-leak review L-14): how far the buffer was
+    -- searched, the length the buffer and the octets held can reach
+    -- ('quietLength'), the pieces held (newest first, see 'hold'), and
+    -- that length so far
   | InBody !Body !Bool       -- ^ the body, and whether a 'WantBody' is waiting for an answer
   | Discarding !Body !Word64 -- ^ the body, and how much more may be discarded
   | RequestDone
@@ -199,6 +206,7 @@ phase c
   | otherwise = case cRequest c of
       AwaitingHead _ | B.null (cBuffer c) -> Idle
                      | otherwise          -> ReadingHead
+      HeadHeld{}      -> ReadingHead
       InBody _ True   -> ReadingBody
       Discarding _ _  -> DiscardingBody
       _               -> WaitingForApplication
@@ -210,9 +218,18 @@ phase c
 step :: Input -> Conn -> (Conn, [Output])
 step _ c | cClosed c = result c []
 step input c = case input of
-  Received bs -> advance c { cBuffer = if B.null (cBuffer c) then bs else cBuffer c <> bs }
+  Received bs -> case cRequest c of
+    -- octets that can neither end the head nor show an error, held: the
+    -- buffer is not copied on every receive (L-14)
+    HeadHeld searched quiet pieces len
+      | len' <= quiet, B.all (\w -> w /= 0x0D && w /= 0x0A) bs ->
+          result c { cRequest = HeadHeld searched quiet (hold (B.copy bs) pieces) len' } [NeedInput]
+      | otherwise -> advance (joinHeld bs c)
+      where len' = len + B.length bs
+    _ -> advance c { cBuffer = if B.null (cBuffer c) then bs else cBuffer c <> bs }
   PeerClosed -> case cRequest c of
     AwaitingHead _ -> close c []
+    HeadHeld{}     -> close c []
     _              -> advance c { cPeerClosed = True }
   Shutdown -> case phase c of
     Idle -> close c []
@@ -259,6 +276,7 @@ step input c = case input of
 advance :: Conn -> (Conn, [Output])
 advance c = case cRequest c of
   AwaitingHead searched -> readHead searched c
+  HeadHeld{}            -> advance (joinHeld B.empty c)
   InBody body True      -> readBody body c
   InBody _ False        -> result c []
   Discarding body left  -> discard body left c
@@ -273,7 +291,9 @@ readHead searched c =
   case parseRequestHead (configHeadLimits (cConfig c)) searched (cBuffer c) of
     HeadIncomplete n
       | cPeerClosed c -> close c []
-      | otherwise     -> result c { cRequest = AwaitingHead n } [NeedInput]
+      -- nothing yet: idle, not reading a head
+      | B.null (cBuffer c) -> result c { cRequest = AwaitingHead n } [NeedInput]
+      | otherwise     -> result c { cRequest = HeadHeld n (quietLength (configHeadLimits (cConfig c)) (cBuffer c)) [] (B.length (cBuffer c)) } [NeedInput]
     HeadError e -> reject (headErrorStatus e) c
     HeadComplete raw used -> case startRequest (cConfig c) raw of
       Left status -> reject status c
@@ -283,6 +303,24 @@ readHead searched c =
                     , cRequest = maybe RequestDone (\b -> InBody b False) body
                     , cExchange = Just ex }
                   [NewRequest h]
+
+-- | A piece held, merged with the newer pieces before it while they are
+-- no longer than it: the pieces held halve in length from the oldest,
+-- so there are few of them however small the receives, and each octet
+-- is copied once for each doubling. Each piece is a copy, holding no
+-- receive buffer.
+hold :: ByteString -> [ByteString] -> [ByteString]
+hold new (newest : older)
+  | B.length newest <= B.length new = hold (newest <> new) older
+hold new pieces = new : pieces
+
+-- | The pieces held joined to the buffer, with what was just received,
+-- once: the head's search resumes where it stopped.
+joinHeld :: ByteString -> Conn -> Conn
+joinHeld bs c = case cRequest c of
+  HeadHeld searched _ pieces _ ->
+    c { cBuffer = B.concat (cBuffer c : reverse (bs : pieces)), cRequest = AwaitingHead searched }
+  _ -> c
 
 -- | Everything about a request head that can make it unacceptable,
 -- giving the head, its body, whether it expects 100 (Continue), and

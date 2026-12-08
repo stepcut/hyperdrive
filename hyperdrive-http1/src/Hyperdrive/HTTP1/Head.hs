@@ -15,6 +15,7 @@ module Hyperdrive.HTTP1.Head
   , HeadResult(..)
   , HeadError(..)
   , parseRequestHead
+  , quietLength
   , headErrorStatus
     -- * Field lines, also used for trailer sections
   , parseFieldLine
@@ -176,11 +177,7 @@ parseRequestHead limits searched input
         -> Just (HeadComplete (RawRequestHead method target (HttpVersion 1 minor) fields) (B.length input - B.length after))
       _ -> Nothing
     fromStart = B.drop start input
-    -- the empty lines before the request line
-    !start = skipEmptyLines 0
-    skipEmptyLines i
-      | B.take 2 (B.drop i input) == "\r\n" = skipEmptyLines (i + 2)
-      | otherwise                          = i
+    !start = emptyLinesBefore input
     -- the index of the CRLF CRLF that ends the head, at or after i
     findEnd !i = (+ i) <$> indexCRLFCRLF (B.drop i input)
     parseHead head' consumed =
@@ -211,6 +208,31 @@ parseRequestHead limits searched input
              fields <- mapM parseFieldLine fieldLines
              Right (RawRequestHead method target (HttpVersion 1 minor) (reverse fields))
 
+
+-- | The length of the empty lines before the request line.
+emptyLinesBefore :: ByteString -> Int
+emptyLinesBefore input = go 0
+  where
+    go i | B.take 2 (B.drop i input) == "\r\n" = go (i + 2)
+         | otherwise                          = i
+
+-- | For input a head was found incomplete in: the length it can grow to
+-- by octets that are neither CR nor LF and still be incomplete, with no
+-- error, as 'firstHeadError' finds them. Such octets end no line and
+-- show no bare CR or LF, so only a limit can be passed: the request
+-- line's, while it is unfinished, and then the field section's. If the
+-- input ends in CR, its own length: the next octet shows a bare CR or
+-- ends a line. The connection holds such octets without parsing them
+-- (space-leak review L-14).
+quietLength :: Limits -> ByteString -> Int
+quietLength limits input
+  | not (B.null input), B.last input == 0x0D = B.length input
+  | otherwise = case indexCRLF fromStart of
+      Nothing -> start + maxRequestLine limits
+      Just k  -> start + k + 2 + maxFieldSection limits
+  where
+    fromStart = B.drop start input
+    start = emptyLinesBefore input
 
 -- | The first error in a head, or in as much of it as has arrived (from
 -- the request line on), in the order a reader receiving it one octet at

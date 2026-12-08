@@ -1,5 +1,5 @@
 {-# LANGUAGE OverloadedStrings, PatternSynonyms, QuasiQuotes #-}
-module HeadTests (headTests) where
+module HeadTests (headTests, genInput, tight) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B

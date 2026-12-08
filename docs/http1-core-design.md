@@ -521,3 +521,46 @@ Content-Length with Transfer-Encoding, and the rest above).
 Not done: proxies in front of hyperdrive (nginx, HAProxy, Envoy, Caddy
 from nixpkgs), each forwarding the same payloads, to check that the
 requests reaching hyperdrive are the ones the proxy meant to forward.
+
+## A head received in pieces, joined once a line (2026-12-07)
+
+`step` joined every receive to the buffer (`cBuffer c <> bs`). The search
+for the head's end and `firstHeadError` resume where they stopped
+(2026-12-01), but the join copied everything buffered on every receive,
+so a head that arrives in small pieces cost O(n²) in allocation: 534 MB
+for a 32 KiB head one octet at a time (space-leak review L-14). Live
+memory stayed within the limits; the cost was GC and CPU, driven by a
+client dripping its head within the head timeout.
+- **The fix:** once a head is found incomplete, the core is in
+  `HeadHeld`. A piece is held, not joined, when it has no CR or LF and
+  the length stays within `quietLength`:
+  - the request line's limit while it is unfinished, then the field
+    section's;
+  - no room at all when the buffer ends in CR, since the next octet
+    shows a bare CR or ends a line.
+
+  Such octets cannot end the head or show an error, so parsing them
+  later gives the same result at the same octet. Any other piece, or
+  the peer's close, joins the pieces held to the buffer once, and the
+  search resumes as before.
+- **Held pieces:** each is copied, holding no receive buffer. A piece is
+  merged with the newer pieces before it while they are no longer than
+  it, so they halve in length from the oldest. A few dozen pieces stay
+  however small the receives.
+- **Cost:** at most one join a line, plus the merges. The same head now
+  allocates 19 MB, about 580 octets for each octet received, most of it
+  the step itself. A head in one read is unchanged: nothing was
+  buffered, so nothing is joined.
+- **Tests:**
+  - A differential test, with the default and the tight limits, gives
+    the core generated heads and near misses in random pieces or one
+    octet at a time. After every piece it compares the core's outputs
+    and phase with a fresh core given all the input so far in one
+    receive, which holds nothing. They must agree up to the piece at
+    which the head ends or is refused.
+  - An allocation bound of 64 MB for the 32 KiB head one octet at a
+    time.
+- **Mutants:** nine, on each limit, the CR and LF checks, the order of
+  merging and joining, and an empty buffer staying idle; all are caught.
+  The mutant on skipping empty lines was rewritten for
+  `emptyLinesBefore`, which `quietLength` shares with the parser.

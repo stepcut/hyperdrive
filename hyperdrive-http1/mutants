@@ -85,8 +85,8 @@ why: a bare CR is invalid (RFC 9112 Section 2.2)
 + | False = Left BareCarriageReturn
 
 why: empty lines before the request line are ignored (RFC 9112 Section 2.2)
-- | B.take 2 (B.drop i input) == "\r\n" = skipEmptyLines (i + 2)
-+ | False = skipEmptyLines (i + 2)
+- go i | B.take 2 (B.drop i input) == "\r\n" = go (i + 2)
++ go i | False = go (i + 2)
 
 why: the search resumes three octets back, in case the CRLF CRLF straddles two reads
 - case findEnd (max start (searched - 3)) of
@@ -672,3 +672,43 @@ why: a resumed search may find a CRLF CRLF that started in the earlier input
 why: trailer lines are field lines, with the same strictness as the head
 - fieldLine l = checkLine l >> parseFieldLine l
 + fieldLine l = parseFieldLine l
+
+file: src/Hyperdrive/HTTP1/Head.hs
+
+why: octets past an unfinished request line's limit are not held (space-leak review L-14)
+- Nothing -> start + maxRequestLine limits
++ Nothing -> start + maxRequestLine limits + 1
+
+why: octets past the field section's limit are not held (L-14)
+- Just k  -> start + k + 2 + maxFieldSection limits
++ Just k  -> start + k + 3 + maxFieldSection limits
+
+why: after a CR, nothing is held: the next octet shows a bare CR or ends a line (L-14)
+- | not (B.null input), B.last input == 0x0D = B.length input
++ | False = B.length input
+
+file: src/Hyperdrive/HTTP1/Connection.hs
+
+why: a CR is never held (L-14)
+- | len' <= quiet, B.all (\w -> w /= 0x0D && w /= 0x0A) bs ->
++ | len' <= quiet, B.all (\w -> w /= 0x0A) bs ->
+
+why: an LF is never held (L-14)
+- | len' <= quiet, B.all (\w -> w /= 0x0D && w /= 0x0A) bs ->
++ | len' <= quiet, B.all (\w -> w /= 0x0D) bs ->
+
+why: nothing past the quiet length is held (L-14)
+- | len' <= quiet, B.all
++ | len' <= quiet + 1, B.all
+
+why: held pieces are merged oldest first (L-14)
+- | B.length newest <= B.length new = hold (newest <> new) older
++ | B.length newest <= B.length new = hold (new <> newest) older
+
+why: held pieces are joined oldest first, what was just received last (L-14)
+- c { cBuffer = B.concat (cBuffer c : reverse (bs : pieces)), cRequest = AwaitingHead searched }
++ c { cBuffer = B.concat (cBuffer c : bs : reverse pieces), cRequest = AwaitingHead searched }
+
+why: with nothing buffered the connection is idle, not reading a head (L-14)
+- | B.null (cBuffer c) -> result c { cRequest = AwaitingHead n } [NeedInput]
++ | False -> result c { cRequest = AwaitingHead n } [NeedInput]
