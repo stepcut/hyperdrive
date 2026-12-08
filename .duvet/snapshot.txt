@@ -1324,6 +1324,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]: For this
     TEXT[!MAY]:    reason, endpoints MAY discard packets rather than immediately close
     TEXT[!MAY]:    if errors are detected in packets that lack authentication.
+    TEXT[test]: An endpoint that has no state for the connection does not
+    TEXT[test]:    enter a closing or draining period on sending a CONNECTION_CLOSE
+    TEXT[test]:    frame.
 
   SECTION: [Stateless Reset](#section-10.3)
     TEXT[!MAY]: An
@@ -1894,18 +1897,27 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    for one in every 16 connection IDs, in order to ensure that QUIC
     TEXT[!MUST]:    connections that disable the spin bit are commonly observed on the
     TEXT[!MUST]:    network.
-    TEXT[!MUST]:    When the spin bit is disabled, endpoints MAY set the spin bit to any
-    TEXT[!MUST]:    value and MUST ignore any incoming value.
-    TEXT[!SHOULD]: It is RECOMMENDED that
-    TEXT[!SHOULD]:    endpoints set the spin bit to a random value either chosen
-    TEXT[!SHOULD]:    independently for each packet or chosen independently for each
-    TEXT[!SHOULD]:    connection ID.
+    TEXT[!MUST,test]:    When the spin bit is disabled, endpoints MAY set the spin bit to any
+    TEXT[!MUST,test]:    value and MUST ignore any incoming value.
+    TEXT[!SHOULD,implementation]: It is RECOMMENDED that
+    TEXT[!SHOULD,implementation]:    endpoints set the spin bit to a random value either chosen
+    TEXT[!SHOULD,implementation]:    independently for each packet or chosen independently for each
+    TEXT[!SHOULD,implementation]:    connection ID.
 
   SECTION: [Transport Parameter Definitions](#section-18.2)
+    TEXT[test]: Transport parameters have a
+    TEXT[test]:    default value of 0 if the transport parameter is absent, unless
+    TEXT[test]:    otherwise stated.
     TEXT[!MUST]: This transport parameter MUST NOT be sent
     TEXT[!MUST]:       by a client but MAY be sent by a server.
+    TEXT[test]:       The default for this parameter is the maximum permitted UDP
+    TEXT[test]:       payload of 65527.
+    TEXT[test]: If this value is absent, a
+    TEXT[test]:       default value of 3 is assumed (indicating a multiplier of 8).
     TEXT[!SHOULD]: This value
     TEXT[!SHOULD]:       SHOULD include the receiver's expected delays in alarms firing.
+    TEXT[test]: If this value is absent, a default of 25 milliseconds is
+    TEXT[test]:       assumed.
     TEXT[!MUST]: An endpoint that receives this transport
     TEXT[!MUST]:       parameter MUST NOT use a new local address when sending to the
     TEXT[!MUST]:       address that the peer used during the handshake.
@@ -1925,6 +1937,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]: An
     TEXT[!MUST,implementation,test]:       endpoint that receives a value less than 2 MUST close the
     TEXT[!MUST,implementation,test]:       connection with an error of type TRANSPORT_PARAMETER_ERROR.
+    TEXT[test]: If
+    TEXT[test]:       this transport parameter is absent, a default of 2 is assumed.
     TEXT[!MUST,exception]:    A client MUST NOT include any server-only transport parameter:
     TEXT[!MUST,exception]:    original_destination_connection_id, preferred_address,
     TEXT[!MUST,exception]:    retry_source_connection_id, or stateless_reset_token.
@@ -6367,9 +6381,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9113
     TEXT[!MAY]:    type ENHANCE_YOUR_CALM.
 
   SECTION: [Limits on Field Block Size](#section-10.5.1)
-    TEXT[!MAY]:    This setting is only advisory, so endpoints MAY choose to send field
-    TEXT[!MAY]:    blocks that exceed this limit and risk the request or response being
-    TEXT[!MAY]:    treated as malformed.
+    TEXT[!MAY,test]:    This setting is only advisory, so endpoints MAY choose to send field
+    TEXT[!MAY,test]:    blocks that exceed this limit and risk the request or response being
+    TEXT[!MAY,test]:    treated as malformed.
     TEXT[!MUST]: The field block MUST be processed to ensure a consistent
     TEXT[!MUST]:    connection state, unless the connection is closed.
 
@@ -7273,8 +7287,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9204
     TEXT[!MUST]:    instructions on the encoder stream.
 
   SECTION: [Prefixed Integers](#section-4.1.1)
-    TEXT[!MUST]:    QPACK implementations MUST be able to decode integers up to and
-    TEXT[!MUST]:    including 62 bits long.
+    TEXT[!MUST,test]:    QPACK implementations MUST be able to decode integers up to and
+    TEXT[!MUST,test]:    including 62 bits long.
 
   SECTION: [Encoder and Decoder Streams](#section-4.2)
     TEXT[!MUST]: Each endpoint
