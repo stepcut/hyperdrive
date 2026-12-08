@@ -26,6 +26,7 @@ module Hyperdrive.QUIC.Space
   , ackReceived
   , AckError(..)
     -- * CRYPTO
+  , maxAckOnly
   , maxCryptoBuffer
   , maxCryptoPieces
   , CryptoError(..)
@@ -41,6 +42,8 @@ module Hyperdrive.QUIC.Space
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.Map.Strict as M
+import Data.Sequence (Seq, ViewL(..), (|>))
+import qualified Data.Sequence as Seq
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Frame (AckRange, Frame(..))
 import Hyperdrive.QUIC.Time
@@ -60,6 +63,7 @@ data Space = Space
     -- sent
   , spNext            :: !Word64
   , spSent            :: !(M.Map Word64 SentPacket)
+  , spAckOnly         :: !(Seq Word64)                     -- ^ ACK-only packets sent, oldest first, at most 'maxAckOnly'
   , spLargestAcked    :: !(Maybe Word64)                   -- ^ for the packet number's length (RFC 9000 Section 17.1)
     -- CRYPTO
   , spCryptoIn        :: !Word64                     -- ^ delivered to TLS up to here
@@ -70,7 +74,7 @@ data Space = Space
   } deriving (Eq, Show)
 
 newSpace :: SpaceKind -> Space
-newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Nothing 0 M.empty B.empty 0 False
+newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Seq.empty Nothing 0 M.empty B.empty 0 False
 
 ------------------------------------------------------------------------
 -- Received packets
@@ -205,11 +209,24 @@ nextPacketNumber = spNext
 largestAcked :: Space -> Maybe Word64
 largestAcked = spLargestAcked
 
--- | A packet was sent with the next packet number.
+-- | Q9: the newest 1000 ACK-only packets sent are tracked; older ones
+-- are forgotten, since they are never resent. Without the limit, a peer
+-- that sends PINGs and acknowledges nothing grows the sent packets
+-- without end (coverage audit Q-2, space-leak review L-2).
+maxAckOnly :: Int
+maxAckOnly = 1000
+
+-- | A packet was sent with the next packet number. An ACK-only packet
+-- past the newest 'maxAckOnly' pushes the oldest one out.
 packetSent :: Time -> Bool -> Maybe Bool -> Space -> Space
-packetSent now eliciting phase sp = sp
-  { spNext = spNext sp + 1
-  , spSent = M.insert (spNext sp) (SentPacket (spNext sp) now eliciting phase) (spSent sp) }
+packetSent now eliciting phase sp =
+  let pn = spNext sp
+      sent = M.insert pn (SentPacket pn now eliciting phase) (spSent sp)
+      queued = if eliciting then spAckOnly sp else spAckOnly sp |> pn
+      (ackOnly, sent') = case Seq.viewl queued of
+        oldest :< rest | Seq.length queued > maxAckOnly -> (rest, M.delete oldest sent)
+        _ -> (queued, sent)
+  in pn `seq` sp { spNext = pn + 1, spSent = sent', spAckOnly = ackOnly }
 
 data AckError = AcknowledgedUnsent !Word64
   deriving (Eq, Show)

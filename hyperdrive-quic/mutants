@@ -1169,3 +1169,23 @@ why: the highest is the maximum (RFC 9001 Section 6.4)
 why: below the bound is strictly below
 - Seen x -> pn < x
 + Seen x -> pn <= x
+
+# The newest 1000 ACK-only packets sent (Q9; space-leak review L-2)
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: only the newest 1000 ACK-only packets are tracked (Q9)
+- oldest :< rest | Seq.length queued > maxAckOnly -> (rest, M.delete oldest sent)
++ oldest :< rest | False -> (rest, M.delete oldest sent)
+
+why: exactly 1000 are kept
+- oldest :< rest | Seq.length queued > maxAckOnly -> (rest, M.delete oldest sent)
++ oldest :< rest | Seq.length queued >= maxAckOnly -> (rest, M.delete oldest sent)
+
+why: the limit is 1000 (Q9)
+- maxAckOnly = 1000
++ maxAckOnly = 2000
+
+why: ack-eliciting packets are never forgotten
+- queued = if eliciting then spAckOnly sp else spAckOnly sp |> pn
++ queued = spAckOnly sp |> pn

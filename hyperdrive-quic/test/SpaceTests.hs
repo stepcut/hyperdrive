@@ -4,7 +4,7 @@
 module SpaceTests (spaceTests) where
 
 import qualified Data.ByteString as B
-import Data.List (nub, sortOn)
+import Data.List (nub, sort, sortOn)
 import qualified Data.Set as S
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Frame (Frame(..))
@@ -35,6 +35,7 @@ spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
     , testProperty "an ACK of a packet never sent is refused, the largest sent is not" (once ackUnsent)
     , testProperty "packet numbers are sent in order from 0" (once sentInOrder)
     , testProperty "the largest acknowledged only grows" (once largestAckedGrows)
+    , testProperty "the newest 1000 ACK-only packets are tracked; ack-eliciting ones all" (once ackOnlyKept)
     ]
   , testGroup "CRYPTO"
     [ testProperty "pieces in any order are delivered in order, once" prop_cryptoReassembled
@@ -266,6 +267,21 @@ cryptoCap =
        , fmap fst (cryptoReceived 101 (B.replicate 16384 2) sp) === Left CryptoBufferExceeded
        , fmap fst (cryptoReceived 100 (B.replicate 16384 2) sp) === Right (B.replicate 16384 2)
        , fmap fst (cryptoReceived 0 (B.replicate 100 1) sp) === Right B.empty ]
+
+-- | Q9: 1500 packets, every 100th ack-eliciting, the rest ACK-only,
+-- then an ACK of all of them: the ack-eliciting ones are all there, of
+-- the ACK-only only the newest 1000, and the forgotten ones are not
+-- taken for packets never sent.
+ackOnlyKept :: Property
+ackOnlyKept =
+  let eliciting n = n `mod` 100 == 0
+      sent = foldl (\sp n -> packetSent t0 (eliciting n) Nothing sp) (newSpace ApplicationSpace) [0 .. 1499 :: Word64]
+      acked = fmap (map sentNumber . fst) (ackReceived [(0, 1499)] sent)
+      ackOnly = [ n | n <- [0 .. 1499], not (eliciting n) ]
+      kept = drop (length ackOnly - 1000) ackOnly
+      expected = reverse (sort ([ n | n <- [0 .. 1499], eliciting n ] ++ kept))
+  in counterexample "the oldest ACK-only kept is 490" (take 1 kept === [490])
+     .&&. acked === Right expected
 
 -- | 16,284 pieces of 100 octets, each one octet past the last, over a
 -- gap at 0 (the coverage audit of 2026-12-07, Q-1): held as one run of

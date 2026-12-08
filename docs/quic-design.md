@@ -4633,3 +4633,27 @@ packets alike.
 - **Mutants:** the nine mutants on these lines were rewritten for
   `below`, `lowest` and `highest`, and three were added. All 30 of
   `Keys.hs` are caught.
+
+## The newest 1000 ACK-only packets (2026-12-07)
+
+Q9 decided: "ACK-only packets: the newest 1000 kept, older ones
+forgotten (they're never resent)". It wasn't built. `packetSent` kept
+every packet in `spSent` until the peer acknowledged it, so a peer that
+sends PINGs and acknowledges nothing grew our sent packets without end:
+172 MB after a million PINGs, with L-1 (coverage audit Q-2, space-leak
+review L-2).
+- **The fix:** each space keeps the numbers of its ACK-only packets in
+  sending order (`spAckOnly`). Past `maxAckOnly` (1000), the oldest
+  leaves the queue and `spSent`. Ack-eliciting packets are never
+  forgotten.
+- **An ACK of a forgotten packet is not an error:** the "never sent"
+  check compares with the next packet number, not with the map.
+- **Measured** with the review's program, a confirmed server fed PINGs:
+  about 176 KB live after 10,000, 100,000 and 1,000,000 alike.
+- **Not built yet:** Q9's other half, a PING once per round trip while
+  we send only ACKs (RFC 9000 §13.2.4), needs the RTT estimate of
+  step 4. Ack-eliciting packets are bounded by our own sending until
+  step 4's loss detection.
+- **Tests and mutants:** a test with 1500 packets, every 100th
+  ack-eliciting, checks which survive an ACK of all of them. Four
+  mutants; all 38 of `Space.hs` are caught.
