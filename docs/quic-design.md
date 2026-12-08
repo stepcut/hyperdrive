@@ -4367,3 +4367,213 @@ aioquic.
 **Shell mutants:** two new ones, the sealed close not kept and
 `SendClose` sending nothing. All 21 are caught. The shell has 32 tests,
 and the aioquic suite still passes 9 of 9.
+
+## Part 4c: the plan (2026-12-07)
+
+4c checks closing against aioquic 1.3.0. Fable's review of the part 4
+plan rewrote its runs (E1, E2, C3–C5, G4, S2, S5, S7). This section
+gives them as they now stand, on top of 4a as built:
+- `SealClose` and `SendClose`;
+- the driver reading our close back from `SealClose`;
+- each run stopping on our own `Closed`;
+- a 10 ms initial RTT, so our PTO is 30 ms, or 55 ms once confirmed.
+
+aioquic's PTO is 200 ms before an RTT sample and about 31 ms after one
+(C4).
+
+### The script (`scripts/aioquic-peer`)
+
+- **`--idle SECONDS`** sets aioquic's `idle_timeout`.
+- **`--alpn A`** is now accepted by the client too, not only the server.
+- **`--wait-close SECONDS`:** neither role closes. Each waits, up to
+  the limit, for the connection to end.
+  - A client waits inside `connect`'s context for the protocol's
+    `wait_closed()`.
+  - A server waits for its protocol's `wait_closed()`, reports, then
+    calls `server.close()` (G4).
+  - A handshake that fails is waited for the same way.
+- **The report adds `ended-after`:** milliseconds from the last datagram
+  aioquic received to the end of the connection, from a timestamp the
+  `receive_datagram` patch keeps for each connection.
+
+### The driver
+
+- **`shutdownNow r code phrase`:** a stop predicate calls it once its
+  condition holds. It feeds `Shutdown` through `entryPoint`, so the
+  close is recorded and sent like any other output.
+- **`runEnded`:** the time of the entry point that output `Closed`.
+- **Settings:** `serverConfig` and `clientConfig` take our
+  max_idle_timeout (`q13`'s 30 s unless a run says otherwise).
+
+### The runs
+
+Each run asserts its sequence of states (S7). `Closed` and
+`ToEndpoint ConnClosed` come once each, last.
+
+- **Runs 1, 3, 4 and 5, where aioquic closes:**
+  - the states end `Draining`, then `Ended`;
+  - `DrainingUntil` is the time of the datagram carrying aioquic's
+    close plus three PTOs: 165 ms once confirmed, 90 ms in run 5;
+  - none of our datagrams follows that datagram;
+  - runs 1, 3 and 4 end `ClosedByPeer (ApplicationCode 0) ""`, and run
+    5 ends `ClosedByPeer (TransportCode 0x128 6) _`.
+- **Run 6, our server closes once confirmed:**
+  - Trigger: the first ACK aioquic sends of our 1-RTT packets (the
+    first of which carries HANDSHAKE_DONE), seen as `largestAcked` of
+    our application space (C3). Then `Shutdown 0x100 "bye"`.
+  - Our close is one datagram holding one 1-RTT packet with
+    0x1d, 0x100, "bye"; nothing of ours follows it.
+  - aioquic reports `terminated=0x100,none,bye` and sends nothing after
+    it, since it drains.
+  - We end `ClosedByUs (ApplicationCode 0x100) "bye"` 165 ms after the
+    close.
+- **Run 7, our client closes mid-handshake, with the
+  `interop-rsa5-4096` chain:**
+  - Trigger: after the first datagram from aioquic, we hold a Handshake
+    write key and are still `Handshaking`. Then `Shutdown 0x100 "bye"`.
+  - Our close is one Handshake packet, 0x1c, 0x0c, frame type 0, empty
+    phrase, in a datagram under 1200 octets (E1).
+  - **Answers:** each of aioquic's later datagrams with a packet we open
+    counts. Our close is sent 1 + (the number of powers of two up to
+    that count) times, with identical octets each time; the count
+    should be 2, so 3 sends (C5).
+  - aioquic reports `terminated=0xc,0x0,`.
+  - A missing conversion fails here: aioquic refuses a 0x1d at
+    Handshake.
+- **Run 7b, our client closes before anything arrives (S2):**
+  - Trigger: the first turn of the loop, before reading anything.
+  - Our close is an Initial alone, padded to 1200: 0x1c, 0x0c, frame
+    type 0, empty phrase.
+  - aioquic, which has its connection from our ClientHello, reports
+    `terminated=0xc,0x0,`.
+  - **Answers:** aioquic's first flight, sent before our close reached
+    it, gets them the same way. Its Initial packets open with our kept
+    Initial read key and count; its Handshake packets find no key and
+    don't.
+- **Run 8, our server refuses aioquic's ALPN:**
+  - The aioquic client offers `h3` only.
+  - Our close is one Initial, unpadded, within 3 × 1200: 0x1c, 0x0178,
+    frame type 6, "TLS alert".
+  - aioquic reports `terminated=0x178,0x6,TLS alert`, and we end
+    `ClosedByUs (TransportCode 0x178 6) "TLS alert"`.
+- **Run 9, idle, ours the larger:** our server at 30 s, aioquic's client
+  at 1 s with `--wait-close 3`.
+  - Both sides end on their own idle timeout: we with
+    `Closed IdleTimeout` 1000–1100 ms after our last received datagram;
+    aioquic reports `terminated=0x1,0x0,Idle timeout` with `ended-after`
+    in 950–1150.
+  - Anything we send after the last datagram we receive must not be
+    ack-eliciting, and no close is ever sent (S5).
+- **Run 10, idle, ours the smaller:** our client at 1 s, aioquic's
+  server at 30 s. The same checks. aioquic's `ended-after` near 1000
+  shows it took our max_idle_timeout as milliseconds.
+
+### Mutants (`mutants-interop`)
+
+- **No conversion below 1-RTT:** caught by runs 7 and 7b.
+- **The idle timeout sending a CONNECTION_CLOSE:** caught by run 9.
+  aioquic would report our close instead of its own idle timeout.
+
+The rest of part 4's mutants are the core's, caught there.
+
+### Part 4c: changes after Fable's review (2026-12-07)
+
+Fable reviewed the plan above (`~/src/quic-survey/fable-step2-part4c-review.md`),
+running all six new runs as probes against aioquic. It found 3 errors,
+4 concerns, 4 gaps and 3 suggestions. Everything else checked out:
+- every close's level, code, frame type, phrase, padding and packet
+  number;
+- aioquic's `terminated` lines;
+- run 6's trigger, 2 ms after HANDSHAKE_DONE;
+- run 8's unpadded close of 57 octets;
+- runs 9 and 10 ending 1001 ms after the last receipt on both sides;
+- `DrainingUntil` exactly the datagram's time + 165 ms, or 90 ms in run
+  5.
+
+Errors:
+- **E1, run 7's count is 6, and the close goes 4 times.**
+  - aioquic's flight comes as 3 + 3 + 1 datagrams: 3 within its
+    allowance, 3 bought by our Initial ACK, and the chain's last 501
+    octets once our Handshake ACK validates us (S1). All of them arrive
+    before our close.
+  - Run 7 works out the schedule from the records: the packets counted,
+    and a send after the 1st, 2nd, 4th, .... It asserts at least 4
+    counted.
+- **E2, run 7b's dropped packets.** aioquic's Handshake packet finds no
+  key, so it is `Dropped NoKeysYet` and never read. The allowed drops
+  become per run, and the driver's "not read" check stops once we are
+  closing. 7b asserts 2 sends: its one Initial packet counts, and its
+  Handshake packet doesn't.
+- **E3, the mutants.** `mutants-interop` can only mutate the shell's
+  package, but both mutants are in hyperdrive-quic, whose own tests
+  already catch them. So they stay in the core's file. Each was applied
+  by hand once against the interop suite, and the result is recorded
+  in the as-built note.
+
+Concerns:
+- **C1:** the suite runs its tests in parallel, which stretches
+  aioquic's PTO (its client drained for 368 ms in run 6). Every
+  `--wait-close` is at least 1 s.
+- **C2:** the count is per packet opened, not per datagram, and after a
+  `Shutdown` given through `input` the first datagram counts in full.
+- **C3:** `ended-after` is stamped on `ConnectionTerminated`.
+- **C4:** 7b's `ClosingUntil` is measured from the time of the
+  `Shutdown` entry.
+
+Gaps taken:
+- **G1:** the `handshake` line each run expects: `completed` in 6, 9
+  and 10, `failed` in 7, 7b and 8. Run 8 also checks `alpn=None`.
+- **G2:** a note on 7b's close going to the original Destination
+  Connection ID.
+- **G3:** runs 7 and 7b check that aioquic sends nothing after our
+  first close reaches it.
+- **G4:** runs 9 and 10 note that aioquic ends about 20 ms after us.
+
+### As built: part 4c (2026-12-07)
+
+**The script** (`scripts/aioquic-peer`) has `--idle`, `--alpn` for the
+client as well as the server, `--wait-close`, and the report's
+`ended-after`, stamped on `ConnectionTerminated` (C3). These changes are
+the ones Fable's probes used.
+
+**The driver** has:
+- further script options in `PeerMode`;
+- `serverConfigWith` and `clientConfigWith`, which set our
+  max_idle_timeout;
+- `shutdownNow`, for a stop predicate;
+- `runEnded`, the time of the entry point that output `Closed`;
+- the "not read" check stopping once we are closing (E2).
+
+**The runs** (`interop/Main.hs`) now number 15 tests:
+- **Runs 1, 3, 4 and 5** add `drained`:
+  - `DrainingUntil` is the time of the datagram carrying aioquic's close
+    plus 165 ms, or 90 ms in run 5;
+  - none of our datagrams follows it;
+  - aioquic's close is the reason we end with;
+  - the states pass through `Draining` before `Ended`.
+- **Runs 6, 7, 7b, 8, 9 and 10** are as the plan and its changes give
+  them:
+  - each asserts our close's levels, frames, size and copies, and
+    `ClosingUntil`;
+  - 7 and 7b assert the answer schedule worked out from the records, 7b
+    exactly 2 sends;
+  - 6, 7 and 7b assert from aioquic's transcript that it sent nothing
+    after our close reached it;
+  - 9 and 10 assert that both sides end 1000–1100 ms (ours) and
+    950–1150 ms (aioquic's) after their last receipt, sending nothing
+    ack-eliciting and no close.
+- **`common`** takes each run's extra allowed drops (7b: `NoKeysYet`),
+  and checks that `Closed` and `ConnClosed` come once each, last.
+
+**Results:**
+- All 15 pass. 10 runs in a row passed, and so did 4 suites at once,
+  3 times.
+- **The two mutants were applied to the core by hand (E3)** and the
+  interop suite run against each:
+  - no conversion below 1-RTT fails runs 7 and 7b;
+  - an idle timeout that sends a close fails runs 9 and 10.
+  - Both stay in the core's mutants file, where its own tests catch
+    them.
+- `mutants-interop`: 1 of 1 caught. duvet `--ci` passes.
+
+**Where it differs from the plan:** none, beyond the review's changes.

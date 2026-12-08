@@ -37,11 +37,15 @@ module Driver
   , runProblems
   , runStates
   , runLogDir
+  , runEnded
+  , shutdownNow
   , finish
     -- * Settings
   , q13
   , serverConfig
+  , serverConfigWith
   , clientConfig
+  , clientConfigWith
   ) where
 
 import Control.Concurrent (forkIO, threadDelay)
@@ -79,9 +83,11 @@ import System.Timeout (timeout)
 ------------------------------------------------------------------------
 -- The peer
 
+-- | Each mode's last field is the script's further options (part 4c:
+-- @--alpn@, @--idle@, @--wait-close@).
 data PeerMode
-  = PeerClient Int FilePath (Maybe String)          -- ^ our server's port, the CA file, the suite
-  | PeerServer FilePath FilePath (Maybe String) Bool  -- ^ certificate, key, suite, Retry
+  = PeerClient Int FilePath (Maybe String) [String]          -- ^ our server's port, the CA file, the suite
+  | PeerServer FilePath FilePath (Maybe String) Bool [String]  -- ^ certificate, key, suite, Retry
   deriving (Show)
 
 data Peer = PeerProc
@@ -99,8 +105,8 @@ startPeer logDir mode = do
   createDirectoryIfMissing True logDir
   let suite s = maybe [] (\n -> ["--suite", n]) s
       args = case mode of
-        PeerClient port ca s -> ["client", show port, ca] ++ suite s
-        PeerServer cert key s retry -> ["server", cert, key] ++ suite s ++ ["--retry" | retry]
+        PeerClient port ca s more -> ["client", show port, ca] ++ suite s ++ more
+        PeerServer cert key s retry more -> ["server", cert, key] ++ suite s ++ ["--retry" | retry] ++ more
   err <- openFile (logDir ++ "/peer-stderr.txt") WriteMode
   (_, Just out, _, ph) <- createProcess (proc "python3" (["-I", script] ++ args ++ ["--log-dir", logDir]))
     { std_out = CreatePipe, std_err = UseHandle err }
@@ -155,24 +161,32 @@ q13 = defaultTransportParameters
   , tpInitialMaxStreamsUni = 8 }
 
 serverConfig :: String -> Maybe ByteString -> IO ShellConfig
-serverConfig cert suite = do
+serverConfig = serverConfigWith (tpMaxIdleTimeout q13)
+
+-- | With our max_idle_timeout, in milliseconds.
+serverConfigWith :: Word64 -> String -> Maybe ByteString -> IO ShellConfig
+serverConfigWith idle cert suite = do
   c <- load (cert ++ ".pem")
   k <- load (cert ++ ".key")
   either (fail . show) pure =<< newShellConfig
     (defaultConfigSettings T.Server) { csCertificate = Just (c, k), csCiphersuites = suite }
-    interopSettings
+    (interopSettings idle)
 
 -- | X25519 first: AWS-LC's default would work too (review E3), but this
 -- keeps the ClientHello in one Initial.
 clientConfig :: [ByteString] -> IO ShellConfig
-clientConfig alpn = either (fail . show) pure =<< newShellConfig
+clientConfig = clientConfigWith (tpMaxIdleTimeout q13)
+
+-- | With our max_idle_timeout, in milliseconds.
+clientConfigWith :: Word64 -> [ByteString] -> IO ShellConfig
+clientConfigWith idle alpn = either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just "X25519:P-256" }
-  interopSettings { csAlpn = alpn }
+  (interopSettings idle) { csAlpn = alpn }
 
 -- | Q13's parameters, and a 10 ms initial RTT, so that closing and
 -- draining last 90-165 ms (part 4 review G8).
-interopSettings :: ConnSettings
-interopSettings = defaultConnSettings { csParameters = q13, csInitialRtt = milliseconds 10 }
+interopSettings :: Word64 -> ConnSettings
+interopSettings idle = defaultConnSettings { csParameters = q13 { tpMaxIdleTimeout = idle }, csInitialRtt = milliseconds 10 }
 
 ------------------------------------------------------------------------
 -- A run
@@ -213,6 +227,7 @@ data Run = Run
   , rProblems  :: IORef [String]
   , rStates    :: IORef [State]                            -- ^ after each entry point, newest first
   , rClose     :: IORef (Maybe (OutDatagram, Bool))        -- ^ our close as built, and whether it has gone
+  , rEnded     :: IORef (Maybe Time)                       -- ^ the entry point that output Closed
   , rLogDir    :: FilePath
   }
 
@@ -227,6 +242,19 @@ runDgrams r = reverse <$> readIORef (rDgrams r)
 
 runLogDir :: Run -> FilePath
 runLogDir = rLogDir
+
+-- | When our connection ended: the time of the entry point that output
+-- 'Closed'.
+runEnded :: Run -> IO (Maybe Time)
+runEnded = readIORef . rEnded
+
+-- | Our application closes now (part 4c): for a stop predicate, once its
+-- condition holds. What it sends is recorded and sent like any entry
+-- point's.
+shutdownNow :: Run -> Word64 -> ByteString -> IO ()
+shutdownNow r code phrase = withShell r $ \sh -> do
+  now <- now'
+  input sh now (Shutdown code phrase) >>= entryPoint r now
 
 now' :: IO Time
 now' = Time <$> getMonotonicTimeNSec
@@ -251,7 +279,7 @@ newRun role name = do
   dir <- logDirFor name
   Run role sock (Address (IPv4 0x7f000001) (fromIntegral port)) <$> newIORef Nothing <*> newIORef Nothing
     <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
-    <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> pure dir
+    <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef Nothing <*> pure dir
 
 addressOf :: SockAddr -> IO Address
 addressOf a = case a of
@@ -369,8 +397,11 @@ received r now from d = withShell r $ \sh -> do
   after <- readBack r False In sh c1 d
   let (pkts, pad) = merge before after
   discarded <- readIORef (rDiscarded r)
-  forM_ pkts $ \p -> when (isNothing (pkFrames p) && not (pkLevel p `M.member` discarded)) $
-    problem r ("a packet from aioquic not read: " ++ show (pkLevel p))
+  -- once we are closing, a level we never had keys for stays unread
+  -- (part 4c review E2)
+  unless (connState c0 >= Closing) $
+    forM_ pkts $ \p -> when (isNothing (pkFrames p) && not (pkLevel p `M.member` discarded)) $
+      problem r ("a packet from aioquic not read: " ++ show (pkLevel p))
   modifyIORef (rDgrams r) (Dgram In now n d pkts pad (S.receivedRanges (connSpace ApplicationSpace c1)) :)
   entryPoint r now sent
   where
@@ -384,6 +415,7 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
   c <- shellConn sh
   modifyIORef (rStates r) (connState c :)
   modifyIORef (rOuts r) (reverse outs ++)
+  when (any isClosed outs) $ writeIORef (rEnded r) (Just now)
   -- the entry's last Deadline is the timer; none, no timer
   writeIORef (rDeadline r) $ case [ t | Deadline t <- outs ] of
     [] -> Nothing
@@ -434,6 +466,11 @@ closeBack r = do
             problem r ("we closed at " ++ show lvl ++ " with packet " ++ show pn ++ " after " ++ show prev)
           modifyIORef (rLargest r) (M.insertWith max (Out, lvl) pn)
         pure (Pkt lvl (Just pn) (either (const Nothing) Just (decodeFrames ty (outPayload p))))
+
+isClosed :: Output -> Bool
+isClosed o = case o of
+  Closed _ -> True
+  _ -> False
 
 -- | A datagram's packets read with the keys of the side that sent it
 -- (for 'Out', our write keys; for 'In', our read keys), and the
