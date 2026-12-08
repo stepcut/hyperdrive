@@ -425,7 +425,9 @@ carries the lower of the two, so the last stream never rises (Section
 6.8). The connection closes once every stream left is one already
 reset whose handler still runs: those need nothing from the client
 and were told. Before the client's preface, `Shutdown` closes without
-a GOAWAY; between the preface and its SETTINGS, GOAWAY and close. A
+a GOAWAY; between the preface and its SETTINGS, GOAWAY NO_ERROR and
+close (tested, with mutants on a bare close and the error code, from
+2026-12-08, after the coverage audit). A
 `configPingTimeout` of 0 sends the final GOAWAY at once. The client's
 GOAWAY with NO_ERROR: the open streams finished, then our GOAWAY and the
 close (changed 2026-11-27: new streams after it were refused, charged as

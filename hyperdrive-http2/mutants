@@ -1146,3 +1146,13 @@ file: src/Hyperdrive/HPACK/Table.hs
 why: an entry is evaluated before it goes in, holding copies, not the slices of the receive buffer (space-leak review L-3)
 - !e = Entry (B.copy n) (B.copy v)
 + e = Entry (B.copy n) (B.copy v)
+
+file: src/Hyperdrive/HTTP2/Connection.hs
+
+why: Shutdown after the preface, before the client's SETTINGS: GOAWAY NO_ERROR, not a bare close (D10; coverage audit)
+- (AwaitingSettings, _) -> goAway c NoError
++ (AwaitingSettings, _) -> close c []
+
+why: with NO_ERROR
+- (AwaitingSettings, _) -> goAway c NoError
++ (AwaitingSettings, _) -> goAway c ProtocolError

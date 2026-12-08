@@ -1393,6 +1393,10 @@ prop_shutdown = once $ conjoin
       let (c, _) = newConn defaultConfig 0
           o = snd (step 0 Shutdown c)
       in parsed o === [] .&&. closed o
+  , counterexample "after the preface, before the client's SETTINGS: GOAWAY NO_ERROR with no stream, the close (coverage audit)" $
+      let (c, _) = feedAll (writeAll (newConn defaultConfig 0)) [Received connectionPreface]
+          o = snd (step 0 Shutdown c)
+      in goAways o === [(0, NoError)] .&&. closed o
   -- = https://www.rfc-editor.org/rfc/rfc9113#section-6.8
   -- # Endpoints MUST NOT increase the
   -- # value they send in the last stream identifier, since the peers might
