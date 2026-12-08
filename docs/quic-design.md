@@ -4657,3 +4657,36 @@ review L-2).
 - **Tests and mutants:** a test with 1500 packets, every 100th
   ack-eliciting, checks which survive an ACK of all of them. Four
   mutants; all 38 of `Space.hs` are caught.
+
+## TLS and the spaces freed at the end; a default idle timeout (2026-12-07)
+
+Two findings of the space-leak review on what an ended or silent
+connection holds.
+- **L-6, the end:**
+  - The shell freed TLS early only at a server's confirmation. A server
+    connection that ended before it, and every client connection, kept
+    its `Session` until `closeShell` or the GC. The shell now frees TLS
+    (`freeAll`) when it performs `Closed`.
+  - The core's `end` discarded the keys but not the three spaces, so
+    whoever held an ended `Conn` held its sent packets and CRYPTO. `end`
+    now resets them, as discarding a level does.
+  - Step 5's endpoint should still let the `Shell` go at `ConnClosed`.
+- **L-7, the idle timeout:**
+  - `defaultConnSettings` kept the RFC's default of no idle timeout, and
+    the handshake timeout is part 5's. A peer that sent one Initial and
+    went silent held its connection for ever, unless the endpoint set a
+    timeout. Only the interop driver set Q13's 30 s.
+  - `defaultConnSettings` now has Q13's 30 s. `defaultTransportParameters`
+    keeps 0, the RFC's default, which the encoder leaves out.
+  - The handshake timeout is still needed before any deployment.
+- **Tests:**
+  - The shell harness's `shutdown` counts TLS still held at the end as a
+    problem, so every test that checks `linkOk` checks it. The shell
+    gains `tlsHeld` for this.
+  - The core's closing test checks that the spaces held while closing
+    are empty at the end.
+  - A server with the defaults, hearing nothing, is still open at
+    29.999 s and ends silently at 30 s. Our parameters carry 30,000 ms.
+- **Mutants:** in the core, two for the spaces (the 1-RTT one needs a
+  connection that closes once confirmed, which the closing test now
+  has) and one for the default; one in the shell. All are caught.

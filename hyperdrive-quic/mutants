@@ -1189,3 +1189,19 @@ why: the limit is 1000 (Q9)
 why: ack-eliciting packets are never forgotten
 - queued = if eliciting then spAckOnly sp else spAckOnly sp |> pn
 + queued = spAckOnly sp |> pn
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: the end empties the Initial and Handshake spaces (space-leak review L-6)
+- [InitialSpace, HandshakeSpace, ApplicationSpace])
++ [ApplicationSpace])
+
+why: the end empties the 1-RTT space (L-6)
+- [InitialSpace, HandshakeSpace, ApplicationSpace])
++ [InitialSpace, HandshakeSpace])
+
+file: src/Hyperdrive/QUIC/Connection/Types.hs
+
+why: by default a silent peer's connection ends after Q13's 30 s (space-leak review L-7)
+- csParameters = defaultTransportParameters { tpMaxIdleTimeout = 30000 }
++ csParameters = defaultTransportParameters

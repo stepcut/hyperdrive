@@ -477,7 +477,8 @@ linkProblems l = do
 
 -- | Both sides shut down, and the link run until both have ended
 -- (part 4 review C6): whether the server's TLS was wiped when freed
--- (Nothing if it never was), and the keys left in each table.
+-- (Nothing if it never was), and the keys left in each table; TLS
+-- still held at the end is a problem (space-leak review L-6).
 shutdown :: Link -> IO (Maybe Bool, (Int, Int))
 shutdown l = do
   wiped <- wipedAtFree (lServer l)
@@ -486,6 +487,8 @@ shutdown l = do
   inputAt l TheClient (Shutdown 0 B.empty)
   flush l
   live <- (,) <$> liveKeys (lServer l) <*> liveKeys (lClient l)
+  held <- (,) <$> tlsHeld (lServer l) <*> tlsHeld (lClient l)
+  when (held /= (False, False)) $ problem l ("TLS held after the end (server, client): " ++ show held)
   closeShell (lServer l)
   closeShell (lClient l)
   pure (wiped, live)

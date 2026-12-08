@@ -38,6 +38,7 @@ module Hyperdrive.QUIC.Shell
     -- * For tests
   , shellConn
   , liveKeys
+  , tlsHeld
   , keyFor
   , wipedAtFree
   , sealedClose
@@ -54,6 +55,7 @@ import qualified Data.ByteString.Internal as BI
 import qualified Data.ByteString.Unsafe as BU
 import Data.IORef
 import qualified Data.IntMap.Strict as IM
+import Data.Maybe (isJust)
 import Data.Word (Word64, Word8)
 import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Marshal.Alloc (allocaBytes)
@@ -264,7 +266,9 @@ handle now outs st0 = go outs st0
       Dropped _ -> pure (out o st)
       ClosingUntil _ -> pure (out o st)
       DrainingUntil _ -> pure (out o st)
-      Closed _ -> pure (out o st)
+      -- the end: TLS freed now, not when the endpoint lets the shell go
+      -- (space-leak review L-6); the core has discarded every key
+      Closed _ -> out o <$> freeAll st
     out o st = st { stOutputs = o : stOutputs st }
 
 foldIO :: (s -> a -> IO s) -> s -> [a] -> IO s
@@ -529,6 +533,11 @@ shellConn (Shell ref) = stConn <$> readIORef ref
 -- review G7).
 liveKeys :: Shell -> IO Int
 liveKeys (Shell ref) = IM.size . stKeys <$> readIORef ref
+
+-- | Whether TLS is still held: not once the connection has ended
+-- (space-leak review L-6), nor at a server once confirmed.
+tlsHeld :: Shell -> IO Bool
+tlsHeld (Shell ref) = isJust . stTls <$> readIORef ref
 
 -- | The keys behind a 'KeyId', for a test that seals as the peer would.
 keyFor :: Shell -> KeyId -> IO (Maybe PacketKeys)

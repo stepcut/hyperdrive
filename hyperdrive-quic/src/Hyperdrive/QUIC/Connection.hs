@@ -414,7 +414,12 @@ end :: CloseReason -> S ()
 end reason = do
   c <- get
   let (keys', actions) = K.discardAll (cKeys c)
-  modify (\c' -> c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing })
+  -- the spaces emptied as a discarded level's are: whoever holds the
+  -- ended connection does not hold its sent packets and CRYPTO
+  -- (space-leak review L-6)
+  modify (\c' -> foldr (\lvl -> setSpace lvl (S.newSpace lvl))
+                       c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing }
+                       [InitialSpace, HandshakeSpace, ApplicationSpace])
   mapM_ keyAction actions   -- every key freed
   emit (Closed reason)
   emit (ToEndpoint ConnClosed)

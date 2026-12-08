@@ -47,6 +47,7 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "the peer's CONNECTION_CLOSE ends the connection, every key freed" (once peerClose)
     , testProperty "a key update error in 1-RTT closes" (once keyUpdate)
     , testProperty "after the end, packets are dropped" (once afterEnd)
+    , testProperty "by default, a silent peer's connection ends after Q13's 30 s (L-7)" (once silentPeer)
     ]
   , testGroup "keys and the handshake"
     [ testProperty "a server's first Handshake packet validates and discards Initial keys" (once firstHandshake)
@@ -186,7 +187,8 @@ ourParameters =
        , fmap tpInitialSourceConnectionId s === Right (Just (bytesOf ours))
        , fmap tpStatelessResetToken s === Right (Just (B.replicate 16 0x55))
        , fmap tpRetrySourceConnectionId s === Right (Just (bytesOf retryId))
-       , fmap tpInitialSourceConnectionId c === Right (Just (bytesOf clientScid)) ]
+       , fmap tpInitialSourceConnectionId c === Right (Just (bytesOf clientScid))
+       , fmap tpMaxIdleTimeout s === Right 30000 ]
 
 ------------------------------------------------------------------------
 -- Admitted
@@ -386,7 +388,30 @@ afterEnd =
        , admitPacket ended 1200 (bytesOf ours) (fromClient Handshake) === Refuse AfterClose
        , [ r | Closed r <- outs ] === [ClosedByUs (ApplicationCode 0) B.empty]
          -- the read keys the closing state kept go at the end
-       , discarded outs === [KeyId 1, KeyId 3] ]
+       , discarded outs === [KeyId 1, KeyId 3]
+         -- and the spaces kept with them (space-leak review L-6)
+       , counterexample "nothing held while closing" (spaces closing =/= map S.newSpace [minBound .. maxBound])
+       , spaces ended === map S.newSpace [minBound .. maxBound]
+         -- and, closing once confirmed, the 1-RTT space
+       , counterexample "nothing held in 1-RTT while closing" (connSpace ApplicationSpace confirmedClosing =/= S.newSpace ApplicationSpace)
+       , connState confirmedEnded === Ended
+       , spaces confirmedEnded === map S.newSpace [minBound .. maxBound] ]
+  where
+    spaces c = [ connSpace k c | k <- [minBound .. maxBound] ]
+    confirmedClosing = fst (feed [onConfirmed [Ping], Shutdown 0 B.empty] serverDone)
+    confirmedEnded = fst (step (addDuration t0 (milliseconds 20000)) Timeout confirmedClosing)
+
+-- nothing heard after t0, and no handshake timeout yet (part 5): the
+-- default idle timeout ends it, silently
+silentPeer :: Property
+silentPeer =
+  let (still, _) = step (addDuration t0 (milliseconds 29999)) Timeout serverHs
+      (ended, outs) = step (addDuration t0 (milliseconds 30000)) Timeout serverHs
+  in conjoin
+       [ connState still =/= Ended
+       , connState ended === Ended
+       , [ r | Closed r <- outs ] === [IdleTimeout]
+       , [ () | Transmit _ _ <- outs ] === [] ]
 
 ------------------------------------------------------------------------
 -- Keys and the handshake

@@ -43,7 +43,7 @@ import Hyperdrive.QUIC.Keys (Generation, KeyId)
 import Hyperdrive.QUIC.Packet (Discard)
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Time
-import Hyperdrive.QUIC.TransportParameters (TransportParameters, defaultTransportParameters)
+import Hyperdrive.QUIC.TransportParameters (TransportParameters(..), defaultTransportParameters)
 
 -- | An encryption level: Initial, Handshake or 1-RTT (no 0-RTT), named
 -- by its packet-number space.
@@ -83,10 +83,14 @@ data ConnSettings = ConnSettings
                                                 --   tests shorten it, and with it every PTO
   } deriving (Eq, Show)
 
+-- | Q9's and Q13's values where the core has them. The idle timeout is
+-- Q13's 30 s, not the RFC's default of none: with none, a peer that goes
+-- silent holds its connection for ever (space-leak review L-7); a test
+-- that wants none sets 0.
 defaultConnSettings :: ConnSettings
 defaultConnSettings = ConnSettings
   { csAlpn = [B.pack [0x68, 0x71, 0x2d, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x6f, 0x70]]   -- "hq-interop"
-  , csParameters = defaultTransportParameters
+  , csParameters = defaultTransportParameters { tpMaxIdleTimeout = 30000 }
   , csBufferedMax = 10
   , csAckDelay = milliseconds 20
   , csAmplification = 3

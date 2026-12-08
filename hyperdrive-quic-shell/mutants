@@ -89,3 +89,9 @@ why: the sealed close is kept, for every SendClose (part 4 review S1)
 why: SendClose sends the kept close
 - Just bytes -> pure (out o st { stOut = (path, bytes) : stOut st })
 + Just _ -> pure (out o st)
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: the connection's end frees TLS (space-leak review L-6)
+- Closed _ -> out o <$> freeAll st
++ Closed _ -> pure (out o st)
