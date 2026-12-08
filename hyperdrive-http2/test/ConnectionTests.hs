@@ -1,10 +1,12 @@
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE OverloadedStrings, PatternSynonyms #-}
 module ConnectionTests (connectionTests) where
 
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Hyperdrive.HTTP2.Connection
 import Hyperdrive.HTTP2.Frame
+import Hyperdrive.Semantics.Target (TargetContext(..))
+import Hyperdrive.Semantics.URI (pattern HTTP)
 import Test.QuickCheck
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
@@ -16,6 +18,7 @@ connectionTests = testGroup "The connection core: prefaces, SETTINGS, PING (C1, 
   , testProperty "the outputs do not depend on how the input is split" prop_split
   , testProperty "connection errors, by example" prop_errors
   , testProperty "the nuisance budget, at its boundary and refilled" prop_budget
+  , testProperty "the defaults are the design's (coverage audit)" (once prop_defaults)
   , testProperty "timers" prop_timers
   , testProperty "output not yet written is capped (C5)" prop_unsent
   , testProperty "input an octet at a time gives the same outputs" prop_drip
@@ -147,6 +150,22 @@ renderSettingsRaw ss =
       len = B.length payload
   in B.pack [fromIntegral (len `div` 65536), fromIntegral (len `div` 256), fromIntegral len, 4, 0, 0, 0, 0, 0] <> payload
 
+-- | Every default, written out from the design (D6, D9, C4-C10) rather
+-- than read from the code, so that a change to one fails here: the tests
+-- that exercise them mostly set their own.
+prop_defaults :: Property
+prop_defaults = defaultConfig === Config
+  { configMaxConcurrentStreams = 100, configHeaderTableSize = 4096, configMaxFrameSize = 16384
+  , configMaxHeaderListSize = 32768, configStreamWindow = 1048576, configConnectionWindow = 1048576
+  , configHeadTimeout = 30000, configSettingsTimeout = 10000, configBudgetBurst = 1000
+  , configBudgetRate = 100, configMaxSettings = 100, configMaxUnsent = 1048576
+  , configMaxHeldStreams = 100, configMaxFields = 100, configBlockTimeout = 30000
+  , configStreamBuffer = 16384, configConnectionBuffer = 262144, configPacing = 65536
+  , configIdleTimeout = 60000, configPingTimeout = 1000, configStreamIdleTimeout = 300000
+  , configMinRate = 240, configMinRateGrace = 5000, configMaxControlFrames = 10000
+  , configMaxRequests = 0, configResetsKept = 1000
+  , configTarget = TargetContext HTTP Nothing False }
+
 prop_budget :: Property
 prop_budget = once $ conjoin
   [ counterexample "1,000 unknown frames at once (with the client's SETTINGS, which costs one)" $
@@ -165,8 +184,9 @@ prop_budget = once $ conjoin
       .&&. goAwayCode (replies [(0, Received clientStart), (100000, Received (unknowns 1001))]) === Just EnhanceYourCalm
   , counterexample "PINGs cost nothing: 5,000 at once are answered" $
       goAwayCode (replies [(0, Received (clientStart <> pings 5000))]) === Nothing
-  , counterexample "PRIORITY costs one" $
-      goAwayCode (replies [(0, Received (clientStart <> B.concat (replicate 1000 priority)))]) === Just EnhanceYourCalm
+  , counterexample "PRIORITY costs one: 999 pass (coverage audit H2-7), 1,000 do not" $
+      goAwayCode (replies [(0, Received (clientStart <> B.concat (replicate 999 priority)))]) === Nothing
+      .&&. goAwayCode (replies [(0, Received (clientStart <> B.concat (replicate 1000 priority)))]) === Just EnhanceYourCalm
   ]
   where
     pings n = B.concat (replicate n (renderPing False (B.replicate 8 0)))

@@ -788,7 +788,11 @@ frameOutsideBlock now c f acc = case f of
     -- # control window to exceed this maximum, it MUST terminate either the
     -- # stream or the connection, as appropriate.
     | cSendWindow c + fromIntegral inc > maxWindow -> stop acc (goAway c FlowControlError)
-    | otherwise -> next (pump c { cSendWindow = cSendWindow c + fromIntegral inc })
+    -- a window left under the DATA floor costs one, as on a stream (C5,
+    -- C10; coverage audit H2-1)
+    | otherwise ->
+        let w = cSendWindow c + fromIntegral inc
+        in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1 { cSendWindow = w })
   WindowUpdateFrame (StreamId sid) inc
     -- = https://www.rfc-editor.org/rfc/rfc9113#section-5.1
     -- # Receiving any frame other than HEADERS or PRIORITY on a stream in

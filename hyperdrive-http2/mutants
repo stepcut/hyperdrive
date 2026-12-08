@@ -657,8 +657,8 @@ why: a reset stream's buffered octets leave the connection's count (C5)
 + let c0 = forget sid c
 
 why: WINDOW_UPDATE on the connection opens its window
-- | otherwise -> next (pump c { cSendWindow = cSendWindow c + fromIntegral inc })
-+ | otherwise -> next (pump c)
+- in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1 { cSendWindow = w })
++ in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1)
 
 why: the connection's window may not pass 2^31-1 (Section 6.9.1)
 - | cSendWindow c + fromIntegral inc > maxWindow -> stop acc (goAway c FlowControlError)
@@ -714,7 +714,7 @@ why: a PUSH_PROMISE from a client is a connection error (Section 8.4)
 - PushPromiseFrame _ -> stop acc (goAway c ProtocolError)
 + PushPromiseFrame _ -> next (c, [])
 
-why: the client's GOAWAY: no new streams, the close when the open ones are done (C11)
+why: the client's GOAWAY: the close when the open ones are done (C11; new streams served, D10)
 - | code == NoError -> next (c { cPeerGoAway = True }, [])
 + | code == NoError -> next (c, [])
 
@@ -1050,3 +1050,79 @@ why: a field block under a quarter of its buffer is copied (C3; space-leak revie
 why: a field block that is most of its buffer is kept as it is
 - | otherwise -> f
 + | otherwise -> B.copy f
+
+file: src/Hyperdrive/HTTP2/Connection.hs
+
+why: a WINDOW_UPDATE leaving the connection's window under 1 KiB costs one (C5, C10; coverage audit H2-1)
+- in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1 { cSendWindow = w })
++ in (\k -> k c) $ \c1 -> next (pump c1 { cSendWindow = w })
+
+why: each reset the client provokes costs one (MadeYouReset, CVE-2025-8671; H2-2)
+- streamErrorBecause reason c sid st code = charge 1 c $ \c1 ->
++ streamErrorBecause reason c sid st code = (\k -> k c) $ \c1 ->
+
+why: a CONTINUATION does not restart the field block's timer (C8; H2-3)
+- b' = b { bFragments = frag : bFragments b, bLength = len }
++ b' = b { bFragments = frag : bFragments b, bLength = len, bDeadline = now + configBlockTimeout (cConfig c) }
+
+why: the largest encoded field block is four times MAX_HEADER_LIST_SIZE (C7; H2-5)
+- maxEncoded c = 4 * fromIntegral
++ maxEncoded c = 3 * fromIntegral
+
+why: a field block of exactly the bound is held (C7; H2-5)
+- | len > maxEncoded c = stop acc (goAway c EnhanceYourCalm)
++ | len >= maxEncoded c = stop acc (goAway c EnhanceYourCalm)
+
+why: a single HEADERS over the bound is refused as it arrives (C7; H2-5)
+- in if B.length frag > maxEncoded c then stop acc (goAway c EnhanceYourCalm)
++ in if False then stop acc (goAway c EnhanceYourCalm)
+
+why: DATA on a closed stream costs nothing (C4, C10; H2-6)
+- _ -> next (giveBack plen c1)
++ _ -> charge 1 c1 $ \c2 -> next (giveBack plen c2)
+
+why: a stream above the final GOAWAY's last is refused without charge: the client sent it before it knew (D10; H2-6)
+- | sid > cAcceptLimit c = resetStream sid RefusedStream c
++ | sid > cAcceptLimit c = charge 1 c $ \c1 -> resetStream sid RefusedStream c1
+
+why: PRIORITY costs one (C10; H2-7)
+- PriorityFrame _ -> charge 1 c $ \c1 -> next (c1, [])
++ PriorityFrame _ -> next (c, [])
+
+why: C5's cap on octets emitted and not yet written is 1 MiB
+- , configMaxUnsent = 1048576
++ , configMaxUnsent = 2097152
+
+why: C4 remembers the last 1,000 streams we reset
+- , configResetsKept = 1000
++ , configResetsKept = 100
+
+why: our SETTINGS unacknowledged is SETTINGS_TIMEOUT (Section 6.5.3)
+- expired (listToMaybe (cSettingsSent c)) then goAway c SettingsTimeout
++ expired (listToMaybe (cSettingsSent c)) then goAway c ProtocolError
+
+why: an HPACK list over MAX_HEADER_LIST_SIZE is answered 431 (D9)
+- ListTooLarge -> refuse tooLarge
++ ListTooLarge -> refuse ExpectationFailed
+
+why: HEADERS on a stream the client reset is STREAM_CLOSED (Section 5.1)
+- | otherwise -> goAway c StreamClosed
++ | otherwise -> result c []
+
+why: HEADER_TABLE_SIZE is sent only when it differs from 4,096
+- ++ [ HeaderTableSize (configHeaderTableSize config) | configHeaderTableSize config /= 4096 ]
++ ++ [ HeaderTableSize (configHeaderTableSize config) | True ]
+
+why: MAX_FRAME_SIZE is sent only when it differs from the default
+- ++ [ MaxFrameSize (fromIntegral (configMaxFrameSize config)) | configMaxFrameSize config /= defaultMaxFrameSize ]
++ ++ [ MaxFrameSize (fromIntegral (configMaxFrameSize config)) | True ]
+
+file: src/Hyperdrive/HPACK/Encode.hs
+
+why: a WWW-Authenticate challenge is never indexed (H2)
+- neverIndexedNames = ["set-cookie", "www-authenticate", "proxy-authenticate", "authentication-info"]
++ neverIndexedNames = ["set-cookie", "proxy-authenticate", "authentication-info"]
+
+why: access-control-allow-origin reflects the request's Origin and stays out of the table (H1, amended)
+- , "cross-origin-resource-policy", "accept-ranges" ]
++ , "cross-origin-resource-policy", "accept-ranges", "access-control-allow-origin" ]

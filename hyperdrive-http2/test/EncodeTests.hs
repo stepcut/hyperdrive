@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module EncodeTests (encodeTests, genFields) where
 
+import Data.List (sort)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
@@ -18,6 +19,7 @@ encodeTests :: TestTree
 encodeTests = testGroup "Encoding field blocks (docs/http2-core-design.md, H1-H4)"
   [ testProperty "the decoder gets the fields back, and both sides' tables agree" prop_roundTrip
   , testProperty "each field's representation follows H1 and H2, each string H3" prop_policy
+  , testProperty "the lists are H1's and H2's, as decided (coverage audit H2-4)" prop_lists
   , testProperty "size updates follow the peer's setting (H4)" prop_updates
   , testProperty "examples" prop_examples
   ]
@@ -97,6 +99,21 @@ parseBlock = go . B.unpack
           h = b >= 0x80
       in ((if h then either (error . show) id (decodeHuffman raw) else raw, h), drop len rest)
     str [] = error "no string"
+
+-- | H1 (amended 2026-11-25) and H2, written out from
+-- docs/http2-core-design.md rather than read from the encoder, so that a
+-- name dropped or added fails: above all a sensitive name never
+-- indexed, and access-control-allow-origin, which reflects the client's
+-- Origin, kept out of the table.
+prop_lists :: Property
+prop_lists = once $
+  sort indexedNames === sort
+    [ ":status", "content-type", "server", "cache-control", "vary", "content-encoding"
+    , "date", "alt-svc", "strict-transport-security", "x-content-type-options"
+    , "content-security-policy", "permissions-policy", "referrer-policy", "x-frame-options"
+    , "cross-origin-opener-policy", "cross-origin-embedder-policy"
+    , "cross-origin-resource-policy", "accept-ranges" ]
+  .&&. sort neverIndexedNames === sort ["set-cookie", "www-authenticate", "proxy-authenticate", "authentication-info"]
 
 prop_policy :: Property
 prop_policy = forAll genFields $ \fs ->

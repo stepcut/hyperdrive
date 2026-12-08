@@ -232,6 +232,20 @@ prop_blocks = once $ conjoin
       let big = B.replicate 16000 0
           frames = rawFrame 1 0 1 big <> B.concat (replicate 8 (rawFrame 9 0 1 big))
       in seen (snd (run (received frames))) === [SeenGoAway EnhanceYourCalm]
+  , counterexample "128 KiB exactly is held; one octet more is refused (C7; coverage audit H2-5)" $
+      let full = B.replicate 16384 0
+          upTo = rawFrame 1 0 1 full <> B.concat (replicate 7 (rawFrame 9 0 1 full))
+      in closed (snd (run (received upTo))) === False
+         .&&. seen (snd (run (received (upTo <> rawFrame 9 0 1 (B.singleton 0))))) === [SeenGoAway EnhanceYourCalm]
+  , counterexample "a single HEADERS over four times MAX_HEADER_LIST_SIZE is refused; at it, held (C7, H2-5)" $
+      let config = defaultConfig { configMaxHeaderListSize = 1000 }
+          one n = snd (runWith config (received (rawFrame 1 0 1 (B.replicate n 0))))
+      in closed (one 4000) === False .&&. seen (one 4001) === [SeenGoAway EnhanceYourCalm]
+  , counterexample "a CONTINUATION does not restart the block's 30 s (C8; coverage audit H2-3)" $
+      let [b] = blocks [base]
+          (c, _) = run (received (renderSettingsAck <> rawFrame 1 0 1 (B.take 3 b)))
+          (c', _) = step 20000 (Received (rawFrame 9 0 1 (B.take 1 (B.drop 3 b)))) c
+      in nextDeadline c' === Just 30000 .&&. seen (snd (step 30000 TimedOut c')) === [SeenGoAway ProtocolError]
   , counterexample "an HPACK error: index 0" $
       seen (snd (run (received (headers 1 True (B.pack [0x80]))))) === [SeenGoAway CompressionError]
   , counterexample "a block left unfinished for 30 s" $
@@ -868,12 +882,30 @@ prop_sendWindows = once $ conjoin
           (c, _) = feedAll (serve [] (headers 1 True b)) [HandlerDone (StreamId 1)]
       in seen (from (c, []) [windowUpdate 3 1]) === [SeenGoAway ProtocolError]
          .&&. seen (from (c, []) [windowUpdate 1 1]) === []
+  , counterexample "frames on a closed stream cost nothing: 1,500 each of DATA, WINDOW_UPDATE and RST_STREAM (C4, C10; coverage audit H2-6)" $
+      let [b] = blocks [base]
+          (c, _) = feedAll (serve [] (headers 1 True b)) [HandlerDone (StreamId 1)]
+          many f = Received (B.concat (replicate 1500 f))
+      in conjoin [ counterexample name (not (closed (from (c, []) [many f])))
+                 | (name, f) <- [ ("DATA", rawFrame 0 0 1 "x"), ("WINDOW_UPDATE", renderWindowUpdate (StreamId 1) 1)
+                                , ("RST_STREAM", rst 1 Cancel) ] ]
   , counterexample "WINDOW_UPDATEs leaving a stream's window under 1 KiB cost one each" $
       let [b] = blocks [base]
           tiny n = B.concat (replicate n (renderWindowUpdate (StreamId 1) 1))
       in closed (snd (serve [InitialWindowSize 0] (headers 1 True b <> tiny 999))) === False
          .&&. closed (snd (serve [InitialWindowSize 0] (headers 1 True b <> tiny 1000))) === True
          .&&. closed (snd (serve [InitialWindowSize 1024] (headers 1 True b <> tiny 1000))) === False
+  , counterexample "and the connection's: each draws a DATA frame of one octet (coverage audit H2-1)" $
+      let [b] = blocks [base]
+          tiny n = Received (B.concat (replicate n (renderWindowUpdate (StreamId 0) 1)))
+          -- the connection's window spent, more content waiting
+          (spent, _) = feedAll (serve [InitialWindowSize 200000] (headers 1 True b))
+                               [respondOn 1 (ok Nothing), write 1 (B.replicate 100000 0x61)]
+          (open', _) = serve [InitialWindowSize 200000] (headers 1 True b)
+      in closed (from (spent, []) [tiny 999]) === False
+         .&&. length (datas (from (spent, []) [tiny 999])) === 999
+         .&&. closed (from (spent, []) [tiny 1000]) === True
+         .&&. closed (from (open', []) [tiny 1000]) === False
   ]
 
 prop_scheduler :: Property
@@ -1317,6 +1349,12 @@ prop_shutdown = once $ conjoin
   , counterexample "no streams: closed once the PING is answered" $
       let o = snd (feedAll (serveWith defaultConfig [] "") [Shutdown, pingAnswer])
       in goAways o === [(2147483647, NoError), (0, NoError)] .&&. closed o
+  , counterexample "streams above the final GOAWAY's last are refused without charge: 1,500 keep the connection (D10; coverage audit H2-6)" $
+      let bs = blocks (replicate 1501 base)
+          (c, _) = feedAll (serveWith defaultConfig [] (headers 1 False (head bs))) [Shutdown, pingAnswer]
+          late = B.concat [headers (2 * i + 1) True b | (i, b) <- zip [1 ..] (drop 1 bs)]
+          o = from (c, []) [Received late]
+      in length [() | SeenReset _ RefusedStream <- seen o] === 1500 .&&. not (closed o)
   , counterexample "another PING's answer is not the shutdown's" $
       goAways (snd (feedAll (serveWith defaultConfig [] "") [Shutdown, Received (renderPing True "12345678")]))
         === [(2147483647, NoError)]

@@ -273,7 +273,7 @@ deprecates RFC 7540's priority tree. The server sends
 `SETTINGS_NO_RFC7540_PRIORITIES` (RFC 9218) and does not act on RFC
 7540 signals, but still checks them: a PRIORITY frame on stream 0 is a
 connection error, one of a length other than 5 a stream error
-FRAME_SIZE_ERROR, none may come between the frames of a field block,
+FRAME_SIZE_ERROR (as built, widened to a connection error, F2), none may come between the frames of a field block,
 and they may arrive on idle and closed streams without changing their
 state (Section 6.3); they count against D9's control-frame budget. The
 priority fields of HEADERS are parsed, checked and dropped. Control
@@ -325,7 +325,7 @@ limit, and a mutant for each check.
 | CONTINUATION flood (2024) | the encoded field block (HEADERS and its CONTINUATIONs) is bounded as it arrives, never buffered past the limit; empty CONTINUATIONs cost nuisance budget | connection error (HPACK cannot be skipped without decoding) |
 | HPACK bomb (a small encoding of a large field list) | the decoded size counted while decoding; over MAX_HEADER_LIST_SIZE with the encoding within its limit, the table is still updated (it must stay in step), the fields dropped, and the answer is 431, then reset | stream error |
 | malformed HPACK (Huffman padding or EOS, an index out of range, a table size update above our setting) | the decoder's checks | COMPRESSION_ERROR |
-| floods of frames that do no work (PING, SETTINGS, PRIORITY, RST_STREAM, empty DATA without END_STREAM, PRIORITY_UPDATE; the 2019 CVEs) | one nuisance budget for the connection, below | ENHANCE_YOUR_CALM |
+| floods of frames that do no work (SETTINGS, PRIORITY, RST_STREAM, empty DATA without END_STREAM; the 2019 CVEs) | one nuisance budget for the connection, below (PING and PRIORITY_UPDATE were here at first; C10 and P5 took them out of it: PING's acknowledgements are capped by C5 instead) | ENHANCE_YOUR_CALM |
 | floods while not reading the acknowledgements | a cap on control frames queued and not yet written (as Go and nginx); the driver keeps reading, as Section 5.2.2 requires (C2, C5; changed 2026-11-25: the first version stopped reading, which that MUST forbids) | ENHANCE_YOUR_CALM |
 | windows held at zero, data dribbled | the bounded send buffer of each stream (D6); a write timeout per stream and per connection | RST_STREAM, close |
 | SETTINGS never acknowledged | SETTINGS_TIMEOUT after a timeout (Section 6.5.3) | connection error |
@@ -652,7 +652,10 @@ widen it.** A PRIORITY frame of the wrong length and a WINDOW_UPDATE of
 connection error. The core turns a stream error on an idle stream into
 a connection error (it may not send RST_STREAM for an idle stream,
 Section 6.4; "an endpoint MAY choose to treat a stream error as a
-connection error", Section 5.4).
+connection error", Section 5.4). (As built: the core widens every
+error the parser reports, these two included, to a connection error,
+which the same sentence of Section 5.4 allows; noted 2026-12-07 after
+the coverage audit.)
 
 **F3. A frame longer than our SETTINGS_MAX_FRAME_SIZE is a connection
 error, whatever its type,** found from the 9-octet header before any of
@@ -865,7 +868,10 @@ the end is already known, else an empty DATA carries it.)
   RST_STREAM, GOAWAY) go before any DATA and are not paced, but those
   queued and not yet written are capped (a setting, 10,000 frames, as
   Go caps them); over the cap, the connection is closed with
-  ENHANCE_YOUR_CALM. This replaces D9's "stop reading". And all output
+  ENHANCE_YOUR_CALM. This replaces D9's "stop reading". (As built, the
+  frames of our own shutdown are not capped: the GOAWAYs, the shutdown
+  PING and the CANCELs at the grace period's end are few and end the
+  connection.) And all output
   emitted and not yet written, of every frame type, is capped too (1
   MiB, a setting; as Envoy caps all frames at 10,000): otherwise a
   client that never reads could have the core answer requests it
@@ -883,7 +889,10 @@ the end is already known, else an empty DATA carries it.)
   and none of ten implementations surveyed has such a floor. A window
   opened by a few octets at a time is answered with frames that small,
   and each WINDOW_UPDATE that leaves a window under 1 KiB costs nuisance
-  budget, C10, which bounds how many such frames a client can draw.)
+  budget, C10, which bounds how many such frames a client can draw. Until
+  2026-12-07 only a stream's window was charged, so a client could draw
+  one-octet frames through the connection's window for free; coverage
+  audit H2-1.)
 - The peer's windows may go negative (Section 6.9.2). A WINDOW_UPDATE
   that takes a window above 2^31-1 is RST_STREAM FLOW_CONTROL_ERROR
   for a stream and GOAWAY FLOW_CONTROL_ERROR for the connection
@@ -1043,9 +1052,9 @@ the server's preface as its first output: SETTINGS with D9's values
 raises the connection window from the protocol's 65,535 to 1 MiB (D6;
 a SETTINGS cannot change it, Section 6.9.2). The driver (D2) only
 recognises the preface; the core checks it. A GOAWAY from the client
-(Section 6.8): no new streams are accepted, the open ones are
-finished, then our own GOAWAY and the close; frames after it are not
-errors.
+(Section 6.8): the open streams are finished, then our own GOAWAY and
+the close; frames after it are not errors. (Changed 2026-11-27, D10:
+new streams after it are served, not refused.)
 
 **C12. Responses with no content, and trailers.** The HTTP/2
 `ResponseHead` carries what HTTP/1.1's does (status, fields, whether
