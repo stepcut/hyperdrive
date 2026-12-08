@@ -712,3 +712,11 @@ why: held pieces are joined oldest first, what was just received last (L-14)
 why: with nothing buffered the connection is idle, not reading a head (L-14)
 - | B.null (cBuffer c) -> result c { cRequest = AwaitingHead n } [NeedInput]
 + | False -> result c { cRequest = AwaitingHead n } [NeedInput]
+
+why: the empty lines before the request line are dropped from the buffer (Fable review P1)
+- buf | skip > 0  = B.copy (B.drop skip (cBuffer c))
++ buf | False  = B.copy (B.drop skip (cBuffer c))
+
+why: the search resumes in the buffer the empty lines were dropped from (Fable review P1)
+- n' = n - skip
++ n' = n

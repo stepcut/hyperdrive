@@ -34,6 +34,7 @@ connectionTests = testGroup "Connection (step)"
   , testProperty "heads in pieces: the same at every piece as all of it at once (L-14)" (prop_heldHeads defaultLimits)
   , testProperty "the same with tight limits, where a limit and a bad octet compete" (prop_heldHeads tight)
   , testProperty "a 32 KiB head an octet at a time: allocation linear, not quadratic (L-14)" (once prop_dripAllocation)
+  , testProperty "empty lines before a request an octet at a time: not kept, still timed (Fable review P1)" (once prop_emptyLines)
   , testProperty "persistence and closing" prop_persistence
   , testProperty "100 (Continue)" prop_continue
   , testProperty "requests the core rejects itself" prop_rejections
@@ -87,8 +88,28 @@ prop_dripAllocation = ioProperty $ do
     (used < 64000000) .&&. phase c === WaitingForApplication .&&. take 10 (show outs) === "[NewReques"
 
 
-------------------------------------------------------------------------------
--- the driver, simulated
+-- | 20,000 empty lines before the request line, an octet at a time: the
+-- core drops them but the last, so each costs a step, not a join of
+-- all those before it (about 800 MB kept). The head is still begun, so
+-- the head timeout refuses it, and a request after them is read.
+prop_emptyLines :: Property
+prop_emptyLines = ioProperty $ do
+  let octets = concat (replicate 20000 ["\r", "\n"])
+      go = foldl' (\(c0, _) o -> let r@(c1, outs1) = step (Received o) c0 in c1 `seq` length outs1 `seq` r)
+                  (newConn defaultConfig, [])
+  start <- getAllocationCounter
+  (c, _) <- evaluate (go octets)
+  end <- getAllocationCounter
+  let used = start - end
+      (_, outs) = step (Received "GET / HTTP/1.1\r\nHost: a\r\n\r\n") c
+      (_, timedOut) = step TimedOut c
+  pure $ counterexample (show used) $
+    (used < 64000000) .&&. phase c === ReadingHead
+      .&&. take 10 (show outs) === "[NewReques"
+      .&&. counterexample (show timedOut) (any ((" 408 " `B.isInfixOf`) . sent) timedOut)
+  where
+    sent (Send bs) = B.concat bs
+    sent _ = B.empty
 ------------------------------------------------------------------------------
 
 data Served = Served

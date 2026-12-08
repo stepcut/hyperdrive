@@ -293,7 +293,15 @@ readHead searched c =
       | cPeerClosed c -> close c []
       -- nothing yet: idle, not reading a head
       | B.null (cBuffer c) -> result c { cRequest = AwaitingHead n } [NeedInput]
-      | otherwise     -> result c { cRequest = HeadHeld n (quietLength (configHeadLimits (cConfig c)) (cBuffer c)) [] (B.length (cBuffer c)) } [NeedInput]
+      | otherwise     ->
+          -- the empty lines before the request line, which are ignored,
+          -- dropped: a client sending only empty lines grows no buffer,
+          -- and, the head held, is still timed (Fable review P1)
+          let skip = emptyLinesBefore (cBuffer c)
+              buf | skip > 0  = B.copy (B.drop skip (cBuffer c))
+                  | otherwise = cBuffer c
+              n' = n - skip
+          in result c { cBuffer = buf, cRequest = HeadHeld n' (quietLength (configHeadLimits (cConfig c)) buf) [] (B.length buf) } [NeedInput]
     HeadError e -> reject (headErrorStatus e) c
     HeadComplete raw used -> case startRequest (cConfig c) raw of
       Left status -> reject status c

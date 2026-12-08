@@ -16,6 +16,7 @@ module Hyperdrive.HTTP1.Head
   , HeadError(..)
   , parseRequestHead
   , quietLength
+  , emptyLinesBefore
   , headErrorStatus
     -- * Field lines, also used for trailer sections
   , parseFieldLine

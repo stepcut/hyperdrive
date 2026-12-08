@@ -540,14 +540,15 @@ client dripping its head within the head timeout.
     shows a bare CR or ends a line.
 
   Such octets cannot end the head or show an error, so parsing them
-  later gives the same result at the same octet. Any other piece, or
-  the peer's close, joins the pieces held to the buffer once, and the
-  search resumes as before.
+  later gives the same result at the same octet. Any other piece joins
+  the pieces held to the buffer once, and the search resumes as before.
+  The peer's close ends the connection without joining them.
 - **Held pieces:** each is copied, holding no receive buffer. A piece is
   merged with the newer pieces before it while they are no longer than
   it, so they halve in length from the oldest. A few dozen pieces stay
   however small the receives.
-- **Cost:** at most one join a line, plus the merges. The same head now
+- **Cost:** at most two joins a line, at its CR and at its LF, plus the
+  merges. The same head now
   allocates 19 MB, about 580 octets for each octet received, most of it
   the step itself. A head in one read is unchanged: nothing was
   buffered, so nothing is joined.
@@ -564,3 +565,17 @@ client dripping its head within the head timeout.
   merging and joining, and an empty buffer staying idle; all are caught.
   The mutant on skipping empty lines was rewritten for
   `emptyLinesBefore`, which `quietLength` shares with the parser.
+- **Empty lines before the request line** (2026-12-08, Fable's review
+  of the fixes). Section 2.2 has a server ignore at least one; they
+  were kept in the buffer until the head ended, with no limit, so a
+  client sending only CRLFs grew the buffer for as long as the head
+  timeout allowed, and each one joined all of it.
+  - Once a head is found incomplete, the empty lines before it are
+    dropped from the buffer, and the search's place moved back by as
+    much. The head stays held, so its phase is still reading a head,
+    and the head timeout still refuses it with 408.
+  - A test sends 20,000 empty lines an octet at a time: under 64 MB
+    allocated (about 800 MB kept and joined before), still reading a
+    head, 408 when timed out, and a request after them read. Two
+    mutants, not dropping them and not moving the search's place; both
+    are caught.
