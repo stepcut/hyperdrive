@@ -598,6 +598,15 @@ int hd_tls_quic_provide(hd_tls *t, int level, const uint8_t *in, size_t len) {
   return HD_ERROR;
 }
 
+/* the length of the handshake octets waiting at the lowest QUIC level
+   that has any, 0 if none: a flight can be any length, a certificate
+   chain's (coverage audit TLS-Q1) */
+size_t hd_tls_quic_pending(const hd_tls *t) {
+  for (int l = 0; l < HD_LEVELS; l++)
+    if (t->out[l].len > 0) return t->out[l].len;
+  return 0;
+}
+
 /* the handshake octets waiting at the lowest QUIC level that has any:
    >0 octets (and *level), 0 none, HD_ERROR if cap is too small */
 long hd_tls_quic_take(hd_tls *t, int *level, uint8_t *out, size_t cap) {

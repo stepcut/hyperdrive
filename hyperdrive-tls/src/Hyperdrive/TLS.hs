@@ -362,14 +362,19 @@ quicProvide sess level bs = withSession sess $ \s -> BU.unsafeUseAsCStringLen bs
   r <- C.quicProvide s (fromIntegral level) (castPtr p) (fromIntegral n)
   if r == 0 then pure (Right ()) else Left <$> lastError s
 
--- | Handshake octets to send, by level, lowest first.
+-- | Handshake octets to send, by level, lowest first. Each level's are
+-- taken into a string of their own length: a flight can be longer than
+-- any buffer fixed beforehand (a long certificate chain; coverage audit
+-- TLS-Q1).
 quicTake :: Session -> IO [(Int, ByteString)]
-quicTake sess = withSession sess $ \s -> alloca $ \lp -> allocaBytes 65536 $ \buf -> do
+quicTake sess = withSession sess $ \s -> alloca $ \lp -> do
   let loop acc = do
-        n <- C.quicTake s lp buf 65536
-        if n <= 0 then pure (reverse acc) else do
+        len <- C.quicPending s
+        if len == 0 then pure (reverse acc) else do
+          b <- BI.create (fromIntegral len) $ \buf -> do
+            n <- C.quicTake s lp buf len
+            when (fromIntegral n /= len) $ ioError (userError "quicTake: the octets waiting changed")
           l <- peek lp
-          b <- B.packCStringLen (castPtr buf, fromIntegral n)
           loop ((fromIntegral l, b) : acc)
   loop []
 

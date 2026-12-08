@@ -508,6 +508,36 @@ to end:
   shutdown paths have tests but no mutant: their lines occur twice in
   the transport, or a plausible slip there is not one line.
 
+## The shim's untested decisions tested (2026-12-08)
+
+The coverage audit's T-1, T-2 and TLS-Q1, in `hyperdrive-tls`.
+- **No client certificates (T2, T7; T-1).** The shim relies on never
+  calling `SSL_CTX_set_verify`, and nothing checked that. A test reads
+  the server's TLS 1.2 flight, which is in the clear, for an ECDSA and an
+  RSA certificate. Its handshake messages must be exactly ServerHello,
+  Certificate, ServerKeyExchange and ServerHelloDone, with no
+  CertificateRequest. TLS 1.3 encrypts its CertificateRequest, but
+  verification is set on the configuration, which both versions share,
+  so the mutant calling `SSL_CTX_set_verify(..., SSL_VERIFY_PEER, ...)`
+  is caught by the TLS 1.2 test.
+- **No SHA-1 (T-2).** The test covered only ECDSA. It now also refuses
+  a TLS 1.2 client offering only rsa_pkcs1_sha1 (0x0201) to an RSA
+  certificate, and accepts rsa_pkcs1_sha256 (0x0401). A mutant adding
+  `SSL_SIGN_RSA_PKCS1_SHA1` is caught.
+- **A QUIC flight over 64 KiB (TLS-Q1).** `quicTake` took each level's
+  octets into a fixed 64 KiB buffer. A longer flight made the C side
+  return an error, which was read as "nothing more", so the handshake
+  stalled with no error. A long certificate chain makes such a flight.
+  - `hd_tls_quic_pending` now gives the length waiting at the lowest
+    level, and `quicTake` takes it into a string of that length. That
+    also saves the copy out of the fixed buffer.
+  - If the take returns other than that length, it is an error, not
+    the end.
+  - **Test:** a 77 KB chain (the leaf, then the CA's certificate 200
+    times; the client does not verify it). The QUIC handshake finishes,
+    with a Handshake-level flight over 64 KiB taken whole.
+  - **Mutant:** capping the length at 64 KiB; caught.
+
 ## Decisions in short
 
 - **T1.** TLS as a `Transport` over the socket's: decrypt what is held

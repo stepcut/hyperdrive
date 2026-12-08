@@ -290,3 +290,18 @@ why: a session is counted when made
 why: a session used after it was freed throws, not reaching freed memory
 - when f $ ioError (userError "TLS session: used after it was freed")
 + when False $ ioError (userError "TLS session: used after it was freed")
+
+file: cbits/hd_tls.c
+why: no client certificates: no CertificateRequest (T2, T7; coverage audit T-1)
+- SSL_CTX_set_session_cache_mode(c->ctx, SSL_SESS_CACHE_OFF);
++ SSL_CTX_set_session_cache_mode(c->ctx, SSL_SESS_CACHE_OFF); SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER, NULL);
+
+file: cbits/hd_tls.c
+why: no SHA-1 signatures with an RSA key either (RFC 9155; coverage audit T-2)
+- SSL_SIGN_RSA_PKCS1_SHA512 };
++ SSL_SIGN_RSA_PKCS1_SHA512, SSL_SIGN_RSA_PKCS1_SHA1 };
+
+file: src/Hyperdrive/TLS.hs
+why: a flight is taken whole, however long (coverage audit TLS-Q1)
+- len <- C.quicPending s
++ len <- min 65536 <$> C.quicPending s

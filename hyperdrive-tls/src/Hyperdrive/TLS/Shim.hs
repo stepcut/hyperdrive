@@ -41,6 +41,7 @@ module Hyperdrive.TLS.Shim
     -- * QUIC
   , quicSetTransportParams
   , quicProvide
+  , quicPending
   , quicTake
   , quicTakeKeys
   , quicTakenWiped
@@ -135,6 +136,8 @@ foreign import capi unsafe "hd_tls.h hd_tls_quic_set_transport_params"
   quicSetTransportParams :: Ptr Session -> Ptr Word8 -> CSize -> IO CInt
 foreign import capi unsafe "hd_tls.h hd_tls_quic_provide"
   quicProvide :: Ptr Session -> CInt -> Ptr Word8 -> CSize -> IO CInt
+foreign import capi unsafe "hd_tls.h hd_tls_quic_pending"
+  quicPending :: Ptr Session -> IO CSize
 foreign import capi unsafe "hd_tls.h hd_tls_quic_take"
   quicTake :: Ptr Session -> Ptr CInt -> Ptr Word8 -> CSize -> IO CLong
 foreign import capi unsafe "hd_tls.h hd_tls_quic_take_keys"
