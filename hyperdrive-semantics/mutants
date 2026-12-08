@@ -600,10 +600,6 @@ why: a List may not end with a comma (Section 4.2.1)
 - if trailing then failP else go (m : members)
 + go (m : members)
 
-why: a key seen again keeps its place and takes the new value (Section 4.2.2)
-- | any ((== k) . fst) m = [ (k', if k' == k then v else v') | (k', v') <- m ]
-+ | False = [ (k', if k' == k then v else v') | (k', v') <- m ]
-
 why: an Integer has at most 15 digits (Section 4.2.4)
 - | not isDecimal && B.length acc > 15 = failP
 + | not isDecimal && B.length acc > 16 = failP
@@ -643,3 +639,21 @@ why: Boolean true is omitted from a Dictionary member (Section 3.2)
 why: an Integer of more than 15 digits is not serialized (Section 4.1.4)
 - | abs n > 999999999999999 = Nothing
 + | abs n > 9999999999999999 = Nothing
+
+file: src/Hyperdrive/Semantics/StructuredField.hs
+
+why: with no key repeated the members are kept as they came (space-leak review L-15)
+- | M.size latest == length inOrder = inOrder
++ | True = inOrder
+
+why: a repeated key keeps only its first place (Sections 4.2.2, 4.2.3.2)
+- | S.member k seen = firsts seen rest
++ | False = firsts seen rest
+
+why: a repeated key takes its last value
+- latest = M.fromList inOrder   -- the last value of each key
++ latest = M.fromList newestFirst   -- the last value of each key
+
+why: members are kept in the order they came
+- inOrder = reverse newestFirst
++ inOrder = newestFirst

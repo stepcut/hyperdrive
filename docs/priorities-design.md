@@ -229,6 +229,27 @@ parsing (FrameTests), h2spec unchanged (141/146). Left: the nghttp2
 differential extended with `priority` fields and PRIORITY_UPDATE (P7),
 and timings (asked for first).
 
+## Structured Field dictionaries built once (2026-12-07)
+
+The parser inserted each dictionary member and parameter into an ordered
+map as it read it, comparing its key with every key already there
+(space-leak review L-15). A `Priority` field of up to 32 KiB, or a
+PRIORITY_UPDATE of up to 16 KiB, holds about 6,000 keys, which cost about
+18 million comparisons. Allocation was linear, so it held nothing: CPU
+only. PRIORITY_UPDATE frames are charged against the nuisance budget,
+but a request's field is not.
+- **The fix:** the members are collected newest first and made an
+  ordered map once (`orderedMap`). With no key repeated, the usual case,
+  the list is used as it is; otherwise a `Map` gives each key's last
+  value and a `Set` keeps its first place. O(n log n).
+- **Tests:** a property with keys repeated, in dictionaries and in
+  parameters, against inserting one member at a time; the corpus's
+  cases with repeated keys pass as before. The comparisons are not
+  counted or timed.
+- **Mutants:** four, on the case with no repeats, the first place, the
+  last value and the order; all are caught. The mutant on the old
+  insertion was removed.
+
 ## Questions in short
 
 - **P1.** All of RFC 9651 in `hyperdrive-semantics`, tested against the

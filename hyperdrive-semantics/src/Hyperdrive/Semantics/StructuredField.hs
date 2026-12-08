@@ -29,6 +29,8 @@ module Hyperdrive.Semantics.StructuredField
   ) where
 
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import qualified Data.Map.Strict as M
+import qualified Data.Set as S
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
@@ -203,26 +205,36 @@ innerListP = do
 dictionaryP :: P Dictionary
 dictionaryP = go []
   where
-    go dict = atEnd >>= \e -> if e then pure dict else do
+    -- the members newest first, made an ordered map at the end
+    go members = atEnd >>= \e -> if e then pure (orderedMap members) else do
       key <- keyP
       equals <- consumeIf 0x3D
       member <- if equals then itemOrInnerListP else MemberItem . Item (SFBoolean True) <$> parametersP
-      let dict' = insertOrdered key member dict
+      let members' = (key, member) : members
       discardWhile isOWS
       e' <- atEnd
-      if e' then pure dict' else do
+      if e' then pure (orderedMap members') else do
         c <- consume
         if c /= 0x2C then failP else do
           discardWhile isOWS
           trailing <- atEnd
-          if trailing then failP else go dict'
+          if trailing then failP else go members'
 
--- an ordered map's insertion: a key already there keeps its place and
--- takes the new value (Sections 4.2.2 and 4.2.3.2)
-insertOrdered :: ByteString -> v -> [(ByteString, v)] -> [(ByteString, v)]
-insertOrdered k v m
-  | any ((== k) . fst) m = [ (k', if k' == k then v else v') | (k', v') <- m ]
-  | otherwise = m ++ [(k, v)]
+-- | An ordered map from its insertions, newest first: a key inserted
+-- again keeps its first place and takes its last value (Sections 4.2.2
+-- and 4.2.3.2). Built once, in O(n log n): inserting one at a time
+-- compared each key with every key before it (space-leak review L-15).
+orderedMap :: [(ByteString, v)] -> [(ByteString, v)]
+orderedMap newestFirst
+  | M.size latest == length inOrder = inOrder
+  | otherwise = firsts S.empty inOrder
+  where
+    inOrder = reverse newestFirst
+    latest = M.fromList inOrder   -- the last value of each key
+    firsts _ [] = []
+    firsts seen ((k, _) : rest)
+      | S.member k seen = firsts seen rest
+      | otherwise = (k, latest M.! k) : firsts (S.insert k seen) rest
 
 -- Section 4.2.3
 itemP :: P Item
@@ -244,14 +256,15 @@ bareItemP = peek >>= \c -> case c of
 parametersP :: P Parameters
 parametersP = go []
   where
+    -- the parameters newest first, made an ordered map at the end
     go params = do
       semicolon <- consumeIf 0x3B
-      if not semicolon then pure params else do
+      if not semicolon then pure (orderedMap params) else do
         discardWhile isSP
         key <- keyP
         equals <- consumeIf 0x3D
         value <- if equals then bareItemP else pure (SFBoolean True)
-        go (insertOrdered key value params)
+        go ((key, value) : params)
 
 -- Section 4.2.3.3
 keyP :: P ByteString

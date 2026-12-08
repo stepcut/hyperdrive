@@ -11,6 +11,7 @@ import qualified Data.Aeson.KeyMap as KM
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
+import qualified Data.ByteString.Char8 as C
 import Data.Foldable (toList)
 import Data.List (isSuffixOf, sort)
 import Data.Scientific (Scientific, base10Exponent, coefficient)
@@ -160,6 +161,7 @@ structuredFieldTests = do
         | (f, cases) <- files ]
     , testProperty "what the corpus does not test" $ once beyondCorpus
     , testProperty "what serializes parses back to the same value" prop_roundTrip
+    , testProperty "repeated keys: the first place, the last value, as inserted one at a time (L-15)" prop_repeatedKeys
     ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9651#section-1.2
@@ -288,3 +290,20 @@ genBare = oneof
   where
     alpha = [0x41 .. 0x5A] ++ [0x61 .. 0x7A]
     tokenChars = alpha ++ [0x30 .. 0x39] ++ B.unpack "!#$%&'*+-.^_`|~:/"
+
+-- | Dictionaries and parameters with keys repeated, against inserting
+-- one member at a time into an ordered map (Sections 4.2.2 and
+-- 4.2.3.2), the parser's way before the space-leak review's L-15.
+prop_repeatedKeys :: Property
+prop_repeatedKeys = withMaxSuccess 1000 $
+  forAll (listOf1 ((,) <$> elements ["a", "b", "c", "d", "*e"] <*> choose (0, 99 :: Integer))) $ \kvs ->
+    let render sep = B.intercalate sep [ k <> "=" <> C.pack (show v) | (k, v) <- kvs ]
+        expected = foldl (\m (k, v) -> insert k (SFInteger v) m) [] kvs
+    in conjoin
+         [ fmap (map (fmap (\m -> case m of MemberItem (Item v _) -> Just v; _ -> Nothing))) (parseDictionary (render ", "))
+             === Just [ (k, Just v) | (k, v) <- expected ]
+         , parseItem ("1;" <> render ";") === Just (Item (SFInteger 1) expected) ]
+  where
+    insert k v m
+      | any ((== k) . fst) m = [ (k', if k' == k then v else v') | (k', v') <- m ]
+      | otherwise = m ++ [(k, v)]
