@@ -780,8 +780,21 @@ these choices:
   `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` on the dual-stack socket, so
   a forged ICMP message cannot shrink our size (quic-go's
   CVE-2024-53259).
-- **Receiving:** we advertise `max_udp_payload_size` 1472 and use
-  2048-octet buffers.
+- **Receiving:** `max_udp_payload_size` says what our receive buffers
+  hold (RFC 9000 §18.2: the largest UDP payload "the endpoint is
+  willing to receive"), so it is decided with the endpoint's buffers.
+  (Changed 2026-12-08; this first said to advertise 1472 and receive
+  into 2048-octet buffers.)
+  - Until then it is not sent, and its default, 65527, is true: the
+    shell grows its receive buffer to the datagram, and the interop
+    driver reads 64 KiB.
+  - With fixed buffers, it is set at or below their size, so nothing
+    is cut short.
+  - With 64 KiB buffers, as receive offload needs, it stays unsent.
+  - Little rides on it: a peer sends larger datagrams only after a
+    probe of that size is acknowledged, and a probe cut short fails to
+    decrypt and is not. Advertised to match the buffers, it saves the
+    peer its probes.
 - At 1452 a packet carries about a third more stream data than Kazu's
   1040.
 - **Recommended.**
@@ -4752,9 +4765,9 @@ still open.
   value that is not 0.
 - **What we send.** The parameters each role sends under the defaults
   are now checked in full, not only the IDs and the token: there is no
-  disable_active_migration and no preferred_address. Q12's advertised
-  max_udp_payload_size of 1472 is still not sent; that disagreement is
-  listed in the audit and waits on a decision.
+  disable_active_migration and no preferred_address, and no
+  max_udp_payload_size: Q12 now ties it to the endpoint's receive
+  buffers, and leaves it unsent until they exist.
 - **Copies of the peer's data.** Mutants for the shell's copies out of
   the receive buffer, which is reused for the next datagram:
   - the peer's Source Connection ID;
