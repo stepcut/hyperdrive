@@ -469,8 +469,12 @@ many short connections held dead sessions between major GCs.
     `openTLSSessions`.
 - **Tests:** in `hyperdrive-tls`, two sessions are counted, freeing one
   twice counts once, and using it afterwards throws. In the server, one
-  connection is served, one sends a bad record, and one leaves after its
-  ClientHello; no session is left open.
+  connection is served, one sends a bad record, one leaves after its
+  ClientHello, and one sends its ClientHello and waits past the
+  handshake's deadline; no session is left open. One more is served by
+  HTTP/2, whose transport is closed twice, by its driver and at the
+  connection's end: its session too is freed, and counted once (the
+  last two added 2026-12-08, after Fable's review of the fixes).
 - **Mutants:** three in `hyperdrive-tls` (the count, freeing twice, use
   after freeing) and three in the server (each path that frees); all
   are caught. The exception path has no test or mutant: no test can

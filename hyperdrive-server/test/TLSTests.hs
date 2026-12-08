@@ -41,7 +41,7 @@ tlsTests = testGroup "TLS (docs/tls-design.md)"
   , testProperty "a burst of handshakes, one step at a time: all served, none refused (T5)" (once prop_burst)
   , testProperty "the server's paths: no ALPN, no h2c on http/1.1, alerts, close_notify, shutdown, the first plaintext's timer, TLS 1.2 (coverage audit T-3, T-4)" (once prop_serverPaths)
   , testProperty "handshake steps wait for the cap's semaphore (T5; coverage audit S-1)" (once prop_handshakeCap)
-  , testProperty "every connection's TLS session freed at its end: served, failed, or left mid-handshake (L-5)" (once prop_sessionsFreed)
+  , testProperty "every connection's TLS session freed at its end: served by HTTP/1.1 or HTTP/2, failed, left or timed out mid-handshake (L-5)" (once prop_sessionsFreed)
   , testProperty "trySend over a socket that takes little: only what left reported, nothing stranded" prop_trySend
   ]
 
@@ -254,12 +254,33 @@ prop_sessionsFreed = ioProperty $ do
       sess <- TLS.newSession cfg (Just "localhost") 65536
       _ <- TLS.handshake sess
       TLS.takeOutput sess >>= SB.sendAll s
+    -- a ClientHello, then nothing past the handshake's deadline
+    let shortHandshake = tlsSettings { settingsTimeouts = (settingsTimeouts tlsSettings) { timeoutHandshake = 200000 } }
+    stalled <- withOneConnectionWith shortHandshake timers server $ \port -> withPlainClient port $ \s -> do
+      cfg <- TLS.newConfig (TLS.defaultConfigSettings TLS.Client) >>= either (fail . show) pure
+      sess <- TLS.newSession cfg (Just "localhost") 65536
+      _ <- TLS.handshake sess
+      TLS.takeOutput sess >>= SB.sendAll s
+      _ <- recvToClose s
+      TLS.freeSession sess
     open <- openTLSSessions server
+    -- HTTP/2, whose TLS transport is closed by its driver and again at
+    -- the connection's end (Fable review T3)
+    h2server <- newTLSServer (defaultTLSSettings (FromFile "test/data/ec.pem") (FromFile "test/data/ec.key")) True
+    h2 <- withOneConnection timers h2server $ \port ->
+      withTLSClient port ["h2"] $ \s sess -> do
+        sendPlain s sess ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" <> B.pack [0, 0, 0, 4, 0, 0, 0, 0, 0])
+        a <- TLS.agreed sess
+        pure (TLS.agreedALPN a)
+    openH2 <- openTLSSessions h2server
     pure $ conjoin
       [ served === Right "HTTP/1.1 200 OK"
       , counterexample "the bad record answered with an alert" (B.take 1 failed === "\x15")
       , gone === ()
-      , counterexample "sessions not freed" (open === 0) ]
+      , stalled === ()
+      , counterexample "sessions not freed" (open === 0)
+      , h2 === Right (Just "h2")
+      , counterexample "the HTTP/2 session not freed" (openH2 === 0) ]
 
 -- The server's side of T1, T2 and T10 that the shim's tests cannot see.
 prop_serverPaths :: Property
@@ -384,7 +405,10 @@ prop_handshakeCap = ioProperty $ do
 -- | One connection accepted on a port of its own and served with
 -- 'serveConnectionTLS', the client given the port; done when both are.
 withOneConnection :: Timers -> TLSServer -> (PortNumber -> IO a) -> IO a
-withOneConnection timers server client = do
+withOneConnection = withOneConnectionWith tlsSettings
+
+withOneConnectionWith :: Settings -> Timers -> TLSServer -> (PortNumber -> IO a) -> IO a
+withOneConnectionWith settings timers server client = do
   addr : _ <- getAddrInfo (Just defaultHints { addrSocketType = Stream, addrFlags = [AI_PASSIVE] }) (Just "127.0.0.1") (Just "0")
   bracket (openSocket addr) close $ \l -> do
     bind l (addrAddress addr)
@@ -395,7 +419,7 @@ withOneConnection timers server client = do
       (c, peer) <- accept l
       t <- socketTransport c
       local <- getSocketName c
-      serveConnectionTLS tlsSettings timers server t (Context peer local False) secureApp)
+      serveConnectionTLS settings timers server t (Context peer local False) secureApp)
       `finally` putMVar done ()
     r <- client port
     takeMVar done
