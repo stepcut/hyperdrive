@@ -1217,3 +1217,29 @@ file: src/Hyperdrive/QUIC/Keys.hs
 why: a packet-number bound is a number, never a chain of min and max (space-leak review L-1)
 - data Bound = Unseen | Seen {-# UNPACK #-} !Word64
 + data Bound = Unseen | Seen Word64
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a reason phrase is cut to 200 octets (coverage audit Q-6)
+- maxPhrase = 200
++ maxPhrase = 2000
+
+why: the phrase sent is the cut one (Q-6)
+- let phrase = B.take maxPhrase phrase0
++ let phrase = phrase0
+
+why: an undecryptable packet does not restart the idle timer (C9; coverage audit Q-7)
+- emit (Dropped Undecryptable)
++ modify (\c -> c { cIdleFrom = now }) >> emit (Dropped Undecryptable)
+
+why: a packet the shell dropped does not restart the idle timer (Q-7)
+- PacketDropped r -> emit (Dropped r)
++ PacketDropped r -> modify (\c -> c { cIdleFrom = now }) >> emit (Dropped r)
+
+why: a forged Initial does not restart the idle timer (Q-7)
+- | lvl == InitialSpace -> emit (Dropped ForgeableInitial)
++ | lvl == InitialSpace -> modify (\c' -> c' { cIdleFrom = now }) >> emit (Dropped ForgeableInitial)
+
+why: a packet at a discarded level does not restart the idle timer (Q-7)
+- if lvl `elem` cDiscarded c then emit (Dropped KeysDiscarded) else
++ if lvl `elem` cDiscarded c then modify (\c' -> c' { cIdleFrom = now }) >> emit (Dropped KeysDiscarded) else

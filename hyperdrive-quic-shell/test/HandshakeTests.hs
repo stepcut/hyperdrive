@@ -20,10 +20,10 @@ import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Shell
 import qualified Hyperdrive.QUIC.TransportParameters as TP
-import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, packetKeysSecret, retryIntegrityTag)
+import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, packetKeysSecret, retryIntegrityTag, unreleasedPacketKeys)
 import Harness
 import Test.QuickCheck
-import Test.Tasty (TestTree, testGroup)
+import Test.Tasty (DependencyType(..), TestTree, after, testGroup)
 import Test.Tasty.QuickCheck (testProperty)
 
 handshakeTests :: TestTree
@@ -46,6 +46,10 @@ handshakeTests = testGroup "Handshakes between two shells (step 2, part 3.3c)"
   , testProperty "each of the three suites" (once suites)
   , testProperty "no ALPN in common: the server closes with 0x0178" (once noAlpn)
   , testProperty "a KeyUpdate in 1-RTT CRYPTO: the client closes with 0x010a" (once keyUpdateRefused)
+  , testProperty "CRYPTO TLS refuses to be given: the server closes, no shell bug (coverage audit SH-1)" (once provideRefused)
+    -- the keys are counted for the process: alone, after every other test
+  , after AllFinish "!/SH-3/" $
+      testProperty "the server's session freed at confirmation; every session and key freed by the shell, not the collector (SH-3)" (once freedByShell)
   , testProperty "random handshakes: every invariant on the wire" (withMaxSuccess 100 (checkCoverage prop_handshakes))
   ]
 
@@ -508,6 +512,67 @@ keyUpdateRefused = ioProperty $ do
   ps <- linkProblems l
   _ <- shutdown l
   pure $ endedBy co === [cryptoError 10] .&&. counterexample (unlines ps) (null ps)
+
+-- | The server's TLS session is freed when the handshake is confirmed;
+-- the client's, and every packet key, when the connection ends, or
+-- before: none is left to the collector. The keys are counted for the
+-- whole process, so the count is compared before and after, less the
+-- two Initial keys the link itself makes to read what is sent, and the
+-- test runs alone.
+freedByShell :: Property
+freedByShell = ioProperty $ do
+  let su = defaultSetup
+  before <- unreleasedPacketKeys
+  sc <- serverConfigFor su
+  cc <- clientConfigFor su
+  Right (client, sent@((_, d) : _, _)) <- newClient cc t0 (clientStartFor su)
+  server <- serverFor sc su t0 d (suClientDcid su) Nothing
+  m0 <- unreleasedPacketKeys
+  l <- newLink t0 (suClientDcid su) server client sent
+  m1 <- unreleasedPacketKeys
+  flush l
+  confirmed <- (,) <$> openSessionsOf sc <*> openSessionsOf cc
+  ps <- linkProblems l
+  _ <- shutdown l
+  ended <- (,) <$> openSessionsOf sc <*> openSessionsOf cc
+  after <- unreleasedPacketKeys
+  pure $ counterexample "sessions open once confirmed (server, client)" (confirmed === (0, 1))
+    .&&. counterexample "sessions open at the end" (ended === (0, 0))
+    .&&. counterexample "keys not freed" (after - before === m1 - m0)
+    .&&. counterexample (unlines ps) (null ps)
+
+-- | At the Handshake level, a message header declaring 16,000 octets,
+-- then 16,384 octets held out of order and delivered at once when the
+-- gap is filled: more than AWS-LC buffers for a flight, so the server's
+-- TLS refuses to be given them (EXCESSIVE_MESSAGE_SIZE). The peer's
+-- doing: a close as TLS's failure, not a shell bug (part 3.3b).
+provideRefused :: Property
+provideRefused = ioProperty $ do
+  l <- start defaultSetup
+  deliverAll l TheServer
+  deliverAll l TheClient
+  c <- connOf l TheClient
+  Just (k, _) <- pure (K.writeKey HandshakeSpace (connKeys c))
+  Just keys <- keyFor (lClient l) k
+  let piece = 1000
+      handshakePacket pn off d =
+        let payload = encodeFrames [Crypto off d]
+            header = longHeader Handshake (suServerId defaultSetup) (suClientScid defaultSetup) B.empty 2 pn (B.length payload + 16)
+        in sealWith keys (OutPacket (K.KeyId 0) pn header (B.length header - 2) payload)
+      -- [5, 16388) in pieces, then [4, 5)
+      offsets = takeWhile (< 16388) [5, 5 + piece ..]
+  first <- handshakePacket 100 0 (B.pack [20, 0x00, 0x3e, 0x80])
+  held' <- mapM (\(pn, o) -> handshakePacket pn (fromIntegral o) (B.replicate (min piece (16388 - o)) 0)) (zip [101 ..] offsets)
+  gap <- handshakePacket 200 4 (B.singleton 0)
+  mapM_ (deliver l TheServer) (first : held' ++ [gap])
+  flush l
+  so <- outputsOf l TheServer
+  live <- liveKeys (lServer l)
+  ps <- linkProblems l
+  _ <- shutdown l
+  pure $ endedBy so === [cryptoError 40]
+    .&&. counterexample "its keys freed" (live === 0)
+    .&&. counterexample (unlines ps) (null ps)
 
 ------------------------------------------------------------------------
 -- The property

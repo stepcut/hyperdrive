@@ -4695,3 +4695,42 @@ connection holds.
 - **Mutants:** in the core, two for the spaces (the 1-RTT one needs a
   connection that closes once confirmed, which the closing test now
   has) and one for the default; one in the shell. All are caught.
+
+## The coverage audit's closing, idle and shell gaps (2026-12-08)
+
+Tests for Q-6, Q-7, SH-1 and SH-3 of the coverage audit
+(`docs/independent-review/coverage-2026-12-07.md`).
+- **The reason phrase (Q-6).** A `Shutdown` with 5,000 octets of phrase
+  sends 200, in a close within 1200 octets, both confirmed (1-RTT
+  alone) and not (Initial and Handshake converted, then 1-RTT). With no
+  write key at all, the connection ends at once with `Closed`, the
+  phrase as cut, and nothing sent (RFC 9000 §10.2.3). Two mutants, a
+  longer limit and no cut; both caught.
+- **The idle timer (Q-7).** A packet not processed does not restart it:
+  one that does not decrypt, one the shell dropped, one at a discarded
+  level, and a forged Initial (its reserved bits set). After each, at
+  400 ms, the timeout still ends the connection at 5,100 ms. Four
+  mutants, each restarting the timer on one path; all caught.
+- **A refusal by `quicProvide` (SH-1).** A client can cause one. At the
+  Handshake level, it sends a message header declaring 16,000 octets,
+  then 16,384 octets out of order, then the gap. The core delivers them
+  at once, more than AWS-LC buffers for a flight, so TLS refuses them.
+  The server closes with 0x0128, frees its keys, and raises no shell
+  bug. The mutant making the refusal a bug is caught.
+  - More Initial CRYPTO after the ClientHello does not reach TLS. The
+    core has closed that level's CRYPTO once TLS moved on, and the
+    packet is dropped as a forged Initial.
+- **Frees a collector would hide (SH-3).**
+  - `Hyperdrive.TLS.QUIC` counts the packet keys made and not yet freed
+    with `freePacketKeys` (`unreleasedPacketKeys`, for tests). A flag on
+    each key makes freeing twice count once. Keys left to the finalizer
+    stay counted, so the count does not depend on the collector.
+  - The shell exports `openSessionsOf`, a configuration's TLS sessions
+    not yet freed.
+  - A test runs a handshake to its end. The server's session is freed
+    at confirmation and the client's at the end; every key the shells
+    made is freed by them.
+  - The key count is for the whole process, so the test runs alone,
+    after every other test (tasty runs them concurrently).
+  - Two mutants, not freeing the session at confirmation and not
+    freeing discarded keys; both caught.

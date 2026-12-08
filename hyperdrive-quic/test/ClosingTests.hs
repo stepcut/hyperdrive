@@ -31,6 +31,7 @@ closingTests = testGroup "Connection: closing, draining, idle (step 2, part 4)"
     , testProperty "the amplification limit: held whole, sent with the first credit" (once amplification)
     , testProperty "closing lasts three PTOs, each at least 1 ms" (once granularity)
     , testProperty "closing once: a second close changes nothing" (once closeOnce)
+    , testProperty "a phrase of 5,000 octets cut to 200, the close within 1200; with no write key, Closed at once (coverage audit Q-6)" (once longPhrase)
     ]
   , testGroup "closing"
     [ testProperty "answers after the 1st, 2nd, 4th and 8th packet" (once answers)
@@ -50,6 +51,7 @@ closingTests = testGroup "Connection: closing, draining, idle (step 2, part 4)"
   , testGroup "idle (RFC 9000 Section 10.1)"
     [ testProperty "the effective timeout: the smaller, the sole non-zero, none, at least three PTOs" (once effective)
     , testProperty "restarted by a packet processed, and by the first ack-eliciting packet after it" (once restarts)
+    , testProperty "not restarted by a packet not processed: undecryptable, dropped, at a discarded level, a forged Initial (coverage audit Q-7)" (once notProcessed)
     , testProperty "during the handshake, our value alone" (once idleHandshake)
     , testProperty "expiry closes silently" (once idleExpiry)
     ]
@@ -221,6 +223,34 @@ serverEarlyClose =
          -- a server pads only ack-eliciting Initials
        , counterexample "not padded" (all (< 1200) (sealedSize outs))
        , [ t | ClosingUntil t <- outs ] === [at threePto] ]
+
+-- | A reason phrase is cut to 200 octets, so that the close fits in one
+-- datagram ("As built: part 4a"), whether 1-RTT alone carries it or
+-- Initial and Handshake come before it. With no write key at all there
+-- is no closing state: Closed, with the phrase as cut.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3
+-- # An endpoint
+-- # that has no state for the connection does not enter a closing or
+-- # draining period on sending a CONNECTION_CLOSE frame.
+longPhrase :: Property
+longPhrase =
+  let long = B.replicate 5000 0x78
+      cut = B.replicate 200 0x78
+      (_, confirmed) = feed [Shutdown 0x100 long] serverDone
+      early = fst (feed [Tls [TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)]] serverHs)
+      (_, unconfirmed) = feed [Shutdown 0x100 long] early
+      converted = ConnectionClose 0x0c (Just 0) B.empty
+      fresh = fst (newConn (settings 0) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True))
+      (_, noKeys) = feed [Shutdown 0x100 long] fresh
+  in conjoin
+       [ sealed confirmed === [(KeyId 6, [ConnectionClose 0x100 Nothing cut])]
+       , counterexample "confirmed: over 1200" (all (<= 1200) (sealedSize confirmed))
+       , sealed unconfirmed === [ (KeyId 2, [converted]), (KeyId 4, [converted])
+                                , (KeyId 6, [ConnectionClose 0x100 Nothing cut]) ]
+       , counterexample "unconfirmed: over 1200" (all (<= 1200) (sealedSize unconfirmed))
+       , closed noKeys === [ClosedByUs (ApplicationCode 0x100) cut]
+       , sends noKeys === 0 ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9001#section-4.9.1
 -- # Endpoints MUST
@@ -471,6 +501,31 @@ restarts =
        , transmits o3 === 1
        , counterexample "not a second" (lastDeadline o3 === Just (at 5200))
        , counterexample "not a duplicate" (lastDeadline dup === Just (at 5100)) ]
+
+-- | Each packet below arrives at 400 ms, after one processed at 100 ms;
+-- none is processed, so the idle timeout still ends the connection at
+-- 5,100 ms.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+-- # An endpoint restarts its idle timer when a packet from its peer is
+-- # received and processed successfully.
+notProcessed :: Property
+notProcessed =
+  let s1 = fst (feedAt (at 100) [opened ApplicationSpace 0 [Ack 0 0 [(0, 0)] Nothing]] (serverDoneWith 5000 0))
+      -- the handshake: an Initial processed, then one with its reserved
+      -- bits set, which only a forger sends
+      h1 = fst (feedAt (at 100) (datagram InitialSpace 0 [Ping]) (serverWith 5000 True))
+      forged = PacketOpened path (Opening InitialSpace 1 Current 0xcc clientScid) (encodeFrames [Ping])
+      after c i = let (c', outs) = feedAt (at 400) [i] c
+                  in (outs, closed (snd (feedAt (at 5100) [Timeout] c')))
+      check name c i why =
+        let (outs, end') = after c i
+        in counterexample name ([ r | Dropped r <- outs ] === [why] .&&. end' === [IdleTimeout])
+  in conjoin
+       [ check "undecryptable" s1 (PacketUndecryptable path (Opening ApplicationSpace 1 Current 0x40 clientScid)) Undecryptable
+       , check "dropped by the shell" s1 (PacketDropped WrongConnectionId) WrongConnectionId
+       , check "at a discarded level" s1 (opened InitialSpace 5 [Ping]) KeysDiscarded
+       , check "a forged Initial" h1 forged ForgeableInitial ]
 
 idleHandshake :: Property
 idleHandshake =

@@ -95,3 +95,17 @@ file: src/Hyperdrive/QUIC/Shell.hs
 why: the connection's end frees TLS (space-leak review L-6)
 - Closed _ -> out o <$> freeAll st
 + Closed _ -> pure (out o st)
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: a refusal by quicProvide can be the peer's doing: TLS's failure, not a shell bug (part 3.3b; coverage audit SH-1)
+- provided <- if B.null d then pure (Right ()) else T.quicProvide s (levelNumber lvl) d
++ provided <- if B.null d then pure (Right ()) else T.quicProvide s (levelNumber lvl) d >>= either (bug . show) (pure . Right)
+
+why: a server frees its TLS session at confirmation (coverage audit SH-3)
+- T.freeSession s
++ pure ()
+
+why: discarded keys are freed now, not by the collector (part 3.3 review C4; SH-3)
+- mapM_ Q.freePacketKeys (IM.lookup (fromIntegral k) (stKeys st))
++ pure ()

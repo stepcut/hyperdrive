@@ -22,11 +22,14 @@ module Hyperdrive.TLS.QUIC
   , adoptPacketKeys
   , freePacketKeys
     -- * For tests
+  , unreleasedPacketKeys
   , packetKeysSecret
   , packetKeysExport
   ) where
 
+import Control.Monad (when)
 import Data.ByteString (ByteString)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Unsafe as BU
 import Data.Word (Word64, Word8)
@@ -34,6 +37,7 @@ import Foreign.C.Types (CInt)
 import Foreign.ForeignPtr (ForeignPtr, finalizeForeignPtr, mallocForeignPtrBytes, newForeignPtr, withForeignPtr)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import qualified Hyperdrive.TLS.Shim as Shim
+import System.IO.Unsafe (unsafePerformIO)
 
 -- | The TLS 1.3 cipher suites QUIC uses (RFC 9001, Section 5.3).
 data Suite = AES128GCM | AES256GCM | ChaCha20Poly1305
@@ -47,7 +51,18 @@ suiteCode s = case s of
 
 -- | One direction's packet-protection key, IV and header-protection
 -- key, derived from a traffic secret.
-newtype PacketKeys = PacketKeys (ForeignPtr Shim.PacketKeys)
+-- Whether 'freePacketKeys' has freed them.
+data PacketKeys = PacketKeys !(ForeignPtr Shim.PacketKeys) !(IORef Bool)
+
+-- | Keys made in this process and not yet freed with 'freePacketKeys':
+-- those left to the collector stay counted, so a test can see that
+-- every key was freed when it should be (coverage audit SH-3).
+unreleasedPacketKeys :: IO Int
+unreleasedPacketKeys = readIORef unreleased
+
+{-# NOINLINE unreleased #-}
+unreleased :: IORef Int
+unreleased = unsafePerformIO (newIORef 0)
 
 -- | Keys the shim made (for 'Hyperdrive.TLS.quicTakeKeys'), freed by a
 -- finalizer.
@@ -57,12 +72,19 @@ adoptPacketKeys = adopt
 -- | Frees the keys now (wiped in C), not when the collector finds them
 -- (docs/quic-design.md, part 3.3 review C4). They must not be used after.
 freePacketKeys :: PacketKeys -> IO ()
-freePacketKeys (PacketKeys k) = finalizeForeignPtr k
+freePacketKeys (PacketKeys k freed) = do
+  first <- atomicModifyIORef' freed (\f -> (True, not f))
+  when first $ atomicModifyIORef' unreleased (\n -> (n - 1, ()))
+  finalizeForeignPtr k
 
 adopt :: Ptr Shim.PacketKeys -> IO (Maybe PacketKeys)
 adopt p
   | p == nullPtr = pure Nothing
-  | otherwise = Just . PacketKeys <$> newForeignPtr Shim.p_quicKeysFree p
+  | otherwise = do
+      k <- newForeignPtr Shim.p_quicKeysFree p
+      freed <- newIORef False
+      atomicModifyIORef' unreleased (\n -> (n + 1, ()))
+      pure (Just (PacketKeys k freed))
 
 -- | Keys from a traffic secret (RFC 9001, Section 5.1); Nothing if the
 -- secret is not as long as the suite's hash (48 octets for AES-256-GCM,
@@ -73,14 +95,14 @@ newPacketKeys suite secret = BU.unsafeUseAsCStringLen secret $ \(p, n) ->
 
 -- | The next generation, from "quic ku" (RFC 9001, Section 6.1).
 nextPacketKeys :: PacketKeys -> IO (Maybe PacketKeys)
-nextPacketKeys (PacketKeys k) = withForeignPtr k Shim.quicKeysNext >>= adopt
+nextPacketKeys (PacketKeys k _) = withForeignPtr k Shim.quicKeysNext >>= adopt
 
 -- | The five-octet header-protection mask from the 16-octet sample at an
 -- offset in a buffer of the given length (RFC 9001, Section 5.4),
 -- written at the last pointer. False, and nothing read, if the buffer
 -- does not hold the whole sample (Section 5.4.2).
 headerMask :: PacketKeys -> Ptr Word8 -> Int -> Int -> Ptr Word8 -> IO Bool
-headerMask (PacketKeys k) buf len sampleOffset mask
+headerMask (PacketKeys k _) buf len sampleOffset mask
   | len < 0 || sampleOffset < 0 = pure False
   | otherwise = withForeignPtr k $ \kp ->
       (== 0) <$> Shim.quicHeaderMask kp buf (fromIntegral len) (fromIntegral sampleOffset) mask
@@ -90,7 +112,7 @@ headerMask (PacketKeys k) buf len sampleOffset mask
 -- octets, the protected payload the rest. The plaintext's length, or
 -- Nothing if it does not authenticate.
 openInPlace :: PacketKeys -> Word64 -> Ptr Word8 -> Int -> Int -> IO (Maybe Int)
-openInPlace (PacketKeys k) pn buf hdrLen len
+openInPlace (PacketKeys k _) pn buf hdrLen len
   | hdrLen < 0 || len < 0 = pure Nothing
   | otherwise = withForeignPtr k $ \kp -> do
       n <- Shim.quicOpen kp pn buf (fromIntegral hdrLen) (fromIntegral len)
@@ -100,7 +122,7 @@ openInPlace (PacketKeys k) pn buf hdrLen len
 -- | Seals the payload after the header in place; the buffer must have
 -- room for the 16-octet tag. The protected payload's length.
 sealInPlace :: PacketKeys -> Word64 -> Ptr Word8 -> Int -> Int -> Int -> IO (Maybe Int)
-sealInPlace (PacketKeys k) pn buf hdrLen payloadLen cap
+sealInPlace (PacketKeys k _) pn buf hdrLen payloadLen cap
   | hdrLen < 0 || payloadLen < 0 || cap < 0 = pure Nothing
   | otherwise = withForeignPtr k $ \kp -> do
       n <- Shim.quicSeal kp pn buf (fromIntegral hdrLen) (fromIntegral payloadLen) (fromIntegral cap)
@@ -112,7 +134,7 @@ sealInPlace (PacketKeys k) pn buf hdrLen payloadLen cap
 -- and nothing changed, if the packet is too short to sample (Section
 -- 5.4.2: 4 octets past the packet number's start, then 16).
 protectHeader :: PacketKeys -> Ptr Word8 -> Int -> Int -> IO Bool
-protectHeader (PacketKeys k) buf len pnOffset
+protectHeader (PacketKeys k _) buf len pnOffset
   | len < 0 || pnOffset < 0 = pure False
   | otherwise = withForeignPtr k $ \kp ->
       (== 0) <$> Shim.quicProtectHeader kp buf (fromIntegral len) (fromIntegral pnOffset)
@@ -135,13 +157,13 @@ retryIntegrityTag pseudo = withBuf 16 $ \t -> BU.unsafeUseAsCStringLen pseudo $ 
 
 -- | For tests: the secret the keys came from.
 packetKeysSecret :: PacketKeys -> IO ByteString
-packetKeysSecret (PacketKeys k) = withForeignPtr k $ \kp -> withBuf 48 $ \out -> do
+packetKeysSecret (PacketKeys k _) = withForeignPtr k $ \kp -> withBuf 48 $ \out -> do
   n <- Shim.quicKeysSecret kp out
   B.packCStringLen (castPtr out, fromIntegral n)
 
 -- | For tests: the key, IV and header-protection key as derived.
 packetKeysExport :: Suite -> PacketKeys -> IO (ByteString, ByteString, ByteString)
-packetKeysExport suite (PacketKeys k) = withForeignPtr k $ \kp ->
+packetKeysExport suite (PacketKeys k _) = withForeignPtr k $ \kp ->
   withBuf 32 $ \key -> withBuf 12 $ \iv -> withBuf 32 $ \hp -> do
     Shim.quicKeysExport kp key iv hp
     let keyLen = if suite == AES128GCM then 16 else 32

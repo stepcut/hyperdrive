@@ -39,6 +39,7 @@ module Hyperdrive.QUIC.Shell
   , shellConn
   , liveKeys
   , tlsHeld
+  , openSessionsOf
   , keyFor
   , wipedAtFree
   , sealedClose
@@ -533,6 +534,11 @@ shellConn (Shell ref) = stConn <$> readIORef ref
 -- review G7).
 liveKeys :: Shell -> IO Int
 liveKeys (Shell ref) = IM.size . stKeys <$> readIORef ref
+
+-- | A configuration's TLS sessions not yet freed by the shell
+-- (coverage audit SH-3).
+openSessionsOf :: ShellConfig -> IO Int
+openSessionsOf = T.openSessions . scTls
 
 -- | Whether TLS is still held: not once the connection has ended
 -- (space-leak review L-6), nor at a server once confirmed.
