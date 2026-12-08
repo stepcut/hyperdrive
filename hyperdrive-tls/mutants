@@ -305,3 +305,18 @@ file: src/Hyperdrive/TLS.hs
 why: a flight is taken whole, however long (coverage audit TLS-Q1)
 - len <- C.quicPending s
 + len <- min 65536 <$> C.quicPending s
+
+file: cbits/hd_tls.c
+why: no client certificates in QUIC either (T2, T7; Fable's review of the TLS batch, GAP-1)
+- SSL_CTX_set_max_proto_version(c->ctx, TLS1_3_VERSION);
++ SSL_CTX_set_max_proto_version(c->ctx, TLS1_3_VERSION); if (server && quic) SSL_CTX_set_verify(c->ctx, SSL_VERIFY_PEER, NULL);
+
+file: cbits/hd_tls.c
+why: the length waiting is the lowest level's that has any (TLS-Q1)
+- if (t->out[l].len > 0) return t->out[l].len;
++ if (t->out[l].len > 0) return t->out[0].len;
+
+file: src/Hyperdrive/TLS.hs
+why: TCP output is taken whole, however long (TLS-Q1; Fable's review, GAP-3)
+- n <- fromIntegral <$> C.pendingOut s
++ n <- min 65536 . fromIntegral <$> C.pendingOut s

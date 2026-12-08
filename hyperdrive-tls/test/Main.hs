@@ -42,8 +42,10 @@ main = do
   , testProperty "TLS 1.1 refused with protocol_version" (once prop_tls11)
   , testProperty "no compression: DEFLATE alone refused, null chosen" (once prop_noCompression)
   , testProperty "TLS 1.2 with ECDHE-RSA-AES128-GCM-SHA256 over P-256 (RFC 9113 9.2.2)" (once prop_h2Mandatory)
-  , testProperty "no SHA-1 signatures: a TLS 1.2 client offering only ECDSA+SHA1 or RSA+SHA1 is refused (RFC 9155)" (once prop_noSha1)
-  , testProperty "no client certificates: TLS 1.2's flight has no CertificateRequest (T2)" (once prop_noCertificateRequest)
+  , testProperty "no SHA-1 signatures: a TLS 1.2 client offering only ECDSA+SHA1 or RSA+SHA1, or no signature algorithms, is refused (RFC 9155)" (once prop_noSha1)
+  , testProperty "no client certificates: TLS 1.2's flight has no CertificateRequest (T2, T7; T-1)" (once prop_noCertificateRequest)
+  , testProperty "no client certificates in QUIC either: no CertificateRequest at the Handshake level (T2, T7)" (once prop_quicNoCertificateRequest)
+  , testProperty "a flight over 64 KiB over TCP, TLS 1.2 and 1.3, taken whole (TLS-Q1)" (once prop_longChain)
   , testProperty "QUIC: the handshake by level, keys agreeing, secrets wiped" (once prop_quic)
   , testProperty "QUIC: a flight over 64 KiB, a long certificate chain, taken whole (coverage audit TLS-Q1)" (once prop_quicLongFlight)
   , testProperty "QUIC: each side reads the other's transport parameters" (once prop_quicPeerParams)
@@ -79,14 +81,20 @@ config cs = newConfig cs >>= either (fail . show) pure
 data Pair = Pair { pServer :: Session, pClient :: Session, pAfter :: ByteString }
 
 handshakePair :: ConfigSettings -> ConfigSettings -> Maybe ByteString -> IO (Either TLSError Pair)
-handshakePair scs ccs name = do
+handshakePair scs ccs name = fmap fst <$> handshakePairWith 65536 scs ccs name
+
+-- | The same, the client's input bound given; with the lengths of what
+-- the server sent at each step, newest first.
+handshakePairWith :: Int -> ConfigSettings -> ConfigSettings -> Maybe ByteString -> IO (Either TLSError (Pair, [Int]))
+handshakePairWith bound scs ccs name = do
   sc <- config scs
   cc <- config ccs
   s <- newSession sc Nothing 65536
-  c <- newSession cc name 65536
-  let go :: Int -> Bool -> Bool -> ByteString -> IO (Either TLSError Pair)
+  c <- newSession cc name bound
+  outs <- newIORef []
+  let go :: Int -> Bool -> Bool -> ByteString -> IO (Either TLSError (Pair, [Int]))
       go n sDone cDone sent
-        | sDone && cDone = pure (Right (Pair s c sent))
+        | sDone && cDone = Right . (,) (Pair s c sent) <$> readIORef outs
         | n > 20 = pure (Left (TLSError "the handshake does not finish"))
         | otherwise = do
             rc <- if cDone then pure (Right Done) else handshake c
@@ -94,6 +102,7 @@ handshakePair scs ccs name = do
             fc <- if B.null co then pure (Right ()) else feed s co
             rs <- if sDone then pure (Right Done) else handshake s
             so <- takeOutput s
+            modifyIORef outs (B.length so :)
             fs <- if B.null so then pure (Right ()) else feed c so
             case (rc, rs, fc, fs) of
               (Left e, _, _, _) -> pure (Left e)
@@ -387,7 +396,11 @@ rawHello version suites compressions = rawHelloSigning version suites compressio
 
 -- | The same, offering these signature algorithms.
 rawHelloSigning :: Word16 -> [Word16] -> [Word8] -> [Int] -> ByteString
-rawHelloSigning version suites compressions sigs = B.pack (record 0x16 handshakeMsg)
+rawHelloSigning version suites compressions sigs = rawHelloWith version suites compressions (Just sigs)
+
+-- | The same, with no signature_algorithms extension for Nothing.
+rawHelloWith :: Word16 -> [Word16] -> [Word8] -> Maybe [Int] -> ByteString
+rawHelloWith version suites compressions msigs = B.pack (record 0x16 handshakeMsg)
   where
     handshakeMsg = 1 : u24 (length body) ++ body
     body = u16 (fromIntegral version) ++ replicate 32 0x2a ++ [0]
@@ -396,7 +409,7 @@ rawHelloSigning version suites compressions sigs = B.pack (record 0x16 handshake
         ++ u16 (length exts) ++ exts
     exts = ext 0x000a (u16 2 ++ u16 0x0017)                  -- supported_groups: P-256
         ++ ext 0x000b [1, 0]                                  -- ec_point_formats: uncompressed
-        ++ ext 0x000d (u16 (2 * length sigs) ++ concatMap u16 sigs)
+        ++ maybe [] (\sigs -> ext 0x000d (u16 (2 * length sigs) ++ concatMap u16 sigs)) msigs
     ext t d = u16 t ++ u16 (length d) ++ d
     record t b = [t, 0x03, 0x01] ++ u16 (length b) ++ b
     u16, u24 :: Int -> [Word8]
@@ -464,7 +477,16 @@ prop_noSha1 = ioProperty $ do
         (sha256, _) <- serverAnswer scs (rawHelloSigning 0x0303 [suite] [0] [sha256Alg])
         pure $ counterexample (show (sha1Alg, sha1, B.take 8 out, sha256)) $
           either (const True) (const False) sha1 .&&. isJust (fatalAlert out) .&&. sha256 === Right ()
-  (.&&.) <$> check ec 0xc02b 0x0203 0x0403 <*> check rsa 0xc02f 0x0201 0x0401
+  -- a client with no signature_algorithms extension: RFC 5246 Section
+  -- 7.4.1.4.1 has the server take SHA-1 as the client's choice, which
+  -- RFC 9155 forbids; AWS-LC takes it and finds nothing in common with
+  -- our list: refused (Fable's review of the TLS batch, GAP-2)
+  let none scs suite = do
+        (r, out) <- serverAnswer scs (rawHelloWith 0x0303 [suite] [0] Nothing)
+        pure $ counterexample (show (r, B.take 8 out)) $
+          either (const True) (const False) r .&&. isJust (fatalAlert out)
+  conjoin <$> sequence [ check ec 0xc02b 0x0203 0x0403, check rsa 0xc02f 0x0201 0x0401
+                       , none ec 0xc02b, none rsa 0xc02f ]
 
 -- | The server asks for no client certificate (T2, T7): its TLS 1.2
 -- flight, in the clear, is ServerHello, Certificate, ServerKeyExchange
@@ -482,18 +504,21 @@ prop_noCertificateRequest = ioProperty $ do
   where
     -- the handshake messages' types in records of type 22, which may
     -- carry several messages or part of one
-    handshakeTypes = messages . B.concat . records
+    handshakeTypes = handshakeMessages . B.concat . records
     records b
       | B.length b < 5 = []
       | otherwise =
           let len = fromIntegral (B.index b 3) * 256 + fromIntegral (B.index b 4)
               body = B.take len (B.drop 5 b)
           in [ body | B.index b 0 == 22 ] ++ records (B.drop (5 + len) b)
-    messages b
-      | B.length b < 4 = []
-      | otherwise =
-          let len = fromIntegral (B.index b 1) * 65536 + fromIntegral (B.index b 2) * 256 + fromIntegral (B.index b 3)
-          in B.index b 0 : messages (B.drop (4 + len) b)
+
+-- | The types of the handshake messages in a stream of them.
+handshakeMessages :: ByteString -> [Word8]
+handshakeMessages b
+  | B.length b < 4 = []
+  | otherwise =
+      let len = fromIntegral (B.index b 1) * 65536 + fromIntegral (B.index b 2) * 256 + fromIntegral (B.index b 3)
+      in B.index b 0 : handshakeMessages (B.drop (4 + len) b)
 
 prop_h2Mandatory :: Property
 prop_h2Mandatory = ioProperty $ do
@@ -519,18 +544,25 @@ quicSessions scs ccs sp cp = do
 -- each side's last answer.
 quicHandshake :: Session -> Session -> IO ([Int], Either TLSError Step, Either TLSError Step)
 quicHandshake s c = do
+  (taken, rs, rc) <- quicHandshakeTaken s c
+  pure (map (\(_, l, _) -> l) taken, rs, rc)
+
+-- | The same, with each take: whether the server's, its level and its
+-- octets, newest first.
+quicHandshakeTaken :: Session -> Session -> IO ([(Bool, Int, ByteString)], Either TLSError Step, Either TLSError Step)
+quicHandshakeTaken s c = do
   levels <- newIORef []
-  let passQ from to = quicTake from >>= mapM_ (\(l, b) -> do
-        modifyIORef levels (l :)
+  let passQ fromServer from to = quicTake from >>= mapM_ (\(l, b) -> do
+        modifyIORef levels ((fromServer, l, b) :)
         quicProvide to l b >>= either (fail . show) pure
         _ <- handshake to
         pure ())
       go :: Int -> IO (Either TLSError Step, Either TLSError Step)
       go n = do
         _ <- handshake c
-        passQ c s
+        passQ False c s
         _ <- handshake s
-        passQ s c
+        passQ True s c
         rc <- handshake c
         rs <- handshake s
         if (rc, rs) == (Right Done, Right Done) || n > 10 then pure (rs, rc) else go (n + 1)
@@ -538,37 +570,52 @@ quicHandshake s c = do
   used <- readIORef levels
   pure (used, rs, rc)
 
--- | A certificate chain of 77 KB (the leaf, then the CA's certificate
--- again and again; the client does not verify it): the server's
--- Handshake flight is longer than the 64 KiB a fixed buffer held, and
--- must be taken whole for the handshake to finish.
-prop_quicLongFlight :: Property
-prop_quicLongFlight = ioProperty $ do
+-- | A certificate chain of 77,008 octets: the leaf, then the CA's
+-- certificate 200 times (the client does not verify it).
+longChain :: ConfigSettings -> IO ConfigSettings
+longChain scs = do
   leaf <- load "ec.pem"
   ca <- load "ca.pem"
-  scs <- quicServer
   let chain = B.concat (leaf : replicate 200 ca)
-      long = scs { csCertificate = fmap (\(_, k) -> (chain, k)) (csCertificate scs) }
+  pure scs { csCertificate = fmap (\(_, k) -> (chain, k)) (csCertificate scs) }
+
+-- | With the long chain the server's Handshake flight is 78,159 octets,
+-- longer than the 64 KiB a fixed buffer held, and must be taken whole
+-- for the handshake to finish.
+prop_quicLongFlight :: Property
+prop_quicLongFlight = ioProperty $ do
+  long <- quicServer >>= longChain
   (s, c) <- quicSessions long quicClient "\x01\x02\x40\x64" "\x01\x02\x40\x64"
-  sizes <- newIORef []
-  let passQ from to = quicTake from >>= mapM_ (\(l, b) -> do
-        modifyIORef sizes ((l, B.length b) :)
-        quicProvide to l b >>= either (fail . show) pure
-        _ <- handshake to
-        pure ())
-      go :: Int -> IO (Either TLSError Step, Either TLSError Step)
-      go n = do
-        _ <- handshake c
-        passQ c s
-        _ <- handshake s
-        passQ s c
-        rc <- handshake c
-        rs <- handshake s
-        if (rc, rs) == (Right Done, Right Done) || n > 10 then pure (rs, rc) else go (n + 1)
-  (rs, rc) <- go 0
-  taken <- readIORef sizes
-  pure $ counterexample (show taken) $
-    (rs, rc) === (Right Done, Right Done) .&&. any (\(l, n) -> l == 1 && n > 65536) taken
+  (taken, rs, rc) <- quicHandshakeTaken s c
+  let sizes = [ (l, B.length b) | (_, l, b) <- taken ]
+  pure $ counterexample (show sizes) $
+    (rs, rc) === (Right Done, Right Done) .&&. any (\(l, n) -> l == 1 && n > 65536) sizes
+
+-- | The same over TCP, TLS 1.2 and 1.3: the server's flight is taken in
+-- one 'takeOutput' (the client's input bound raised to 1 MiB to hold it).
+prop_longChain :: Property
+prop_longChain = ioProperty $ do
+  long <- server "ec.pem" "ec.key" >>= longChain
+  rs <- mapM (\v -> do
+          r <- handshakePairWith 1048576 long client { csVersions = (v, v) } (Just "localhost")
+          pure (v, fmap (any (> 65536) . snd) r)) [TLS12, TLS13]
+  pure (rs === [(TLS12, Right True), (TLS13, Right True)])
+
+-- | The server asks for no client certificate in QUIC (TLS 1.3) either:
+-- QUIC hands us the handshake messages in the clear, and the server's
+-- at the Handshake level are EncryptedExtensions, Certificate,
+-- CertificateVerify and Finished, with no CertificateRequest (13). The
+-- shim branches on QUIC, so TLS 1.2's flight cannot stand for it (Fable's
+-- review of the TLS batch, GAP-1).
+prop_quicNoCertificateRequest :: Property
+prop_quicNoCertificateRequest = ioProperty $ do
+  rs <- mapM (\(cert, key) -> do
+          scs <- (\c -> c { csALPN = ["h3"] }) <$> server cert key
+          (s, c) <- quicSessions scs quicClient "\x01\x02\x40\x64" "\x01\x02\x40\x64"
+          (taken, rs, rc) <- quicHandshakeTaken s c
+          let flight = B.concat (reverse [ b | (True, 1, b) <- taken ])
+          pure ((rs, rc), handshakeMessages flight)) [("ec.pem", "ec.key"), ("rsa.pem", "rsa.key")]
+  pure $ rs === replicate 2 ((Right Done, Right Done), [8, 11, 15, 20])
 
 quicServer :: IO ConfigSettings
 quicServer = (\scs -> scs { csALPN = ["h3"] }) <$> server "ec.pem" "ec.key"

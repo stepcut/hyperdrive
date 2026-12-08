@@ -516,14 +516,27 @@ The coverage audit's T-1, T-2 and TLS-Q1, in `hyperdrive-tls`.
   the server's TLS 1.2 flight, which is in the clear, for an ECDSA and an
   RSA certificate. Its handshake messages must be exactly ServerHello,
   Certificate, ServerKeyExchange and ServerHelloDone, with no
-  CertificateRequest. TLS 1.3 encrypts its CertificateRequest, but
-  verification is set on the configuration, which both versions share,
-  so the mutant calling `SSL_CTX_set_verify(..., SSL_VERIFY_PEER, ...)`
-  is caught by the TLS 1.2 test.
+  CertificateRequest. The mutant calling `SSL_CTX_set_verify(...,
+  SSL_VERIFY_PEER, ...)` is caught.
+  - TLS 1.2 cannot stand for TLS 1.3, which encrypts its
+    CertificateRequest. The shim branches on QUIC, which is TLS 1.3
+    only, and a verify setting made for QUIC alone passed every test
+    (Fable's review of this section, GAP-1). QUIC hands us the
+    handshake messages in the clear, so a second test checks the QUIC
+    server's at the Handshake level, for both certificates: exactly
+    EncryptedExtensions, Certificate, CertificateVerify and Finished.
+    The QUIC-only mutant is caught.
+  - A CertificateRequest after the handshake (RFC 9113 Section 9.2.3,
+    RFC 9001 Section 4.4) cannot be sent: AWS-LC has no server API for
+    post-handshake authentication.
 - **No SHA-1 (T-2).** The test covered only ECDSA. It now also refuses
   a TLS 1.2 client offering only rsa_pkcs1_sha1 (0x0201) to an RSA
   certificate, and accepts rsa_pkcs1_sha256 (0x0401). A mutant adding
   `SSL_SIGN_RSA_PKCS1_SHA1` is caught.
+  - A TLS 1.2 client sending no signature_algorithms extension is also
+    refused, for both certificates. RFC 5246 Section 7.4.1.4.1 has the
+    server take SHA-1 as its choice; AWS-LC does, and finds nothing in
+    common with our list (Fable's review, GAP-2).
 - **A QUIC flight over 64 KiB (TLS-Q1).** `quicTake` took each level's
   octets into a fixed 64 KiB buffer. A longer flight made the C side
   return an error, which was read as "nothing more", so the handshake
@@ -533,10 +546,16 @@ The coverage audit's T-1, T-2 and TLS-Q1, in `hyperdrive-tls`.
     also saves the copy out of the fixed buffer.
   - If the take returns other than that length, it is an error, not
     the end.
-  - **Test:** a 77 KB chain (the leaf, then the CA's certificate 200
-    times; the client does not verify it). The QUIC handshake finishes,
-    with a Handshake-level flight over 64 KiB taken whole.
-  - **Mutant:** capping the length at 64 KiB; caught.
+  - **Test:** a 77,008-octet chain (the leaf, then the CA's certificate
+    200 times; the client does not verify it). The QUIC handshake
+    finishes, with a Handshake-level flight of 78,159 octets taken
+    whole.
+  - Over TCP, `takeOutput` already took the output whole. A sibling
+    test, TLS 1.2 and 1.3, checks that the server's flight comes out of
+    one take, with the client's input bound raised to 1 MiB to hold it
+    (Fable's review, GAP-3).
+  - **Mutants:** capping either take at 64 KiB, and the pending length
+    read from the wrong level; all caught.
 
 ## Decisions in short
 

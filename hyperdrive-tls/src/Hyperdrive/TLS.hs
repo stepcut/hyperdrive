@@ -373,7 +373,9 @@ quicTake sess = withSession sess $ \s -> alloca $ \lp -> do
         if len == 0 then pure (reverse acc) else do
           b <- BI.create (fromIntegral len) $ \buf -> do
             n <- C.quicTake s lp buf len
-            when (fromIntegral n /= len) $ ioError (userError "quicTake: the octets waiting changed")
+            -- defensive: nothing runs between the two calls, so the
+            -- length taken is the length waiting
+            when (fromIntegral n /= len) $ ioError (userError "quicTake: not the length waiting")
           l <- peek lp
           loop ((fromIntegral l, b) : acc)
   loop []
