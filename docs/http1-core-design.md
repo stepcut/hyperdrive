@@ -43,7 +43,7 @@ data Input
 
 data Output
   = RequestHead RequestHead      -- a request arrived: version, method, target, fields, framing
-  | RequestData ByteString       -- part of its body: a slice of the bytes received, not a copy
+  | RequestData ByteString       -- part of its body: a slice of the bytes received (a copy when small, L-11)
   | RequestEnd Fields            -- the end of its body, with trailers
   | Send [ByteString]            -- write these, in order (one writev)
   | NeedInput                    -- nothing more until the next input
@@ -64,8 +64,9 @@ outputs, which is what model-based tests generate and check, and the
 driver is a single loop. The cost is a sum type for inputs; a thin
 convenience layer can still offer `receive`/`send` names.
 
-Performance: input is never copied. Body data is handed out as slices
-of what was received, and response content is passed through
+Performance: input is not copied, except a small head, trailers or
+body piece in a large buffer (L-11, below). Body data is handed out as
+slices of what was received, and response content is passed through
 untouched, with chunked framing added as small separate buffers around
 it, so a response is one vectored write. The core keeps only the
 unparsed tail of the input.
@@ -290,7 +291,7 @@ request): append, `parseRequestHead`.
     HTTP/1.0 request `100-continue` is ignored, as it requires.
 
 **Reading a body**: on `WantBody`, deliver from the buffer (a slice,
-never a copy), or `NeedInput` and deliver on the next `Received`. The
+or a copy when small next to the buffer, L-11 below), or `NeedInput` and deliver on the next `Received`. The
 first `WantBody` sends `100 Continue` if the request expects it and no
 response has started (D7). At the end, `RequestEnd` with the trailers
 (empty for `Content-Length`). An invalid chunked body, or `PeerClosed`
@@ -579,3 +580,65 @@ client dripping its head within the head timeout.
     head, 408 when timed out, and a request after them read. Two
     mutants, not dropping them and not moving the search's place; both
     are caught.
+
+## Small heads, trailers and body pieces in a large buffer, copied (2026-12-09)
+
+The method, target, field names and values handed to the application
+were slices of the receive, and so were trailers and body pieces. An
+application that keeps one (a session table keyed by a cookie, say, or
+a small JSON body) kept the whole receive alive with it: the body or
+the requests pipelined after the head, up to 16 KiB a value
+(space-leak review L-11).
+- **The fix:** the core records the size of the buffer `cBuffer` is a
+  slice of (`cSource`): a receive, or a buffer joined from several.
+  - A head under a quarter of it is copied once, and every slice of the
+    head is moved onto the copy by its offset (`movedOnto`), so the head
+    is not parsed again. Names already copied when lowered, and shared
+    well-known names, are left as they are. Trailers follow the same
+    rule.
+  - A body piece under a quarter of it is copied, as HTTP/2 copies DATA
+    (C3); HTTP/2 copies a field block by the same rule (L-13).
+- **When it copies:** a request received alone is most of its receive,
+  so it is not copied, and neither is a body piece that is most of its
+  receive.
+  - Over plain TCP the receive is already an exact copy out of the
+    connection's buffer (`recvInto`), so such a head keeps only itself.
+  - Over TLS a record of 8 KiB or more is handed over as a slice of
+    the 16 KiB record buffer (smaller ones are copied), so the bound
+    there is 8 times what is kept rather than 4.
+  - A head received with its body, or pipelined, or joined with its
+    body from several receives, is copied; so is a small body pipelined
+    with other requests.
+- **Cost, in allocation through the core** (a 293-octet browser-like
+  GET, no body): 4,071 octets a request alone before, 4,151 after;
+  3,566 octets a request when 16 are pipelined in one receive before,
+  4,430 after (the copy and the moved slices). Time not measured.
+- **Tests:** each slice handed to the application is checked by the
+  size of the allocation it is in, so a buffer joined from several
+  receives is covered too.
+  - A request alone keeps its slices of the receive.
+  - Copied, into at most 100 octets: 8 pipelined heads, a head with a
+    16,000-octet body, a head joined from two receives the second with
+    the body, a head received after a leftover while a response is
+    pending, and trailers after a 16,000-octet chunk.
+  - A 5-octet body, by length or chunked, pipelined with 7 requests:
+    copied; a 16,000-octet body with its head: kept.
+- **Mutants:** fourteen, all caught:
+  - never or always copying a head, a body piece; trailers never;
+  - the source not recorded for a first receive, an appended one, or a
+    joined head (the last two found by Fable's review, which an earlier
+    test checking sharing with the input could not see);
+  - the method, target, names, values, a chunk or a Content-Length
+    piece left on the old buffer.
+- **Without a mutant:**
+  - The strictness of the moved values (bang patterns, so that no thunk
+    keeps the old buffer): the test forces each value before looking at
+    it. Every type involved is a newtype or strict, so the risk left is
+    a slice not moved, which the test sees.
+  - A join after only empty receives gives the buffer back unchanged,
+    and keeps the recorded size rather than taking the buffer's length
+    as a new one's. The server never passes an empty receive (it means
+    the peer closed), so only a direct user of the core reaches it.
+- **One copy per head:** the copy is made by the caller and passed to
+  `movedOnto`, so that it is shared by every slice however GHC compiles
+  `movedOnto`.

@@ -36,7 +36,8 @@ import qualified Data.ByteString.Internal as BI
 import qualified Data.ByteString.Unsafe as BU
 import Data.Maybe (fromJust, fromMaybe, isJust)
 import Foreign.Marshal.Utils (copyBytes)
-import Foreign.Ptr (castPtr, plusPtr)
+import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
+import Foreign.Ptr (castPtr, minusPtr, plusPtr)
 import Foreign.Storable (pokeByteOff)
 import Data.Word (Word64, Word8)
 import Numeric (showHex)
@@ -46,9 +47,9 @@ import Hyperdrive.HTTP1.Head
 import Hyperdrive.HTTP1.Target
 import Hyperdrive.Semantics.Field
 import Hyperdrive.Semantics.FieldSyntax (Comments(..), splitList)
-import Hyperdrive.Semantics.Internal (FieldName(..), FieldValue(..), Fields(..))
+import Hyperdrive.Semantics.Internal (FieldName(..), FieldValue(..), Fields(..), Method(..))
 import Hyperdrive.Semantics.Message (HttpVersion, isProtocolField, pattern HTTP_1_1)
-import Hyperdrive.Semantics.Method (Method, pattern CONNECT)
+import Hyperdrive.Semantics.Method (pattern CONNECT)
 import Hyperdrive.Semantics.Status
 import Hyperdrive.Semantics.Syntax (isTChar)
 import Hyperdrive.Semantics.Target (Target)
@@ -128,7 +129,7 @@ data Input
 
 data Output
   = NewRequest !RequestHead   -- ^ a request arrived; answer it before the next one is read (D2)
-  | RequestData !ByteString  -- ^ answers a 'WantBody': part of the body, a slice of what was received
+  | RequestData !ByteString  -- ^ answers a 'WantBody': part of the body, a slice of what was received, or a copy when small next to it (L-11)
   | RequestEnd !Fields       -- ^ the end of the body, with its trailers
   | RequestAborted           -- ^ the body will not arrive in full: @readChunk@ throws @IncompleteBody@
   | Send ![ByteString]       -- ^ write these, in order
@@ -168,6 +169,7 @@ data Phase
 data Conn = Conn
   { cConfig     :: !Config
   , cBuffer     :: !ByteString      -- ^ received and not yet used
+  , cSource     :: !Int             -- ^ the size of the buffer 'cBuffer' is a slice of (L-11)
   , cRequest    :: !RequestSide
   , cExchange   :: !(Maybe Exchange) -- ^ the request being answered, from its head to its response's end
   , cShutdown   :: !Bool
@@ -204,7 +206,7 @@ data ResponseSide
   | ResponseDone
 
 newConn :: Config -> Conn
-newConn config = Conn config B.empty (AwaitingHead 0) Nothing False False False
+newConn config = Conn config B.empty 0 (AwaitingHead 0) Nothing False False False
 
 phase :: Conn -> Phase
 phase c
@@ -232,7 +234,7 @@ step input c = case input of
           result c { cRequest = HeadHeld searched quiet (hold (B.copy bs) pieces) len' } [NeedInput]
       | otherwise -> advance (joinHeld bs c)
       where len' = len + B.length bs
-    _ -> advance c { cBuffer = if B.null (cBuffer c) then bs else cBuffer c <> bs }
+    _ -> advance (append bs c)
   PeerClosed -> case cRequest c of
     AwaitingHead _ -> close c []
     HeadHeld{}     -> close c []
@@ -307,9 +309,9 @@ readHead searched c =
               buf | skip > 0  = B.copy (B.drop skip (cBuffer c))
                   | otherwise = cBuffer c
               n' = n - skip
-          in result c { cBuffer = buf, cRequest = HeadHeld n' (quietLength (configHeadLimits (cConfig c)) buf) [] (B.length buf) } [NeedInput]
+          in result c { cBuffer = buf, cSource = if skip > 0 then B.length buf else cSource c, cRequest = HeadHeld n' (quietLength (configHeadLimits (cConfig c)) buf) [] (B.length buf) } [NeedInput]
     HeadError e -> reject (headErrorStatus e) c
-    HeadComplete raw used -> case startRequest (cConfig c) raw of
+    HeadComplete whole used -> case startRequest (cConfig c) (keepable used c whole) of
       Left status -> reject status c
       Right (h, body, expects100, keepAlive) ->
         let !ex = Exchange (reqVersion h) (reqMethod h) keepAlive expects100 AwaitingResponse
@@ -333,8 +335,80 @@ hold new pieces = new : pieces
 joinHeld :: ByteString -> Conn -> Conn
 joinHeld bs c = case cRequest c of
   HeadHeld searched _ pieces _ ->
-    c { cBuffer = B.concat (cBuffer c : reverse (bs : pieces)), cRequest = AwaitingHead searched }
+    let joined = B.concat (cBuffer c : reverse (bs : pieces))
+        -- a new buffer unless every piece joined to the buffer was
+        -- empty, when B.concat gives the buffer back unchanged
+        source | B.length joined == B.length (cBuffer c) = cSource c
+               | otherwise                                = B.length joined
+    in c { cBuffer = joined, cSource = source, cRequest = AwaitingHead searched }
   _ -> c
+
+-- | What was received added to the buffer.
+append :: ByteString -> Conn -> Conn
+append bs c
+  | B.null bs          = c
+  | B.null (cBuffer c) = c { cBuffer = bs, cSource = B.length bs }
+  | otherwise          = let b = cBuffer c <> bs in c { cBuffer = b, cSource = B.length b }
+
+-- | A head whose octets are less than a quarter of the buffer they are
+-- in, copied, with every slice of them moved onto the copy: the names,
+-- values, method and target handed to the application then keep alive
+-- no more than the head, however long it keeps them, rather than the
+-- whole receive, with the body or the requests pipelined after it
+-- (space-leak review L-11; HTTP/2 copies a field block by the same
+-- rule, C3). A head that is most of its buffer, as a request received
+-- alone is, is not copied.
+keepable :: Int -> Conn -> RawRequestHead -> RawRequestHead
+keepable used c raw
+  | 4 * used >= cSource c = raw
+  | otherwise =
+      let region = B.take used (cBuffer c)
+          !copy = B.copy region
+          move = movedOnto region copy
+          Method m = headMethod raw
+          !m' = move m
+          !t' = move (headTarget raw)
+          !ls' = moveLines move (headLinesReversed raw)
+      in raw { headMethod = Method m', headTarget = t', headLinesReversed = ls' }
+
+-- | Trailers kept by the same rule as 'keepable': the section's octets
+-- are the first @used@ of the buffer.
+keepableTrailers :: Int -> Conn -> Fields -> Fields
+keepableTrailers used c fs@(Fields s)
+  | 4 * used >= cSource c || Seq.null s = fs
+  | otherwise =
+      let region = B.take used (cBuffer c)
+          !copy = B.copy region
+      in Fields (Seq.fromList (moveLines (movedOnto region copy) (F.toList s)))
+
+-- | Part of a body, copied when it is less than a quarter of the buffer
+-- it is in, by the rule of 'keepable': a small body kept by the
+-- application keeps no more than itself (L-11; HTTP/2's DATA, C3).
+keepablePiece :: Conn -> ByteString -> ByteString
+keepablePiece c piece
+  | 4 * B.length piece < cSource c = B.copy piece
+  | otherwise                      = piece
+
+-- | Each name and value moved, evaluated: no thunk keeps the old buffer.
+moveLines :: (ByteString -> ByteString) -> [(FieldName, FieldValue)] -> [(FieldName, FieldValue)]
+moveLines move = go
+  where
+    go ((FieldName n, FieldValue v) : rest) =
+      let !n' = move n
+          !v' = move v
+          !rest' = go rest
+      in (FieldName n', FieldValue v') : rest'
+    go [] = []
+
+-- | For a slice of a region, the same slice of the region's copy;
+-- anything else (a name lowered into a copy of its own, or a shared
+-- well-known one) is left as it is. The copy is made once, by the
+-- caller, for all the slices moved onto it.
+movedOnto :: ByteString -> ByteString -> ByteString -> ByteString
+movedOnto (BI.BS rp rlen) copy s@(BI.BS sp slen)
+  | off >= 0, off + slen <= rlen = BU.unsafeTake slen (BU.unsafeDrop off copy)
+  | otherwise                    = s
+  where off = unsafeForeignPtrToPtr sp `minusPtr` unsafeForeignPtrToPtr rp
 
 -- | Everything about a request head that can make it unacceptable,
 -- giving the head, its body, whether it expects 100 (Continue), and
@@ -463,16 +537,20 @@ readBody body c = case body of
   Remaining n
     | B.null buf -> needInput
     | otherwise ->
-        let piece = B.take (fromIntegral (min n (fromIntegral (B.length buf)))) buf
+        let piece = keepablePiece c (B.take (fromIntegral (min n (fromIntegral (B.length buf)))) buf)
             left = n - fromIntegral (B.length piece)
             c' = c { cBuffer = B.drop (B.length piece) buf }
         in if left == 0
              then requestDone c' [RequestData piece, RequestEnd emptyFields]
              else result c' { cRequest = InBody (Remaining left) False } [RequestData piece]
   ChunkedBody d -> case decodeChunked (configChunkLimits (cConfig c)) d buf of
-    Data piece used d' -> result c { cBuffer = B.drop used buf, cRequest = InBody (ChunkedBody d') False } [RequestData piece]
+    Data piece used d' ->
+      let !kept = keepablePiece c piece
+      in result c { cBuffer = B.drop used buf, cRequest = InBody (ChunkedBody d') False } [RequestData kept]
     NeedMore used d' -> readBodyMore c { cBuffer = B.drop used buf, cRequest = InBody (ChunkedBody d') True }
-    Finished trailers used -> requestDone c { cBuffer = B.drop used buf } [RequestEnd trailers]
+    Finished trailers used ->
+      let !kept = keepableTrailers used c trailers
+      in requestDone c { cBuffer = B.drop used buf } [RequestEnd kept]
     DecodeError _ -> aborted BadRequest c
   where
     buf = cBuffer c

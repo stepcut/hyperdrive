@@ -1,9 +1,15 @@
-{-# LANGUAGE OverloadedStrings, PatternSynonyms #-}
+{-# LANGUAGE MagicHash, OverloadedStrings, PatternSynonyms, UnboxedTuples #-}
 module ConnectionTests (connectionTests, simulate, Run(..), Served(..)) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
+import qualified Data.ByteString.Internal as BI
+import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
+import Foreign.Ptr (minusPtr)
+import GHC.Exts (Int(I#), getSizeofMutableByteArray#)
+import GHC.ForeignPtr (ForeignPtr(..), ForeignPtrContents(..))
+import GHC.IO (IO(..), unsafeDupablePerformIO)
 import Data.Char (toLower)
 import Control.Exception (evaluate)
 import Data.List (isPrefixOf, sort)
@@ -36,6 +42,7 @@ connectionTests = testGroup "Connection (step)"
   , testProperty "the same with tight limits, where a limit and a bad octet compete" (prop_heldHeads tight)
   , testProperty "a 32 KiB head an octet at a time: allocation linear, not quadratic (L-14)" (once prop_dripAllocation)
   , testProperty "empty lines before a request an octet at a time: not kept, still timed (Fable review P1)" (once prop_emptyLines)
+  , testProperty "small heads, trailers and body pieces in a large buffer are copied; a request alone is not (L-11)" prop_keptSlices
   , testProperty "persistence and closing" prop_persistence
   , testProperty "100 (Continue)" prop_continue
   , testProperty "requests the core rejects itself" prop_rejections
@@ -356,6 +363,72 @@ prop_damaged = withMaxSuccess 1000 $
 ------------------------------------------------------------------------------
 -- examples
 ------------------------------------------------------------------------------
+
+-- | The method, path, field names and values handed to the application
+-- are slices of what was received only when the head is most of the
+-- buffer it is in, as a request sent alone is. Pipelined after other
+-- requests, or received with its body, a head is copied, so that what
+-- the application keeps of it keeps none of the rest alive; trailers
+-- and small body pieces too (space-leak review L-11). Each slice is
+-- checked by the size of the allocation it is in, which also catches a
+-- buffer the core joined from several receives (Fable's review).
+prop_keptSlices :: Property
+prop_keptSlices = once $ conjoin
+  [ counterexample "alone: kept" $
+      map (shares get') (heads (outputs defaultConfig [Received get'])) === replicate 4 True
+  , counterexample "pipelined: each copied" $
+      let input = B.concat (replicate 8 get')
+      in small (heads (outputs defaultConfig (Received input : concat (replicate 8 answer))))
+  , counterexample "with its body: the head copied" $
+      small (heads (outputs defaultConfig [Received (withBody 16000 <> body 16000)]))
+  , counterexample "a head joined from two receives, the second with the body: copied" $
+      let (a, b) = B.splitAt 30 (withBody 16000)
+      in small (heads (outputs defaultConfig [Received a, Received (b <> body 16000)]))
+  , counterexample "received while a response is pending, after a leftover: copied" $
+      let (a, b) = B.splitAt 30 (withBody 16000)
+      in small (heads (drop 1 (outputs defaultConfig ([Received (get' <> a), Received (b <> body 16000)] ++ answer))))
+  , counterexample "trailers after a large chunk: copied" $
+      let input = chunked <> "3e80\r\n" <> body 16000 <> "\r\n0\r\nx-t: kept\r\n\r\n"
+      in small [ x | RequestEnd t <- outputs defaultConfig [Received input, WantBody, WantBody], x <- pairs' t ]
+  , counterexample "a small body pipelined: copied" $
+      let input = withBody 5 <> "hello" <> B.concat (replicate 7 get')
+      in pieces (outputs defaultConfig [Received input, WantBody]) === [(5, Just 5)]
+  , counterexample "a small chunk pipelined: copied" $
+      let input = chunked <> "5\r\nhello\r\n0\r\n\r\n" <> B.concat (replicate 7 get')
+      in pieces (outputs defaultConfig [Received input, WantBody]) === [(5, Just 5)]
+  , counterexample "a large body: kept" $
+      let input = withBody 16000 <> body 16000
+      in pieces (outputs defaultConfig [Received input, WantBody]) === [(16000, Just (B.length input))] ]
+  where
+    get' = "GET /path HTTP/1.1\r\nHost: a\r\nx-a: kept\r\n\r\n"
+    post = "POST /path HTTP/1.1\r\nHost: a\r\nx-a: kept\r\n"
+    withBody n = post <> "Content-Length: " <> C.pack (show (n :: Int)) <> "\r\n\r\n"
+    chunked = post <> "Transfer-Encoding: chunked\r\n\r\n"
+    body n = B.replicate n 0x61
+    answer = [Respond (response 200 (Just 0)), EndBody emptyFields]
+    address bs = let (fp, _) = BI.toForeignPtr0 bs in unsafeForeignPtrToPtr fp
+    shares input d = let off = address d `minusPtr` address input in off >= 0 && off < B.length input
+    -- every slice in an allocation of at most 100 octets, about the
+    -- length of the head or trailers it came from, and some slices
+    small xs = counterexample (show (map allocation xs)) $
+      not (null xs) && all (maybe True (<= 100) . allocation) xs
+    pieces os = [ (B.length d, allocation d) | RequestData d <- os ]
+    heads os = concat
+      [ methodBytes (reqMethod h) : path (reqTarget h) : pairs' (reqFields h) | NewRequest h <- os ]
+    path t = case t of
+      TargetURI _ _ p _ -> pathBytes p
+      _                 -> B.empty
+    pairs' fs = concat [ [fieldNameBytes n, fieldValueBytes v] | (n, v) <- fieldsToList fs ]
+
+-- | The size of the allocation a string is a slice of; 'Nothing' for a
+-- string not on the GHC heap (a literal, or 'B.empty').
+allocation :: ByteString -> Maybe Int
+allocation bs = case BI.toForeignPtr0 bs of
+  (ForeignPtr _ (PlainPtr mba), _)    -> Just (unsafeDupablePerformIO (size mba))
+  (ForeignPtr _ (MallocPtr mba _), _) -> Just (unsafeDupablePerformIO (size mba))
+  _                                   -> Nothing
+  where
+    size mba = IO (\s -> case getSizeofMutableByteArray# mba s of (# s', n #) -> (# s', I# n #))
 
 -- | Run inputs from a new connection, giving all outputs.
 outputs :: Config -> [Input] -> [Output]

@@ -706,8 +706,8 @@ why: held pieces are merged oldest first (L-14)
 + | B.length newest <= B.length new = hold (new <> newest) older
 
 why: held pieces are joined oldest first, what was just received last (L-14)
-- c { cBuffer = B.concat (cBuffer c : reverse (bs : pieces)), cRequest = AwaitingHead searched }
-+ c { cBuffer = B.concat (cBuffer c : bs : reverse pieces), cRequest = AwaitingHead searched }
+- let joined = B.concat (cBuffer c : reverse (bs : pieces))
++ let joined = B.concat (cBuffer c : bs : reverse pieces)
 
 why: with nothing buffered the connection is idle, not reading a head (L-14)
 - | B.null (cBuffer c) -> result c { cRequest = AwaitingHead n } [NeedInput]
@@ -756,3 +756,61 @@ file: src/Hyperdrive/HTTP1/Connection.hs
 why: a refusal for the target or the framing is answered before an underscore's (Fable review)
 - framing <- either (Left . framingErrorStatus) Right
 + framing <- (if foundUnderscore found then const (Left BadRequest) else id) $ either (Left . framingErrorStatus) Right
+
+file: src/Hyperdrive/HTTP1/Connection.hs
+
+why: a small head in a large receive not copied, pinning the receive while the application keeps a value (L-11)
+-   | 4 * used >= cSource c = raw
++   | True = raw
+
+why: every head copied, even one that is the whole receive (L-11)
+-   | 4 * used >= cSource c = raw
++   | False = raw
+
+why: trailers after a large chunk not copied (L-11)
+-   | 4 * used >= cSource c || Seq.null s = fs
++   | True = fs
+
+why: a receive into an empty buffer not recorded as the buffer's source, so no head in it is ever copied (L-11)
+-   | B.null (cBuffer c) = c { cBuffer = bs, cSource = B.length bs }
++   | B.null (cBuffer c) = c { cBuffer = bs, cSource = 0 }
+
+why: the target left on the old buffer when the head is copied (L-11)
+-           !t' = move (headTarget raw)
++           !t' = headTarget raw
+
+why: the method left on the old buffer when the head is copied (L-11)
+-           !m' = move m
++           !m' = m
+
+why: field values left on the old buffer when the head is copied (L-11)
+-           !v' = move v
++           !v' = v
+
+why: a receive added to a buffer not recorded as a new buffer, so a head with its body after a leftover is not copied (L-11, Fable's review)
+-   | otherwise          = let b = cBuffer c <> bs in c { cBuffer = b, cSource = B.length b }
++   | otherwise          = let b = cBuffer c <> bs in c { cBuffer = b }
+
+why: a joined head not recorded as a new buffer, so a head joined with its body is not copied (L-11, Fable's review)
+-                | otherwise                                = B.length joined
++                | otherwise                                = cSource c
+
+why: a small body piece not copied (L-11)
+-   | 4 * B.length piece < cSource c = B.copy piece
++   | False = B.copy piece
+
+why: every body piece copied, however large (L-11)
+-   | 4 * B.length piece < cSource c = B.copy piece
++   | True = B.copy piece
+
+why: a small chunk not copied (L-11)
+-       let !kept = keepablePiece c piece
++       let !kept = piece
+
+why: a small Content-Length body not copied (L-11)
+-         let piece = keepablePiece c (B.take (fromIntegral (min n (fromIntegral (B.length buf)))) buf)
++         let piece = B.take (fromIntegral (min n (fromIntegral (B.length buf)))) buf
+
+why: field names left on the old buffer when the head is copied (L-11)
+-       let !n' = move n
++       let !n' = n
