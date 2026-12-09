@@ -58,6 +58,7 @@ test-suite hyperdrive-quic-tests
                     SendScenario
                     SendTests
                     SpaceTests
+                    Thunks
                     TransportParametersTests
                     VarintTests
   default-language: GHC2021

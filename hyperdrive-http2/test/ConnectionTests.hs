@@ -1,16 +1,17 @@
 {-# LANGUAGE OverloadedStrings, PatternSynonyms #-}
 module ConnectionTests (connectionTests) where
 
+import Control.Exception (evaluate)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Hyperdrive.HTTP2.Connection
 import Hyperdrive.HTTP2.Frame
-import Hyperdrive.Semantics.Field (UnderscoreFields(..))
-import Hyperdrive.Semantics.Target (HostNames(..), TargetContext(..))
+import Hyperdrive.Semantics.Target (TargetContext(..))
 import Hyperdrive.Semantics.URI (pattern HTTP)
 import Test.QuickCheck
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
+import Thunks (thunkPathsForcing)
 
 connectionTests :: TestTree
 connectionTests = testGroup "The connection core: prefaces, SETTINGS, PING (C1, C10, C11)"
@@ -22,6 +23,7 @@ connectionTests = testGroup "The connection core: prefaces, SETTINGS, PING (C1, 
   , testProperty "the defaults are the design's (coverage audit)" (once prop_defaults)
   , testProperty "timers" prop_timers
   , testProperty "output not yet written is capped (C5)" prop_unsent
+  , testProperty "control frames handed to the driver are not held by their ends (space-leak review L-10)" (once prop_controlEndsForced)
   , testProperty "input an octet at a time gives the same outputs" prop_drip
   ]
 
@@ -200,6 +202,21 @@ prop_budget = once $ conjoin
 -- = https://www.rfc-editor.org/rfc/rfc9113#section-10.5
 -- # An endpoint that constructs and remembers frames for sending without
 -- # considering TCP limits might be subject to resource exhaustion.
+-- | Space-leak review L-10: the ends of control frames not yet written
+-- were thunks over the frames' lengths, so frames already handed to the
+-- driver stayed alive until 'Sent' covered them. No thunk is left in the
+-- connection after a hundred PINGs answered and not written. The middle
+-- of a 'Data.Sequence', lazy by design, is evaluated and walked into: most
+-- of the ends are there.
+prop_controlEndsForced :: Property
+prop_controlEndsForced = ioProperty $ do
+  c <- evaluate (fst (run [(0, Received (clientStart <> pings 100))]))
+  paths <- thunkPathsForcing sequenceMiddle c
+  pure (paths === [])
+  where
+    pings n = B.concat (replicate n (renderPing False (B.replicate 8 0)))
+    sequenceMiddle path = drop (length path - 1) path == ["Deep#1"]
+
 prop_unsent :: Property
 prop_unsent = once $ conjoin
   [ counterexample "within the cap, every PING is answered" $

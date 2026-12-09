@@ -58,6 +58,7 @@ test-suite hyperdrive-http2-tests
                     RFC7541
                     StateTests
                     StreamTests
+                    Thunks
   default-language: GHC2021
   build-depends:    base
                   , aeson            >= 2.0  && < 2.3
@@ -66,6 +67,7 @@ test-suite hyperdrive-http2-tests
                   , containers
                   , directory
                   , filepath
+                  , ghc-heap
                   , hyperdrive-hpack-codec
                   , hyperdrive-http2
                   , hyperdrive-schedule

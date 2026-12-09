@@ -4,14 +4,13 @@
 module KeysTests (keysTests) where
 
 import Control.Exception (evaluate)
-import Data.List (foldl')
 import Data.Word (Word64)
-import GHC.Exts.Heap (Box(..), GenClosure(..), asBox, getClosureData)
 import Hyperdrive.QUIC.Keys
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Test.QuickCheck hiding (Discard)
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
+import Thunks (thunkPaths)
 
 keysTests :: TestTree
 keysTests = testGroup "Keys (RFC 9001 Section 6)"
@@ -38,6 +37,7 @@ keysTests = testGroup "Keys (RFC 9001 Section 6)"
     [ testProperty "packets sealed count per write generation" (once sealedCount)
     , testProperty "failed decryptions count for the connection" (once failedCount)
     , testProperty "100,000 packets opened leave no thunk in the keys (space-leak review L-1)" (once noThunks)
+    , testProperty "Initial and Handshake keys installed and kept for closing leave no thunk (L-8)" (once levelsNoThunks)
     ]
   ]
 
@@ -62,19 +62,23 @@ received = foldr (\pn ks -> right (opened Current pn ks)) oneRtt [10 .. 20]
 noThunks :: Property
 noThunks = ioProperty $ do
   ks <- evaluate (foldl' (\s pn -> right (opened Current pn s)) oneRtt [100000, 99999 .. 1])
-  n <- thunksIn (asBox ks)
-  pure (n === (0 :: Int))
-  where
-    thunksIn (Box a) = do
-      c <- getClosureData a
-      case c of
-        ThunkClosure{}    -> pure 1
-        APClosure{}       -> pure 1
-        SelectorClosure{} -> pure 1
-        IndClosure{indirectee = b}        -> thunksIn b
-        BlackholeClosure{indirectee = b}  -> thunksIn b
-        ConstrClosure{ptrArgs = bs}       -> sum <$> mapM thunksIn bs
-        _                 -> pure 0
+  paths <- thunkPaths ks
+  pure (paths === [])
+
+-- | Keys installed and discarded at the Initial and Handshake levels
+-- hold no thunk (space-leak review L-8), nor any of the caller's: the
+-- key identifiers are forced as they are kept. (The review's thunk,
+-- @snd (kInitial ks)@ kept in the new pair, was a selector, which the
+-- garbage collector may remove before the walk sees it; it is gone from
+-- the source all the same.)
+levelsNoThunks :: Property
+levelsNoThunks = ioProperty $ do
+  let installs = [ installRead InitialSpace (k 1), installWrite InitialSpace (k 2)
+                 , installRead HandshakeSpace (k 3), installWrite HandshakeSpace (k 4)
+                 , installRead InitialSpace (k 5), installWrite HandshakeSpace (k 6) ]
+  installed <- evaluate (foldl' (\s f -> fst (f s)) noKeys installs)
+  closing <- evaluate (fst (discardForClosing installed))
+  (,) <$> thunkPaths installed <*> thunkPaths closing >>= \paths -> pure (paths === ([], []))
 
 right :: Show e => Either e (a, b) -> a
 right = either (error . show) fst

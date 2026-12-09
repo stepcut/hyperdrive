@@ -405,8 +405,12 @@ why: the sample is 16 octets, 4 past the packet number's start (RFC 9001 Section
 file: src/Hyperdrive/QUIC/Space.hs
 
 why: the largest acknowledged grows with each ACK
-- , spLargestAcked = max (spLargestAcked sp) (fst <$> M.lookupMax acked) } )
+- , spLargestAcked = largest' } )
 + , spLargestAcked = spLargestAcked sp } )
+
+why: the largest acknowledged only grows: an ACK of lower packets leaves it
+- Just (pn, _) -> Just $! maybe pn (max pn) (spLargestAcked sp)
++ Just (pn, _) -> Just $! pn
 
 why: everything up to the floor is a duplicate, the floor included
 - | maybe False (pn <=) (spFloor sp) = Duplicate
@@ -425,8 +429,8 @@ why: an ACK-only packet out of order does not hurry the next ACK
 + , spReordered = spReordered sp || outOfOrder
 
 why: the ACK delay counts from the first ack-eliciting packet, not an ACK-only one
-- , spFirstUnackedAt = if eliciting then Just (maybe now id (spFirstUnackedAt sp)) else spFirstUnackedAt sp
-+ , spFirstUnackedAt = Just (maybe now id (spFirstUnackedAt sp))
+- , spFirstUnackedAt = if eliciting then Just $! maybe now id (spFirstUnackedAt sp) else spFirstUnackedAt sp
++ , spFirstUnackedAt = Just $! maybe now id (spFirstUnackedAt sp)
 
 why: the ACK delay is measured from the largest packet's arrival
 - isLargest = maybe True (pn >) (largestReceived sp)
@@ -441,8 +445,8 @@ why: 64 ranges are kept, not 63
 + | length rs < maxAckRanges = (rs, spFloor sp)
 
 why: a dropped range's top was received, so the floor is there
-- in (keep, Just (maximum (maybe 0 id (spFloor sp) : map snd dropped)))
-+ in (keep, Just (maximum (maybe 0 id (spFloor sp) : map fst dropped)))
+- in length keep `seq` (keep, Just $! maximum (maybe 0 id (spFloor sp) : map snd dropped))
++ in length keep `seq` (keep, Just $! maximum (maybe 0 id (spFloor sp) : map fst dropped))
 
 why: a packet joining two ranges merges them
 - merge ((l1, h1) : (l2, h2) : more) | l1 == h2 + 1 = (l2, h1) : more
@@ -1299,3 +1303,19 @@ why: the spin bit, disabled, is the connection's random bit (RFC 9000 Section 17
 why: nor a constant 1
 - ApplicationSpace -> shortHeader peer (cSpin c) phase pnLen pn
 + ApplicationSpace -> shortHeader peer True phase pnLen pn
+
+# Space-leak review L-9 and L-10. The forcings that replace a selector
+# thunk (the kept ranges' spine at the cap, the largest acknowledged, and
+# L-8's pairs in Keys.hs) have no mutant: the garbage collector removes
+# a selector thunk once its pair is evaluated, so whether a test sees one
+# depends on when a collection runs.
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: the oldest unacknowledged arrival is forced, not a thunk over the previous one (space-leak review L-9)
+- , spFirstUnackedAt = if eliciting then Just $! maybe now id (spFirstUnackedAt sp) else spFirstUnackedAt sp
++ , spFirstUnackedAt = if eliciting then Just (maybe now id (spFirstUnackedAt sp)) else spFirstUnackedAt sp
+
+why: the floor is forced, not a thunk holding the dropped ranges (L-9)
+- in length keep `seq` (keep, Just $! maximum (maybe 0 id (spFloor sp) : map snd dropped))
++ in length keep `seq` (keep, Just (maximum (maybe 0 id (spFloor sp) : map snd dropped)))

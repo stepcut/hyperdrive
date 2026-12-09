@@ -108,22 +108,35 @@ noKeys = Keys (Nothing, Nothing) (Nothing, Nothing)
 -- for at once, so it is ready before a peer's update arrives (RFC 9001
 -- Section 6.3: "Endpoints are generally expected to have current and
 -- next receive packet protection keys available").
+--
+-- Key identifiers are forced as they are kept, here and in
+-- 'installWrite' and 'keysDerived', so the keys hold none of the
+-- caller's thunks.
 installRead :: SpaceKind -> KeyId -> Keys -> (Keys, [KeyAction])
-installRead lvl k ks = case lvl of
-  InitialSpace -> (ks { kInitial = (Just k, snd (kInitial ks)) }, [])
-  HandshakeSpace -> (ks { kHandshake = (Just k, snd (kHandshake ks)) }, [])
+installRead lvl !k ks = case lvl of
+  InitialSpace -> (ks { kInitial = withRead (Just k) (kInitial ks) }, [])
+  HandshakeSpace -> (ks { kHandshake = withRead (Just k) (kHandshake ks) }, [])
   ApplicationSpace -> (ks { kOneRtt = (kOneRtt ks) { rCurrent = Just k } }, [DeriveNext k])
 
 installWrite :: SpaceKind -> KeyId -> Keys -> (Keys, [KeyAction])
-installWrite lvl k ks = case lvl of
-  InitialSpace -> (ks { kInitial = (fst (kInitial ks), Just k) }, [])
-  HandshakeSpace -> (ks { kHandshake = (fst (kHandshake ks), Just k) }, [])
+installWrite lvl !k ks = case lvl of
+  InitialSpace -> (ks { kInitial = withWrite (Just k) (kInitial ks) }, [])
+  HandshakeSpace -> (ks { kHandshake = withWrite (Just k) (kHandshake ks) }, [])
   ApplicationSpace -> (ks { kOneRtt = (kOneRtt ks) { wCurrent = Just k } }, [DeriveNext k])
+
+-- | A level's keys with one direction replaced. The other is taken out
+-- of the old pair by matching it, not with 'fst' or 'snd': a selector
+-- kept in the new pair would be a thunk holding the previous 'Keys'
+-- until something forced it or the garbage collector, which evaluates
+-- selectors of evaluated pairs, removed it (space-leak review L-8).
+withRead, withWrite :: Maybe KeyId -> (Maybe KeyId, Maybe KeyId) -> (Maybe KeyId, Maybe KeyId)
+withRead r (_, w) = (r, w)
+withWrite w (r, _) = (r, w)
 
 -- | The shell's answer to 'DeriveNext': the key derived from, and the
 -- next generation.
 keysDerived :: KeyId -> KeyId -> Keys -> Keys
-keysDerived old new ks
+keysDerived old !new ks
   | rCurrent o == Just old = ks { kOneRtt = o { rNext = Just new } }
   | wCurrent o == Just old = ks { kOneRtt = o { wNext = Just new } }
   | otherwise = ks
@@ -164,7 +177,7 @@ discardAll ks = (noKeys { kFailed = kFailed ks }, map Discard (initial ++ handsh
 -- # allow it to read and process a CONNECTION_CLOSE frame.
 discardForClosing :: Keys -> (Keys, [KeyAction])
 discardForClosing ks =
-  ( ks { kInitial = (fst (kInitial ks), Nothing), kHandshake = (fst (kHandshake ks), Nothing)
+  ( ks { kInitial = withWrite Nothing (kInitial ks), kHandshake = withWrite Nothing (kHandshake ks)
        , kOneRtt = o { rPrevious = Nothing, rNext = Nothing, wCurrent = Nothing, wNext = Nothing } }
   , map Discard (concatMap (maybe [] pure) [snd (kInitial ks), snd (kHandshake ks), rPrevious o, rNext o, wCurrent o, wNext o]) )
   where o = kOneRtt ks

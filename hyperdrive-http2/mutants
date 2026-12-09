@@ -301,8 +301,8 @@ why: a client that never sends its preface is closed without a GOAWAY (Section 3
 + then goAway c ProtocolError
 
 why: the SETTINGS timer starts when the client has started (C8)
-- let started = map (const (now + configSettingsTimeout (cConfig c'))) (cSettingsSent c')
-+ let started = map (+ configSettingsTimeout (cConfig c')) (cSettingsSent c')
+- started = [ deadline | _ <- cSettingsSent c' ]
++ started = [ t + configSettingsTimeout (cConfig c') | t <- cSettingsSent c' ]
 
 why: before the client has started, only the head timeout runs
 - ++ (if cPhase c == Running then take 1 (cSettingsSent c) else [])
@@ -1192,3 +1192,19 @@ why: RefuseUnderscores is applied as configured, not weakened (Fable review)
 why: the configured host-name policy is applied, not the default's (Fable review)
 - requestFromFields (configUnderscoreFields cfg) (configTarget cfg) fs of
 + requestFromFields (configUnderscoreFields cfg) ((configTarget cfg) { contextHostNames = HostNamesOnly }) fs of
+
+# Space-leak review L-9 and L-10
+
+file: src/Hyperdrive/HTTP2/Connection.hs
+
+why: each control frame's end is forced, not a thunk holding the frames handed to the driver (space-leak review L-10)
+- let ends = Seq.fromList (drop 1 (scanl' (+) (cEmitted c) (map B.length frames)))
++ let ends = Seq.fromList (drop 1 (scanl (+) (cEmitted c) (map B.length frames)))
+
+why: the SETTINGS deadline is forced (L-10)
+- in deadline `seq` length started `seq` frame now
++ in length started `seq` frame now
+
+why: the SETTINGS deadlines' spine is forced (L-10)
+- in deadline `seq` length started `seq` frame now
++ in deadline `seq` frame now

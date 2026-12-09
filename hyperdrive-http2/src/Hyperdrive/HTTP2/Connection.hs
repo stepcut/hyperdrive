@@ -40,6 +40,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
 import Data.Char (toLower)
+import Data.List (scanl')
 import qualified Data.IntSet as IntSet
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromJust, isJust, isNothing, listToMaybe)
@@ -401,7 +402,7 @@ newConn config now =
         , cMore = []
         , cMoreLength = 0
         , cPeer = initialPeerSettings
-        , cHeadDeadline = Just (now + configHeadTimeout config)
+        , cHeadDeadline = Just $! now + configHeadTimeout config
         , cSettingsSent = [now]
         , cBudget = configBudgetBurst config * 1000
         , cBudgetAt = now
@@ -713,8 +714,9 @@ advance now c acc
                -- # SETTINGS frame (Section 6.5), which MAY be empty.
                AwaitingSettings -> case f of
                  SettingsFrame _ _ ->
-                   let started = map (const (now + configSettingsTimeout (cConfig c'))) (cSettingsSent c')
-                   in frame now c' { cPhase = Running, cHeadDeadline = Nothing, cSettingsSent = started } f acc
+                   let deadline = now + configSettingsTimeout (cConfig c')
+                       started = [ deadline | _ <- cSettingsSent c' ]
+                   in deadline `seq` length started `seq` frame now c' { cPhase = Running, cHeadDeadline = Nothing, cSettingsSent = started } f acc
                  _ -> stop acc (goAway c' ProtocolError)
                _ -> frame now c' f acc
   where
@@ -1771,7 +1773,9 @@ emitControl :: [ByteString] -> Conn -> (Conn, [Output])
 emitControl frames c
   | Seq.length (cControlEnds c) + length frames > configMaxControlFrames (cConfig c) = goAway c EnhanceYourCalm
   | otherwise =
-      let ends = Seq.fromList (drop 1 (scanl (+) (cEmitted c) (map B.length frames)))
+      -- scanl' forces each end as the sequence takes it: lazy, each held
+      -- its frame until 'dropWritten' looked at it (space-leak review L-10)
+      let ends = Seq.fromList (drop 1 (scanl' (+) (cEmitted c) (map B.length frames)))
       in emit frames c { cControlEnds = cControlEnds c Seq.>< ends }
 
 -- | RST_STREAM for a stream, and the stream remembered (the latest

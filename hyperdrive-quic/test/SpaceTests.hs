@@ -3,6 +3,7 @@
 -- sent packets acknowledged, and CRYPTO reassembly.
 module SpaceTests (spaceTests) where
 
+import Control.Exception (evaluate)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Internal as BI
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
@@ -16,6 +17,7 @@ import Hyperdrive.QUIC.Time
 import Test.QuickCheck
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
+import Thunks (thunkPaths)
 
 spaceTests :: TestTree
 spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
@@ -38,6 +40,7 @@ spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
     , testProperty "an ACK of a packet never sent is refused, the largest sent is not" (once ackUnsent)
     , testProperty "packet numbers are sent in order from 0" (once sentInOrder)
     , testProperty "the largest acknowledged only grows" (once largestAckedGrows)
+    , testProperty "packets received past the range cap, sent and acknowledged, leave no thunk (L-9)" (once spaceNoThunks)
     , testProperty "the newest 1000 ACK-only packets are tracked; ack-eliciting ones all" (once ackOnlyKept)
     ]
   , testGroup "CRYPTO"
@@ -212,6 +215,19 @@ largestAckedGrows =
        [ largestAcked (sendN 8) === Nothing
        , fmap (largestAcked . snd) step1 === Right (Just 5)
        , fmap (largestAcked . snd) step2 === Right (Just 5) ]
+
+-- | Space-leak review L-9: the floor held the ranges dropped at the cap,
+-- and the oldest unacknowledged arrival its previous value, each in a
+-- thunk until the next packet. The kept ranges' spine and the largest
+-- acknowledged were selectors, holding the dropped ranges and the packets
+-- just acknowledged until the next packet, ACK or garbage collection.
+spaceNoThunks :: Property
+spaceNoThunks = ioProperty $ do
+  -- 71 ranges, so the lowest are dropped under the floor
+  received <- evaluate (foldl' (\s p -> recv p True s) (newSpace ApplicationSpace) [0, 2 .. 140])
+  let sent = iterate (packetSent t0 True Nothing) received !! 8
+  acked <- either (error . show) (evaluate . snd) (ackReceived [(3, 5)] sent)
+  (,) <$> thunkPaths received <*> thunkPaths acked >>= \paths -> pure (paths === ([], []))
 
 ackUnsent :: Property
 ackUnsent = conjoin

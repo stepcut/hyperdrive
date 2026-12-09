@@ -113,8 +113,8 @@ receivePacket now pn eliciting sp
       , spFloor = floor'
       , spUnacked = spUnacked sp + (if eliciting then 1 else 0)
       , spReordered = spReordered sp || (eliciting && outOfOrder)
-      , spFirstUnackedAt = if eliciting then Just (maybe now id (spFirstUnackedAt sp)) else spFirstUnackedAt sp
-      , spLargestAt = if isLargest then Just now else spLargestAt sp }
+      , spFirstUnackedAt = if eliciting then Just $! maybe now id (spFirstUnackedAt sp) else spFirstUnackedAt sp
+      , spLargestAt = if isLargest then Just $! now else spLargestAt sp }
   where
     isLargest = maybe True (pn >) (largestReceived sp)
     -- out of order: below the largest, or more than one above it
@@ -127,7 +127,11 @@ receivePacket now pn eliciting sp
     cap rs
       | length rs <= maxAckRanges = (rs, spFloor sp)
       | otherwise = let (keep, dropped) = splitAt maxAckRanges rs
-                    in (keep, Just (maximum (maybe 0 id (spFloor sp) : map snd dropped)))
+                    -- the floor forced: unforced, it held the dropped ranges
+                    -- until the next packet (space-leak review L-9). The kept
+                    -- spine too, a selector over the split until the next
+                    -- packet or garbage collection
+                    in length keep `seq` (keep, Just $! maximum (maybe 0 id (spFloor sp) : map snd dropped))
 
 -- | Adds a packet number to ranges kept highest first, merging
 -- neighbours.
@@ -241,9 +245,14 @@ ackReceived ranges sp = case ranges of
   _ ->
     let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (< lo)
         acked = M.unions [ inRange r (spSent sp) | r <- ranges ]
+        -- the number itself, not a thunk holding the packets just
+        -- acknowledged until the next ACK (space-leak review L-9)
+        largest' = case M.lookupMax acked of
+          Just (pn, _) -> Just $! maybe pn (max pn) (spLargestAcked sp)
+          Nothing      -> spLargestAcked sp
     in Right ( reverse (M.elems acked)
              , sp { spSent = spSent sp `M.difference` acked
-                  , spLargestAcked = max (spLargestAcked sp) (fst <$> M.lookupMax acked) } )
+                  , spLargestAcked = largest' } )
 
 ------------------------------------------------------------------------
 -- CRYPTO
