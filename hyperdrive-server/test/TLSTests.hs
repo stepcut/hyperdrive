@@ -210,9 +210,13 @@ prop_handshakeTimeout = ioProperty $ do
                    if ok then threadDelay 20000 >> go (B.drop 1 b) else writeIORef gone True
       go hello
       readIORef gone
+    -- The deadline counts from the accept's own clock reading, so neither
+    -- ends before 0.3 s; it fires at the next 10 ms tick. 0.55 s leaves
+    -- room for a loaded machine, and still fails a deadline of twice the
+    -- timeout.
     pure $ counterexample (show (silent, quiet, trickle, slow)) $
-      property (quiet >= 0.25 && quiet < 2 && silent == "")
-      .&&. property (trickle && slow < 3)
+      property (quiet >= 0.3 && quiet < 0.55 && silent == "")
+      .&&. property (trickle && slow >= 0.3 && slow < 0.55)
 
 prop_plaintext :: Property
 prop_plaintext = ioProperty $ withServer tlsSettings secureApp $ \server -> do
@@ -420,9 +424,10 @@ withOneConnectionWith settings timers server client = do
     done <- newEmptyMVar
     _ <- forkIO $ (do
       (c, peer) <- accept l
+      acceptedAt <- getMonotonicTimeNSec
       t <- socketTransport c
       local <- getSocketName c
-      serveConnectionTLS settings timers server t (Context peer local False) secureApp)
+      serveConnectionTLS settings timers server acceptedAt t (Context peer local False) secureApp)
       `finally` putMVar done ()
     r <- client port
     takeMVar done

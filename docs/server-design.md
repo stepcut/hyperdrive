@@ -286,10 +286,14 @@ untested, or tested without a mutant:
 - **Not mutated:** the driver's Abort when a handler fails after its
   response started. The core's `handlerDone` resets such a stream all
   the same (D10 case 4), so the mutant survived and was removed.
-- **Still open, the user's call:** the timer resolution. `deadlineIn`
-  counts from the ticker's last clock, so a deadline can be early by as
-  much as the ticker is late, which makes T4's test flaky (audit,
-  "Where the docs and the code disagree", item 14).
+- **The timer resolution (decided 2026-12-08):** `deadlineIn` counts
+  from the ticker's last clock, so a deadline can be early by as much as
+  the ticker is late (audit, "Where the docs and the code disagree",
+  item 14). Reading the clock for every deadline would cost every
+  request, so only the TLS handshake's deadline, which made T4's test
+  flaky, is counted from a clock read at accept (`deadlineFrom`). The
+  other timeouts keep the coarse clock; the docs now say they can be
+  early by the ticker's lateness, not that they never are.
 
 ## TCP_NODELAY untested (2026-12-08)
 

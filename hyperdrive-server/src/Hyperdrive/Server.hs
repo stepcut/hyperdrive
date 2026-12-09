@@ -36,6 +36,7 @@ import Control.Monad (forever, unless, void, when)
 import Data.IORef
 import qualified Data.Map.Strict as Map
 import Foreign.C.Error (Errno(..), eMFILE, eNFILE)
+import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOException(..))
 import Hyperdrive.Server.Connection
 import Hyperdrive.Server.Timer
@@ -83,12 +84,12 @@ startServer settings timers app = do
   threads <- newTVarIO (Map.empty :: Map.Map ThreadId ())
   capabilities <- getNumCapabilities
   accepted <- newIORef (0 :: Int)
-  let serve s peer = do
+  let serve acceptedAt s peer = do
         local <- getSocketName s
         transport <- socketTransport s
         -- serveConnectionTLS makes the context secure
         case tls of
-          Just server -> serveConnectionTLS settings timers server transport (Context peer local False) app
+          Just server -> serveConnectionTLS settings timers server acceptedAt transport (Context peer local False) app
           Nothing -> serveConnection settings timers transport (Context peer local False) app
       fork :: Int -> ((forall a. IO a -> IO a) -> IO ()) -> IO ThreadId
       fork n
@@ -105,6 +106,8 @@ startServer settings timers app = do
             | ioe_errno e `elem` map (Just . (\(Errno c) -> c)) [eMFILE, eNFILE] -> threadDelay 10000
             | otherwise -> threadDelay 1000
           Right (s, peer) -> do
+            -- the handshake timeout counts from here (T4)
+            acceptedAt <- getMonotonicTimeNSec
             setSocketOption s NoDelay 1 `catch` \(_ :: IOException) -> pure ()
             mask_ $ do
               atomically (modifyTVar' live (+ 1))
@@ -113,7 +116,7 @@ startServer settings timers app = do
               void $ fork n $ \unmask -> do
                 me <- myThreadId
                 atomically (modifyTVar' threads (Map.insert me ()))
-                unmask (serve s peer) `catch` (\(_ :: SomeException) -> pure ()) `finally`
+                unmask (serve acceptedAt s peer) `catch` (\(_ :: SomeException) -> pure ()) `finally`
                   atomically (modifyTVar' threads (Map.delete me) >> modifyTVar' live (subtract 1))
   acceptor <- forkIOWithUnmask (\unmask -> unmask acceptLoop `catch` \(_ :: SomeException) -> pure ())
   done <- newIORef False

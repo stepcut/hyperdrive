@@ -80,8 +80,10 @@ data Settings = Settings
     -- capability: off unless handlers are short and alike.
   , settingsTimerResolution  :: !Int
     -- ^ microseconds between checks of the connections' timers: a
-    -- timeout fires up to twice this late, not early, and the @Date@
-    -- field is up to this much behind (see "Hyperdrive.Server.Timer")
+    -- timeout fires up to twice this late, and the @Date@ field is up
+    -- to this much behind. A timeout is early only by as much as the
+    -- thread checking them is late, under load; the TLS handshake's,
+    -- counted from the accept, never is (see "Hyperdrive.Server.Timer")
   , settingsHTTP2            :: !(Maybe H2.Config)
     -- ^ the HTTP/2 core's configuration, for clients that open with
     -- HTTP/2's preface (h2c with prior knowledge, D2); 'Nothing': HTTP/1.1

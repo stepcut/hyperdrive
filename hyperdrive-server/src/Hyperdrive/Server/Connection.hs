@@ -104,8 +104,10 @@ serveConnection settings timers transport context app = do
        Just (_, first) -> serveHTTP1 settings timer wake transport context app first)
       `finally` transportClose transport
 
--- | Serve a TLS connection (docs/tls-design.md): the handshake within the
--- handshake timeout from accept (T4), then HTTP/2 if ALPN agreed @h2@,
+-- | Serve a TLS connection (docs/tls-design.md), given the monotonic
+-- clock ('GHC.Clock.getMonotonicTimeNSec') read when it was accepted:
+-- the handshake within the handshake timeout from then (T4), then
+-- HTTP/2 if ALPN agreed @h2@,
 -- HTTP/1.1 otherwise; never h2c on TLS (T2). The socket is closed at the
 -- end whatever happens, and the TLS session freed with it (space-leak
 -- review L-5).
@@ -114,14 +116,14 @@ serveConnection settings timers transport context app = do
 -- # This only affects the
 -- # establishment of HTTP/2 connections over cleartext TCP; HTTP/2
 -- # connections over TLS MUST use protocol negotiation in TLS [TLS-ALPN].
-serveConnectionTLS :: Settings -> Timers -> TLSServer -> Transport -> Context -> Application -> IO ()
-serveConnectionTLS settings timers server sock context app = do
+serveConnectionTLS :: Settings -> Timers -> TLSServer -> Word64 -> Transport -> Context -> Application -> IO ()
+serveConnectionTLS settings timers server acceptedAt sock context app = do
   wake <- newEmptyMVar
   -- the socket, until the handshake gives the TLS transport, whose close
   -- frees the session too
   closing <- newIORef sock
   withTimer timers (void . tryPutMVar wake) (transportAbort sock) $ \timer ->
-    (do deadline <- deadlineIn timer (timeoutHandshake (settingsTimeouts settings))
+    (do let deadline = deadlineFrom acceptedAt (timeoutHandshake (settingsTimeouts settings))
         handshakeTLS server timer wake sock deadline >>= \case
           Nothing -> pure ()
           Just (tls, alpn) -> do

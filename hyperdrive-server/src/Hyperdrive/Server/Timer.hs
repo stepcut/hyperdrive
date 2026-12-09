@@ -16,8 +16,11 @@
 -- clocks instead, three times a request (for the wait, the write and
 -- the date), cost 0.09 microseconds of a small request's 2
 -- (docs/benchmarks.md). A deadline allows for the clock being a tick
--- old, so a timeout is early only by as much as the ticker itself is
--- late, and fires up to two ticks late.
+-- old, so a timeout fires up to two ticks late, and is early only by as
+-- much as the ticker itself is late (under load, or a long garbage
+-- collection). Where that matters, a deadline is counted from a clock
+-- read by the caller ('deadlineFrom'): the TLS handshake's, from the
+-- connection's accept (docs/tls-design.md, T4).
 --
 -- A connection is woken by calling the action it registered with
 -- ('withTimer'), with a 'Wake' saying why. The connection then waits on
@@ -35,6 +38,7 @@ module Hyperdrive.Server.Timer
   , armWrite
   , disarm
   , deadlineIn
+  , deadlineFrom
   , dateNow
   , beginShutdown
   , isShuttingDown
@@ -155,11 +159,19 @@ disarm t = writeIORef (timerState t) Disarmed
 -- | A deadline the given number of microseconds from now, in the
 -- timers' clock (monotonic nanoseconds). Now is taken to be the last
 -- tick plus the time between ticks, which is the latest it can be
--- unless the ticker is late: the deadline is not early.
+-- unless the ticker is late: the deadline is early by as much as the
+-- ticker is late, and no more.
 deadlineIn :: Timer -> Int -> IO Word64
 deadlineIn t micros = do
   ticked <- readIORef (timerClock t)
   pure $! ticked + timerTick t + fromIntegral micros * 1000
+
+-- | A deadline the given number of microseconds after a reading of the
+-- monotonic clock ('GHC.Clock.getMonotonicTimeNSec'), in the timers'
+-- clock. Never early: the ticker fires it only once its own reading
+-- has passed it.
+deadlineFrom :: Word64 -> Int -> Word64
+deadlineFrom clock micros = clock + fromIntegral micros * 1000
 
 -- | The value of the @Date@ field, as of the last tick.
 dateNow :: Timer -> IO FieldValue

@@ -236,8 +236,8 @@ why: the grace period's end is seen by connections not woken by it (V5)
 
 file: src/Hyperdrive/Server/Connection.hs
 why: the handshake has its own timeout, from accept (docs/tls-design.md, T4)
-- (do deadline <- deadlineIn timer (timeoutHandshake (settingsTimeouts settings))
-+ (do deadline <- deadlineIn timer (timeoutIdle (settingsTimeouts settings))
+- (do let deadline = deadlineFrom acceptedAt (timeoutHandshake (settingsTimeouts settings))
++ (do let deadline = deadlineFrom acceptedAt (timeoutIdle (settingsTimeouts settings))
 
 why: a TLS connection is secure (the request's scheme is https)
 - let context' = context { contextSecure = True }
@@ -390,3 +390,23 @@ why: one trySend encrypts 64 KiB at most (T1; coverage audit)
 why: ciphertext buffered: a receive of 64 KiB and a record (T1)
 - maxBuffered = 131072
 + maxBuffered = 65536
+
+# Timer resolution (coverage audit item 14): the handshake deadline from the accept's clock
+
+file: src/Hyperdrive/Server/Connection.hs
+
+why: the handshake timeout is the one set, not twice it (timer resolution, audit item 14)
+- (do let deadline = deadlineFrom acceptedAt (timeoutHandshake (settingsTimeouts settings))
++ (do let deadline = deadlineFrom acceptedAt (2 * timeoutHandshake (settingsTimeouts settings))
+
+file: src/Hyperdrive/Server/Timer.hs
+
+why: a deadline counted from a clock reading is that many microseconds after it, in nanoseconds
+- deadlineFrom clock micros = clock + fromIntegral micros * 1000
++ deadlineFrom clock micros = clock + fromIntegral micros * 500
+
+file: src/Hyperdrive/Server.hs
+
+why: the handshake timeout counts from the accept, not from earlier (T4)
+- acceptedAt <- getMonotonicTimeNSec
++ acceptedAt <- subtract 200000000 <$> getMonotonicTimeNSec

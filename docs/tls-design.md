@@ -146,6 +146,14 @@ handshake timeouts are 10 s (four of them) or 60 s. None of those read
 sends an alert on expiry; where visible, a handshaking connection counts
 toward the connection limit. Envoy's timer shortened under load is not proposed.
 
+As built, the deadline was counted from the server's coarse clock when
+the handshake began, not from the accept, so it could be early by as
+much as the ticker thread was late, and T4's test was flaky (coverage
+audit, item 14). Since 2026-12-08 the accept loop reads the monotonic
+clock as it accepts, `serveConnectionTLS` takes that reading, and the
+deadline is `deadlineFrom` it: total from accept, as decided, and never
+early. The test bounds it at 0.3 to 0.55 s for 0.3 s.
+
 With the handshake's steps `safe` (T5), a burst of ClientHellos becomes
 as many OS threads doing CPU-bound work in C (an RSA-2048 signature
 about 0.36 ms), competing with the capabilities. So, as Pingora's
