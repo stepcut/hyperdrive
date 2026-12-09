@@ -146,19 +146,14 @@ peerReport p = do
 ------------------------------------------------------------------------
 -- Settings
 
--- | Q13's transport parameters that differ from the RFC's defaults, so
--- that aioquic's decoding of them is checked (part 3.4 review C5):
--- idle timeout 30 s; 1 MiB for the connection and each request stream;
--- 4 KiB for each unidirectional stream; Q9's 100 and 8 streams.
--- max_ack_delay 25 and ack_delay_exponent 3 are the defaults, unsent.
+-- | Q13's transport parameters, the core's defaults, which differ from
+-- the RFC's, so that aioquic's decoding of them is checked (part 3.4
+-- review C5): idle timeout 30 s; 1 MiB for the connection and each
+-- request stream; 4 KiB for each unidirectional stream; Q9's 100 and 8
+-- streams. max_ack_delay 25 and ack_delay_exponent 3 are the RFC's
+-- defaults, unsent.
 q13 :: TransportParameters
-q13 = defaultTransportParameters
-  { tpMaxIdleTimeout = 30000
-  , tpInitialMaxData = 1048576
-  , tpInitialMaxStreamDataBidiRemote = 1048576
-  , tpInitialMaxStreamDataUni = 4096
-  , tpInitialMaxStreamsBidi = 100
-  , tpInitialMaxStreamsUni = 8 }
+q13 = csParameters defaultConnSettings
 
 serverConfig :: String -> Maybe ByteString -> IO ShellConfig
 serverConfig = serverConfigWith (tpMaxIdleTimeout q13)

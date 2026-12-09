@@ -184,7 +184,10 @@ clientStart = conjoin
 settingsDefaults :: Property
 settingsDefaults = defaultConnSettings === ConnSettings
   { csAlpn = ["hq-interop"]
-  , csParameters = defaultTransportParameters { tpMaxIdleTimeout = 30000 }   -- Q13
+  , csParameters = defaultTransportParameters                                -- Q13
+      { tpMaxIdleTimeout = 30000, tpInitialMaxData = 1048576
+      , tpInitialMaxStreamDataBidiRemote = 1048576, tpInitialMaxStreamDataUni = 4096
+      , tpInitialMaxStreamsBidi = 100, tpInitialMaxStreamsUni = 8 }
   , csBufferedMax = 10                                                       -- Q9
   , csAckDelay = milliseconds 20                                             -- Q11
   , csAmplification = 3                                                      -- RFC 9000 Section 8.1
@@ -195,14 +198,14 @@ ourParameters :: Property
 ourParameters =
   let s = decodeTransportParameters Server (ourTransportParameters (fst (newConn defaultConnSettings t0 newConnInfo { ncRetryScid = Just retryId })))
       c = decodeTransportParameters Client (ourTransportParameters client)
-      -- under the defaults, all of them: the idle timeout Q13's, the
-      -- rest absent or the RFC's defaults (no disable_active_migration,
-      -- no preferred_address)
+      -- under the defaults, all of them: the idle timeout, windows and
+      -- stream counts Q13's, the rest absent or the RFC's defaults (no
+      -- disable_active_migration, no preferred_address)
       ours' = TransportParameters
         { tpOriginalDestinationConnectionId = Nothing, tpMaxIdleTimeout = 30000
-        , tpStatelessResetToken = Nothing, tpMaxUdpPayloadSize = 65527, tpInitialMaxData = 0
-        , tpInitialMaxStreamDataBidiLocal = 0, tpInitialMaxStreamDataBidiRemote = 0
-        , tpInitialMaxStreamDataUni = 0, tpInitialMaxStreamsBidi = 0, tpInitialMaxStreamsUni = 0
+        , tpStatelessResetToken = Nothing, tpMaxUdpPayloadSize = 65527, tpInitialMaxData = 1048576
+        , tpInitialMaxStreamDataBidiLocal = 0, tpInitialMaxStreamDataBidiRemote = 1048576
+        , tpInitialMaxStreamDataUni = 4096, tpInitialMaxStreamsBidi = 100, tpInitialMaxStreamsUni = 8
         , tpAckDelayExponent = 3, tpMaxAckDelay = 25, tpDisableActiveMigration = False
         , tpPreferredAddress = Nothing, tpActiveConnectionIdLimit = 2
         , tpInitialSourceConnectionId = Nothing, tpRetrySourceConnectionId = Nothing }

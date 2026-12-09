@@ -83,14 +83,29 @@ data ConnSettings = ConnSettings
                                                 --   tests shorten it, and with it every PTO
   } deriving (Eq, Show)
 
--- | Q9's and Q13's values where the core has them. The idle timeout is
--- Q13's 30 s, not the RFC's default of none: with none, a peer that goes
--- silent holds its connection for ever (space-leak review L-7); a test
--- that wants none sets 0.
+-- | Q9's and Q13's values where the core has them, a server's. The
+-- transport parameters (Q13):
+--
+-- * idle timeout 30 s, not the RFC's default of none: with none, a peer
+--   that goes silent holds its connection for ever (space-leak review
+--   L-7); a test that wants none sets 0;
+-- * 1 MiB for the connection and for each stream the client opens, as
+--   HTTP/2's windows (D6); 4 KiB for each unidirectional stream;
+-- * 100 bidirectional and 8 unidirectional streams (Q9).
+--
+-- The RFC's defaults for these are 0, which lets the client open no
+-- stream and send nothing. @max_ack_delay@ 25 ms and
+-- @ack_delay_exponent@ 3 are the RFC's defaults and are not sent.
 defaultConnSettings :: ConnSettings
 defaultConnSettings = ConnSettings
   { csAlpn = [B.pack [0x68, 0x71, 0x2d, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x6f, 0x70]]   -- "hq-interop"
-  , csParameters = defaultTransportParameters { tpMaxIdleTimeout = 30000 }
+  , csParameters = defaultTransportParameters
+      { tpMaxIdleTimeout = 30000
+      , tpInitialMaxData = 1048576
+      , tpInitialMaxStreamDataBidiRemote = 1048576
+      , tpInitialMaxStreamDataUni = 4096
+      , tpInitialMaxStreamsBidi = 100
+      , tpInitialMaxStreamsUni = 8 }
   , csBufferedMax = 10
   , csAckDelay = milliseconds 20
   , csAmplification = 3

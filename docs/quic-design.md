@@ -833,6 +833,13 @@ these choices:
   supported from the start, at little extra cost. This changes a default
   the user accepted on 2026-12-01, so it is the user's call.
 - **Recommended**, except `disable_active_migration`, which is decided.
+- **As built (2026-12-08):** `defaultConnSettings` carries all of these:
+  idle 30 s, 1 MiB for the connection and each stream the client opens,
+  4 KiB for each unidirectional stream, 100 and 8 streams. Until then
+  only the interop driver set the windows and stream counts, and the
+  core's defaults were the RFC's 0, which let a client open no stream
+  (coverage audit Q-3). The interop driver's `q13` is now the core's
+  default, still checked against aioquic's decoding.
 
 **Q13a. Idle and slow clients.**
 - **What restarts the idle timer (RFC 9000 §10.1):**

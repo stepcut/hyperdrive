@@ -1207,8 +1207,8 @@ why: the end empties the 1-RTT space (L-6)
 file: src/Hyperdrive/QUIC/Connection/Types.hs
 
 why: by default a silent peer's connection ends after Q13's 30 s (space-leak review L-7)
-- csParameters = defaultTransportParameters { tpMaxIdleTimeout = 30000 }
-+ csParameters = defaultTransportParameters
+- { tpMaxIdleTimeout = 30000
++ { tpMaxIdleTimeout = 0
 
 file: src/Hyperdrive/QUIC/Space.hs
 
@@ -1319,3 +1319,27 @@ why: the oldest unacknowledged arrival is forced, not a thunk over the previous 
 why: the floor is forced, not a thunk holding the dropped ranges (L-9)
 - in length keep `seq` (keep, Just $! maximum (maybe 0 id (spFloor sp) : map snd dropped))
 + in length keep `seq` (keep, Just (maximum (maybe 0 id (spFloor sp) : map snd dropped)))
+
+# Q13 transport parameters in the core defaults
+
+file: src/Hyperdrive/QUIC/Connection/Types.hs
+
+why: the connection's window is Q13's 1 MiB; the RFC's default 0 lets the client send nothing
+- , tpInitialMaxData = 1048576
++ , tpInitialMaxData = 0
+
+why: each stream the client opens has Q13's 1 MiB window
+- , tpInitialMaxStreamDataBidiRemote = 1048576
++ , tpInitialMaxStreamDataBidiRemote = 262144
+
+why: each unidirectional stream has Q13's 4 KiB window
+- , tpInitialMaxStreamDataUni = 4096
++ , tpInitialMaxStreamDataUni = 0
+
+why: the client may open Q9's 100 request streams
+- , tpInitialMaxStreamsBidi = 100
++ , tpInitialMaxStreamsBidi = 0
+
+why: and Q9's 8 unidirectional streams
+- , tpInitialMaxStreamsUni = 8 }
++ , tpInitialMaxStreamsUni = 3 }
