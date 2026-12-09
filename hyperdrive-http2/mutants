@@ -1166,3 +1166,29 @@ why: trailers over SETTINGS_MAX_HEADER_LIST_SIZE: malformed, PROTOCOL_ERROR (RFC
 why: time never runs backwards for the core (coverage audit)
 - now = max time (cNow c0)
 + now = time
+
+# Host names and field names with underscores (docs/design-notes.md, P7, P8, P10)
+
+file: src/Hyperdrive/HTTP2/Connection.hs
+
+why: host names only, by default (P8, P10)
+- , configTarget = TargetContext HTTP Nothing False HostNamesOnly
++ , configTarget = TargetContext HTTP Nothing False AnyRegName
+
+why: fields with underscores dropped, by default (P7)
+- , configUnderscoreFields = DropUnderscores
++ , configUnderscoreFields = AllowUnderscores
+
+why: the configured policy is the one applied
+- requestFromFields (configUnderscoreFields cfg) (configTarget cfg) fs of
++ requestFromFields AllowUnderscores (configTarget cfg) fs of
+
+file: src/Hyperdrive/HTTP2/Connection.hs
+
+why: RefuseUnderscores is applied as configured, not weakened (Fable review)
+- requestFromFields (configUnderscoreFields cfg) (configTarget cfg) fs of
++ requestFromFields (case configUnderscoreFields cfg of { RefuseUnderscores -> DropUnderscores; u -> u }) (configTarget cfg) fs of
+
+why: the configured host-name policy is applied, not the default's (Fable review)
+- requestFromFields (configUnderscoreFields cfg) (configTarget cfg) fs of
++ requestFromFields (configUnderscoreFields cfg) ((configTarget cfg) { contextHostNames = HostNamesOnly }) fs of

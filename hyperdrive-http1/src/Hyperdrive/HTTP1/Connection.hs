@@ -10,6 +10,8 @@ module Hyperdrive.HTTP1.Connection
   ( -- * Configuration
     Config(..)
   , defaultConfig
+  , HostNames(..)
+  , UnderscoreFields(..)
     -- * Requests and responses as the driver sees them
   , RequestHead(..)
   , ResponseHead(..)
@@ -64,16 +66,20 @@ data Config = Config
     -- ^ how much of a request body the application did not read is
     -- read and discarded after its response, to keep the connection
     -- (D6)
+  , configUnderscoreFields :: !UnderscoreFields
+    -- ^ header fields with @_@ in their names (docs/design-notes.md, P7)
   } deriving (Eq, Show)
 
--- | The D4 limits, 64 KiB to discard, and an unsecured connection
--- with no default authority.
+-- | The D4 limits, 64 KiB to discard, an unsecured connection with no
+-- default authority that accepts host names only, and header fields
+-- with underscores dropped.
 defaultConfig :: Config
 defaultConfig = Config
   { configHeadLimits   = defaultLimits
   , configChunkLimits  = defaultChunkedLimits
-  , configTarget       = TargetContext HTTP Nothing False
+  , configTarget       = TargetContext HTTP Nothing False HostNamesOnly
   , configDiscardLimit = 65536
+  , configUnderscoreFields = DropUnderscores
   }
 
 ------------------------------------------------------------------------------
@@ -337,11 +343,12 @@ startRequest :: Config -> RawRequestHead -> Either Status (RequestHead, Maybe Bo
 startRequest config raw = do
   let version = headVersion raw
       method = headMethod raw
-      (fields, found) = splitFields (headLinesReversed raw)
+      (fields, found) = splitFields (configUnderscoreFields config) (headLinesReversed raw)
   framing <- either (Left . framingErrorStatus) Right
                (requestFramingFrom version (foundTransferEncoding found) (foundContentLength found))
   target <- either (Left . targetErrorStatus) Right
               (reconstructTargetFrom (configTarget config) version method (headTarget raw) (foundHost found))
+  if foundUnderscore found then Left BadRequest else Right ()
   -- Q2: CONNECT has no content (RFC 9110 Section 9.3.6, M10)
   if method == CONNECT && framing /= NoBody then Left BadRequest else Right ()
   expects100 <- expectation version (foundExpect found)
@@ -373,14 +380,15 @@ data CoreFields = CoreFields
   , foundTE               :: ![FieldValue]
   , foundConnection       :: ![FieldValue]
   , foundExpect           :: ![FieldValue]
+  , foundUnderscore       :: !Bool  -- ^ a name with @_@, under 'RefuseUnderscores'
   }
 
 --
 -- The lines come the last one first, as the head was read, so putting
 -- each at the front of its list leaves every list in the order
 -- received, and the application's fields are built once.
-splitFields :: [(FieldName, FieldValue)] -> (Fields, CoreFields)
-splitFields reversed = inOrder (F.foldl' place (Split [] (CoreFields [] [] [] [] [] [])) reversed)
+splitFields :: UnderscoreFields -> [(FieldName, FieldValue)] -> (Fields, CoreFields)
+splitFields underscores reversed = inOrder (F.foldl' place (Split [] (CoreFields [] [] [] [] [] [] False)) reversed)
   where
     -- by length first: most names are then ruled out by one comparison
     place (Split rest found) f@(name@(FieldName n), v) = case B.length n of
@@ -392,6 +400,10 @@ splitFields reversed = inOrder (F.foldl' place (Split [] (CoreFields [] [] [] []
       14 | n == "content-length"    -> Split rest found { foundContentLength = v : foundContentLength found }
       17 | n == "transfer-encoding" -> Split rest found { foundTransferEncoding = v : foundTransferEncoding found }
       _  | isProtocolField name     -> Split rest found
+         -- P7: the core's own fields above are never affected
+         | underscores /= AllowUnderscores && B.elem 0x5F n -> case underscores of
+             DropUnderscores -> Split rest found
+             _               -> Split rest found { foundUnderscore = True }
          | otherwise                -> Split (f : rest) found
     inOrder (Split rest found) = (Fields (Seq.fromList rest), found)
 

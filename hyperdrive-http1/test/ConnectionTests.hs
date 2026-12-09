@@ -9,6 +9,7 @@ import Control.Exception (evaluate)
 import Data.List (isPrefixOf, sort)
 import GHC.Conc (getAllocationCounter)
 import HeadTests (genInput, tight)
+import Hyperdrive.HTTP1.Chunked (ChunkedLimits(..))
 import Hyperdrive.HTTP1.Head (Limits(..), defaultLimits)
 import Data.Maybe (fromJust)
 import Hyperdrive.HTTP1.Connection
@@ -16,7 +17,7 @@ import Hyperdrive.Semantics.Field
 import Hyperdrive.Semantics.Message (HttpVersion(..))
 import Hyperdrive.Semantics.Method (methodBytes)
 import Hyperdrive.Semantics.Status (mkStatus)
-import Hyperdrive.Semantics.Target (Target(..))
+import Hyperdrive.Semantics.Target (Target(..), TargetContext(..))
 import Hyperdrive.Semantics.URI
 import Hyperdrive.Testing.Client
 import Hyperdrive.Testing.Model
@@ -39,6 +40,8 @@ connectionTests = testGroup "Connection (step)"
   , testProperty "100 (Continue)" prop_continue
   , testProperty "requests the core rejects itself" prop_rejections
   , testProperty "the application's fields: without Host and the protocol fields" prop_requestFields
+  , testProperty "fields with underscores: dropped by default, or allowed, or refused (P7)" prop_underscoreFields
+  , testProperty "every default, written out" prop_defaults
   , testProperty "request bodies" prop_bodies
   , testProperty "responses" prop_responses
   , testProperty "timeouts, shutdown and misuse" prop_events
@@ -462,6 +465,56 @@ prop_requestFields = once $
            <> "Upgrade: x\r\nX-B: 2\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nTE: trailers\r\n"
            <> "Content-Length: 1\r\nX-A: 3\r\n\r\n"
 
+-- | Every default, written out from the design (D4, D6, P7, P8, P10)
+-- rather than read from the code, so that a change to one fails here.
+prop_defaults :: Property
+prop_defaults = once $ defaultConfig === Config
+  { configHeadLimits = Limits { maxRequestLine = 8192, maxFieldSection = 32768, maxFields = 100 }
+  , configChunkLimits = ChunkedLimits { maxChunkExtensions = 1024, maxTrailerSection = 8192 }
+  , configTarget = TargetContext HTTP Nothing False HostNamesOnly
+  , configDiscardLimit = 65536
+  , configUnderscoreFields = DropUnderscores }
+
+-- = https://www.rfc-editor.org/rfc/rfc9110#section-17.10
+-- # For example, if an attacker were to send a field named
+-- # "Transfer_Encoding", a naive interface might map that to the same
+-- # variable name as the "Transfer-Encoding" field, resulting in a
+-- # potential request smuggling vulnerability (Section 11.2 of
+-- # [HTTP/1.1]).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9110#section-17.10
+-- # For
+-- # example, a field with an unusual name character might result in the
+-- # request being blocked, the specific field being removed, or the name
+-- # being passed with a different prefix to distinguish it from other
+-- # fields.
+--
+-- | docs/design-notes.md, P7. Whatever the setting, @Content_Length@ is
+-- not a length to the core.
+prop_underscoreFields :: Property
+prop_underscoreFields = once $ conjoin
+  [ counterexample "dropped by default" $ got defaultConfig
+      === Right ([("x-a", "1"), ("x-b", "2")], Just 0)
+  , counterexample "allowed" $ got defaultConfig { configUnderscoreFields = AllowUnderscores }
+      === Right ([("x-a", "1"), ("content_length", "5"), ("x-b", "2"), ("transfer_encoding", "chunked")], Just 0)
+  , counterexample "refused" $ got defaultConfig { configUnderscoreFields = RefuseUnderscores }
+      === Left "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    -- a refusal for the target or the framing is answered first
+  , counterexample "a misdirected scheme first: 421" $
+      statusOf "GET ftp://a/ HTTP/1.1\r\nHost: a\r\nX_Y: 1\r\n\r\n" === "421"
+  , counterexample "an unsupported coding first: 501" $
+      statusOf "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\nX_Y: 1\r\n\r\n" === "501"
+  ]
+  where
+    request = "GET / HTTP/1.1\r\nX-A: 1\r\nHost: a\r\nContent_Length: 5\r\nX-B: 2\r\nTransfer_Encoding: chunked\r\n\r\n"
+    statusOf s = case outputs defaultConfig { configUnderscoreFields = RefuseUnderscores } [Received s] of
+      (Send [b] : _) -> C.unpack (B.take 3 (B.drop 9 b))
+      os             -> show (shown os)
+    got config = case outputs config [Received request] of
+      (NewRequest h : _) -> Right ([ (fieldNameBytes n, fieldValueBytes v) | (n, v) <- fieldsToList (reqFields h) ], reqBodyLength h)
+      (Send bs : _)      -> Left (B.concat bs)
+      os                 -> Left (C.pack (show (shown os)))
+
 prop_rejections :: Property
 prop_rejections = once $ conjoin
   [ status "GET / HTTP/1.1\r\n\r\n" === "400"                                          -- no Host
@@ -480,6 +533,13 @@ prop_rejections = once $ conjoin
   , status "CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\nContent-Length: 1\r\n\r\nx" === "400"  -- Q2
   , status "CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n" === "request"
   , status "GET / HTTP/1.1\r\nHost: a\r\nExpect: 100-CONTINUE\r\n\r\n" === "request"
+    -- by default, host names only (docs/design-notes.md, P8 and P10)
+  , status "GET / HTTP/1.1\r\nHost: 0x7f.1\r\n\r\n" === "400"
+  , status "GET / HTTP/1.1\r\nHost: ho%40st\r\n\r\n" === "400"
+  , status "GET http://ho%40st/ HTTP/1.1\r\nHost: a\r\n\r\n" === "400"
+  , status "CONNECT 2130706433:443 HTTP/1.1\r\nHost: a:443\r\n\r\n" === "400"
+  , status "GET / HTTP/1.1\r\nHost: my_service:8080\r\n\r\n" === "request"
+  , status "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" === "request"
     -- a rejection is the whole of the core's answer
   , shown (outputs defaultConfig [Received "GET / HTTP/1.1\r\n\r\n"])
       === ["send \"HTTP/1.1 400 Bad Request\\r\\ncontent-length: 0\\r\\nconnection: close\\r\\n\\r\\n\"", "Close"]

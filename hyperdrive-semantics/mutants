@@ -187,8 +187,8 @@ why: no host name has a numeric top-level label
 + && True
 
 why: a DNS host name has only letters, digits and hyphens, so no percent-encoding
-- && B.all (\w -> isALPHA w || isDIGIT w || w == 0x2D) l
-+ && B.all (\w -> isALPHA w || isDIGIT w || w == 0x2D || w == 0x25) l
+- && B.all (\w -> isALPHA w || isDIGIT w || w == 0x2D || underscores && w == 0x5F) l
++ && B.all (\w -> isALPHA w || isDIGIT w || w == 0x2D || underscores && w == 0x5F || w == 0x25) l
 
 file: src/Hyperdrive/Semantics/Target.hs
 
@@ -455,8 +455,8 @@ why: a pseudo-header field after a regular one is malformed (Section 8.3)
 + if False then Left (PseudoHeaderAfterField n) else Right ()
 
 why: a regular field ends the pseudo-header fields
-- sortFields True parts' rest
-+ sortFields False parts' rest
+- sortFields underscores True parts' rest
++ sortFields underscores False parts' rest
 
 why: an unknown pseudo-header field is malformed (Section 8.3)
 - _            -> Left (UnknownPseudoHeader n)
@@ -579,7 +579,7 @@ why: a CONNECT authority needs a port
 + target <- maybe (Left (Refused BadRequest NoAuthority)) Right (connectTarget authority)
 
 why: CONNECT to an IPvFuture host is refused too
-- _ <- servable authority
+- _ <- servable ctx authority
 + _ <- Right ()
 
 file: src/Hyperdrive/Semantics/Priority.hs
@@ -657,3 +657,57 @@ why: a repeated key takes its last value
 why: members are kept in the order they came
 - inOrder = reverse newestFirst
 + inOrder = newestFirst
+
+# Host names and field names with underscores (docs/design-notes.md, P7, P8, P10)
+
+file: src/Hyperdrive/Semantics/URI.hs
+
+why: isDnsHostName accepts no underscores; only isHostNameOrUnderscored does (P10)
+- && B.all (\w -> isALPHA w || isDIGIT w || w == 0x2D || underscores && w == 0x5F) l
++ && B.all (\w -> isALPHA w || isDIGIT w || w == 0x2D || w == 0x5F) l
+
+why: isHostNameOrUnderscored accepts underscores (P10, as decided)
+- && B.all (\w -> isALPHA w || isDIGIT w || w == 0x2D || underscores && w == 0x5F) l
++ && B.all (\w -> isALPHA w || isDIGIT w || w == 0x2D) l
+
+file: src/Hyperdrive/Semantics/Target.hs
+
+why: AnyRegName refuses no registered name
+- AnyRegName          -> True
++ AnyRegName          -> not (isNumericLookalike r)
+
+why: NoNumericLookalikes refuses numeric look-alikes (P8)
+- NoNumericLookalikes -> not (isNumericLookalike r)
++ NoNumericLookalikes -> True
+
+why: HostNamesOnly refuses what is not a host name (P10), not only look-alikes
+- HostNamesOnly       -> isHostNameOrUnderscored r
++ HostNamesOnly       -> not (isNumericLookalike r)
+
+file: src/Hyperdrive/Semantics/ControlData.hs
+
+why: an HTTP/2 or HTTP/3 request's host is checked against the policy (P8, P10)
+- h | hostAllowed (contextHostNames ctx) h -> Right ()
++ h | True -> Right ()
+
+why: field names with underscores are dropped or refused unless allowed (P7)
+- _ | underscores /= AllowUnderscores && B.elem 0x5F n -> case underscores of
++ _ | False -> case underscores of
+
+why: DropUnderscores drops the field
+- DropUnderscores -> Right parts
++ DropUnderscores -> Right parts { pFields = (n, v) : pFields parts }
+
+why: RefuseUnderscores refuses the request
+- maybe (Right ()) (Left . Refused BadRequest . UnderscoreFieldName) (pUnderscored parts)
++ Right ()
+
+why: the refusal names the first such field
+- _ -> Right parts { pUnderscored = Just (fromMaybe n (pUnderscored parts)) }
++ _ -> Right parts { pUnderscored = Just n }
+
+file: src/Hyperdrive/Semantics/ControlData.hs
+
+why: a refusal for the target is answered before an underscore's (Fable review)
+- if method == CONNECT then connect ctx method parts else ordinary ctx method parts
++ maybe (Right ()) (Left . Refused BadRequest . UnderscoreFieldName) (pUnderscored parts) >> (if method == CONNECT then connect ctx method parts else ordinary ctx method parts)

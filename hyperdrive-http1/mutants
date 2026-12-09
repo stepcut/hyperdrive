@@ -720,3 +720,39 @@ why: the empty lines before the request line are dropped from the buffer (Fable 
 why: the search resumes in the buffer the empty lines were dropped from (Fable review P1)
 - n' = n - skip
 + n' = n
+
+# Host names and field names with underscores (docs/design-notes.md, P7, P8, P10)
+
+file: src/Hyperdrive/HTTP1/Target.hs
+
+why: Host and the target's authority are checked against the policy (P8, P10)
+- h | hostAllowed (contextHostNames ctx) h -> Right a
++ h | True -> Right a
+
+file: src/Hyperdrive/HTTP1/Connection.hs
+
+why: host names only, by default (P8, P10)
+- , configTarget       = TargetContext HTTP Nothing False HostNamesOnly
++ , configTarget       = TargetContext HTTP Nothing False AnyRegName
+
+why: fields with underscores dropped, by default (P7)
+- , configUnderscoreFields = DropUnderscores
++ , configUnderscoreFields = AllowUnderscores
+
+why: field names with underscores are dropped or refused unless allowed (P7)
+- | underscores /= AllowUnderscores && B.elem 0x5F n -> case underscores of
++ | False -> case underscores of
+
+why: DropUnderscores drops the field
+- DropUnderscores -> Split rest found
++ DropUnderscores -> Split (f : rest) found
+
+why: RefuseUnderscores answers 400
+- if foundUnderscore found then Left BadRequest else Right ()
++ if False then Left BadRequest else Right ()
+
+file: src/Hyperdrive/HTTP1/Connection.hs
+
+why: a refusal for the target or the framing is answered before an underscore's (Fable review)
+- framing <- either (Left . framingErrorStatus) Right
++ framing <- (if foundUnderscore found then const (Left BadRequest) else id) $ either (Left . framingErrorStatus) Right

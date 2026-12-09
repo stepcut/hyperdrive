@@ -149,9 +149,15 @@ Each item came from a security review of `hyperdrive-semantics`
   to reject or drop field names containing "_", since gateway
   interfaces map `Content_Length` and `Content-Length` to the same
   variable (RFC 9110 Section 17.10). nginx drops them by default.
+  As built (2026-12-08): `UnderscoreFields` in `Hyperdrive.Semantics.Field`,
+  `AllowUnderscores`, `DropUnderscores` (the default) or
+  `RefuseUnderscores` (400), set by `configUnderscoreFields` in the
+  HTTP/1.1 and HTTP/2 cores' `Config`. It applies to the fields given
+  to the application, not to those the core interprets itself, so
+  `Content_Length` is never a length; trailers are not affected.
 - **P8. Numeric look-alike hosts.** Reject a `Host` or target authority
   for which `isNumericLookalike` holds, by default (RFC 3986 Section
-  7.4, RFC 1123 Section 2.1).
+  7.4, RFC 1123 Section 2.1). As built with P10, below.
 - **P10. Encoded and non-ASCII hosts.** Reject a `Host` or target
   authority whose registered name is not a DNS host name
   (`isDnsHostName`), which rules out percent-encoding among other
@@ -166,6 +172,17 @@ Each item came from a security review of `hyperdrive-semantics`
   (ASCII digits, possibly an IPv4 address), are rejected by the same
   rule. Found by the web-platform-tests URL data; see
   `hyperdrive-semantics/test/data/wpt/expected-differences.txt`.
+  As built (2026-12-08): `contextHostNames` in `TargetContext`, one of
+  `AnyRegName`, `NoNumericLookalikes` (P8) or `HostNamesOnly` (P8 and
+  P10, the default in both cores), checked by `hostAllowed` wherever
+  IPvFuture is refused: `Host`, the absolute-form's authority, and a
+  CONNECT target in HTTP/1.1; `:authority`, `Host` and a CONNECT
+  authority in HTTP/2. A name refused is answered with 400, in HTTP/2
+  as a refusal, not a malformed request. `HostNamesOnly` uses
+  `isHostNameOrUnderscored`, which is `isDnsHostName` with underscores
+  allowed wherever a letter or digit is, so that names such as
+  `my_service` on private networks are served: none of the dangers
+  above involves an underscore. IP addresses always pass.
 - **P9. Query characters.** Decide whether to accept the characters
   that some clients send unencoded in queries (`|`, `{`, `}`, `^`, `` ` ``),
   for example by percent-encoding them on the way in, or to reject

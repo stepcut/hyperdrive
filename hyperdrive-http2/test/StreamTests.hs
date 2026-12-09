@@ -15,6 +15,7 @@ import Data.Word (Word32, Word64)
 import Hyperdrive.HPACK.Decode
 import Hyperdrive.HPACK.Encode
 import Hyperdrive.HTTP2.Connection
+import Hyperdrive.Semantics.Target (TargetContext(..))
 import Hyperdrive.HTTP2.Frame
 import Hyperdrive.Semantics.ControlData (RequestControl(..))
 import Hyperdrive.Semantics.Field (Fields, emptyFields, fieldNameBytes, fieldValueBytes, fieldsFromList, fieldsToList, mkFieldName, mkFieldValue)
@@ -48,6 +49,9 @@ clientStart = connectionPreface <> renderSettings []
 
 base :: [(ByteString, ByteString)]
 base = [(":method", "GET"), (":scheme", "http"), (":authority", "example.com"), (":path", "/")]
+
+replace :: ByteString -> ByteString -> [(ByteString, ByteString)] -> [(ByteString, ByteString)]
+replace n v = map (\(n', v') -> if n' == n then (n', v) else (n', v'))
 
 post :: [(ByteString, ByteString)]
 post = [(":method", "POST"), (":scheme", "http"), (":authority", "example.com"), (":path", "/up")]
@@ -271,6 +275,36 @@ prop_refusals = once $ conjoin
   , counterexample "refused while the request is still sending: 421, then NO_ERROR" $
       let [b] = blocks [[(":method", "POST"), (":scheme", "https"), (":authority", "example.com"), (":path", "/")]]
       in seen (snd (run (received (headers 1 False b)))) === [status 1 "421", SeenReset 1 NoError]
+    -- by default, host names only (docs/design-notes.md, P8 and P10)
+  , counterexample "a numeric look-alike :authority: 400" $
+      let [b] = blocks [replace ":authority" "0x7f.1" base]
+      in seen (snd (run (received (headers 1 True b)))) === [status 1 "400"]
+  , counterexample "a percent-encoded Host, without :authority: 400" $
+      let [b] = blocks [filter ((/= ":authority") . fst) base ++ [("host", "ho%40st")]]
+      in seen (snd (run (received (headers 1 True b)))) === [status 1 "400"]
+  , counterexample "a name with an underscore, and an address: accepted" $
+      let [b1, b2] = blocks [replace ":authority" "my_service:8080" base, replace ":authority" "127.0.0.1" base]
+      in length (requests (snd (run (received (headers 1 True b1 <> headers 3 True b2))))) === 2
+    -- P7: header fields with underscores dropped by default
+  , counterexample "fields with underscores dropped" $
+      let [b] = blocks [base ++ [("x-a", "1"), ("content_length", "5"), ("x-b", "2")]]
+      in [ [ (fieldNameBytes n, fieldValueBytes v) | (n, v) <- fieldsToList (controlFields (requestControl h)) ]
+         | NewRequest _ h <- snd (run (received (headers 1 True b))) ]
+         === [[("x-a", "1"), ("x-b", "2")]]
+  , counterexample "fields with underscores refused when configured: 400" $
+      let [b] = blocks [base ++ [("x_a", "1")]]
+          refusing = defaultConfig { configUnderscoreFields = RefuseUnderscores }
+      in seen (snd (runWith refusing (received (headers 1 True b)))) === [status 1 "400"]
+  , counterexample "fields with underscores kept when allowed" $
+      let [b] = blocks [base ++ [("x-a", "1"), ("content_length", "5")]]
+          allowing = defaultConfig { configUnderscoreFields = AllowUnderscores }
+      in [ [ (fieldNameBytes n, fieldValueBytes v) | (n, v) <- fieldsToList (controlFields (requestControl h)) ]
+         | NewRequest _ h <- snd (runWith allowing (received (headers 1 True b))) ]
+         === [[("x-a", "1"), ("content_length", "5")]]
+  , counterexample "a numeric look-alike accepted under AnyRegName" $
+      let [b] = blocks [replace ":authority" "0x7f.1" base]
+          anyName = defaultConfig { configTarget = (configTarget defaultConfig) { contextHostNames = AnyRegName } }
+      in length (requests (snd (runWith anyName (received (headers 1 True b))))) === 1
   , counterexample "a field list over 32 KiB: 431" $
       let [b] = blocks [base ++ [("x-big", B.replicate 33000 0x61)]]
       in seen (snd (run (received (split 1 True [16000, 16000] b)))) === [status 1 "431"]

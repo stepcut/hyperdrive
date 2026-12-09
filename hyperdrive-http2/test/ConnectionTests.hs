@@ -5,7 +5,8 @@ import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Hyperdrive.HTTP2.Connection
 import Hyperdrive.HTTP2.Frame
-import Hyperdrive.Semantics.Target (TargetContext(..))
+import Hyperdrive.Semantics.Field (UnderscoreFields(..))
+import Hyperdrive.Semantics.Target (HostNames(..), TargetContext(..))
 import Hyperdrive.Semantics.URI (pattern HTTP)
 import Test.QuickCheck
 import Test.Tasty
@@ -164,7 +165,8 @@ prop_defaults = defaultConfig === Config
   , configIdleTimeout = 60000, configPingTimeout = 1000, configStreamIdleTimeout = 300000
   , configMinRate = 240, configMinRateGrace = 5000, configMaxControlFrames = 10000
   , configMaxRequests = 0, configResetsKept = 1000
-  , configTarget = TargetContext HTTP Nothing False }
+  , configTarget = TargetContext HTTP Nothing False HostNamesOnly
+  , configUnderscoreFields = DropUnderscores }
 
 prop_budget :: Property
 prop_budget = once $ conjoin

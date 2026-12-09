@@ -8,6 +8,8 @@
 module Hyperdrive.Semantics.Target
   ( Target(..)
   , TargetContext(..)
+  , HostNames(..)
+  , hostAllowed
   , connectTarget
   , validForMethod
   , normalizeEmptyPath
@@ -46,7 +48,36 @@ data TargetContext = TargetContext
     -- @:scheme@) is accepted on a connection that is not secured, as
     -- a TLS-terminating proxy sends it. Off by default; the
     -- connection's own security is told to the application either way.
+  , contextHostNames        :: !HostNames
+    -- ^ the registered names accepted in @Host@ and a target's
+    -- authority ('hostAllowed'); the cores' @defaultConfig@s use
+    -- 'HostNamesOnly'
   } deriving (Eq, Show)
+
+-- | Which registered names a server accepts in a request's @Host@ and
+-- target authority (docs/design-notes.md, P8 and P10). A name refused
+-- is answered with 400 (Bad Request). IP addresses are always
+-- accepted, and IPvFuture never is (P3).
+data HostNames
+  = AnyRegName
+    -- ^ any registered name RFC 3986 allows
+  | NoNumericLookalikes
+    -- ^ any but those 'isNumericLookalike' finds, which resolvers may
+    -- read as addresses (P8)
+  | HostNamesOnly
+    -- ^ only those 'isHostNameOrUnderscored' accepts: host names, and
+    -- underscores; no percent-encoding, no other punctuation, and no
+    -- numeric look-alikes (P8, P10)
+  deriving (Eq, Show)
+
+-- | Whether a host is accepted under the policy. IPvFuture is left to
+-- the caller, which refuses it with its own reason.
+hostAllowed :: HostNames -> Host -> Bool
+hostAllowed policy (HostRegName r) = case policy of
+  AnyRegName          -> True
+  NoNumericLookalikes -> not (isNumericLookalike r)
+  HostNamesOnly       -> isHostNameOrUnderscored r
+hostAllowed _ _ = True
 
 -- = https://www.rfc-editor.org/rfc/rfc9110#section-7.1
 -- # Upon receipt of a client's request, a server reconstructs the target

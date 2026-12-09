@@ -239,20 +239,25 @@ differs _ _ = False
 -- (docs/design-notes.md, P10): every host it accepts is one that
 -- browsers also accept, as the same name. So none of the differences
 -- in expected-differences.txt can reach a server that does so.
+--
+-- The same holds of isHostNameOrUnderscored, which a server requires by
+-- default.
 prop_wptDnsHostNames :: IO Property
 prop_wptDnsHostNames = do
   cases <- wptCases
-  let accepted = [ (a, r, w) | (a, w) <- cases
-                             , Right (Authority (HostRegName r) _) <- [parseAuthority a]
-                             , isDnsHostName r ]
+  let accepted p = [ (a, r, w) | (a, w) <- cases
+                               , Right (Authority (HostRegName r) _) <- [parseAuthority a]
+                               , p r ]
       sameName r (WptName h) =
         either (const False) ((== canonicalHost (HostRegName r)) . canonicalHost . authorityHost)
                (parseAuthority (C.pack h))
       sameName _ _ = False
-      failures = [ (a, w) | (a, r, w) <- accepted, not (sameName r w) ]
-  pure $ counterexample ("accepted by isDnsHostName but not the same name to browsers: " ++ show failures)
-           (null failures)
-         .&&. counterexample "vacuous" (length accepted >= 50)
+      failures p = [ (a, w) | (a, r, w) <- accepted p, not (sameName r w) ]
+  pure $ counterexample ("accepted by isDnsHostName but not the same name to browsers: " ++ show (failures isDnsHostName))
+           (null (failures isDnsHostName))
+         .&&. counterexample ("accepted by isHostNameOrUnderscored but not the same name to browsers: " ++ show (failures isHostNameOrUnderscored))
+           (null (failures isHostNameOrUnderscored))
+         .&&. counterexample "vacuous" (length (accepted isDnsHostName) >= 50)
 
 ------------------------------------------------------------------------------
 -- PayloadsAllTheThings

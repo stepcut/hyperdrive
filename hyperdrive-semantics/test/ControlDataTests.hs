@@ -23,6 +23,8 @@ controlDataTests = testGroup "ControlData (RFC 9113 Section 8)"
   [ testProperty "a well-formed request maps to the request it describes" prop_wellFormed
   , testProperty "each rule broken once gives its error, malformed or refused" prop_nearMisses
   , testProperty "split Cookie fields are joined with \"; \" (RFC 9113 8.2.3's example)" prop_cookieExample
+  , testProperty "host names refused under each policy, in :authority, Host and CONNECT (P8, P10)" prop_hostNames
+  , testProperty "field names with underscores allowed, dropped or refused (P7)" prop_underscores
   , testProperty "trailers" prop_trailers
   , testProperty "responses: :status first, then the fields" prop_response
   ]
@@ -73,7 +75,7 @@ genWellFormed = do
   let ctxScheme = if secure then HTTPS else HTTP
   defaultAuth <- oneof [pure Nothing, Just . snd <$> genAuthority]
   trusted <- arbitrary
-  let ctx = TargetContext ctxScheme defaultAuth trusted
+  let ctx = TargetContext ctxScheme defaultAuth trusted AnyRegName
   scheme <- if secure || trusted then elements ["http", "https", "HTTPS"] else elements ["http", "HTTP"]
   (authText, auth) <- genAuthority
   -- the authority from :authority, from Host, or from the default
@@ -142,7 +144,7 @@ same a b = conjoin
 
 prop_wellFormed :: Property
 prop_wellFormed = forAll genWellFormed $ \r ->
-  case requestFromFields (rContext r) (fieldList r) of
+  case requestFromFields AllowUnderscores (rContext r) (fieldList r) of
     Right got -> same got (rExpected r)
     Left e -> counterexample (show e) False
 
@@ -155,7 +157,7 @@ base :: [(ByteString, ByteString)]
 base = [(":method", "GET"), (":scheme", "https"), (":authority", "example.com"), (":path", "/a?b"), ("accept", "*/*")]
 
 secured :: TargetContext
-secured = TargetContext HTTPS Nothing False
+secured = TargetContext HTTPS Nothing False AnyRegName
 
 replace :: ByteString -> ByteString -> [(ByteString, ByteString)] -> [(ByteString, ByteString)]
 replace n v = map (\(n', v') -> if n' == n then (n', v) else (n', v'))
@@ -265,7 +267,7 @@ nearMisses =
   , ("two Host lines beside :authority", secured, base ++ [("host", "example.com"), ("host", "example.com")], refused RepeatedHost)
   , ("no authority and no default", secured, without ":authority" base, refused NoAuthority)
   , ("empty Host and no default", secured, without ":authority" base ++ [("host", "")], refused NoAuthority)
-  , ("no authority, a default", TargetContext HTTPS (Just (either (error . show) id (parseAuthority "d.example"))) False, without ":authority" base, Nothing)
+  , ("no authority, a default", TargetContext HTTPS (Just (either (error . show) id (parseAuthority "d.example"))) False AnyRegName, without ":authority" base, Nothing)
   , ("IPvFuture", secured, replace ":authority" "[v1.x]" base, refused UnsupportedIPvFuture)
   , ("CONNECT to an IPvFuture host", secured, replace ":authority" "[v1.x]:443" connect, refused UnsupportedIPvFuture)
   , ("CONNECT without a port", secured, replace ":authority" "example.com" connect, refused MissingConnectPort)
@@ -274,9 +276,9 @@ nearMisses =
   , ("invalid Content-Length", secured, base ++ [("content-length", "x")], refused InvalidContentLength)
   , ("differing Content-Length lines", secured, base ++ [("content-length", "1"), ("content-length", "2")], refused InvalidContentLength)
   , ("scheme ftp", secured, replace ":scheme" "ftp" base, Just (Refused MisdirectedRequest (MisdirectedScheme (fromJust (mkScheme "ftp")))))
-  , ("https on cleartext", TargetContext HTTP Nothing False, base, Just (Refused MisdirectedRequest (MisdirectedScheme HTTPS)))
-  , ("https on cleartext from a trusted gateway", TargetContext HTTP Nothing True, base, Nothing)
-  , ("scheme ftp, even from a trusted gateway", TargetContext HTTP Nothing True, replace ":scheme" "ftp" base,
+  , ("https on cleartext", TargetContext HTTP Nothing False AnyRegName, base, Just (Refused MisdirectedRequest (MisdirectedScheme HTTPS)))
+  , ("https on cleartext from a trusted gateway", TargetContext HTTP Nothing True AnyRegName, base, Nothing)
+  , ("scheme ftp, even from a trusted gateway", TargetContext HTTP Nothing True AnyRegName, replace ":scheme" "ftp" base,
       Just (Refused MisdirectedRequest (MisdirectedScheme (fromJust (mkScheme "ftp")))))
   , ("http on a secured connection", secured, replace ":scheme" "http" base, Nothing)
   ]
@@ -285,14 +287,73 @@ nearMisses =
 
 prop_nearMisses :: Property
 prop_nearMisses = once $ conjoin
-  [ counterexample name $ either Just (const Nothing) (requestFromFields ctx list) === expected
+  [ counterexample name $ either Just (const Nothing) (requestFromFields AllowUnderscores ctx list) === expected
   | (name, ctx, list, expected) <- nearMisses ]
 
 prop_cookieExample :: Property
 prop_cookieExample = once $
   fmap (fieldsToList . controlFields)
-    (requestFromFields secured (base ++ [("cookie", "a=b"), ("x", "1"), ("cookie", "c=d"), ("cookie", "e=f")]))
+    (requestFromFields AllowUnderscores secured (base ++ [("cookie", "a=b"), ("x", "1"), ("cookie", "c=d"), ("cookie", "e=f")]))
   === Right (fieldsToList (fields [("accept", "*/*"), ("cookie", "a=b; c=d; e=f"), ("x", "1")]))
+
+-- | docs/design-notes.md, P8 and P10: each host under each policy,
+-- as @:authority@, as @Host@ alone, and as a CONNECT authority. IP
+-- addresses always pass.
+prop_hostNames :: Property
+prop_hostNames = once $ conjoin
+  [ counterexample (show (policy, host, how)) $
+      either Just (const Nothing) (requestFromFields AllowUnderscores (TargetContext HTTPS Nothing False policy) (list how host))
+      === if ok then Nothing else refused RefusedHostName
+  | (host, anyOk, lookalikesOk, namesOk) <- cases
+  , (policy, ok) <- [(AnyRegName, anyOk), (NoNumericLookalikes, lookalikesOk), (HostNamesOnly, namesOk)]
+  , how <- ["authority", "host", "connect" :: String] ]
+  where
+    cases =
+      [ ("example.com", True, True, True), ("example.com.", True, True, True)
+      , ("my_service", True, True, True), ("_dmarc.example.com", True, True, True)
+      , ("127.0.0.1", True, True, True), ("[::1]", True, True, True)
+      , ("0x7f.1", True, False, False), ("2130706433", True, False, False), ("127.1", True, False, False)
+      , ("ho%40st", True, True, False), ("hello%00", True, True, False), ("a%0D%0Ab", True, True, False)
+      , ("a!b", True, True, False), ("-a.com", True, True, False), ("a..b", True, True, False) ]
+    list "authority" h = replace ":authority" h base
+    list "host" h = without ":authority" base ++ [("host", h)]
+    list _ h = [(":method", "CONNECT"), (":authority", h <> ":443")]
+
+-- = https://www.rfc-editor.org/rfc/rfc9110#section-17.10
+-- # For example, if an attacker were to send a field named
+-- # "Transfer_Encoding", a naive interface might map that to the same
+-- # variable name as the "Transfer-Encoding" field, resulting in a
+-- # potential request smuggling vulnerability (Section 11.2 of
+-- # [HTTP/1.1]).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9110#section-17.10
+-- # For
+-- # example, a field with an unusual name character might result in the
+-- # request being blocked, the specific field being removed, or the name
+-- # being passed with a different prefix to distinguish it from other
+-- # fields.
+--
+-- | docs/design-notes.md, P7. The fields the core interprets are not
+-- affected: @content_length@ is not a length.
+prop_underscores :: Property
+prop_underscores = once $ conjoin
+  [ counterexample "allowed" $ app AllowUnderscores withUnderscores
+      === Right ([("accept", "*/*"), ("content_length", "5"), ("x", "1"), ("transfer_encoding", "chunked")], Nothing)
+  , counterexample "dropped" $ app DropUnderscores withUnderscores
+      === Right ([("accept", "*/*"), ("x", "1")], Nothing)
+  , counterexample "refused, the first named" $ app RefuseUnderscores withUnderscores
+      === Left (Refused BadRequest (UnderscoreFieldName "content_length"))
+  , counterexample "refused, but none" $ app RefuseUnderscores (base ++ [("x-y", "1")])
+      === Right ([("accept", "*/*"), ("x-y", "1")], Nothing)
+  , counterexample "a misdirected scheme before an underscore" $ app RefuseUnderscores (replace ":scheme" "ftp" base ++ [("a_b", "1")])
+      === Left (Refused MisdirectedRequest (MisdirectedScheme (fromJust (mkScheme "ftp"))))
+  , counterexample "malformed before refused" $ app RefuseUnderscores (base ++ [("a_b", "1"), ("Accept", "2")])
+      === Left (Malformed (BadFieldName "Accept"))
+  ]
+  where
+    withUnderscores = base ++ [("content_length", "5"), ("x", "1"), ("transfer_encoding", "chunked")]
+    app u list = fmap (\c -> ([ (fieldNameBytes n, fieldValueBytes v) | (n, v) <- fieldsToList (controlFields c) ], controlContentLength c))
+                      (requestFromFields u secured list)
 
 -- = https://www.rfc-editor.org/rfc/rfc9113#section-8.1
 -- # Trailers MUST NOT

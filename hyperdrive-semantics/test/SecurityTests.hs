@@ -186,26 +186,35 @@ prop_realNamesNotFlagged = conjoin
 -- end with a letter or digit, separated by dots, with an optional
 -- trailing dot. Length limits are checked separately.
 dnsNameO :: String -> Bool
-dnsNameO s = not (null [ () | ((), "") <- readP_to_S (name <* eof) s ])
+dnsNameO = nameO False
+
+-- The same, with underscores wherever a letter or digit may be
+-- (isHostNameOrUnderscored).
+nameO :: Bool -> String -> Bool
+nameO underscores s = not (null [ () | ((), "") <- readP_to_S (name <* eof) s ])
   where
     name  = ldhLabel >> many (char '.' >> ldhLabel) >> optional (char '.')
     ldhLabel = letDig >> optional (many letDigHyp >> letDig)
-    letDig    = void (satisfy (\c -> isAsciiLower c || isAsciiUpper c || isDigit c))
+    letDig    = void (satisfy (\c -> isAsciiLower c || isAsciiUpper c || isDigit c || underscores && c == '_'))
     letDigHyp = letDig +++ void (char '-')
 
 -- | Every registered name up to length 7 over an alphabet that can spell
 -- labels, hyphens, empty labels, numeric labels, percent-encodings and
 -- underscores: isDnsHostName holds exactly when the grammar matches and
--- the name is not a numeric look-alike.
+-- the name is not a numeric look-alike, and isHostNameOrUnderscored
+-- likewise with underscores in the grammar.
 prop_dnsHostNameExhaustive :: Property
 prop_dnsHostNameExhaustive = once $
   let names = [ r | s <- concatMap (`replicateM` "a1-.%_x") [1 .. 7]
                   , Right (Authority (HostRegName r) Nothing) <- [parseAuthority (C.pack s)] ]
-      expected r = dnsNameO (C.unpack (regNameBytes r)) && not (isNumericLookalike r)
-      failures = [ r | r <- names, isDnsHostName r /= expected r ]
-      valid = length (filter expected names)
-  in counterexample ("disagrees on: " ++ show (take 10 failures)) (null failures)
-     .&&. counterexample "vacuous" (valid > 1000 && valid < length names)
+      expected u r = nameO u (C.unpack (regNameBytes r)) && not (isNumericLookalike r)
+      failures = [ r | r <- names, isDnsHostName r /= expected False r ]
+      failuresU = [ r | r <- names, isHostNameOrUnderscored r /= expected True r ]
+      valid = length (filter (expected False) names)
+      validU = length (filter (expected True) names)
+  in counterexample ("isDnsHostName disagrees on: " ++ show (take 10 failures)) (null failures)
+     .&&. counterexample ("isHostNameOrUnderscored disagrees on: " ++ show (take 10 failuresU)) (null failuresU)
+     .&&. counterexample "vacuous" (valid > 1000 && valid < validU && validU < length names)
 
 regName :: C.ByteString -> RegName
 regName bs = case host bs of

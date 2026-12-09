@@ -29,6 +29,8 @@ module Hyperdrive.Semantics.Field
   , hHost
   , hSetCookie
   , hTransferEncoding
+    -- * Field names with underscores
+  , UnderscoreFields(..)
   ) where
 
 import Data.ByteString (ByteString)
@@ -237,3 +239,33 @@ lookupFirst n = listToMaybe . lookupAll n
 -- | the values of every field line with this name, in order. /O(n)/
 lookupAll :: FieldName -> Fields -> [FieldValue]
 lookupAll n (Fields fs) = reverse (foldl' (\acc (n', v) -> if n' == n then v : acc else acc) [] fs)
+
+------------------------------------------------------------------------------
+-- Field names with underscores
+------------------------------------------------------------------------------
+
+-- = https://www.rfc-editor.org/rfc/rfc9110#section-17.10
+-- # For example, if an attacker were to send a field named
+-- # "Transfer_Encoding", a naive interface might map that to the same
+-- # variable name as the "Transfer-Encoding" field, resulting in a
+-- # potential request smuggling vulnerability (Section 11.2 of
+-- # [HTTP/1.1]).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9110#section-17.10
+-- # For
+-- # example, a field with an unusual name character might result in the
+-- # request being blocked, the specific field being removed, or the name
+-- # being passed with a different prefix to distinguish it from other
+-- # fields.
+
+-- | What a server does with a request header field whose name contains
+-- @_@ (docs/design-notes.md, P7). Gateway interfaces such as CGI map
+-- @-@ to @_@, so @Content_Length@ and @Content-Length@ can reach an
+-- application as the same variable. Fields the protocol layer
+-- interprets itself are never affected: @Transfer_Encoding@ is not
+-- @Transfer-Encoding@ to it.
+data UnderscoreFields
+  = AllowUnderscores   -- ^ passed to the application like any other field
+  | DropUnderscores    -- ^ removed from the request (the default, as nginx does)
+  | RefuseUnderscores  -- ^ the request answered with 400 (Bad Request)
+  deriving (Eq, Show)

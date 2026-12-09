@@ -29,6 +29,7 @@ module Hyperdrive.Semantics.URI
   , authorityKey
   , isNumericLookalike
   , isDnsHostName
+  , isHostNameOrUnderscored
     -- * Path
   , Path
   , mkPath
@@ -586,13 +587,30 @@ isNumericLookalike (RegName r) =
 --
 -- Browsers only ever send such names: internationalized names are sent
 -- in their ASCII (punycode) form. Anything else that RFC 3986 allows in
--- a registered name, such as percent-encoding (@ho%00st@, @ho%40st@),
--- sub-delims or underscores, is not a name a client will legitimately
--- ask for, and can be dangerous to anything that decodes or
--- reinterprets it. A server can therefore require this of every @Host@
+-- a registered name, such as percent-encoding (@ho%00st@, @ho%40st@)
+-- or sub-delims, is not a name a client will legitimately ask for, and
+-- can be dangerous to anything that decodes or reinterprets it.
+-- Underscores are the exception: they are not in host names, but they
+-- are in names clients ask for, and are harmless, so a server requires
+-- 'isHostNameOrUnderscored' of every @Host@ by default
 -- (docs/design-notes.md, P10).
 isDnsHostName :: RegName -> Bool
-isDnsHostName rn@(RegName r) =
+isDnsHostName = hostName False
+
+-- | 'isDnsHostName', but with underscores allowed wherever a letter or
+-- digit is, as in @my_service@ or @_dmarc.example.com@.
+--
+-- Underscores are not in host names, but they are in names used on
+-- private networks and in other DNS records, and none of the dangers
+-- 'isDnsHostName' guards against comes from them: they are not
+-- encoded, not a delimiter in a URL, and IDNA leaves them as they are.
+-- This is what a server requires of every @Host@ by default
+-- (docs/design-notes.md, P10).
+isHostNameOrUnderscored :: RegName -> Bool
+isHostNameOrUnderscored = hostName True
+
+hostName :: Bool -> RegName -> Bool
+hostName underscores rn@(RegName r) =
   let name   = maybe r id (stripTrailingDot r)
       labels = B.split 0x2E name
   in not (B.null name)
@@ -603,7 +621,7 @@ isDnsHostName rn@(RegName r) =
     validLabel l =
       not (B.null l)
       && B.length l <= 63
-      && B.all (\w -> isALPHA w || isDIGIT w || w == 0x2D) l
+      && B.all (\w -> isALPHA w || isDIGIT w || w == 0x2D || underscores && w == 0x5F) l
       && B.head l /= 0x2D
       && B.last l /= 0x2D
 

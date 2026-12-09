@@ -16,6 +16,8 @@ module Hyperdrive.HTTP2.Connection
   ( -- * Configuration
     Config(..)
   , defaultConfig
+  , HostNames(..)
+  , UnderscoreFields(..)
   , Time
     -- * The connection
   , Conn
@@ -53,11 +55,11 @@ import Hyperdrive.Schedule (Schedule)
 import qualified Hyperdrive.Schedule as Sch
 import Hyperdrive.Semantics.ControlData hiding (Refused)
 import qualified Hyperdrive.Semantics.ControlData as CD
-import Hyperdrive.Semantics.Field (Fields, emptyFields, fieldNameBytes, fieldValueBytes, fieldsToList)
+import Hyperdrive.Semantics.Field (Fields, UnderscoreFields(..), emptyFields, fieldNameBytes, fieldValueBytes, fieldsToList)
 import Hyperdrive.Semantics.Method (pattern HEAD)
 import Hyperdrive.Semantics.Priority
 import Hyperdrive.Semantics.Status (Status, mkStatus, statusCode, pattern ExpectationFailed, pattern InternalServerError)
-import Hyperdrive.Semantics.Target (TargetContext(..))
+import Hyperdrive.Semantics.Target (HostNames(..), TargetContext(..))
 import Hyperdrive.Semantics.URI (pattern HTTP)
 
 -- | Milliseconds, from the driver's coarse clock (C1).
@@ -93,8 +95,12 @@ data Config = Config
   , configMaxRequests          :: !Int     -- ^ D9: requests before a GOAWAY, to rotate connections; 0, off
   , configResetsKept           :: !Int     -- ^ C4: streams we reset that are remembered, 1,000
   , configTarget              :: !TargetContext
-    -- ^ the connection's scheme and default authority, and whether its
-    -- peer is a trusted gateway (D11)
+    -- ^ the connection's scheme and default authority, whether its
+    -- peer is a trusted gateway (D11), and the host names it accepts
+    -- (docs/design-notes.md, P8 and P10; host names only)
+  , configUnderscoreFields     :: !UnderscoreFields
+    -- ^ header fields with @_@ in their names (docs/design-notes.md,
+    -- P7); dropped
   } deriving (Eq, Show)
 
 defaultConfig :: Config
@@ -125,7 +131,8 @@ defaultConfig = Config
   , configMaxControlFrames = 10000
   , configMaxRequests = 0
   , configResetsKept = 1000
-  , configTarget = TargetContext HTTP Nothing False
+  , configTarget = TargetContext HTTP Nothing False HostNamesOnly
+  , configUnderscoreFields = DropUnderscores
   }
 
 -- = https://www.rfc-editor.org/rfc/rfc9113#section-6.9.2
@@ -1228,7 +1235,7 @@ newStream c update sid endStream decoded
       ListTooLarge -> refuse tooLarge
       Fields fs
         | length fs > configMaxFields cfg -> refuse tooLarge
-        | otherwise -> case requestFromFields (configTarget cfg) fs of
+        | otherwise -> case requestFromFields (configUnderscoreFields cfg) (configTarget cfg) fs of
             Left (Malformed _) -> malformed
             Left (CD.Refused status _) -> refuse status
             Right rc -> accept rc

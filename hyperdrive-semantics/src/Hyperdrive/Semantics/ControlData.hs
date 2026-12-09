@@ -24,6 +24,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
 import Data.Char (toLower)
+import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
 import Hyperdrive.Semantics.Field
 import Hyperdrive.Semantics.FieldSyntax (parseContentLength)
@@ -81,6 +82,8 @@ data Refusal
   | AsteriskNotOptions               -- ^ @:path@ @*@ with a method other than OPTIONS
   | InvalidContentLength
   | MisdirectedScheme !Scheme        -- ^ a scheme this connection does not serve (421)
+  | RefusedHostName                  -- ^ a name 'contextHostNames' does not accept
+  | UnderscoreFieldName !ByteString  -- ^ a field name with @_@, under 'RefuseUnderscores'
   deriving (Eq, Show)
 
 ------------------------------------------------------------------------------
@@ -159,16 +162,18 @@ data Parts = Parts
   , pHosts   :: [ByteString]
   , pLengths :: [ByteString]
   , pTE      :: !Bool
+  , pUnderscored :: !(Maybe ByteString)     -- ^ the first name with @_@, under 'RefuseUnderscores'
   }
 
 noParts :: Parts
-noParts = Parts Nothing Nothing Nothing Nothing [] [] [] [] False
+noParts = Parts Nothing Nothing Nothing Nothing [] [] [] [] False Nothing
 
 -- | The request a field list (a HEADERS frame's, decoded) describes,
--- given the connection's scheme and default authority.
-requestFromFields :: TargetContext -> [(ByteString, ByteString)] -> Either ControlDataError RequestControl
-requestFromFields ctx list = do
-  parts <- either (Left . Malformed) Right (sortFields False noParts list)
+-- given what to do with field names with underscores, and the
+-- connection's scheme, default authority and accepted host names.
+requestFromFields :: UnderscoreFields -> TargetContext -> [(ByteString, ByteString)] -> Either ControlDataError RequestControl
+requestFromFields underscores ctx list = do
+  parts <- either (Left . Malformed) Right (sortFields underscores False noParts list)
   method <- malformed (required ":method" (pMethod parts) >>= valid ":method" mkMethod)
   if method == CONNECT then connect ctx method parts else ordinary ctx method parts
   where malformed = either (Left . Malformed) Right
@@ -181,9 +186,9 @@ valid name f v = maybe (Left (InvalidPseudoHeader name)) Right (f v)
 
 -- One pass over the list, in order: pseudo-header fields first, then
 -- regular ones, each checked.
-sortFields :: Bool -> Parts -> [(ByteString, ByteString)] -> Either Malformation Parts
-sortFields _ parts [] = Right parts
-sortFields regularSeen parts ((n, v) : rest)
+sortFields :: UnderscoreFields -> Bool -> Parts -> [(ByteString, ByteString)] -> Either Malformation Parts
+sortFields _ _ parts [] = Right parts
+sortFields underscores regularSeen parts ((n, v) : rest)
   | isPseudo n = do
       -- = https://www.rfc-editor.org/rfc/rfc9113#section-8.3
       -- # All pseudo-header fields MUST appear in a field block before all
@@ -193,13 +198,13 @@ sortFields regularSeen parts ((n, v) : rest)
       if regularSeen then Left (PseudoHeaderAfterField n) else Right ()
       if validPseudoValue v then Right () else Left (BadFieldValue n)
       parts' <- pseudo n v parts
-      sortFields False parts' rest
+      sortFields underscores False parts' rest
   | not (validName n) = Left (BadFieldName n)
   | not (validValue v') = Left (BadFieldValue n)
   | connectionSpecific n = Left (ConnectionSpecificField n)
   | otherwise = do
-      parts' <- regular n v' parts
-      sortFields True parts' rest
+      parts' <- regular underscores n v' parts
+      sortFields underscores True parts' rest
   where
     v' = stripWhitespace v
     -- a pseudo-header field's value is checked by its own syntax below;
@@ -228,8 +233,8 @@ pseudo n v parts = case n of
       Just _  -> Left (RepeatedPseudoHeader n)
       Nothing -> Right (set (Just v))
 
-regular :: ByteString -> ByteString -> Parts -> Either Malformation Parts
-regular n v parts = case n of
+regular :: UnderscoreFields -> ByteString -> ByteString -> Parts -> Either Malformation Parts
+regular underscores n v parts = case n of
   -- = https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2
   -- # The only exception to this is the TE header field, which MAY be
   -- # present in an HTTP/2 request; when it is, it MUST NOT contain any
@@ -248,7 +253,10 @@ regular n v parts = case n of
     { pCookies = v : pCookies parts
       -- the joined field takes the place of the first
     , pFields = if null (pCookies parts) then ("cookie", "") : pFields parts else pFields parts }
-  _ -> Right parts { pFields = (n, v) : pFields parts }
+  _ | underscores /= AllowUnderscores && B.elem 0x5F n -> case underscores of
+        DropUnderscores -> Right parts
+        _ -> Right parts { pUnderscored = Just (fromMaybe n (pUnderscored parts)) }
+    | otherwise -> Right parts { pFields = (n, v) : pFields parts }
 
 -- = https://www.rfc-editor.org/rfc/rfc9113#section-8.5
 -- # *  The ":scheme" and ":path" pseudo-header fields MUST be omitted.
@@ -257,14 +265,14 @@ regular n v parts = case n of
 -- # A CONNECT request that does not conform to these restrictions is
 -- # malformed (Section 8.1.1).
 connect :: TargetContext -> Method -> Parts -> Either ControlDataError RequestControl
-connect _ method parts = do
+connect ctx method parts = do
   case (pScheme parts, pPath parts) of
     (Nothing, Nothing) -> Right ()
     _ -> Left (Malformed ConnectWithSchemeOrPath)
   a <- either (Left . Malformed) Right (required ":authority" (pAuthority parts))
   authority <- pseudoAuthority a
   _ <- hostAgrees Nothing authority parts
-  _ <- servable authority
+  _ <- servable ctx authority
   target <- maybe (Left (Refused BadRequest MissingConnectPort)) Right (connectTarget authority)
   finish method target parts
 
@@ -288,7 +296,7 @@ ordinary ctx method parts = do
       [h] | B.null h -> fromDefault
           | otherwise -> refuse InvalidHost (parseAuthority h)
       (_ : _ : _) -> Left (Refused BadRequest RepeatedHost)
-  servable authority
+  servable ctx authority
   -- = https://www.rfc-editor.org/rfc/rfc9110#section-7.4
   -- # The 421 (Misdirected Request) status code in a response indicates
   -- # that the origin server has rejected the request because it appears to
@@ -363,14 +371,16 @@ pseudoAuthority = either (Left . Malformed . InvalidAuthority) Right . parseAuth
 refuse :: (e -> Refusal) -> Either e a -> Either ControlDataError a
 refuse f = either (Left . Refused BadRequest . f) Right
 
-servable :: Authority -> Either ControlDataError ()
-servable a = case authorityHost a of
+servable :: TargetContext -> Authority -> Either ControlDataError ()
+servable ctx a = case authorityHost a of
   HostIPvFuture _ -> Left (Refused BadRequest UnsupportedIPvFuture)
-  _ -> Right ()
+  h | hostAllowed (contextHostNames ctx) h -> Right ()
+    | otherwise -> Left (Refused BadRequest RefusedHostName)
 
 -- the fields for the application, and what the protocol layer keeps
 finish :: Method -> Target -> Parts -> Either ControlDataError RequestControl
 finish method target parts = do
+  maybe (Right ()) (Left . Refused BadRequest . UnderscoreFieldName) (pUnderscored parts)
   len <- case pLengths parts of
     [] -> Right Nothing
     ls -> maybe (Left (Refused BadRequest InvalidContentLength)) (Right . Just)

@@ -29,6 +29,7 @@ targetTests = testGroup "Request target (RFC 9112 Sections 3.2 and 3.3)"
   , testProperty "Host is removed from the fields, and nothing else is" prop_fields
   , testProperty "the RFC's examples" prop_rfcExamples
   , testProperty "each rule, by example" prop_examples
+  , testProperty "host names refused under each policy, in Host and the target (P8, P10)" prop_hostNames
   ]
 
 ------------------------------------------------------------------------------
@@ -141,7 +142,7 @@ hostFields hosts = fieldsFromList [ (hHost, v) | Right v <- map mkFieldValue hos
 ------------------------------------------------------------------------------
 
 genContext :: Gen TargetContext
-genContext = TargetContext <$> elements [HTTP, HTTPS] <*> elements [Nothing, Just (authority "default.example:8080")] <*> arbitrary
+genContext = TargetContext <$> elements [HTTP, HTTPS] <*> elements [Nothing, Just (authority "default.example:8080")] <*> arbitrary <*> pure AnyRegName
 
 -- | A method and a request-target as they can arrive in a request
 -- line (visible ASCII), mostly in a form the method may use.
@@ -215,7 +216,7 @@ prop_fields :: Property
 prop_fields = withMaxSuccess 200 $
   forAll (listOf (elements [("host", "a.example"), ("accept", "*/*"), ("x-a", "1"), ("x-a", "2")])) $ \fs ->
     let fields = fieldsFromList [ (fromJust (mkFieldName n), either (error . show) id (mkFieldValue v)) | (n, v) <- fs ]
-        ctx = TargetContext HTTP (Just (Authority (HostIPv4 0x7F000001) Nothing)) False
+        ctx = TargetContext HTTP (Just (Authority (HostIPv4 0x7F000001) Nothing)) False AnyRegName
     in case reconstructTarget ctx HTTP_1_0 GET "/" fields of
          Right (_, rest) -> map name (fieldsToList rest) === [ n | (n, _) <- fs, n /= "host" ]
          Left e -> property (length (filter ((== "host") . fst) fs) > 1 && e == RepeatedHost)
@@ -256,7 +257,7 @@ prop_examples = once $ conjoin
   [ -- Host: required in HTTP/1.1, not in HTTP/1.0; one line; valid
     target plain GET "/" [] === Left MissingHost
   , target10 GET "/" [] === Left NoAuthority
-  , reconstruct (TargetContext HTTP (Just (authority "d.example")) False) HTTP_1_0 GET "/" [] === Right (uri HTTP "d.example" "/" Nothing)
+  , reconstruct (TargetContext HTTP (Just (authority "d.example")) False AnyRegName) HTTP_1_0 GET "/" [] === Right (uri HTTP "d.example" "/" Nothing)
   , target plain GET "/" [""] === Left NoAuthority
   , target plain GET "/" ["a.example", "a.example"] === Left RepeatedHost
   , target plain GET "/" ["a.example, b.example"] === Left (InvalidHost AuthorityInvalidHost)
@@ -303,13 +304,38 @@ prop_examples = once $ conjoin
     target10 m raw hosts = reconstruct plain HTTP_1_0 m raw hosts
     targetErrorStatus' = statusCode . targetErrorStatus
 
+-- | docs/design-notes.md, P8 and P10: each host under each policy, in
+-- @Host@ with the origin-form, in @Host@ beside an absolute-form (where
+-- it is checked but not used), in the absolute-form's authority, and
+-- as a CONNECT target. IP addresses always pass.
+prop_hostNames :: Property
+prop_hostNames = once $ conjoin
+  [ counterexample (show (policy, h, how)) $
+      either Just (const Nothing) (place how (plain { contextHostNames = policy }) h)
+      === if ok then Nothing else Just RefusedHostName
+  | (h, anyOk, lookalikesOk, namesOk) <- cases
+  , (policy, ok) <- [(AnyRegName, anyOk), (NoNumericLookalikes, lookalikesOk), (HostNamesOnly, namesOk)]
+  , how <- ["host", "host beside absolute", "absolute", "connect" :: String] ]
+  where
+    cases =
+      [ ("example.com", True, True, True), ("example.com.", True, True, True)
+      , ("my_service", True, True, True), ("_dmarc.example.com", True, True, True)
+      , ("127.0.0.1", True, True, True), ("[::1]", True, True, True)
+      , ("0x7f.1", True, False, False), ("2130706433", True, False, False), ("127.1", True, False, False)
+      , ("ho%40st", True, True, False), ("hello%00", True, True, False), ("a%0D%0Ab", True, True, False)
+      , ("a!b", True, True, False), ("-a.com", True, True, False), ("a..b", True, True, False) ]
+    place "host" ctx h = target ctx GET "/" [h]
+    place "host beside absolute" ctx h = target ctx GET "http://a.example/" [h]
+    place "absolute" ctx h = target ctx GET ("http://" <> h <> "/") ["a.example"]
+    place _ ctx h = target ctx CONNECT (h <> ":443") ["a.example"]
+
 ------------------------------------------------------------------------------
 -- helpers
 ------------------------------------------------------------------------------
 
 plain, secure :: TargetContext
-plain  = TargetContext HTTP Nothing False
-secure = TargetContext HTTPS Nothing False
+plain  = TargetContext HTTP Nothing False AnyRegName
+secure = TargetContext HTTPS Nothing False AnyRegName
 
 reconstruct :: TargetContext -> HttpVersion -> Method -> ByteString -> [ByteString] -> Either TargetError Target
 reconstruct ctx version m raw hosts = fst <$> reconstructTarget ctx version m raw (hostFields hosts)

@@ -4807,6 +4807,18 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9110
     TEXT[implementation,test]:    ".." as a path component to indicate a directory level above the
     TEXT[implementation,test]:    current one
 
+  SECTION: [Application Handling of Field Names](#section-17.10)
+    TEXT[implementation,test]: For example, if an attacker were to send a field named
+    TEXT[implementation,test]:    "Transfer_Encoding", a naive interface might map that to the same
+    TEXT[implementation,test]:    variable name as the "Transfer-Encoding" field, resulting in a
+    TEXT[implementation,test]:    potential request smuggling vulnerability (Section 11.2 of
+    TEXT[implementation,test]:    [HTTP/1.1]).
+    TEXT[implementation,test]: For
+    TEXT[implementation,test]:    example, a field with an unusual name character might result in the
+    TEXT[implementation,test]:    request being blocked, the specific field being removed, or the name
+    TEXT[implementation,test]:    being passed with a different prefix to distinguish it from other
+    TEXT[implementation,test]:    fields.
+
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9112
   SECTION: [Syntax Notation](#section-1.2)
     TEXT[test]:    The following core rules are included by reference, as defined in

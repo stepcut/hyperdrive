@@ -9,6 +9,7 @@
 -- authority-form and an absolute-URI with the scheme @example.com@.
 module Hyperdrive.HTTP1.Target
   ( TargetContext(..)
+  , HostNames(..)
   , TargetError(..)
   , reconstructTarget
   , reconstructTargetFrom
@@ -21,7 +22,7 @@ import Hyperdrive.Semantics.Field (FieldValue, Fields, fieldValueBytes, fieldsFr
 import Hyperdrive.Semantics.Message (HttpVersion, pattern HTTP_1_1)
 import Hyperdrive.Semantics.Method (Method, pattern CONNECT, pattern OPTIONS)
 import Hyperdrive.Semantics.Status (Status, pattern BadRequest, pattern MisdirectedRequest)
-import Hyperdrive.Semantics.Target (Target(..), TargetContext(..), connectTarget)
+import Hyperdrive.Semantics.Target (HostNames(..), Target(..), TargetContext(..), connectTarget, hostAllowed)
 import Hyperdrive.Semantics.URI
 
 -- | Why a request's target cannot be reconstructed. Each is answered
@@ -39,6 +40,7 @@ data TargetError
   | RepeatedHost                         -- ^ more than one @Host@ field line
   | InvalidHost !AuthorityError          -- ^ a @Host@ field value that is not @uri-host [ ":" port ]@
   | NoAuthority                          -- ^ no authority from @Host@, and no default
+  | RefusedHostName                      -- ^ a name 'contextHostNames' does not accept
   deriving (Eq, Show)
 
 -- = https://www.rfc-editor.org/rfc/rfc9110#section-7.4
@@ -140,10 +142,12 @@ reconstructTargetFrom ctx version method raw hosts = do
       Right (path, query)
 
     -- IPvFuture names no address mechanism this server supports
-    -- (docs/design-notes.md, P3)
+    -- (docs/design-notes.md, P3); other names as the context says (P8,
+    -- P10)
     servable a = case authorityHost a of
       HostIPvFuture _ -> Left UnsupportedIPvFuture
-      _               -> Right a
+      h | hostAllowed (contextHostNames ctx) h -> Right a
+        | otherwise -> Left RefusedHostName
 
 -- = https://www.rfc-editor.org/rfc/rfc9110#section-7.4
 -- # In particular, a request for an "https"
