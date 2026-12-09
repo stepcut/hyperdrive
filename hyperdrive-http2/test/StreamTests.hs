@@ -701,6 +701,7 @@ responseTests = testGroup "The connection core: responses and the scheduler (C5,
   [ testProperty "responses, by example" prop_responses
   , testProperty "content not as declared, Abort, misuse" prop_responseErrors
   , testProperty "the client's windows: WINDOW_UPDATE, INITIAL_WINDOW_SIZE, tiny windows" prop_sendWindows
+  , testProperty "small DATA held for the credit owed, at most configHoldDelay (C5)" prop_hold
   , testProperty "round robin, buffers and Writable, pacing" prop_scheduler
   , testProperty "any writes and window updates: the content arrives whole, in order, within the windows" prop_sendModel
   ]
@@ -955,7 +956,7 @@ prop_sendWindows = once $ conjoin
                                        , Received (renderWindowUpdate (StreamId 0) 2000000000) ]
                   kib = from (drawn, []) (replicate 20 (Received (B.concat (replicate 50 (renderWindowUpdate (StreamId 1) 1024)))))
               in closed kib === False .&&. map (\(_, d, _) -> B.length d) (datas kib) === replicate 1000 1024
-  , counterexample "and the connection's: each draws a DATA frame of one octet (coverage audit H2-1)" $
+  , counterexample "and the connection's (coverage audit H2-1); while 64 KiB is owed they draw nothing until the hold's time" $
       let [b] = blocks [base]
           tiny n = Received (B.concat (replicate n (renderWindowUpdate (StreamId 0) 1)))
           -- the connection's window spent, more content waiting
@@ -963,7 +964,10 @@ prop_sendWindows = once $ conjoin
                                [respondOn 1 (ok Nothing), write 1 (B.replicate 100000 0x61)]
           (open', _) = serve [InitialWindowSize 200000] (headers 1 True b)
       in closed (from (spent, []) [tiny 999]) === False
-         .&&. length (datas (from (spent, []) [tiny 999])) === 999
+         .&&. length (datas (from (spent, []) [tiny 999])) === 0
+         -- at the hold's time, one frame of the 999 octets gathered
+         .&&. let (dribbled, _) = feedAll (spent, []) [tiny 999]
+              in map (\(_, d, _) -> B.length d) (datas (snd (step 200 TimedOut dribbled))) === [999]
          .&&. closed (from (spent, []) [tiny 1000]) === True
          .&&. closed (from (open', []) [tiny 1000]) === False
          -- updates of 1 KiB to a spent window, each landing on 1 KiB
@@ -974,6 +978,97 @@ prop_sendWindows = once $ conjoin
                   kib = from (drawn, []) (replicate 20 (Received (B.concat (replicate 50 (renderWindowUpdate (StreamId 0) 1024)))))
               in closed kib === False .&&. map (\(_, d, _) -> B.length d) (datas kib) === replicate 1000 1024
   ]
+
+-- | A client that gives back each DATA frame's credit, on the connection
+-- and its stream, as soon as it reads it, as the server's test client
+-- does; handlers that write when they may, each stream's writes in turn,
+-- the next on its 'Writable', then the end. Lockstep rounds at time 0, so
+-- no budget is refilled. Each stream: when it starts (a round), and its
+-- writes. The outputs, until every stream has ended or the connection
+-- has closed, or 2,000 rounds.
+perFrameClient :: Config -> [(Word32, Int, [ByteString])] -> [Output]
+perFrameClient config plan = go (0 :: Int) c0 [] (M.fromList [ (s, ws) | (s, _, ws) <- plan ]) []
+  where
+    bs = blocks (map (const base) plan)
+    (c0, _) = serveWith config [] (B.concat [ headers s True b | ((s, _, _), b) <- zip plan bs ])
+    go r c prev pending acc
+      | r > 2000 || closed prev || (M.null pending && null (datas prev) && r > 0) = acc
+      | otherwise =
+          let credits = concat [ windowUpdate 0 (fromIntegral (B.length d)) : [windowUpdate s (fromIntegral (B.length d)) | not e]
+                               | (s, d, e) <- datas prev, not (B.null d) ]
+              starting = [ s | (s, at, _) <- plan, at == r ]
+              ready = [ s | s <- writables prev, s `notElem` starting, M.member s pending ]
+              (handlerInputs, pending') = foldl next ([], pending) (map Left starting ++ map Right ready)
+              (c', outs) = feedAll (c, []) (credits ++ handlerInputs)
+          in go (r + 1) c' outs pending' (acc ++ outs)
+    next (is, p) e =
+      let s = either id id e
+          start = either (const [respondOn s (ok Nothing)]) (const []) e
+      in case M.lookup s p of
+           Just (w : ws) -> (is ++ start ++ [write s w], M.insert s ws p)
+           Just [] -> (is ++ start ++ [endOn s], M.delete s p)
+           Nothing -> (is, p)
+
+prop_hold :: Property
+prop_hold = once $ conjoin
+  [ -- = https://www.rfc-editor.org/rfc/rfc9113#section-10.5
+    -- # Providing tiny increments to flow control in WINDOW_UPDATE frames can
+    -- #    cause a sender to generate a large number of DATA frames.
+    counterexample "a client giving back each frame's credit: small responses, a large one, one in 16 KiB writes, one started late: all served, under the budget" $
+      let plan = [ (1, 0, ["hello"]), (3, 0, ["abc", "def"]), (5, 0, [B.replicate 1048576 0x61])
+                 , (7, 0, replicate 20 (B.replicate 16384 0x62)), (9, 3, [B.replicate 4000000 0x63]) ]
+          outs = perFrameClient defaultConfig plan
+          on s = [ (d, e) | (s', d, e) <- datas outs, s' == s ]
+      in conjoin [ counterexample ("stream " ++ show s) (B.concat (map fst (on s)) === B.concat ws .&&. map snd (drop (length (on s) - 1) (on s)) === [True])
+                 | (s, _, ws) <- plan ]
+         .&&. closed outs === False
+         -- without the hold, the same small frames go round and round,
+         -- each costing budget, until the connection is ended
+         .&&. goAways (perFrameClient defaultConfig { configHoldDelay = 0 } plan) === [(9, EnhanceYourCalm)]
+  , counterexample "the owed boundary: a one-octet window goes at once with 1,023 owed, is held with 1,024, and goes at the hold's time" $
+      let -- the stream's window spent after sending w, 1,500 queued, one octet given back
+          given w = feedAll (serve [InitialWindowSize w] (one <> bigConnection))
+                            [respondOn 1 (ok Nothing), write 1 (B.replicate 1500 0x61), windowUpdate 1 1]
+          (held, heldOuts) = given 1025
+      in lengths (snd (given 1024)) === [1024, 1]
+         .&&. lengths heldOuts === [1025]
+         .&&. nextDeadline held === Just 200
+         .&&. lengths (snd (step 199 TimedOut held)) === []
+         .&&. lengths (snd (step 200 TimedOut held)) === [1]
+  , counterexample "credit given back lowers what is owed: 1,000 given back of 1,500 sent, 1,000 goes at once" $
+      lengths (snd (feedAll (serve [InitialWindowSize 1500] (one <> bigConnection))
+                            [respondOn 1 (ok Nothing), write 1 (B.replicate 3000 0x61), windowUpdate 1 1000]))
+        === [1500, 1000]
+  , counterexample "a smaller INITIAL_WINDOW_SIZE lowers what is owed: the credit the client keeps is not waited for" $
+      let (sent, _) = feedAll (serve [] (one <> bigConnection)) [respondOn 1 (ok Nothing), write 1 (B.replicate 70000 0x61)]
+          -- 65,535 sent; the window made 2,000 (now -63,535), then 500 by
+          -- an update: 1,500 of what was sent is not given back
+          o = from (sent, []) [Received (renderSettings [InitialWindowSize 2000]), windowUpdate 1 64035]
+      in lengths o === [500]
+  , counterexample "a frame small because the content is: never held, however much is owed" $
+      let (spent, o1) = feedAll (serve [] (one <> bigConnection)) [respondOn 1 (ok Nothing), write 1 (B.replicate 65000 0x61)]
+          -- 535 left of the stream's window, 65,000 owed
+          o2 = from (spent, []) [write 1 "abc"]
+      in lengths o1 === [16384, 16384, 16384, 15848] .&&. lengths o2 === [3]
+  , counterexample "trailers are not held" $
+      let (spent, _) = feedAll (serve [] (one <> bigConnection)) [respondOn 1 (ok Nothing), write 1 (B.replicate 65000 0x61)]
+      in seen (from (spent, []) [EndBody (StreamId 1) (fieldsOf [("x-sum", "1")])]) === [SeenHeaders 1 [("x-sum", "1")] True]
+  , counterexample "credit before the hold's time: the frame goes, the hold is over, though more waits" $
+      let (held, _) = feedAll (serve [InitialWindowSize 1025] (one <> bigConnection))
+                              [respondOn 1 (ok Nothing), write 1 (B.replicate 10000 0x61), windowUpdate 1 1]
+          (c, o) = feedAll (held, []) [windowUpdate 1 2000]
+      -- the connection's other timers are later than the hold's 200 ms
+      in lengths o === [2001] .&&. nextDeadline held === Just 200 .&&. counterexample (show (nextDeadline c)) (nextDeadline c > Just 200)
+  , counterexample "configHoldDelay 0: never held" $
+      let cfg = defaultConfig { configHoldDelay = 0 }
+          (_, o) = feedAll (serveWith cfg [InitialWindowSize 1025] (one <> bigConnection))
+                           [respondOn 1 (ok Nothing), write 1 (B.replicate 1500 0x61), windowUpdate 1 1]
+      in lengths o === [1025, 1]
+  ]
+  where
+    one = let [b] = blocks [base] in headers 1 True b
+    bigConnection = renderWindowUpdate (StreamId 0) 10000000
+    lengths o = [ B.length d | (_, d, _) <- datas o ]
 
 prop_scheduler :: Property
 prop_scheduler = once $ conjoin

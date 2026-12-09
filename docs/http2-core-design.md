@@ -896,6 +896,36 @@ the end is already known, else an empty DATA carries it.)
   one-octet frames through the connection's window for free; coverage
   audit H2-1. A window left at 1 KiB exactly is not charged, on a
   stream or the connection; tests pin that boundary from 2026-12-08.)
+- **Small frames held for the credit owed (2026-12-08).** A DATA frame
+  that a window would cut under 1 KiB, while the stream has more to
+  send, is held as long as the client owes at least 1 KiB of credit on
+  that window, and at most `configHoldDelay` (200 ms; 0 never holds),
+  then sent. Owed is what was sent and not yet given back; on the
+  connection a window under 1 KiB always has more than 64 KiB owed (it
+  starts at 65,535 and cannot shrink), and a stream's owed falls with a
+  smaller SETTINGS_INITIAL_WINDOW_SIZE. This is Nagle's algorithm for
+  flow-control credit.
+  - Why: the server's tests found `prop_kinds` failing 2 to 5 times in
+    100. Its client gives back each frame's credit as it reads it, a
+    conforming policy. Small responses and the ends of 16 KiB writes
+    left small pieces of credit that came back to a spent window, each
+    drew a frame of its size, whose credit came back the same way: the
+    pieces went round for the whole transfer, each costing budget (C10)
+    every round trip, until the connection was ended with
+    ENHANCE_YOUR_CALM. Any such client on a fast network could hit it.
+  - Not a floor: the floor removed on 2026-11-27 held a one-octet
+    window's DATA back for ever. The hold waits only for credit that is
+    owed, and the timer bounds even that, so h2spec's one-octet windows
+    (nothing owed) still go at once (141 of 146, as before).
+  - Not a charge-side allowance: a client dribbling one-octet updates
+    and a client giving back small frames' credit send the same frames.
+    What tells them apart is the credit still owed, which is what the
+    hold looks at. Reviewed by Fable, which also read the credit
+    policies of Go, nghttp2 (and curl through it), hyper's h2 and
+    Chromium: each gives credit back at half its window or sooner, so
+    none waits on the timer.
+  - The dribble draws nothing until the hold's time, then one frame of
+    what gathered; each update is still charged.
 - The peer's windows may go negative (Section 6.9.2). A WINDOW_UPDATE
   that takes a window above 2^31-1 is RST_STREAM FLOW_CONTROL_ERROR
   for a stream and GOAWAY FLOW_CONTROL_ERROR for the connection
@@ -1010,7 +1040,9 @@ acknowledgements), each setting in a SETTINGS after its first six,
 PRIORITY, empty DATA without END_STREAM, an empty CONTINUATION, a
 frame of unknown type, a refused stream, a request the core answers
 itself (D10's cases 2 and 3: the 400, 421, 431, 417), a WINDOW_UPDATE
-that leaves the window under 1 KiB (C5), each
+that leaves the window under 1 KiB (C5; with small frames held for the
+credit owed, a legitimate client's small pieces of credit are charged
+about once each, not once every round trip), each
 RST_STREAM we send for a stream error (FLOW_CONTROL_ERROR,
 STREAM_CLOSED, PROTOCOL_ERROR, FRAME_SIZE_ERROR; not NO_ERROR, the
 timers' CANCEL, or REFUSED_STREAM, charged as a refused stream), and a

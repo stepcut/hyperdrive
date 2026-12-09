@@ -236,7 +236,7 @@ prop_tlsUpload = monadicIO $ do
 
 prop_kinds :: Property
 prop_kinds = once $ monadicIO $ do
-  (rs, errs) <- run $ withH2 id $ \_ srv errs -> do
+  (rs, (errs, others)) <- run $ withH2 id $ \_ srv errs -> do
     c <- connect (serverPort srv)
     sendRequest c 1 (request "GET" "/") True
     sendRequest c 3 (request "HEAD" "/") True
@@ -246,11 +246,18 @@ prop_kinds = once $ monadicIO $ do
     sendRequest c 11 (request "GET" "/file") True
     sendRequest c 13 (request "GET" "/nothing-here") True
     _ <- forkIO (sendData c 7 (B.replicate 3000000 0x41) True)
-    (rs, _) <- collect c [1, 3, 5, 7, 9, 11, 13]
+    (rs, others) <- collect c [1, 3, 5, 7, 9, 11, 13]
     closeClient c
-    (,) rs <$> readIORef errs
+    e <- readIORef errs
+    pure (rs, (e, others))
   let r s = rs M.! s
-  monitor (counterexample (show (M.map (\x -> x { resBody = B.take 40 (resBody x) }) rs, errs)))
+  -- the bodies' lengths, and whatever else came (a GOAWAY, the end):
+  -- a stream cut short shows here, not as a short body
+  monitor (counterexample (show (M.map (\x -> (status x, B.length (resBody x), resEnded x, resReset x)) rs, errs, others)))
+  -- each stream ended, none cut short by the connection's end (the
+  -- client gives back each frame's credit as it reads it: before the
+  -- C5 hold, small frames went round until the budget ran out)
+  assert (all resEnded (M.elems rs))
   assert (null errs)
   assert (all ((== Nothing) . resReset) (M.elems rs))
   assert (status (r 1) == Just "200" && resBody (r 1) == "hello" && isJust (lookup "date" (resHeaders (r 1))))

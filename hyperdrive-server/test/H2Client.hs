@@ -197,12 +197,13 @@ data Result = Result
   , resBody     :: ByteString
   , resTrailers :: [(ByteString, ByteString)]
   , resReset    :: Maybe ErrorCode
+  , resEnded    :: Bool             -- ^ END_STREAM or RST_STREAM came: not cut short by the connection's end
   } deriving (Eq, Show)
 
 -- | Read events until each of the streams has ended (or been reset), or
 -- the connection closes; the other events seen, in order.
 collect :: Client -> [Word32] -> IO (M.Map Word32 Result, [Event])
-collect c sids = go (M.fromList [(s, Result [] B.empty [] Nothing) | s <- sids]) (M.fromList [(s, ()) | s <- sids]) []
+collect c sids = go (M.fromList [(s, Result [] B.empty [] Nothing False) | s <- sids]) (M.fromList [(s, ()) | s <- sids]) []
   where
     go acc open others
       | M.null open = pure (acc, reverse others)
@@ -210,10 +211,10 @@ collect c sids = go (M.fromList [(s, Result [] B.empty [] Nothing) | s <- sids])
           Headers s fs end | M.member s acc ->
             let r = acc M.! s
                 r' = if null (resHeaders r) || isInterim r then r { resHeaders = fs } else r { resTrailers = fs }
-            in go (M.insert s r' acc) (if end then M.delete s open else open) others
+            in go (M.insert s r' { resEnded = end } acc) (if end then M.delete s open else open) others
           Data s d end | M.member s acc ->
-            go (M.adjust (\r -> r { resBody = resBody r <> d }) s acc) (if end then M.delete s open else open) others
-          Reset s code | M.member s acc -> go (M.adjust (\r -> r { resReset = Just code }) s acc) (M.delete s open) others
+            go (M.adjust (\r -> r { resBody = resBody r <> d, resEnded = end }) s acc) (if end then M.delete s open else open) others
+          Reset s code | M.member s acc -> go (M.adjust (\r -> r { resReset = Just code, resEnded = True }) s acc) (M.delete s open) others
           Closed -> pure (acc, reverse (Closed : others))
           _ -> go acc open (e : others)
     isInterim r = maybe False ((== "1") . B.take 1) (lookup ":status" (resHeaders r))

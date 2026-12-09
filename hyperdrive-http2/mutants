@@ -609,7 +609,7 @@ why: DATA is paced by what the transport has written (C5)
 + | False = finish c acc
 
 why: a stream that cannot send does not hold up the others (D8)
-- Nothing -> try c acc rest
+- Nothing -> try held c acc rest
 + Nothing -> finish c acc
 
 why: DATA stays within the stream's window (Section 6.9.1)
@@ -629,8 +629,8 @@ why: the frame is cut to what may be sent, the rest kept in order
 + | otherwise -> (reverse (B.take n b : acc), rest)
 
 why: sending spends the stream's window
-- st' = st { sOut = rest, sOutLength = sOutLength st - n, sSendWindow = sSendWindow st - n }
-+ st' = st { sOut = rest, sOutLength = sOutLength st - n }
+- st' = st { sOut = rest, sOutLength = sOutLength st - n, sSendWindow = sSendWindow st - n
++ st' = st { sOut = rest, sOutLength = sOutLength st - n
 
 why: sending spends the connection's window
 - c1 = putStream sid n st' c { cSendWindow = cSendWindow c - n, cBuffered = cBuffered c - n
@@ -657,8 +657,8 @@ why: a reset stream's buffered octets leave the connection's count (C5)
 + let c0 = forget sid c
 
 why: WINDOW_UPDATE on the connection opens its window
-- in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1 { cSendWindow = w })
-+ in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1)
+- next (pump c1 { cSendWindow = w })
++ next (pump c1)
 
 why: the connection's window may not pass 2^31-1 (Section 6.9.1)
 - | cSendWindow c + fromIntegral inc > maxWindow -> stop acc (goAway c FlowControlError)
@@ -677,8 +677,8 @@ why: tiny WINDOW_UPDATEs cost budget (Section 10.5, C10)
 + else ($ c) $ \c1 ->
 
 why: INITIAL_WINDOW_SIZE adjusts every stream's window (Section 6.9.2)
-- streams = M.map (\st -> st { sSendWindow = sSendWindow st + delta }) (cStreams c1)
-+ streams = cStreams c1
+- streams = M.map (\st -> st { sSendWindow = sSendWindow st + delta
++ streams = M.map (\st -> st { sSendWindow = sSendWindow st
 
 why: INITIAL_WINDOW_SIZE may not take a window past 2^31-1 (Section 6.9.2)
 - if overflows then stop acc (goAway c1 FlowControlError)
@@ -1058,8 +1058,8 @@ why: empty fragments are left out before a single one is copied (Fable review H1
 file: src/Hyperdrive/HTTP2/Connection.hs
 
 why: a WINDOW_UPDATE leaving the connection's window under 1 KiB costs one (C5, C10; coverage audit H2-1)
-- in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1 { cSendWindow = w })
-+ in (\k -> k c) $ \c1 -> next (pump c1 { cSendWindow = w })
+- in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 ->
++ in (\k -> k c) $ \c1 ->
 
 why: each reset the client provokes costs one (MadeYouReset, CVE-2025-8671; H2-2)
 - streamErrorBecause reason c sid st code = charge 1 c $ \c1 ->
@@ -1134,8 +1134,8 @@ why: access-control-allow-origin reflects the request's Origin and stays out of 
 file: src/Hyperdrive/HTTP2/Connection.hs
 
 why: a WINDOW_UPDATE leaving the connection's window at 1 KiB exactly is free (Fable review W1)
-- in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1 { cSendWindow = w })
-+ in (if w <= dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1 { cSendWindow = w })
+- in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 ->
++ in (if w <= dataFloor then charge 1 c else ($ c)) $ \c1 ->
 
 why: a WINDOW_UPDATE leaving a stream's window at 1 KiB exactly is free (Fable review W1)
 - else (if w < dataFloor then charge 1 c else ($ c)) $ \c1 ->
@@ -1208,3 +1208,63 @@ why: the SETTINGS deadline is forced (L-10)
 why: the SETTINGS deadlines' spine is forced (L-10)
 - in deadline `seq` length started `seq` frame now
 + in deadline `seq` frame now
+
+# C5: small DATA held for the credit owed (2026-12-08, the prop_kinds flake)
+
+file: src/Hyperdrive/HTTP2/Connection.hs
+
+why: a small frame a window cuts is held for the credit owed (C5, 2026-12-08): without, a client giving back each frame's credit keeps small frames going round until the budget runs out
+- configHoldDelay (cConfig c) > 0 && cHold c /= Released
++ False && cHold c /= Released
+
+why: a hold delay of 0 never holds
+- configHoldDelay (cConfig c) > 0 && cHold c /= Released
++ cHold c /= Released
+
+why: a frame small because the content is, not a window, is never held
+- && n > 0 && n < sOutLength st && n < dataFloor
++ && n > 0 && n <= sOutLength st && n < dataFloor
+
+why: a stream's small window is held for only while 1 KiB or more is owed on it (a window made small by SETTINGS is not waited on)
+- && (cSendWindow c < dataFloor || sSendWindow st < dataFloor && sOwed st >= dataFloor)
++ && (cSendWindow c < dataFloor || sSendWindow st < dataFloor)
+
+why: 1 KiB owed exactly holds
+- && (cSendWindow c < dataFloor || sSendWindow st < dataFloor && sOwed st >= dataFloor)
++ && (cSendWindow c < dataFloor || sSendWindow st < dataFloor && sOwed st > dataFloor)
+
+why: credit given back lowers what a stream is owed
+- , sOwed = max 0 (sOwed st - fromIntegral inc) }
++ , sOwed = sOwed st }
+
+why: a smaller INITIAL_WINDOW_SIZE lowers what a stream is owed
+- , sOwed = if delta < 0 then max 0 (sOwed st + delta) else sOwed st })
++ , sOwed = sOwed st })
+
+why: DATA sent is owed
+- , sOwed = sOwed st + n }
++ , sOwed = sOwed st }
+
+why: at the hold's time, what was held goes
+- HoldingUntil t | t <= now -> pump c { cHold = Released }
++ HoldingUntil t | t <= now -> result c { cHold = Released } []
+
+why: the hold ends at its time, not after it
+- HoldingUntil t | t <= now -> pump c { cHold = Released }
++ HoldingUntil t | t < now -> pump c { cHold = Released }
+
+why: the hold's time is a deadline
+- ++ [t | HoldingUntil t <- [cHold c]]
++ ++ []
+
+why: a hold lasts configHoldDelay
+- NotHolding -> c { cHold = HoldingUntil (cNow c + configHoldDelay (cConfig c)) }
++ NotHolding -> c { cHold = HoldingUntil (cNow c + 2 * configHoldDelay (cConfig c)) }
+
+why: a pump that holds nothing ends the hold, and its deadline
+- try held c acc [] = finish (if held then c else unhold c) acc
++ try held c acc [] = finish c acc
+
+why: the hold's default is 200 ms
+- , configHoldDelay = 200
++ , configHoldDelay = 400

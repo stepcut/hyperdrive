@@ -166,7 +166,7 @@ prop_defaults = defaultConfig === Config
   , configStreamBuffer = 16384, configConnectionBuffer = 262144, configPacing = 65536
   , configIdleTimeout = 60000, configPingTimeout = 1000, configStreamIdleTimeout = 300000
   , configMinRate = 240, configMinRateGrace = 5000, configMaxControlFrames = 10000
-  , configMaxRequests = 0, configResetsKept = 1000
+  , configMaxRequests = 0, configResetsKept = 1000, configHoldDelay = 200
   , configTarget = TargetContext HTTP Nothing False HostNamesOnly
   , configUnderscoreFields = DropUnderscores }
 

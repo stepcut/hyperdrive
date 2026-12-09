@@ -95,6 +95,8 @@ data Config = Config
   , configMaxControlFrames     :: !Int     -- ^ C5: control frames emitted and not yet written, 10,000
   , configMaxRequests          :: !Int     -- ^ D9: requests before a GOAWAY, to rotate connections; 0, off
   , configResetsKept           :: !Int     -- ^ C4: streams we reset that are remembered, 1,000
+  , configHoldDelay            :: !Time    -- ^ C5: how long a DATA frame cut under 1 KiB by a window
+                                           --   may be held for the credit owed, 200 ms; 0, never
   , configTarget              :: !TargetContext
     -- ^ the connection's scheme and default authority, whether its
     -- peer is a trusted gateway (D11), and the host names it accepts
@@ -132,6 +134,7 @@ defaultConfig = Config
   , configMaxControlFrames = 10000
   , configMaxRequests = 0
   , configResetsKept = 1000
+  , configHoldDelay = 200
   , configTarget = TargetContext HTTP Nothing False HostNamesOnly
   , configUnderscoreFields = DropUnderscores
   }
@@ -265,6 +268,7 @@ data StreamEntry = StreamEntry
   , sIsHead        :: !Bool          -- ^ the request's method is HEAD (C12)
   , sResponse      :: !Response
   , sSendWindow    :: !Int           -- ^ what we may still send on the stream (C5)
+  , sOwed          :: !Int           -- ^ DATA sent on the stream and not yet credited back (C5)
   , sOut           :: !(Seq ByteString) -- ^ response content not yet sent
   , sOutLength     :: !Int
   , sWaiting       :: !Bool          -- ^ a write waits for its 'Writable' (C5)
@@ -336,6 +340,7 @@ data Conn = Conn
   , cUnreturned  :: !Int            -- ^ connection credit consumed and not yet given back
   , cSource      :: !Int            -- ^ the size of the buffer frames are now read from (C3)
   , cSendWindow  :: !Int            -- ^ what we may still send on the connection (C5)
+  , cHold        :: !Hold           -- ^ DATA held for credit owed (C5)
   , cBuffered    :: !Int            -- ^ response content buffered, all streams (C5)
   , cSchedule    :: !(Schedule Word32) -- ^ streams with something to send (D8, RFC 9218)
   , cSignals     :: !Signals        -- ^ what the client has said of priorities (P5, P9, P10)
@@ -361,6 +366,15 @@ data Signals = Signals
   , gSignalled :: !Bool             -- ^ the client has sent a priority signal (P9)
   , gProxied   :: !Bool             -- ^ a request came through a proxy (P10)
   }
+
+-- | Small DATA frames held for the credit the client owes (C5): none
+-- held; held until a time; or released, that time having passed, until
+-- a pump finds none to hold.
+data Hold
+  = NotHolding
+  | HoldingUntil !Time
+  | Released
+  deriving (Eq, Show)
 
 -- | Graceful shutdown (D10).
 data Ending
@@ -420,6 +434,7 @@ newConn config now =
         , cUnreturned = 0
         , cSource = 0
         , cSendWindow = 65535
+        , cHold = NotHolding
         , cBuffered = 0
         , cSchedule = Sch.empty
         , cSignals = Signals M.empty False False
@@ -459,6 +474,7 @@ nextDeadline c
                        ++ maybe [] (pure . bDeadline) (cBlock c)
                        ++ maybe [] pure (cIdleDeadline c)
                        ++ [t | Pinging t <- [cEnding c]]
+                       ++ [t | HoldingUntil t <- [cHold c]]
                        ++ [t | Just (t, _) <- [S.lookupMin (cTimers c)]] of
       [] -> Nothing
       ds -> Just (minimum ds)
@@ -610,9 +626,15 @@ timedOut now c = case nextDeadline c of
       else andThen (case cEnding c of
                       Pinging t | t <= now -> drain c
                       _ -> result c [])
-                   (expireStreams now)
+                   (\c1 -> andThen (releaseHold now c1) (expireStreams now))
   _ -> misuse TimedOutWithoutDeadline c
   where expired = maybe False (<= now)
+
+-- | DATA held past the hold's time goes (C5).
+releaseHold :: Time -> Conn -> (Conn, [Output])
+releaseHold now c = case cHold c of
+  HoldingUntil t | t <= now -> pump c { cHold = Released }
+  _ -> result c []
 
 -- | The streams whose timers have expired are reset with CANCEL (C8);
 -- an entry earlier than its stream's deadline is renewed.
@@ -801,7 +823,8 @@ frameOutsideBlock now c f acc = case f of
     -- C10; coverage audit H2-1)
     | otherwise ->
         let w = cSendWindow c + fromIntegral inc
-        in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 -> next (pump c1 { cSendWindow = w })
+        in (if w < dataFloor then charge 1 c else ($ c)) $ \c1 ->
+             next (pump c1 { cSendWindow = w })
   WindowUpdateFrame (StreamId sid) inc
     -- = https://www.rfc-editor.org/rfc/rfc9113#section-5.1
     -- # Receiving any frame other than HEADERS or PRIORITY on a stream in
@@ -813,7 +836,7 @@ frameOutsideBlock now c f acc = case f of
           in if w > maxWindow then next (streamError c sid st FlowControlError)
              -- a window left under the DATA floor costs one (C5, C10)
              else (if w < dataFloor then charge 1 c else ($ c)) $ \c1 ->
-                    next (pump c1 { cStreams = M.insert sid st { sSendWindow = w } (cStreams c1) })
+                    next (pump c1 { cStreams = M.insert sid st { sSendWindow = w, sOwed = max 0 (sOwed st - fromIntegral inc) } (cStreams c1) })
         -- a closed stream: ignored (C4)
         _ -> next (c, [])
     | otherwise -> stop acc (goAway c ProtocolError)
@@ -864,7 +887,10 @@ frameOutsideBlock now c f acc = case f of
         let peer = foldl apply (cPeer c1) ss
             old = fromIntegral (peerInitialWindowSize (cPeer c1)) :: Int
             delta = fromIntegral (peerInitialWindowSize peer) - old
-            streams = M.map (\st -> st { sSendWindow = sSendWindow st + delta }) (cStreams c1)
+            -- a window made smaller is credit the client will not give
+            -- back: what it owes falls with it (C5)
+            streams = M.map (\st -> st { sSendWindow = sSendWindow st + delta
+                                        , sOwed = if delta < 0 then max 0 (sOwed st + delta) else sOwed st }) (cStreams c1)
             -- every window moves by the same amount as each value is
             -- applied in turn: the largest value is the one to check
             highest = maximum (old : [fromIntegral v | InitialWindowSize v <- ss])
@@ -1271,6 +1297,7 @@ newStream c update sid endStream decoded
                 , sIsHead = controlMethod rc == HEAD
                 , sResponse = Awaiting
                 , sSendWindow = fromIntegral (peerInitialWindowSize (cPeer c))
+                , sOwed = 0
                 , sOut = Seq.empty
                 , sOutLength = 0
                 , sWaiting = False
@@ -1524,7 +1551,9 @@ maxWindow = 2147483647
 -- DATA is sent within whatever window there is, however small, as all
 -- ten implementations surveyed do (decided 2026-11-27, after h2spec's
 -- first run: a floor held a one-octet window's DATA back for ever,
--- docs/http2-driver-design.md).
+-- docs/http2-driver-design.md), except that a frame a window cuts under
+-- this is held while the client owes this much credit, for at most
+-- 'configHoldDelay' ('heldBack', 2026-12-08).
 dataFloor :: Int
 dataFloor = 1024
 
@@ -1634,24 +1663,56 @@ full st c = sOutLength st >= configStreamBuffer (cConfig c) || cBuffered c >= co
 -- room again.
 pump :: Conn -> (Conn, [Output])
 pump c0
-  | Sch.null (cSchedule c0) = writable c0
-  | otherwise = go c0 []
+  | Sch.null (cSchedule c0) = writable (unhold c0)
+  | otherwise = go False c0 []
   where
     finish c acc = andThen (result c (concat (reverse acc))) writable
-    go c acc
+    go held c acc
       | cUnsent c >= configPacing (cConfig c) = finish c acc
-      | otherwise = try c acc (Sch.candidates (cSchedule c))
-    try c acc [] = finish c acc
-    try c acc (sid : rest) = case M.lookup sid (cStreams c) of
+      | otherwise = try held c acc (Sch.candidates (cSchedule c))
+    -- every stream looked at: with none held, the hold is over
+    try held c acc [] = finish (if held then c else unhold c) acc
+    try held c acc (sid : rest) = case M.lookup sid (cStreams c) of
       Just st | sState st /= ClosedHeld, Sending {} <- sResponse st ->
-        case sendOne sid st c of
-          -- nothing could be sent: it keeps its place
-          Nothing -> try c acc rest
-          Just (c', outs)
-            | cClosed c' -> result c' (concat (reverse (outs : acc)))
-            | otherwise -> go c' (outs : acc)
+        if heldBack st c
+          -- held for the credit owed: it keeps its place, and the hold
+          -- has a time
+          then try True (startHold c) acc rest
+          else case sendOne sid st c of
+            -- nothing could be sent: it keeps its place
+            Nothing -> try held c acc rest
+            Just (c', outs)
+              | cClosed c' -> result c' (concat (reverse (outs : acc)))
+              | otherwise -> go held c' (outs : acc)
       -- a stream no longer sending: out of the schedule
-      _ -> try c { cSchedule = Sch.delete sid (cSchedule c) } acc rest
+      _ -> try held c { cSchedule = Sch.delete sid (cSchedule c) } acc rest
+    startHold c = case cHold c of
+      NotHolding -> c { cHold = HoldingUntil (cNow c + configHoldDelay (cConfig c)) }
+      _ -> c
+    unhold c = if cHold c == NotHolding then c else c { cHold = NotHolding }
+
+-- = https://www.rfc-editor.org/rfc/rfc9113#section-10.5
+-- # Providing tiny increments to flow control in WINDOW_UPDATE frames can
+-- #    cause a sender to generate a large number of DATA frames.
+--
+-- | Whether a stream's next DATA frame is held (C5, 2026-12-08): it would
+-- be under 1 KiB because a window cuts it, not because there is no more
+-- to send, while the client owes at least 1 KiB on that window. (The
+-- connection's window starts at 65,535 and cannot be made smaller, so
+-- under 1 KiB it always has more than 64 KiB owed; a stream's can be
+-- made small by SETTINGS_INITIAL_WINDOW_SIZE, so what it is owed is
+-- counted.) The
+-- credit coming back then joins what is left instead of drawing a frame
+-- of its own, as Nagle's algorithm does for small segments. A client
+-- returning each frame's credit as it reads it otherwise keeps small
+-- frames going round for as long as the transfer lasts, each costing
+-- nuisance budget (C10). Held at most 'configHoldDelay', then sent.
+heldBack :: StreamEntry -> Conn -> Bool
+heldBack st c =
+  configHoldDelay (cConfig c) > 0 && cHold c /= Released
+  && n > 0 && n < sOutLength st && n < dataFloor
+  && (cSendWindow c < dataFloor || sSendWindow st < dataFloor && sOwed st >= dataFloor)
+  where n = minimum [ sOutLength st, sSendWindow st, cSendWindow c, dataFrameSize c ]
 
 -- | One frame of a stream's response, if the windows allow: DATA (with
 -- END_STREAM when it carries the last of the content and there are no
@@ -1673,7 +1734,8 @@ sendOne sid st c = case sResponse st of
              let (pieces, rest) = takeOut n (sOut st)
                  lastOne = n == sOutLength st
                  endHere = lastOne && maybe False isEmptyFields end
-                 st' = st { sOut = rest, sOutLength = sOutLength st - n, sSendWindow = sSendWindow st - n }
+                 st' = st { sOut = rest, sOutLength = sOutLength st - n, sSendWindow = sSendWindow st - n
+                          , sOwed = sOwed st + n }
                  more = not lastOne || isJust end && not endHere
                  c1 = putStream sid n st' c { cSendWindow = cSendWindow c - n, cBuffered = cBuffered c - n
                                             , cSchedule = if more || endHere then taken else Sch.done sid (cSchedule c) }

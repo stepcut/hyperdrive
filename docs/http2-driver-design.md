@@ -278,7 +278,10 @@ non-payload to payload octets trips only after megabytes, Kestrel's
 minimum rate limits slowness and not frames. C10's charge for a
 WINDOW_UPDATE that leaves a window under 1 KiB is already more than any
 of them does, and bounds the tiny frames a client can draw to the
-budget's rate.
+budget's rate. (2026-12-08: that charge also ended connections whose
+client gives back each frame's credit as it reads it, so small frames
+are now held while credit is owed, for at most 200 ms; C5, "Small
+frames held for the credit owed".)
 
 **Q2. HEADERS on a lower stream identifier with no state.** h2spec
 5.1.1/2 opens stream 5, then sends HEADERS on 3, which Section 5.1.1
