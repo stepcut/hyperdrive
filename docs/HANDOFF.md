@@ -29,7 +29,9 @@ reviews were worked through; both are closed (below).
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Part 6: key update** in both directions with the usage counters
    (Q4). Plan it in docs/quic-design.md, have Fable review the plan,
-   then build. Step 2 is then done.
+   then build. It includes a connection-level differential against
+   ngtcp2 over parts 5 and 6 (decided 2026-12-10; "Key update both
+   ways" in the parts list). Step 2 is then done.
 2. **Step 3: streams and flow control** (Q9, Q13). Q13's windows and
    stream counts are already the core's defaults (87e8a42).
 3. Then step 4 loss recovery (NewReno, pacing, simulated network),
@@ -38,14 +40,6 @@ reviews were worked through; both are closed (below).
    QPACK, step 8 benchmarks against Kazu's stack and tokio-quiche.
 
 **Other candidates the user has been offered (2026-12-09):**
-- Repository cleanup (surveyed 2026-12-10, awaiting the user's
-  decision): remove the pre-2026 code no build refers to
-  (`hyperdrive/`, `hyperdrive-core/`, `hyperdrive-parser-abnf/`,
-  `attic/`, `experiments/`, `Test/`, the root `Setup.hs`); add
-  `dist-ticky/` to `.gitignore`; the `tls` dev shell in `flake.nix`
-  names `scripts/tls-spike`, deleted in 22905d5 (remove the shell or
-  fix the comment); refresh `README.md`. Keep `spike/` (cited by
-  hyperdrive-tls and the QUIC plan) and the root `LICENSE`.
 - Re-measure HTTP/1.1, HTTP/2 and TLS against warp: the last timings
   are from 2026-11-30, and about 20 commits since then added copies,
   holds and checks (timings: ask first).
@@ -328,8 +322,8 @@ Open:
 - `~/.claude/settings.json` sets `"model": "claude-opus-5-5"`;
   `~/.emacs` has `C-c a f` for a Fable agent-shell session.
 - No timing worktrees or build copies are left in `/tmp` (removed
-  2026-12-09). `dist-ticky/` in the repository is an untracked ticky
-  build.
+  2026-12-09). `dist-ticky/` in the repository is a ticky
+  build, ignored like the other `dist-*` directories.
 - Disk: `path:` flake references copy whole directories (with `dist-*`
   and `.git`) into `/nix/store`; use the git reference (`.#…`).
 - The kernel profiling settings (`perf_event_paranoid` 1,

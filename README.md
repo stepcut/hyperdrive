@@ -1,8 +1,32 @@
-hyperdrive is a fast, low-level HTTP server written in
-Haskell. hyperdrive will use a variety of techniques to ensure that it
-provides a correct implementation and reliable performance.
+hyperdrive is an HTTP/1.1, HTTP/2 and HTTP/3 server written in
+Haskell from the ground up, aiming to be faster than warp and its
+stack, with stronger evidence of conformance to the RFCs.
 
-This code is not yet fit for human consumption.
+HTTP/1.1, HTTP/2 and TLS work; HTTP/3 is in progress (QUIC's
+handshake). It is not yet released.
+
+
+Packages
+--------
+
+Each protocol is a pure core, with no IO, driven by a thin layer that
+does the IO.
+
+- `hyperdrive-semantics`: version-independent HTTP semantics (RFC 9110)
+- `hyperdrive-abnf`: ABNF grammars (RFC 5234, RFC 7405) as data
+- `hyperdrive-http1`: HTTP/1.1 (RFC 9112)
+- `hyperdrive-hpack-codec`: HPACK's prefixed integers and Huffman code
+  (RFC 7541), for HPACK and QPACK
+- `hyperdrive-http2`: HTTP/2 (RFC 9113) and HPACK (RFC 7541)
+- `hyperdrive-schedule`: RFC 9218's priorities and the scheduler that
+  orders responses by them
+- `hyperdrive-tls`: TLS through a small C shim over AWS-LC
+- `hyperdrive-quic`: QUIC (RFC 9000, 9001, 9002), without IO
+- `hyperdrive-quic-shell`: the IO shell of QUIC connections
+- `hyperdrive-server`: the server: sockets, timers and applications
+
+`bench/` compares the server with warp, and `spike/` holds the
+experiments the QUIC design cites. Design notes are in `docs/`.
 
 
 Requirements traceability
@@ -49,4 +73,6 @@ subject of its sentence; decisions made by hand are recorded in that
 script.
 
 Design notes, including security requirements for the layers above
-`hyperdrive-semantics`, are in `docs/design-notes.md`.
+`hyperdrive-semantics`, are in `docs/design-notes.md`; each layer has
+its own (`docs/http1-core-design.md`, `docs/http2-core-design.md`,
+`docs/tls-design.md`, `docs/quic-design.md` and others).

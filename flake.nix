@@ -205,8 +205,9 @@
           TLSFUZZER = "${tlsfuzzer}";
           TLSLITE = "${tlslite-ng}";
         });
-        # the TLS spike's clients and certificates (docs/tls-spike-design.md,
-        # S6): nix develop .#tls -c scripts/tls-spike
+        # TLS clients to try a server by hand: curl, nghttp and h2load,
+        # openssl s_client (docs/tls-spike-design.md, S6; the spike's
+        # scripts/tls-spike went in 22905d5): nix develop .#tls
         tls = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
           nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.curl pkgs.nghttp2 pkgs.openssl ];
         });

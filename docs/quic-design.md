@@ -1874,6 +1874,26 @@ it implements and tests, and has a mutant for every check.
    servers (survey Q2), so they get tests for false positives under
    reordering as well as for the error.
 
+   **Its differential step (decided 2026-12-10):** a connection-level
+   differential against ngtcp2, run over parts 5 and 6 together. The
+   existing one (`scripts/differential-ngtcp2`) covers codecs only.
+   This one is a C helper that drives an ngtcp2 server connection with
+   null packet protection, as ngtcp2's own tests do. The same packet
+   sequences go to it and to our core, and the error code and frame
+   type of each close are compared.
+   - **Key update (part 6):** the rules are mostly MUSTs with specific
+     errors, so a disagreement points at a bug.
+   - **Precedence (part 5):** RFC 9000 does not say which of two errors
+     in a packet or datagram wins, so a disagreement is a difference of
+     choice. Each one is read and recorded, as the codec survey mode
+     does, and none fails the suite.
+   - **Not compared:** the handshake's deadline. Servers differ there
+     by policy (part 5's survey: seven of eleven end silently, ngtcp2
+     sends a close).
+
+   Behind the `ngtcp2` flag and run by `scripts/differential-ngtcp2`,
+   like the codecs' test. Step 3's flow-control errors can reuse it.
+
 ## The codecs against ngtcp2 (2026-12-04)
 
 A differential test of step 1's codecs (the user's choice, before step 2
