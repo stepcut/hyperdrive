@@ -1280,6 +1280,7 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    packets received from an unvalidated address or limit the cumulative
     TEXT[!MUST]:    size of packets it sends to an unvalidated address to three times the
     TEXT[!MUST]:    size of packets it receives from that address.
+    TEXT[test]:    An endpoint is not expected to handle key updates when it is closing
 
   SECTION: [Draining Connection State](#section-10.2.2)
     TEXT[!MUST,implementation,test]: While otherwise identical to the closing state, an
@@ -2499,23 +2500,23 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MUST,implementation,test]:    Section 4.8.
 
   SECTION: [Initiating a Key Update](#section-6.1)
-    TEXT[!MUST]:    An endpoint MUST NOT initiate a key update prior to having confirmed
-    TEXT[!MUST]:    the handshake (Section 4.1.2).
-    TEXT[!MUST]: An endpoint MUST NOT initiate a
-    TEXT[!MUST]:    subsequent key update unless it has received an acknowledgment for a
-    TEXT[!MUST]:    packet that was sent protected with keys from the current key phase.
-    TEXT[!MUST]:    An endpoint MUST retain old keys until it has successfully
-    TEXT[!MUST]:    unprotected a packet sent using the new keys.
-    TEXT[!SHOULD]: An endpoint SHOULD
-    TEXT[!SHOULD]:    retain old keys for some time after unprotecting a packet sent using
-    TEXT[!SHOULD]:    the new keys.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST NOT initiate a key update prior to having confirmed
+    TEXT[!MUST,implementation,test]:    the handshake (Section 4.1.2).
+    TEXT[!MUST,implementation,test]: An endpoint MUST NOT initiate a
+    TEXT[!MUST,implementation,test]:    subsequent key update unless it has received an acknowledgment for a
+    TEXT[!MUST,implementation,test]:    packet that was sent protected with keys from the current key phase.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST retain old keys until it has successfully
+    TEXT[!MUST,implementation,test]:    unprotected a packet sent using the new keys.
+    TEXT[!SHOULD,implementation,test]: An endpoint SHOULD
+    TEXT[!SHOULD,implementation,test]:    retain old keys for some time after unprotecting a packet sent using
+    TEXT[!SHOULD,implementation,test]:    the new keys.
 
   SECTION: [Responding to a Key Update](#section-6.2)
-    TEXT[!MUST]: The endpoint MUST update its
-    TEXT[!MUST]:    send keys to the corresponding key phase in response, as described in
-    TEXT[!MUST]:    Section 6.1.
-    TEXT[!MUST]: Sending keys MUST be updated before sending an
-    TEXT[!MUST]:    acknowledgment for the packet that was received with updated keys.
+    TEXT[!MUST,implementation,test]: The endpoint MUST update its
+    TEXT[!MUST,implementation,test]:    send keys to the corresponding key phase in response, as described in
+    TEXT[!MUST,implementation,test]:    Section 6.1.
+    TEXT[!MUST,implementation,test]: Sending keys MUST be updated before sending an
+    TEXT[!MUST,implementation,test]:    acknowledgment for the packet that was received with updated keys.
     TEXT[implementation,test]: If an endpoint detects a second update before it has
     TEXT[implementation,test]:    sent any packets with updated keys containing an acknowledgment for
     TEXT[implementation,test]:    the packet that initiated the key update, it indicates that its peer
@@ -2523,15 +2524,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MAY,implementation,test]: An endpoint
     TEXT[!MAY,implementation,test]:    MAY treat such consecutive key updates as a connection error of type
     TEXT[!MAY,implementation,test]:    KEY_UPDATE_ERROR.
-    TEXT[!MAY]:    An endpoint that receives an acknowledgment that is carried in a
-    TEXT[!MAY]:    packet protected with old keys where any acknowledged packet was
-    TEXT[!MAY]:    protected with newer keys MAY treat that as a connection error of
-    TEXT[!MAY]:    type KEY_UPDATE_ERROR.
+    TEXT[!MAY,implementation,test]:    An endpoint that receives an acknowledgment that is carried in a
+    TEXT[!MAY,implementation,test]:    packet protected with old keys where any acknowledged packet was
+    TEXT[!MAY,implementation,test]:    protected with newer keys MAY treat that as a connection error of
+    TEXT[!MAY,implementation,test]:    type KEY_UPDATE_ERROR.
 
   SECTION: [Timing of Receive Key Generation](#section-6.3)
-    TEXT[!MUST]:    Endpoints responding to an apparent key update MUST NOT generate a
-    TEXT[!MUST]:    timing side-channel signal that might indicate that the Key Phase bit
-    TEXT[!MUST]:    was invalid (see Section 9.5).
+    TEXT[!MUST,implementation,test]:    Endpoints responding to an apparent key update MUST NOT generate a
+    TEXT[!MUST,implementation,test]:    timing side-channel signal that might indicate that the Key Phase bit
+    TEXT[!MUST,implementation,test]:    was invalid (see Section 9.5).
     TEXT[!MAY]: An endpoint MAY
     TEXT[!MAY]:    generate new keys as part of packet processing, but this creates a
     TEXT[!MAY]:    timing signal that could be used by an attacker to learn when key
@@ -2539,16 +2540,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MAY]: For a short period after a key
     TEXT[!MAY]:    update completes, up to the PTO, endpoints MAY defer generation of
     TEXT[!MAY]:    the next set of receive packet protection keys.
-    TEXT[!SHOULD]:    Once generated, the next set of packet protection keys SHOULD be
-    TEXT[!SHOULD]:    retained, even if the packet that was received was subsequently
-    TEXT[!SHOULD]:    discarded.
-    TEXT[!MUST]:    For this reason, endpoints MUST be able to retain two sets of packet
-    TEXT[!MUST]:    protection keys for receiving packets: the current and the next.
+    TEXT[!SHOULD,implementation,test]:    Once generated, the next set of packet protection keys SHOULD be
+    TEXT[!SHOULD,implementation,test]:    retained, even if the packet that was received was subsequently
+    TEXT[!SHOULD,implementation,test]:    discarded.
+    TEXT[!MUST,implementation,test]:    For this reason, endpoints MUST be able to retain two sets of packet
+    TEXT[!MUST,implementation,test]:    protection keys for receiving packets: the current and the next.
 
   SECTION: [Sending with Updated Keys](#section-6.4)
-    TEXT[!MUST]:    Packets with higher packet numbers MUST be protected with either the
-    TEXT[!MUST]:    same or newer packet protection keys than packets with lower packet
-    TEXT[!MUST]:    numbers.
+    TEXT[!MUST,implementation,test]:    Packets with higher packet numbers MUST be protected with either the
+    TEXT[!MUST,implementation,test]:    same or newer packet protection keys than packets with lower packet
+    TEXT[!MUST,implementation,test]:    numbers.
     TEXT[!MUST,implementation,test]: An endpoint that successfully removes protection with old
     TEXT[!MUST,implementation,test]:    keys when newer keys were used for packets with lower packet numbers
     TEXT[!MUST,implementation,test]:    MUST treat this as a connection error of type KEY_UPDATE_ERROR.
@@ -2565,39 +2566,39 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!MAY]:    protection keys.
     TEXT[!MAY]: These updated keys MAY replace the previous keys at
     TEXT[!MAY]:    that time.
-    TEXT[!SHOULD]: Endpoints SHOULD wait three times
-    TEXT[!SHOULD]:    the PTO before initiating a key update after receiving an
-    TEXT[!SHOULD]:    acknowledgment that confirms that the previous key update was
-    TEXT[!SHOULD]:    received.
-    TEXT[!SHOULD]:    An endpoint SHOULD retain old read keys for no more than three times
-    TEXT[!SHOULD]:    the PTO after having received a packet protected using the new keys.
-    TEXT[!SHOULD]:    After this period, old read keys and their corresponding secrets
-    TEXT[!SHOULD]:    SHOULD be discarded.
+    TEXT[!SHOULD,implementation,test]: Endpoints SHOULD wait three times
+    TEXT[!SHOULD,implementation,test]:    the PTO before initiating a key update after receiving an
+    TEXT[!SHOULD,implementation,test]:    acknowledgment that confirms that the previous key update was
+    TEXT[!SHOULD,implementation,test]:    received.
+    TEXT[!SHOULD,implementation,test]:    An endpoint SHOULD retain old read keys for no more than three times
+    TEXT[!SHOULD,implementation,test]:    the PTO after having received a packet protected using the new keys.
+    TEXT[!SHOULD,implementation,test]:    After this period, old read keys and their corresponding secrets
+    TEXT[!SHOULD,implementation,test]:    SHOULD be discarded.
 
   SECTION: [Limits on AEAD Usage](#section-6.6)
-    TEXT[!MUST]:    Endpoints MUST count the number of encrypted packets for each set of
-    TEXT[!MUST]:    keys.
-    TEXT[!MUST]: If the total number of encrypted packets with the same key
-    TEXT[!MUST]:    exceeds the confidentiality limit for the selected AEAD, the endpoint
-    TEXT[!MUST]:    MUST stop using those keys.
-    TEXT[!MUST]: Endpoints MUST initiate a key update
-    TEXT[!MUST]:    before sending more protected packets than the confidentiality limit
-    TEXT[!MUST]:    for the selected AEAD permits.
-    TEXT[!MUST]: If a key update is not possible or
-    TEXT[!MUST]:    integrity limits are reached, the endpoint MUST stop using the
-    TEXT[!MUST]:    connection and only send stateless resets in response to receiving
-    TEXT[!MUST]:    packets.
-    TEXT[!SHOULD]: It is RECOMMENDED that endpoints immediately close the
-    TEXT[!SHOULD]:    connection with a connection error of type AEAD_LIMIT_REACHED before
-    TEXT[!SHOULD]:    reaching a state where key updates are not possible.
-    TEXT[!MUST]:    In addition to counting packets sent, endpoints MUST count the number
-    TEXT[!MUST]:    of received packets that fail authentication during the lifetime of a
-    TEXT[!MUST]:    connection.
-    TEXT[!MUST]: If the total number of received packets that fail
-    TEXT[!MUST]:    authentication within the connection, across all keys, exceeds the
-    TEXT[!MUST]:    integrity limit for the selected AEAD, the endpoint MUST immediately
-    TEXT[!MUST]:    close the connection with a connection error of type
-    TEXT[!MUST]:    AEAD_LIMIT_REACHED and not process any more packets.
+    TEXT[!MUST,implementation,test]:    Endpoints MUST count the number of encrypted packets for each set of
+    TEXT[!MUST,implementation,test]:    keys.
+    TEXT[!MUST,implementation,test]: If the total number of encrypted packets with the same key
+    TEXT[!MUST,implementation,test]:    exceeds the confidentiality limit for the selected AEAD, the endpoint
+    TEXT[!MUST,implementation,test]:    MUST stop using those keys.
+    TEXT[!MUST,implementation,test]: Endpoints MUST initiate a key update
+    TEXT[!MUST,implementation,test]:    before sending more protected packets than the confidentiality limit
+    TEXT[!MUST,implementation,test]:    for the selected AEAD permits.
+    TEXT[!MUST,implementation,test]: If a key update is not possible or
+    TEXT[!MUST,implementation,test]:    integrity limits are reached, the endpoint MUST stop using the
+    TEXT[!MUST,implementation,test]:    connection and only send stateless resets in response to receiving
+    TEXT[!MUST,implementation,test]:    packets.
+    TEXT[!SHOULD,implementation,test]: It is RECOMMENDED that endpoints immediately close the
+    TEXT[!SHOULD,implementation,test]:    connection with a connection error of type AEAD_LIMIT_REACHED before
+    TEXT[!SHOULD,implementation,test]:    reaching a state where key updates are not possible.
+    TEXT[!MUST,implementation,test]:    In addition to counting packets sent, endpoints MUST count the number
+    TEXT[!MUST,implementation,test]:    of received packets that fail authentication during the lifetime of a
+    TEXT[!MUST,implementation,test]:    connection.
+    TEXT[!MUST,implementation,test]: If the total number of received packets that fail
+    TEXT[!MUST,implementation,test]:    authentication within the connection, across all keys, exceeds the
+    TEXT[!MUST,implementation,test]:    integrity limit for the selected AEAD, the endpoint MUST immediately
+    TEXT[!MUST,implementation,test]:    close the connection with a connection error of type
+    TEXT[!MUST,implementation,test]:    AEAD_LIMIT_REACHED and not process any more packets.
     TEXT[!MAY]:    Endpoints that limit the size of packets MAY use higher
     TEXT[!MAY]:    confidentiality and integrity limits; see Appendix B for details.
     TEXT[!MAY,exception]:    Future analyses and specifications MAY relax confidentiality or

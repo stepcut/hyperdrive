@@ -18,7 +18,9 @@ import Data.IORef
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64, Word8)
+import Control.Monad (when)
 import Driver
+import GHC.Clock (getMonotonicTimeNSec)
 import Harness (Pkt(..), later)
 import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connBuffered, connKeys, connOurId, connPeerParameters, connSpace, connState)
 import Hyperdrive.QUIC.Connection.Types
@@ -54,6 +56,9 @@ main = defaultMain $ testGroup "Interop with aioquic (step 2, parts 3.4 and 4c)"
       , testProperty "our server refuses aioquic's ALPN: 0x0178 in an Initial (run 8)" (once (ioProperty refusesAlpn))
       , testProperty "idle, ours the larger: both end on their own (run 9)" (once (ioProperty idleOursLarger))
       , testProperty "idle, ours the smaller: aioquic takes ours (run 10)" (once (ioProperty idleOursSmaller)) ]
+    , testGroup "Key update (part 6)"
+      [ testProperty "aioquic's client updates three times: our server answers each (run 11)" (once (ioProperty theirUpdates))
+      , testProperty "our client updates (limit 16) against aioquic's server (run 12)" (once (ioProperty ourUpdates)) ]
   ]
 
 hex :: B.ByteString -> String
@@ -528,3 +533,66 @@ idleOursSmaller = do
     (\_ r -> closed r)
   -- aioquic ends at about 1 s too: it took our max_idle_timeout
   closingRun r peer [] $ \ds outs _ rep -> idleEnded r ds outs rep
+
+------------------------------------------------------------------------
+-- Runs 11 and 12: key update (part 6)
+
+-- | aioquic's client asks for three updates, each with a PING it waits
+-- to see acknowledged: our server follows each, answering under the
+-- new keys, and ends in generation 3.
+theirUpdates :: IO Property
+theirUpdates = do
+  sc <- serverConfig "ec" (Just "TLS_AES_128_GCM_SHA256")
+  -- the generations while the connection lives: its end frees every key
+  gens <- newIORef (0, 0)
+  (r, peer) <- runServer "key-update-server" sc
+    (\dir port -> startPeer dir (PeerClient port "test/data/ec.pem" (Just "TLS_AES_128_GCM_SHA256") ["--key-update", "3"]))
+    (\_ r -> do
+       mc <- connNow r
+       case mc of
+         Just c | connState c < Closing ->
+           modifyIORef gens (max (K.readGeneration (connKeys c), K.writeGeneration (connKeys c)))
+         _ -> pure ()
+       closed r)
+  seen <- readIORef gens
+  outs <- runOutputs r
+  problems <- runProblems r
+  live <- finish r peer
+  rep <- peerReport peer
+  pure $ withLogs r problems $ conjoin
+    [ says rep "handshake" "completed"
+    , says rep "key-updates" "3"
+    , says rep "key-phase" "1"
+    , counterexample "our read and write generations" (seen === (3, 3))
+    , common [] live outs ]
+
+-- | Our client, its confidentiality limit 16, sends a PING every 50 ms
+-- and updates at three quarters once a packet of the generation is
+-- acknowledged; after three updates it closes. aioquic follows each.
+ourUpdates :: IO Property
+ourUpdates = do
+  cc <- clientConfigLimited 16
+  lastProbe <- newIORef 0
+  done <- newIORef False
+  let stop _ r = do
+        mc <- connNow r
+        d <- readIORef done
+        case mc of
+          Just c | not d, connState c == Confirmed ->
+            if K.writeGeneration (connKeys c) >= 3
+              then writeIORef done True >> shutdownNow r 0x100 "bye"
+              else do
+                now <- getMonotonicTimeNSec
+                before <- readIORef lastProbe
+                when (now - before >= 50000000) $ writeIORef lastProbe now >> inputNow r Probe
+          _ -> pure ()
+        closed r
+  (r, peer) <- runClient "key-update-client" cc
+    (\dir -> startPeer dir (PeerServer "test/data/ec.pem" "test/data/ec.key" (Just "TLS_AES_128_GCM_SHA256") False ["--wait-close", "6"]))
+    stop
+  closingRun r peer [] $ \_ outs _ rep ->
+    pure $ conjoin
+      [ says rep "handshake" "completed"
+      , says rep "terminated" "0x100,none,bye"
+      , says rep "key-phase" "1"
+      , [ x | Closed (ClosedByUs x _) <- outs ] === [ApplicationCode 0x100] ]

@@ -19,11 +19,13 @@ module Hyperdrive.QUIC.Keys
   , discardAll
   , discardForClosing
   , maskKey
+  , currentRead
     -- * Reading
   , Generation(..)
   , ReadChoice(..)
   , chooseRead
   , KeyUpdateError(..)
+  , generationOf
   , opened
   , ackSentInPhase
   , failedDecryption
@@ -32,6 +34,8 @@ module Hyperdrive.QUIC.Keys
   , writeKey
   , sealed
   , sealedInPhase
+  , readGeneration
+  , writeGeneration
   , startUpdate
     -- * Asked of the shell
   , KeyAction(..)
@@ -39,6 +43,7 @@ module Hyperdrive.QUIC.Keys
   , writePhase
   ) where
 
+import Data.Maybe (isJust)
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 
@@ -71,10 +76,12 @@ data OneRtt = OneRtt
   , rHighest  :: !Bound            -- ^ the highest
   , rPrevHighest :: !Bound         -- ^ the highest opened with the previous keys
   , rAcked    :: !Bool             -- ^ we sent an ACK in a 1-RTT packet since the read phase advanced
+  , rGen      :: !Word64           -- ^ the current read keys' generation: 0 from TLS, one more each update
   , wPhase    :: !Bool
   , wCurrent  :: !(Maybe KeyId)
   , wNext     :: !(Maybe KeyId)
   , wSealed   :: !Word64           -- ^ packets sealed with the current write key
+  , wGen      :: !Word64           -- ^ the current write key's generation
   } deriving (Eq, Show)
 
 -- | A packet number seen so far, or none. Its number is strict, so a
@@ -99,7 +106,7 @@ highest pn b = Seen (case b of
 
 noKeys :: Keys
 noKeys = Keys (Nothing, Nothing) (Nothing, Nothing)
-              (OneRtt False Nothing Nothing Nothing Unseen Unseen Unseen True False Nothing Nothing 0) 0
+              (OneRtt False Nothing Nothing Nothing Unseen Unseen Unseen True 0 False Nothing Nothing 0 0) 0
 
 ------------------------------------------------------------------------
 -- Installing and discarding
@@ -112,6 +119,15 @@ noKeys = Keys (Nothing, Nothing) (Nothing, Nothing)
 -- Key identifiers are forced as they are kept, here and in
 -- 'installWrite' and 'keysDerived', so the keys hold none of the
 -- caller's thunks.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.3
+-- # For this reason, endpoints MUST be able to retain two sets of packet
+-- # protection keys for receiving packets: the current and the next.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.3
+-- # Endpoints responding to an apparent key update MUST NOT generate a
+-- # timing side-channel signal that might indicate that the Key Phase bit
+-- # was invalid (see Section 9.5).
 installRead :: SpaceKind -> KeyId -> Keys -> (Keys, [KeyAction])
 installRead lvl !k ks = case lvl of
   InitialSpace -> (ks { kInitial = withRead (Just k) (kInitial ks) }, [])
@@ -225,6 +241,20 @@ chooseRead lvl phase pn ks = case lvl of
     o = kOneRtt ks
     current = maybe NoReadKey (`ReadWith` Current)
 
+-- | The generation of the keys a 1-RTT packet opened with: from the
+-- keys before 'opened', which advances the read generation for 'Next'.
+-- For an ACK it carries, compared with the generation each packet it
+-- acknowledges was sealed with (part 6, review 4). 'chooseRead' gives
+-- 'Previous' only once there are previous keys, so after an update;
+-- a hand-built 'Previous' at generation 0 is taken as 0, not wrapped
+-- (part 6 implementation review, nit 8).
+generationOf :: Generation -> Keys -> Word64
+generationOf gen ks = case gen of
+  Previous -> max 1 (rGen o) - 1
+  Current -> rGen o
+  Next -> rGen o + 1
+  where o = kOneRtt ks
+
 data KeyUpdateError
   = ConsecutiveUpdate   -- ^ the peer updated again before we acknowledged its last update
   | OlderKeysAbove      -- ^ a packet used older keys than one numbered below it
@@ -250,6 +280,19 @@ data KeyUpdateError
 -- # has updated keys twice without awaiting confirmation.  An endpoint
 -- # MAY treat such consecutive key updates as a connection error of type
 -- # KEY_UPDATE_ERROR.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.1
+-- # An endpoint MUST retain old keys until it has successfully
+-- # unprotected a packet sent using the new keys.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.2
+-- # The endpoint MUST update its
+-- # send keys to the corresponding key phase in response, as described in
+-- # Section 6.1.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.2
+-- # Sending keys MUST be updated before sending an
+-- # acknowledgment for the packet that was received with updated keys.
 opened :: Generation -> Word64 -> Keys -> Either KeyUpdateError (Keys, [KeyAction])
 opened gen pn ks = case gen of
   Previous -> Right (ks { kOneRtt = o { rPrevHighest = highest pn (rPrevHighest o) } }, [])
@@ -264,7 +307,8 @@ opened gen pn ks = case gen of
     | otherwise ->
         let phase' = not (rPhase o)
             read' = o { rPhase = phase', rPrevious = rCurrent o, rCurrent = rNext o, rNext = Nothing
-                      , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = False }
+                      , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = False
+                      , rGen = rGen o + 1 }
             -- the peer started it: we answer under new keys too (RFC 9001
             -- Section 6.2), before any packet acknowledging this one
             (o', writeActions)
@@ -281,6 +325,14 @@ opened gen pn ks = case gen of
 ackSentInPhase :: Keys -> Keys
 ackSentInPhase ks = ks { kOneRtt = (kOneRtt ks) { rAcked = True } }
 
+-- | A packet that failed to open: counted, and nothing else changes;
+-- in particular nothing here frees the next keys ('rNext') it failed
+-- with, so they are there for the peer's real update.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.3
+-- # Once generated, the next set of packet protection keys SHOULD be
+-- # retained, even if the packet that was received was subsequently
+-- # discarded.
 failedDecryption :: Keys -> Keys
 failedDecryption ks = ks { kFailed = kFailed ks + 1 }
 
@@ -295,6 +347,11 @@ failedDecryptions = kFailed
 -- | The key to seal a packet at a level with, and for 1-RTT its Key
 -- Phase bit. Only the current write key is ever used (RFC 9001 Section
 -- 6.4).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.4
+-- # Packets with higher packet numbers MUST be protected with either the
+-- # same or newer packet protection keys than packets with lower packet
+-- # numbers.
 writeKey :: SpaceKind -> Keys -> Maybe (KeyId, Bool)
 writeKey lvl ks = case lvl of
   InitialSpace -> fmap (, False) (snd (kInitial ks))
@@ -311,13 +368,30 @@ sealed ks = ks { kOneRtt = (kOneRtt ks) { wSealed = wSealed (kOneRtt ks) + 1 } }
 sealedInPhase :: Keys -> Word64
 sealedInPhase = wSealed . kOneRtt
 
+-- | The current read keys' generation.
+readGeneration :: Keys -> Word64
+readGeneration = rGen . kOneRtt
+
+-- | The current 1-RTT read key.
+currentRead :: Keys -> Maybe KeyId
+currentRead = rCurrent . kOneRtt
+
+-- | The current write key's generation, which each 1-RTT packet sent
+-- records.
+writeGeneration :: Keys -> Word64
+writeGeneration = wGen . kOneRtt
+
+-- | Whether 'startUpdate' would start one: no update under way (read
+-- and write phases equal) and the next write key derived.
+canUpdate :: Keys -> Bool
+canUpdate ks = let o = kOneRtt ks in wPhase o == rPhase o && isJust (wNext o)
+
 -- | Starts a key update: the next write keys become current. Nothing if
 -- one is already under way or the next keys are not derived yet; the
 -- connection checks the rest of RFC 9001 Section 6.1 first.
 startUpdate :: Keys -> Maybe (Keys, [KeyAction])
 startUpdate ks
-  | wPhase o /= rPhase o = Nothing
-  | Nothing <- wNext o = Nothing
+  | not (canUpdate ks) = Nothing
   | otherwise = let (o', actions) = advanceWrite o in Just (ks { kOneRtt = o' }, actions)
   where o = kOneRtt ks
 
@@ -325,7 +399,7 @@ startUpdate ks
 -- (RFC 9001 Section 6.4) and the one after asked for.
 advanceWrite :: OneRtt -> (OneRtt, [KeyAction])
 advanceWrite o =
-  ( o { wPhase = not (wPhase o), wCurrent = wNext o, wNext = Nothing, wSealed = 0 }
+  ( o { wPhase = not (wPhase o), wCurrent = wNext o, wNext = Nothing, wSealed = 0, wGen = wGen o + 1 }
   , maybe [] (pure . Discard) (wCurrent o) ++ maybe [] (pure . DeriveNext) (wNext o) )
 
 readPhase, writePhase :: Keys -> Bool

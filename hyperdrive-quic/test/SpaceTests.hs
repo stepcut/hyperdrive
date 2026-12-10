@@ -239,8 +239,8 @@ sentInOrder :: Property
 sentInOrder = conjoin
   [ nextPacketNumber (newSpace HandshakeSpace) === 0
   , nextPacketNumber (sendN 3) === 3
-  , fmap fst (ackReceived [(0, 2)] (packetSent (ms 7) False (Just True) (sendN 2)))
-      === Right [SentPacket 2 (ms 7) False (Just True), SentPacket 1 t0 True Nothing, SentPacket 0 t0 True Nothing] ]
+  , fmap fst (ackReceived [(0, 2)] (packetSent (ms 7) False (Just 3) (sendN 2)))
+      === Right [SentPacket 2 (ms 7) False (Just 3), SentPacket 1 t0 True Nothing, SentPacket 0 t0 True Nothing] ]
 
 ------------------------------------------------------------------------
 -- CRYPTO

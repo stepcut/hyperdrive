@@ -615,12 +615,12 @@ why: the peer answering our update is not a second update
 + | not (rAcked o) -> Left ConsecutiveUpdate
 
 why: the old phase's packets are the ones opened with the previous keys
-- , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = False }
-+ , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = Unseen, rAcked = False }
+- , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = False
++ , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = Unseen, rAcked = False
 
 why: after an update, the next ACK we send is still owed
-- , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = False }
-+ , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = True }
+- , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = False
++ , rLowest = Seen pn, rHighest = Seen pn, rPrevHighest = rHighest o, rAcked = True
 
 why: an update we started is not advanced again when the peer answers
 - | wPhase o == phase' = (read', [])
@@ -639,12 +639,12 @@ why: sealed packets count one each
 + sealed ks = ks { kOneRtt = (kOneRtt ks) { wSealed = wSealed (kOneRtt ks) } }
 
 why: no second update while one is under way
-- | wPhase o /= rPhase o = Nothing
-+ | False = Nothing
+- canUpdate ks = let o = kOneRtt ks in wPhase o == rPhase o && isJust (wNext o)
++ canUpdate ks = let o = kOneRtt ks in isJust (wNext o)
 
 why: the count restarts with each write generation
-- ( o { wPhase = not (wPhase o), wCurrent = wNext o, wNext = Nothing, wSealed = 0 }
-+ ( o { wPhase = not (wPhase o), wCurrent = wNext o, wNext = Nothing }
+- , wNext = Nothing, wSealed = 0, wGen = wGen o + 1 }
++ , wNext = Nothing, wGen = wGen o + 1 }
 
 why: the old write key is freed at once (RFC 9001 Section 6.4)
 - , maybe [] (pure . Discard) (wCurrent o) ++ maybe [] (pure . DeriveNext) (wNext o) )
@@ -997,8 +997,8 @@ why: a Probe's PING goes at the highest level with keys (as quinn's ping)
 + ls@(_ : _) -> Just (last ls)
 
 why: a Probe's PING in an Initial only if the datagram may be padded (part 3.3c review C2)
-- ping = cPing c && cryptoAllowed && Just lvl == highestWritable c
-+ ping = cPing c && Just lvl == highestWritable c
+- (cPing c && cryptoAllowed && Just lvl == highestWritable c)
++ (cPing c && Just lvl == highestWritable c)
 
 # Part 4: closing, draining, idle (ClosingTests)
 
@@ -1391,8 +1391,8 @@ why: a packet in the step at the deadline processed (the timers are checked firs
 +       if False then when (isPacket input) (emit (Dropped AfterClose)) else do
 
 why: the Deadline output without the handshake's deadline (part 5)
--         | otherwise = [ackAt, idleAt c, handshakeAt c]
-+         | otherwise = [ackAt, idleAt c]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c]
++ | otherwise = [ackAt, idleAt c, cPreviousUntil c]
 
 why: a client's CONNECTION_CLOSE in an Initial dropped as forgeable (part 5, question 4: acted on, as every surveyed server does)
 -       Left (PeerClosed reason) -> enterDraining reason
@@ -1401,8 +1401,8 @@ why: a client's CONNECTION_CLOSE in an Initial dropped as forgeable (part 5, que
 file: src/Hyperdrive/QUIC/Connection/Types.hs
 
 why: the handshake's deadline by default 10 s (part 5, T4)
--   , csHandshakeTimeout = Just (milliseconds 10000) }
-+   , csHandshakeTimeout = Just (milliseconds 30000) }
+- , csHandshakeTimeout = Just (milliseconds 10000)
++ , csHandshakeTimeout = Just (milliseconds 30000)
 
 file: src/Hyperdrive/QUIC/Time.hs
 
@@ -1413,3 +1413,145 @@ why: a time past the clock's last wraps to one in the past: a huge timeout ends 
 why: a huge max_idle_timeout in nanoseconds wraps (part 5 review, finding 4)
 - Duration (if ms > maxBound `div` 1000000 then maxBound else ms * 1000000)
 + Duration (ms * 1000000)
+
+file: src/Hyperdrive/QUIC/Keys.hs
+
+why: the previous keys' generation taken as the current's: an ACK under them of a new-key packet passes (part 6)
+- Previous -> max 1 (rGen o) - 1
++ Previous -> max 1 (rGen o)
+
+why: the next keys' generation taken as the current's: the peer's update not seen as newer (part 6 implementation review, 6)
+- Next -> rGen o + 1
++ Next -> rGen o
+
+why: the current keys' generation taken as the next's: a peer that has not updated acknowledges our new-key packet unnoticed (part 6 review 3)
+- Current -> rGen o
++ Current -> rGen o + 1
+
+why: the read generation not advanced by an update (part 6)
+- , rGen = rGen o + 1 }
++ , rGen = rGen o }
+
+why: the write generation not advanced by an update (part 6)
+- wSealed = 0, wGen = wGen o + 1 }
++ wSealed = 0, wGen = wGen o }
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: an update before confirmation (RFC 9001 Section 6.1, MUST)
+- | sealed >= startAt, cState c == Confirmed, isJust (cPhaseAcked c), waited || sealed >= closeAt -> do
++ | sealed >= startAt, isJust (cPhaseAcked c), waited || sealed >= closeAt -> do
+
+why: an update with nothing of the current generation acknowledged (RFC 9001 Section 6.1; part 6 review 6)
+- | sealed >= startAt, cState c == Confirmed, isJust (cPhaseAcked c), waited || sealed >= closeAt -> do
++ | sealed >= startAt, cState c == Confirmed, waited || sealed >= closeAt -> do
+
+why: no three-PTO wait (RFC 9001 Section 6.5)
+- | sealed >= startAt, cState c == Confirmed, isJust (cPhaseAcked c), waited || sealed >= closeAt -> do
++ | sealed >= startAt, cState c == Confirmed, isJust (cPhaseAcked c) -> do
+
+why: at seven eighths the wait closes the connection instead of being skipped (part 6 review 1)
+- | sealed >= startAt, cState c == Confirmed, isJust (cPhaseAcked c), waited || sealed >= closeAt -> do
++ | sealed >= startAt, cState c == Confirmed, isJust (cPhaseAcked c), waited -> do
+
+why: the update at seven eighths, not three quarters (Q4)
+- startAt = limit - limit `div` 4
++ startAt = limit - limit `div` 8
+
+why: the close at the limit, not seven eighths: the close itself would seal past it (Q4)
+- closeAt = limit - limit `div` 8
++ closeAt = limit
+
+why: a 1-RTT packet built past seven eighths (part 6)
+- if not allowed then Nothing
++ if False then Nothing
+
+why: the close at seven eighths asked for by the send loop's last look, which finds nothing owed (part 6)
+- unless (B.null frames) (modify (\c' -> c' { cLimitClose = True }))
++ modify (\c' -> c' { cLimitClose = True })
+
+why: no PING with the ACKs past three quarters: a side that only acknowledges never has a packet acknowledged, and closes (part 6)
+- || (needPing && (isJust ack || done))
++ || False
+
+why: the PING past three quarters only once a packet of the generation is acknowledged (part 6)
+- | otherwise -> pure (True, sealed >= startAt && cState c == Confirmed && isNothing (cPhaseAcked c))
++ | otherwise -> pure (True, sealed >= startAt && cState c == Confirmed && isJust (cPhaseAcked c))
+
+why: no close when the confidentiality limit refuses a packet (RFC 9001 Section 6.6)
+- when (cLimitClose c2 && cState c2 < Closing) (closeUs aeadLimitReached Nothing "confidentiality limit")
++ when False (closeUs aeadLimitReached Nothing "confidentiality limit")
+
+why: the confidentiality limit's close with another code (RFC 9001 Section 6.6)
+- (closeUs aeadLimitReached Nothing "confidentiality limit")
++ (closeUs protocolViolation Nothing "confidentiality limit")
+
+why: the integrity limit reached, not exceeded (RFC 9001 Section 6.6: "exceeds")
+- K.failedDecryptions (cKeys c) > csIntegrityLimit (cSettings c)
++ K.failedDecryptions (cKeys c) >= csIntegrityLimit (cSettings c)
+
+why: the integrity limit's close with another code (RFC 9001 Section 6.6)
+- closeUs aeadLimitReached Nothing "integrity limit"
++ closeUs protocolViolation Nothing "integrity limit"
+
+why: the previous read keys never freed (RFC 9001 Section 6.5; audit Q-5)
+- , cPreviousUntil = Just (addDuration now (threePto c'))
++ , cPreviousUntil = Nothing
+
+why: the previous read keys freed after one PTO, not three (RFC 9001 Section 6.5)
+- , cPreviousUntil = Just (addDuration now (threePto c'))
++ , cPreviousUntil = Just (addDuration now (pto c'))
+
+why: a second update does not re-arm the previous keys' timer (part 6 review 7)
+- , cPreviousUntil = Just (addDuration now (threePto c'))
++ , cPreviousUntil = Just (fromMaybe (addDuration now (threePto c')) (cPreviousUntil c'))
+
+why: the previous keys' timer not in the Deadline (part 6)
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c]
++ | otherwise = [ackAt, idleAt c, handshakeAt c]
+
+why: the peer's update leaves the acknowledgement of our previous generation standing (part 6)
+- , cPhaseAcked = if K.writeGeneration keys' /= K.writeGeneration (cKeys c') then Nothing else cPhaseAcked c' }
++ , cPhaseAcked = cPhaseAcked c' }
+
+why: our update leaves the acknowledgement of the previous generation standing (RFC 9001 Section 6.1)
+- modify (\c' -> c' { cKeys = keys', cPhaseAcked = Nothing })
++ modify (\c' -> c' { cKeys = keys' })
+
+why: every acknowledgement of the generation restarts the three-PTO wait, not only the first (part 6 implementation review, 1)
+- first = isNothing (cPhaseAcked c) && any
++ first = any
+
+why: the previous keys' timer re-armed by every 1-RTT packet, not only the first under new keys: under steady traffic they never go (RFC 9001 Section 6.5; part 6 implementation review, 5)
+- | opGeneration op /= K.Next = c' { cKeys = keys' }
++ | False = c' { cKeys = keys' }
+
+why: an acknowledgement of any generation allows the next update (RFC 9001 Section 6.1)
+- any (\p -> S.sentKeyGen p == Just gen) acked
++ any (\p -> isJust (S.sentKeyGen p)) acked
+
+why: an ACK under old keys of a packet under newer ones accepted (RFC 9001 Section 6.2, MAY; Q4)
+- | Just g <- carrying, any (\p -> maybe False (> g) (S.sentKeyGen p)) acked ->
++ | Just g <- carrying, False, any (\p -> maybe False (> g) (S.sentKeyGen p)) acked ->
+
+why: an ACK of a packet under the same keys taken as under newer ones (part 6 review 4: strict)
+- maybe False (> g) (S.sentKeyGen p)
++ maybe False (>= g) (S.sentKeyGen p)
+
+why: acknowledged packets compared with the current read keys, not the carrying packet's (part 6)
+- | Just g <- carrying, any
++ | Just _ <- carrying, let g = K.generationOf K.Current (cKeys c), any
+
+why: sent packets record generation 0 (part 6)
+- (S.packetSent now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) sp')
++ (S.packetSent now eliciting (if lvl == ApplicationSpace then Just 0 else Nothing) sp')
+
+file: src/Hyperdrive/QUIC/Connection/Types.hs
+
+why: the confidentiality limit by default AES-GCM's 2^23 (RFC 9001 Section 6.6; part 6 question 1)
+- , csConfidentialityLimit = 2 ^ (23 :: Int)
++ , csConfidentialityLimit = 2 ^ (24 :: Int)
+
+why: the integrity limit by default ChaCha20-Poly1305's 2^36 (RFC 9001 Section 6.6; part 6 question 1)
+- , csIntegrityLimit = 2 ^ (36 :: Int) }
++ , csIntegrityLimit = 2 ^ (52 :: Int) }

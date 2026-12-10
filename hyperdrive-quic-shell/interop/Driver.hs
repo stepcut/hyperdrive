@@ -39,6 +39,7 @@ module Driver
   , runLogDir
   , runEnded
   , shutdownNow
+  , inputNow
   , finish
     -- * Settings
   , q13
@@ -46,6 +47,7 @@ module Driver
   , serverConfigWith
   , clientConfig
   , clientConfigWith
+  , clientConfigLimited
   ) where
 
 import Control.Concurrent (forkIO, threadDelay)
@@ -61,17 +63,17 @@ import GHC.Clock (getMonotonicTimeNSec)
 import Harness (Pkt(..), levelOfHeader, load, openCopy)
 import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connReceived, connSpace, connState, connValidated)
 import Hyperdrive.QUIC.Connection.Types
-import Hyperdrive.QUIC.Frame (decodeFrames)
+import Hyperdrive.QUIC.Frame (Frame, decodeFrames)
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Discard(..), Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Shell
 import Hyperdrive.QUIC.Time
-import Hyperdrive.QUIC.TransportParameters (TransportParameters(..), defaultTransportParameters)
+import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
 import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
 import qualified Hyperdrive.TLS as T
-import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys)
+import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), freePacketKeys, initialSecrets, newPacketKeys, nextPacketKeys, packetKeysSecret)
 import Network.Socket
 import qualified Network.Socket.ByteString as NB
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
@@ -178,6 +180,13 @@ clientConfigWith idle alpn = either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just "X25519:P-256" }
   (interopSettings idle) { csAlpn = alpn }
 
+-- | With a confidentiality limit, so that a run reaches key updates
+-- (part 6).
+clientConfigLimited :: Word64 -> IO ShellConfig
+clientConfigLimited limit = either (fail . show) pure =<< newShellConfig
+  (defaultConfigSettings T.Client) { csGroups = Just "X25519:P-256" }
+  (interopSettings (tpMaxIdleTimeout q13)) { csConfidentialityLimit = limit }
+
 -- | Q13's parameters, and a 10 ms initial RTT, so that closing and
 -- draining last 90-165 ms (part 4 review G8).
 interopSettings :: Word64 -> ConnSettings
@@ -223,6 +232,7 @@ data Run = Run
   , rStates    :: IORef [State]                            -- ^ after each entry point, newest first
   , rClose     :: IORef (Maybe (OutDatagram, Bool))        -- ^ our close as built, and whether it has gone
   , rEnded     :: IORef (Maybe Time)                       -- ^ the entry point that output Closed
+  , rSecrets   :: IORef [ByteString]                       -- ^ the first 1-RTT write key's secret, kept for read-back (part 6)
   , rLogDir    :: FilePath
   }
 
@@ -251,6 +261,12 @@ shutdownNow r code phrase = withShell r $ \sh -> do
   now <- now'
   input sh now (Shutdown code phrase) >>= entryPoint r now
 
+-- | An input now, from a stop predicate (part 6: a Probe).
+inputNow :: Run -> Input -> IO ()
+inputNow r i = withShell r $ \sh -> do
+  now <- now'
+  input sh now i >>= entryPoint r now
+
 now' :: IO Time
 now' = Time <$> getMonotonicTimeNSec
 
@@ -274,7 +290,7 @@ newRun role name = do
   dir <- logDirFor name
   Run role sock (Address (IPv4 0x7f000001) (fromIntegral port)) <$> newIORef Nothing <*> newIORef Nothing
     <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
-    <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef Nothing <*> pure dir
+    <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef Nothing <*> newIORef [] <*> pure dir
 
 addressOf :: SockAddr -> IO Address
 addressOf a = case a of
@@ -410,6 +426,14 @@ entryPoint :: Run -> Time -> Sent -> IO ()
 entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
   n <- atomicModifyIORef' (rEntry r) (\k -> (k + 1, k))
   c <- shellConn sh
+  -- the first 1-RTT write key's secret, while the key is live: a
+  -- packet sealed just before an update is read back after its key is
+  -- freed, with keys derived from it (part 6)
+  kept <- readIORef (rSecrets r)
+  when (null kept && K.writeGeneration (connKeys c) == 0) $
+    forM_ (K.writeKey ApplicationSpace (connKeys c)) $ \(k, _) -> keyFor sh k >>= mapM_ (\ks -> do
+      secret <- packetKeysSecret ks
+      writeIORef (rSecrets r) [secret])
   modifyIORef (rStates r) (connState c :)
   modifyIORef (rOuts r) (reverse outs ++)
   when (any isClosed outs) $ writeIORef (rEnded r) (Just now)
@@ -427,7 +451,10 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
                      when closedBefore $ problem r "we sent something other than our close after closing"
                      readBack r True Out sh c d
     when (pad > 0) $ problem r ("we sent " ++ show pad ++ " octets after our last packet")
-    forM_ pkts $ \p -> when (isNothing (pkFrames p)) $ problem r ("a packet of ours not read: " ++ show (pkLevel p))
+    secrets <- length <$> readIORef (rSecrets r)
+    forM_ pkts $ \p -> when (isNothing (pkFrames p)) $ problem r ("a packet of ours not read: " ++ show (pkLevel p)
+      ++ " (entry " ++ show n ++ ", " ++ show (connState c) ++ ", write generation " ++ show (K.writeGeneration (connKeys c))
+      ++ ", " ++ show secrets ++ " secrets, outputs " ++ show [ o | o <- outs, isKeyOutput o ] ++ ")")
     discarded <- readIORef (rDiscarded r)
     forM_ pkts $ \p -> forM_ (M.lookup (pkLevel p) discarded) $ \k -> when (k < n) $
       problem r ("sent at " ++ show (pkLevel p) ++ " after discarding its keys")
@@ -476,6 +503,7 @@ isClosed o = case o of
 -- Initial keys as they are.
 readBack :: Run -> Bool -> Way -> Shell -> Conn -> ByteString -> IO ([Pkt], Int)
 readBack r first way sh c d = do
+  let readSecrets = readSecretsWith r d (K.writeGeneration (connKeys c))
   initial <- readIORef (rInitial r)
   let ourWrite = (rRole r == OurClient) == (way == Out)   -- the client's Initial key
       parsed = parseDatagram 8 d
@@ -490,7 +518,9 @@ readBack r first way sh c d = do
         Nothing -> pure (Just (Pkt lvl Nothing Nothing))
         Just ks -> do
           largest <- M.lookup (way, lvl) <$> readIORef (rLargest r)
-          o <- openCopy ks largest d i p
+          o <- openCopy ks largest d i p >>= \o0 -> case o0 of
+            Nothing | way == Out, lvl == ApplicationSpace -> readSecrets largest i p
+            _ -> pure o0
           case o of
             Nothing -> pure (Just (Pkt lvl Nothing Nothing))
             Just (pn, fs) -> do
@@ -517,6 +547,38 @@ readBack r first way sh c d = do
       Handshake -> Just HandshakeSpace
       OneRtt -> Just ApplicationSpace
       _ -> Nothing
+
+-- | A 1-RTT packet of ours its sender's current key does not open:
+-- read with the generation before the current one, the only one a
+-- packet of the entry can have been sealed with (an entry updates at
+-- most once; Fable's review of the build, finding 4). That generation
+-- is derived from the first's secret as the shell derives it, so that
+-- it keeps the first's header-protection key (RFC 9001 Section 6.1).
+readSecretsWith :: Run -> ByteString -> Word64 -> Maybe Word64 -> Int -> Packet -> IO (Maybe (Word64, [Frame]))
+readSecretsWith r d current largest i p = readIORef (rSecrets r) >>= \kept -> case kept of
+  [secret] | current > 0 -> firstOf [ s | s <- [minBound .. maxBound], (B.length secret == 48) == (s == AES256GCM) ] secret
+  _ -> pure Nothing
+  where
+    firstOf [] _ = pure Nothing
+    firstOf (s : ss) secret = newPacketKeys s secret >>= \mk -> case mk of
+      Nothing -> firstOf ss secret
+      Just ks -> walk (current - 1) ks >>= maybe (firstOf ss secret) (pure . Just)
+    -- forward to the generation, then that one alone is tried
+    walk 0 ks = do
+      o <- openCopy ks largest d i p
+      freePacketKeys ks
+      pure o
+    walk n ks = do
+      next <- nextPacketKeys ks
+      freePacketKeys ks
+      maybe (pure Nothing) (walk (n - 1)) next
+
+isKeyOutput :: Output -> Bool
+isKeyOutput o = case o of
+  KeysDiscard _ -> True
+  DeriveNextKeys _ -> True
+  Closed _ -> True
+  _ -> False
 
 -- | Our connection's state after each entry point, in order.
 runStates :: Run -> IO [State]

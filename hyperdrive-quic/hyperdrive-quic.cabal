@@ -54,6 +54,7 @@ test-suite hyperdrive-quic-tests
                     ConnectionTests
                     FrameTests
                     KeysTests
+                    KeyUpdateTests
                     PacketTests
                     SendScenario
                     SendTests
@@ -76,7 +77,8 @@ test-suite hyperdrive-quic-ngtcp2
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test-ngtcp2 test
   main-is:          Main.hs
-  other-modules:    FrameTests
+  other-modules:    ConnDiff
+                    FrameTests
                     Gen
                     Known
                     Ours
@@ -85,6 +87,7 @@ test-suite hyperdrive-quic-ngtcp2
   default-language: GHC2021
   if flag(ngtcp2)
     c-sources:       test-ngtcp2/shim.c
+                     test-ngtcp2/conn.c
     extra-libraries: ngtcp2
   else
     buildable: False

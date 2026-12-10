@@ -39,6 +39,7 @@ module Harness
   , lServer
   , lClient
   , linkNow
+  , advance
   , Pkt(..)
   , Rec(..)
   , newLink
@@ -124,6 +125,7 @@ data Setup = Setup
   , suClientDcid   :: ByteString
   , suIdle         :: (Word64, Word64)     -- ^ the server's and the client's max_idle_timeout, ms; 0 is none
   , suHandshake    :: Maybe Duration       -- ^ the server's handshake deadline; none by default
+  , suLimit        :: Maybe Word64         -- ^ both sides' confidentiality limit; the default's 2^23 if none
   } deriving (Show)
 
 defaultSetup :: Setup
@@ -131,7 +133,7 @@ defaultSetup = Setup
   { suCert = "ec", suServerGroups = "X25519", suClientGroups = "X25519", suSuites = Nothing
   , suCap = Nothing, suClientAlpn = Nothing
   , suServerId = B.replicate 8 0x11, suClientScid = B.replicate 8 0x33, suClientDcid = B.replicate 8 0x22
-  , suIdle = (0, 0), suHandshake = Nothing }
+  , suIdle = (0, 0), suHandshake = Nothing, suLimit = Nothing }
 
 serverConfigFor :: Setup -> IO ShellConfig
 serverConfigFor su = do
@@ -140,12 +142,15 @@ serverConfigFor su = do
   either (fail . show) pure =<< newShellConfig
     (defaultConfigSettings T.Server)
       { csCertificate = Just (cert, key), csGroups = Just (suServerGroups su), csCiphersuites = suSuites su }
-    (idleOf (fst (suIdle su))) { csFlightCap = suCap su, csHandshakeTimeout = suHandshake su }
+    (limited su (idleOf (fst (suIdle su)))) { csFlightCap = suCap su, csHandshakeTimeout = suHandshake su }
 
 clientConfigFor :: Setup -> IO ShellConfig
 clientConfigFor su = either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just (suClientGroups su) }
-  (idleOf (snd (suIdle su))) { csAlpn = fromMaybe (csAlpn defaultConnSettings) (suClientAlpn su) }
+  (limited su (idleOf (snd (suIdle su)))) { csAlpn = fromMaybe (csAlpn defaultConnSettings) (suClientAlpn su) }
+
+limited :: Setup -> ConnSettings -> ConnSettings
+limited su st = maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)
 
 -- | A 10 ms initial RTT, so that closing and draining last 90-165 ms
 -- of the fake clock rather than 3 s (part 4 review G8). No handshake
@@ -239,6 +244,7 @@ data Link = Link
   , lProblems  :: IORef [String]
   , lInitial   :: (PacketKeys, PacketKeys)            -- ^ the client's and the server's Initial keys
   , lCloses    :: IORef (M.Map End (OutDatagram, Bool)) -- ^ each side's close as built, and whether it has gone
+  , lWriteGen  :: IORef (M.Map End Word64)              -- ^ each side's 1-RTT write generation after its last entry (part 6)
   }
 
 shellOf :: Link -> End -> Shell
@@ -247,6 +253,10 @@ shellOf l e = if e == TheServer then lServer l else lClient l
 -- | The link's clock.
 linkNow :: Link -> IO Time
 linkNow = readIORef . lNow
+
+-- | The link's clock moved on, by milliseconds.
+advance :: Link -> Word64 -> IO ()
+advance l ms = modifyIORef (lNow l) (`later` ms)
 
 connOf :: Link -> End -> IO Conn
 connOf l = shellConn . shellOf l
@@ -261,7 +271,7 @@ newLink now initialId server client firstSent = do
   sk <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM ss
   l <- Link server client <$> newIORef now <*> newIORef [] <*> newIORef M.empty <*> newIORef []
          <*> newIORef M.empty <*> newIORef 0 <*> newIORef M.empty <*> newIORef [] <*> newIORef []
-         <*> pure (ck, sk) <*> newIORef M.empty
+         <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty
   record l TheClient firstSent
   pure l
 
@@ -297,11 +307,17 @@ record l e (dgrams, outs) = do
   closedBefore <- M.member e <$> readIORef (lCloses l)
   forM_ [ d | SealClose d <- outs ] $ \d -> modifyIORef (lCloses l) (M.insert e (d, False))
   sealedBytes <- sealedClose (shellOf l e)
+  -- whether this entry updated the side's write keys, and whether a
+  -- packet of it has been read with the new key yet (part 6)
+  before <- M.findWithDefault 0 e <$> readIORef (lWriteGen l)
+  let gen = K.writeGeneration (connKeys c)
+  modifyIORef (lWriteGen l) (M.insert e gen)
+  seenCurrent <- newIORef False
   forM_ dgrams $ \(_, d) -> do
     pkts <- if Just d == sealedBytes then closeBack l e
             else do
               when closedBefore $ problem l (show e ++ " sent something other than its close after closing")
-              readBack l e c d
+              readBack l e c d (gen /= before) seenCurrent
     modifyIORef (lRecs l) (Rec e now n d pkts :)
     modifyIORef (lQueue l) (++ [(other e, d)])
   modifyIORef (lDiscards l) ((n, e, connDiscarded c) :)
@@ -311,9 +327,13 @@ record l e (dgrams, outs) = do
       problem l ("before validation, " ++ show sent ++ " sent for " ++ show (connReceived c) ++ " received")
 
 -- | A datagram's packets read with the sender's write keys: Initial's
--- from the ID, the others from its table.
-readBack :: Link -> End -> Conn -> ByteString -> IO [Pkt]
-readBack l e c d = do
+-- from the ID, the others from its table. In an entry that updated the
+-- sender's write keys, a 1-RTT packet sealed before the update, so
+-- before any read with the new key, is read with the generation before:
+-- the receiver's current read key, if that is the generation (Fable's
+-- review of the build, finding 3).
+readBack :: Link -> End -> Conn -> ByteString -> Bool -> IORef Bool -> IO [Pkt]
+readBack l e c d updated seenCurrent = do
   let ConnectionId peer = connPeerId c
   forM (parseDatagram (B.length peer) d) $ \(i, parsed) -> case parsed of
     Parsed p | Just lvl <- levelOf (packetType p) -> do
@@ -322,11 +342,20 @@ readBack l e c d = do
         _ -> case K.writeKey lvl (connKeys c) of
           Just (k, _) -> keyFor (shellOf l e) k
           Nothing -> pure Nothing
+      seen <- readIORef seenCurrent
+      older <- if lvl /= ApplicationSpace || not updated || seen then pure Nothing else do
+        peerConn <- connOf l (other e)
+        let pk = connKeys peerConn
+        if K.readGeneration pk + 1 /= K.writeGeneration (connKeys c) then pure Nothing
+        else maybe (pure Nothing) (keyFor (shellOf l (other e))) (K.currentRead pk)
       case keys of
         Nothing -> pure (Pkt lvl Nothing Nothing)
         Just ks -> do
           largest <- M.lookup (e, lvl) <$> readIORef (lLargest l)
-          r <- openCopy ks largest d i p
+          r <- openCopy ks largest d i p >>= \r0 -> case (r0, older) of
+            (Nothing, Just ks') -> openCopy ks' largest d i p
+            (Just _, _) | lvl == ApplicationSpace -> writeIORef seenCurrent True >> pure r0
+            _ -> pure r0
           case r of
             Nothing -> problem l ("unreadable " ++ show lvl ++ " from " ++ show e) >> pure (Pkt lvl Nothing Nothing)
             Just (pn, fs) -> do

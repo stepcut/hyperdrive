@@ -3,12 +3,15 @@
 (docs/quic-design.md, "Part 3.4"). Run by hyperdrive-quic-shell's
 interop suite, which reads its report from standard output:
 
-  aioquic-peer client PORT CAFILE [--suite NAME] [--alpn A] [--idle S] [--wait-close S] [--log-dir DIR]
+  aioquic-peer client PORT CAFILE [--suite NAME] [--alpn A] [--idle S] [--wait-close S] [--key-update N] [--log-dir DIR]
   aioquic-peer server CERT KEY [--suite NAME] [--retry] [--alpn A] [--idle S] [--wait-close S] [--log-dir DIR]
 
 --idle sets aioquic's idle_timeout, in seconds. With --wait-close,
 neither role closes: each waits up to that many seconds for the
 connection to end (docs/quic-design.md, "Part 4c"), then reports.
+With --key-update N, a client, once confirmed, N times asks for a key
+update and sends a PING, waiting up to 1 s for its acknowledgement
+(docs/quic-design.md, "Part 6").
 
 A server prints `port=N` first. Then, at the end, `key=value` lines and
 `end`:
@@ -24,6 +27,9 @@ A server prints `port=N` first. Then, at the end, `key=value` lines and
                application close), reason
   ended-after  milliseconds from the last datagram aioquic received to
                the connection's end (its ConnectionTerminated event)
+  key-phase    the 1-RTT Key Phase aioquic read and wrote after the last
+               datagram it received
+  key-updates  with --key-update: the updates whose PING was acknowledged
 With --log-dir: transcript.txt (every datagram each way, its size and
 packet types), keylog.txt (SSLKEYLOGFILE) and a qlog.
 
@@ -50,6 +56,7 @@ from aioquic.quic.packet import QuicPacketType, pull_quic_header, pull_quic_tran
 transcript = []
 peer_params = {}      # QuicConnection -> (identifiers, decoded)
 last_recv = {}        # QuicConnection -> time.monotonic() of the last datagram received
+key_phases = {}       # QuicConnection -> its 1-RTT Key Phase after the last datagram received
 t_start = time.monotonic()
 
 
@@ -87,7 +94,12 @@ original_receive = qc.QuicConnection.receive_datagram
 def receive_datagram(self, data, addr, now):
     note(self, "recv", data)
     last_recv[id(self)] = time.monotonic()
-    return original_receive(self, data, addr, now)
+    result = original_receive(self, data, addr, now)
+    # kept as it goes: the close tears the keys down
+    crypto = self._cryptos.get(tls.Epoch.ONE_RTT)
+    if crypto is not None and crypto.recv.is_valid():
+        key_phases[id(self)] = crypto.key_phase
+    return result
 qc.QuicConnection.receive_datagram = receive_datagram
 
 original_parse = qc.QuicConnection._parse_transport_parameters
@@ -134,6 +146,8 @@ def report(q, handshake, cids, extra=(), proto=None):
                 v = getattr(tp, f.name)
                 if v is not None and v is not False:
                     lines.append(f"param.{f.name}={show(v)}")
+        if id(q) in key_phases:
+            lines.append(f"key-phase={key_phases[id(q)]}")
         ce = q._close_event
         if ce is not None:
             ft = "none" if ce.frame_type is None else hex(ce.frame_type)
@@ -151,6 +165,7 @@ class Counting(QuicConnectionProtocol):
         self.cids = 0
         self.completed = False
         self.ended_at = None
+        self.pings = set()
 
     def quic_event_received(self, event):
         if isinstance(event, events.ConnectionIdIssued):
@@ -159,6 +174,26 @@ class Counting(QuicConnectionProtocol):
             self.completed = True
         elif isinstance(event, events.ConnectionTerminated):
             self.ended_at = time.monotonic()
+        elif isinstance(event, events.PingAcknowledged):
+            self.pings.add(event.uid)
+
+
+async def key_updates(proto, n):
+    """n updates, each with a PING; the number whose PING was
+    acknowledged."""
+    done = 0
+    for uid in range(n):
+        proto._quic.request_key_update()
+        proto._quic.send_ping(uid)
+        proto.transmit()
+        end = time.monotonic() + 1.0
+        while uid not in proto.pings and time.monotonic() < end:
+            await asyncio.sleep(0.005)
+        if uid not in proto.pings:
+            break
+        done += 1
+        await asyncio.sleep(0.1)
+    return done
 
 
 async def confirmed(q, limit):
@@ -194,9 +229,12 @@ async def as_client(args):
                 report(proto._quic, "failed", proto.cids, proto=proto)
                 return
             await confirmed(proto._quic, 1.0)
+            extra = []
+            if args.key_update:
+                extra.append(f"key-updates={await key_updates(proto, args.key_update)}")
             if args.wait_close is not None:
                 await wait_closed(proto, args.wait_close)
-            report(proto._quic, "completed", proto.cids, proto=proto)
+            report(proto._quic, "completed", proto.cids, extra, proto=proto)
         # leaving the context closes: APPLICATION_CLOSE, code 0 (review C1)
     except Exception as e:
         report(proto._quic if proto else None, "failed", proto.cids if proto else 0, [f"error={type(e).__name__}: {e}"])
@@ -240,6 +278,7 @@ def main():
     c = sub.add_parser("client")
     c.add_argument("port", type=int)
     c.add_argument("cafile")
+    c.add_argument("--key-update", type=int)
     s = sub.add_parser("server")
     s.add_argument("cert")
     s.add_argument("key")

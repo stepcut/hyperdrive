@@ -203,7 +203,7 @@ data SentPacket = SentPacket
   { sentNumber      :: !Word64
   , sentAt          :: !Time
   , sentAckEliciting :: !Bool
-  , sentKeyPhase    :: !(Maybe Bool)   -- ^ 1-RTT packets' key phase
+  , sentKeyGen      :: !(Maybe Word64) -- ^ 1-RTT packets' key generation; the Key Phase bit is its parity (part 6)
   } deriving (Eq, Show)
 
 nextPacketNumber :: Space -> Word64
@@ -222,10 +222,10 @@ maxAckOnly = 1000
 
 -- | A packet was sent with the next packet number. An ACK-only packet
 -- past the newest 'maxAckOnly' pushes the oldest one out.
-packetSent :: Time -> Bool -> Maybe Bool -> Space -> Space
-packetSent now eliciting phase sp =
+packetSent :: Time -> Bool -> Maybe Word64 -> Space -> Space
+packetSent now eliciting gen sp =
   let pn = spNext sp
-      sent = M.insert pn (SentPacket pn now eliciting phase) (spSent sp)
+      sent = M.insert pn (SentPacket pn now eliciting gen) (spSent sp)
       queued = if eliciting then spAckOnly sp else spAckOnly sp |> pn
       (ackOnly, sent') = case Seq.viewl queued of
         oldest :< rest | Seq.length queued > maxAckOnly -> (rest, M.delete oldest sent)

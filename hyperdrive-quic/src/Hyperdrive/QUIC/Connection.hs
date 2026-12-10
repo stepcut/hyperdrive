@@ -40,7 +40,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.Bits ((.&.))
 import Data.List (sortOn)
-import Data.Maybe (catMaybes, fromMaybe, isJust)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error
@@ -95,6 +95,10 @@ data Conn = Conn
   , cCloseSent     :: !Bool                  -- ^ it has gone at least once
   , cEntryDatagram :: !Bool                  -- ^ still in the datagram that closing was entered in
   , cAnswerCount   :: !Int                   -- ^ packets counted toward the closing state's answers
+  , cPreviousUntil :: !(Maybe Time)          -- ^ when the previous 1-RTT read keys go (part 6)
+  , cPhaseAcked    :: !(Maybe Time)          -- ^ when a packet of the current write generation was first acknowledged
+  , cLimitClose    :: !Bool                  -- ^ the confidentiality limit refused a packet: close after sending;
+                                             --   set and acted on in one step, never read once closing
   }
 
 ------------------------------------------------------------------------
@@ -141,7 +145,8 @@ blank role settings now path ours peer original spin = Conn
   , cClientHello = B.empty, cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
   , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cGotDone = False, cPing = False
   , cNow = now, cIdleFrom = now, cStarted = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
-  , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0 }
+  , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0
+  , cPreviousUntil = Nothing, cPhaseAcked = Nothing, cLimitClose = False }
 
 -- | A server connection. Its Initial keys come from the client's
 -- original Destination Connection ID, or after a Retry from the Retry's
@@ -287,8 +292,12 @@ step now input c
         -- closing sends only its close, from the packet path (part 4
         -- review E4); draining sends nothing
         when (cState c1 < Closing && not (any asksTls outs)) (send now)
+        -- after the Transmit, whose packets were sealed with the keys
+        -- the close discards (part 6, review 5)
         c2 <- get
-        unless (cState c2 == Ended) (deadline now)
+        when (cLimitClose c2 && cState c2 < Closing) (closeUs aeadLimitReached Nothing "confidentiality limit")
+        c3 <- get
+        unless (cState c3 == Ended) (deadline now)
     isPacket i = case i of
       PacketOpened {} -> True
       _ -> False
@@ -312,6 +321,33 @@ input' now input = case input of
   PacketUndecryptable _ _ -> do
     modify (\c -> c { cKeys = K.failedDecryption (cKeys c) })
     emit (Dropped Undecryptable)
+    c <- get
+    -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.6
+    -- # In addition to counting packets sent, endpoints MUST count the number
+    -- # of received packets that fail authentication during the lifetime of a
+    -- # connection.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.6
+    -- # If the total number of received packets that fail
+    -- # authentication within the connection, across all keys, exceeds the
+    -- # integrity limit for the selected AEAD, the endpoint MUST immediately
+    -- # close the connection with a connection error of type
+    -- # AEAD_LIMIT_REACHED and not process any more packets.
+    --
+    -- Read as decided in part 6 (2026-12-10): the close, then the
+    -- closing state, which processes nothing and answers with the close
+    -- as sealed, under the limit, so the key seals nothing more; not
+    -- stateless resets, which are the endpoint's, carry no code, and
+    -- none of eleven surveyed stacks sends here
+    -- (~/src/quic-survey/notes/step2-part6-aead-limit-survey.md).
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.6
+    -- # If a key update is not possible or
+    -- # integrity limits are reached, the endpoint MUST stop using the
+    -- # connection and only send stateless resets in response to receiving
+    -- # packets.
+    when (cState c < Closing && K.failedDecryptions (cKeys c) > csIntegrityLimit (cSettings c)) $
+      closeUs aeadLimitReached Nothing "integrity limit"
   PacketDropped r -> emit (Dropped r)
   PacketBuffered path t bs -> do
     c <- get
@@ -423,6 +459,16 @@ handshakeAt c
 -- # endpoints.
 expire :: Time -> S ()
 expire now = do
+  c0 <- get
+  -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.5
+  -- # After this period, old read keys and their corresponding secrets
+  -- # SHOULD be discarded.
+  case cPreviousUntil c0 of
+    Just t | cState c0 < Closing, now >= t -> do
+      let (keys', actions) = K.discardPrevious (cKeys c0)
+      modify (\c' -> c' { cKeys = keys', cPreviousUntil = Nothing })
+      mapM_ keyAction actions
+    _ -> pure ()
   c <- get
   -- both silent; the earlier one's reason, and on a tie the deadline's
   -- (sortOn is stable)
@@ -541,7 +587,7 @@ closePacket code phrase lvl = do
           (pn, pnLen) = numbered sp
           frames = encodeFrame (closeFrame code phrase lvl)
           payload = frames <> B.replicate (4 - pnLen - B.length frames) 0
-          sp' = S.packetSent (cNow c) False (if lvl == ApplicationSpace then Just phase else Nothing) sp
+          sp' = S.packetSent (cNow c) False (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) sp
       modify $ \c' -> (setSpace lvl sp' c')
         { cKeys = (if lvl == ApplicationSpace then K.sealed else id) (cKeys c') }
       pure (Just (Built lvl key pn pnLen (packetHeader c lvl phase pnLen pn) payload False))
@@ -623,7 +669,7 @@ deadline now = do
         _ -> Nothing
       timers
         | cState c >= Closing = [cEnd c]
-        | otherwise = [ackAt, idleAt c, handshakeAt c]
+        | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c]
   case [ t | Just t <- timers ] of
     [] -> pure ()
     ts -> emit (Deadline (minimum ts))
@@ -706,19 +752,40 @@ received now op payload c = do
   case S.receivePacket now (opNumber op) (any S.isAckEliciting frames) (spaceOf lvl c) of
     Duplicate -> Right Nothing
     Fresh sp -> do
+      -- the generation that sealed it, from the keys before 'opened'
+      let carrying = if lvl == ApplicationSpace then Just (K.generationOf (opGeneration op) (cKeys c)) else Nothing
       c1 <- if lvl == ApplicationSpace
               then case K.opened (opGeneration op) (opNumber op) (cKeys c) of
                      Left _ -> Left (Fail keyUpdateError Nothing "key update")
-                     Right (keys', actions) -> Right (c { cKeys = keys' }, map toOutput actions)
+                     Right (keys', actions) -> Right (rotated keys' c, map toOutput actions)
               else Right (c, [])
       let (c2, outs0) = c1
           c3 = setSpace lvl sp (firstServerInitial lvl c2)
-      (c4, outs) <- foldFrames lvl frames c3
+      (c4, outs) <- foldFrames lvl carrying frames c3
       Right (Just (c4, outs0 ++ outs))
   where
     toOutput a = case a of
       DeriveNext k -> DeriveNextKeys k
       Discard k -> KeysDiscard k
+    -- the read phase advanced: the previous keys go three PTOs after
+    -- this first packet under the new ones, re-armed by each update;
+    -- if the write phase advanced too (the peer started it), the new
+    -- generation has no acknowledgement yet
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.1
+    -- # An endpoint SHOULD
+    -- # retain old keys for some time after unprotecting a packet sent using
+    -- # the new keys.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.5
+    -- # An endpoint SHOULD retain old read keys for no more than three times
+    -- # the PTO after having received a packet protected using the new keys.
+    rotated keys' c'
+      | opGeneration op /= K.Next = c' { cKeys = keys' }
+      | otherwise =
+          c' { cKeys = keys'
+             , cPreviousUntil = Just (addDuration now (threePto c'))
+             , cPhaseAcked = if K.writeGeneration keys' /= K.writeGeneration (cKeys c') then Nothing else cPhaseAcked c' }
     -- a client takes the server's Source Connection ID from its first
     -- Initial (RFC 9000 Section 7.2)
     firstServerInitial lvl c'
@@ -726,14 +793,16 @@ received now op payload c = do
           c' { cPeerId = opScid op, cPeerKnown = True }
       | otherwise = c'
 
-foldFrames :: Level -> [Frame] -> Conn -> Either Stop (Conn, [Output])
-foldFrames lvl = go []
+-- | The frames in order; for 1-RTT, with the generation of the keys
+-- that sealed their packet.
+foldFrames :: Level -> Maybe Word64 -> [Frame] -> Conn -> Either Stop (Conn, [Output])
+foldFrames lvl carrying = go []
   where
     go acc [] c = Right (c, reverse acc)
-    go acc (f : fs) c = frame lvl f c >>= \(c', outs) -> go (reverse outs ++ acc) fs c'
+    go acc (f : fs) c = frame lvl carrying f c >>= \(c', outs) -> go (reverse outs ++ acc) fs c'
 
-frame :: Level -> Frame -> Conn -> Either Stop (Conn, [Output])
-frame lvl f c = case f of
+frame :: Level -> Maybe Word64 -> Frame -> Conn -> Either Stop (Conn, [Output])
+frame lvl carrying f c = case f of
   F.Padding _ -> Right (c, [])
   F.Ping -> Right (c, [])
   F.Ack _ _ ranges _ -> case S.ackReceived ranges (spaceOf lvl c) of
@@ -742,7 +811,18 @@ frame lvl f c = case f of
     -- # did not send as a connection error of type PROTOCOL_VIOLATION, if it
     -- # is able to detect the condition.
     Left _ -> Left (Fail protocolViolation (Just 0x02) "an ACK of a packet never sent")
-    Right (_, sp) -> Right (setSpace lvl sp c, [])
+    Right (acked, sp)
+      -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.2
+      -- # An endpoint that receives an acknowledgment that is carried in a
+      -- # packet protected with old keys where any acknowledged packet was
+      -- # protected with newer keys MAY treat that as a connection error of
+      -- # type KEY_UPDATE_ERROR.
+      | Just g <- carrying, any (\p -> maybe False (> g) (S.sentKeyGen p)) acked ->
+          Left (Fail keyUpdateError (Just 0x02) "an ACK under old keys of a packet under newer ones")
+      | otherwise ->
+          let gen = K.writeGeneration (cKeys c)
+              first = isNothing (cPhaseAcked c) && any (\p -> S.sentKeyGen p == Just gen) acked
+          in Right ((setSpace lvl sp c) { cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }, [])
   F.Crypto off d -> case S.cryptoReceived off d (spaceOf lvl c) of
     Left S.CryptoBufferExceeded -> Left (Fail cryptoBufferExceeded (Just 0x06) "CRYPTO past 16 KiB held")
     Left _ -> Left (Fail protocolViolation (Just 0x06) "CRYPTO past the end of a level TLS has left")
@@ -1051,6 +1131,7 @@ pad role bs
 -- something is owed: an ACK, CRYPTO, a server's HANDSHAKE_DONE.
 packet :: Time -> Level -> Int -> Bool -> S (Maybe Built)
 packet now lvl room cryptoAllowed = do
+  (allowed, needPing) <- if lvl == ApplicationSpace then confidentiality now else pure (True, False)
   c <- get
   let sp = spaceOf lvl c
   case K.writeKey lvl (cKeys c) of
@@ -1072,14 +1153,24 @@ packet now lvl room cryptoAllowed = do
               -- a Probe's PING at the highest level with keys; in an
               -- Initial only if it may be padded, as Initial CRYPTO
               -- (part 3.3c review C2)
-              ping = cPing c && cryptoAllowed && Just lvl == highestWritable c
+              -- and from three quarters of the confidentiality limit
+              -- until a packet of the generation is acknowledged, a PING
+              -- with each ACK: a side that only acknowledges would
+              -- otherwise never have one of its packets acknowledged,
+              -- and could never update (part 6)
+              ping = (cPing c && cryptoAllowed && Just lvl == highestWritable c)
+                     || (needPing && (isJust ack || done))
               pingBytes = if ping then encodeFrame F.Ping else B.empty
               afterFixed = frameRoom - B.length ackBytes - B.length pingBytes - B.length doneBytes
               (cryptoBytes, sp') =
                 if cryptoAllowed then cryptoFrames afterFixed sp else (B.empty, sp)
               frames = ackBytes <> pingBytes <> doneBytes <> cryptoBytes
               eliciting = done || ping || not (B.null cryptoBytes)
-          if frameRoom < 4 || B.null frames || afterFixed < 0 then pure Nothing else do
+          -- refused by the confidentiality limit: the close, if this
+          -- packet had anything to carry (not for the send loop's last
+          -- look, which finds nothing owed)
+          if not allowed then Nothing <$ unless (B.null frames) (modify (\c' -> c' { cLimitClose = True }))
+          else if frameRoom < 4 || B.null frames || afterFixed < 0 then pure Nothing else do
             -- = https://www.rfc-editor.org/rfc/rfc9001#section-5.4.2
             -- # To ensure that sufficient data is available for sampling, packets are
             -- # padded so that the combined lengths of the encoded packet number and
@@ -1087,13 +1178,83 @@ packet now lvl room cryptoAllowed = do
             -- # for header protection.
             let payload = frames <> B.replicate (4 - pnLen - B.length frames) 0
                 sp'' = (if isJust ack then S.ackSent else id)
-                         (S.packetSent now eliciting (if lvl == ApplicationSpace then Just phase else Nothing) sp')
+                         (S.packetSent now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) sp')
             modify $ \c' -> (setSpace lvl sp'' c')
               { cKeys = (if lvl == ApplicationSpace && isJust ack then K.ackSentInPhase else id)
                           ((if lvl == ApplicationSpace then K.sealed else id) (cKeys c'))
               , cSendDone = cSendDone c' && not done
               , cPing = cPing c' && not ping }
             pure (Just (Built lvl key pn pnLen header payload eliciting))
+
+-- | Before a 1-RTT packet: the key update at three quarters of the
+-- confidentiality limit, or at seven eighths, if an update cannot start,
+-- no packet: 'packet' then asks for the close after this step's sending
+-- (part 6). It gives whether the packet may be built, and whether it
+-- should elicit an ACK: past three quarters, with nothing of the
+-- generation acknowledged. The
+-- three-PTO wait is a SHOULD, so at seven eighths it is skipped rather
+-- than closing (review 1). A packet of the current generation must
+-- have been acknowledged for the first update too, a rule stricter than
+-- the MUST (review 6).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.1
+-- # An endpoint MUST NOT initiate a key update prior to having confirmed
+-- # the handshake (Section 4.1.2).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.1
+-- # An endpoint MUST NOT initiate a
+-- # subsequent key update unless it has received an acknowledgment for a
+-- # packet that was sent protected with keys from the current key phase.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.5
+-- # Endpoints SHOULD wait three times
+-- # the PTO before initiating a key update after receiving an
+-- # acknowledgment that confirms that the previous key update was
+-- # received.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.6
+-- # Endpoints MUST count the number of encrypted packets for each set of
+-- # keys.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.6
+-- # Endpoints MUST initiate a key update
+-- # before sending more protected packets than the confidentiality limit
+-- # for the selected AEAD permits.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.6
+-- # It is RECOMMENDED that endpoints immediately close the
+-- # connection with a connection error of type AEAD_LIMIT_REACHED before
+-- # reaching a state where key updates are not possible.
+--
+-- The close at seven eighths comes before that state; after it, the
+-- closing state, as for the integrity limit (in input').
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.6
+-- # If a key update is not possible or
+-- # integrity limits are reached, the endpoint MUST stop using the
+-- # connection and only send stateless resets in response to receiving
+-- # packets.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9001#section-6.6
+-- # If the total number of encrypted packets with the same key
+-- # exceeds the confidentiality limit for the selected AEAD, the endpoint
+-- # MUST stop using those keys.
+confidentiality :: Time -> S (Bool, Bool)
+confidentiality now = do
+  c <- get
+  let sealed = K.sealedInPhase (cKeys c)
+      limit = csConfidentialityLimit (cSettings c)
+      startAt = limit - limit `div` 4
+      closeAt = limit - limit `div` 8
+      waited = maybe False (\t -> now >= addDuration t (threePto c)) (cPhaseAcked c)
+  case K.startUpdate (cKeys c) of
+    Just (keys', actions)
+      | sealed >= startAt, cState c == Confirmed, isJust (cPhaseAcked c), waited || sealed >= closeAt -> do
+          modify (\c' -> c' { cKeys = keys', cPhaseAcked = Nothing })
+          mapM_ keyAction actions
+          pure (True, False)
+    _ | sealed >= closeAt -> pure (False, False)
+      | otherwise -> pure (True, sealed >= startAt && cState c == Confirmed && isNothing (cPhaseAcked c))
 
 -- | The next packet's number, and its encoded length from the largest
 -- acknowledged (RFC 9000 Section 17.1).

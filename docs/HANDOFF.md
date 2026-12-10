@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-10)
+# Handoff (updated 2026-12-10, after part 6)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -18,23 +18,21 @@ the weekly schedule (Mondays 06:00 UTC) or by hand
 ## Start here
 
 HTTP/1.1, HTTP/2 and TLS are built, hardened and benchmarked. **The
-main line is HTTP/3, inside QUIC step 2 (the handshake), with parts
-1-5 built.** Part 5 (2026-12-09/10) added the handshake's deadline
+main line is HTTP/3: QUIC step 2 (the handshake) is done, parts 1-6.**
+Part 5 (2026-12-09/10) added the handshake's deadline
 (`csHandshakeTimeout`, 10 s from creation, ended silently with
 `HandshakeTimeout`), tests pinning the precedence of errors, and a
-saturating clock (`Time.hs`); see "As built: part 5" in
-docs/quic-design.md. Between 2026-12-07 and 12-09 two independent
+saturating clock (`Time.hs`). Part 6 (2026-12-10) added key update both
+ways with the AEAD limits (`csConfidentialityLimit` 2^23,
+`csIntegrityLimit` 2^36), aioquic runs 11-12, and a connection-level
+differential against ngtcp2 (`test-ngtcp2/conn.c`, `ConnDiff.hs`); see
+"As built: part 5" and "As built: part 6" in docs/quic-design.md. Between 2026-12-07 and 12-09 two independent
 reviews were worked through; both are closed (below).
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
-1. **Part 6: key update** in both directions with the usage counters
-   (Q4). Plan it in docs/quic-design.md, have Fable review the plan,
-   then build. It includes a connection-level differential against
-   ngtcp2 over parts 5 and 6 (decided 2026-12-10; "Key update both
-   ways" in the parts list). Step 2 is then done.
-2. **Step 3: streams and flow control** (Q9, Q13). Q13's windows and
+1. **Step 3: streams and flow control** (Q9, Q13). Q13's windows and
    stream counts are already the core's defaults (87e8a42).
-3. Then step 4 loss recovery (NewReno, pacing, simulated network),
+2. Then step 4 loss recovery (NewReno, pacing, simulated network),
    step 5 the endpoint (routing, Version Negotiation, Retry, stateless
    reset), step 6 the UDP driver and interop runner, step 7 HTTP/3 and
    QPACK, step 8 benchmarks against Kazu's stack and tokio-quiche.

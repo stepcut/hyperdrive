@@ -1881,8 +1881,13 @@ it implements and tests, and has a mutant for every check.
    null packet protection, as ngtcp2's own tests do. The same packet
    sequences go to it and to our core, and the error code and frame
    type of each close are compared.
-   - **Key update (part 6):** the rules are mostly MUSTs with specific
-     errors, so a disagreement points at a bug.
+   - **Key update (part 6):** which keys open which packet, and whether
+     it is accepted, dropped or ends the connection. Not the error
+     codes: ngtcp2 never raises KEY_UPDATE_ERROR and drops those packets
+     instead (step 2 survey, Q2e), so our closes against its drops are
+     known disagreements, recorded like part 5's. (Corrected while
+     planning part 6: the first version of this note said a key
+     update disagreement points at a bug.)
    - **Precedence (part 5):** RFC 9000 does not say which of two errors
      in a packet or datagram wins, so a disagreement is a difference of
      choice. Each one is read and recorded, as the codec survey mode
@@ -5152,3 +5157,429 @@ The deadline (with `Just` 10 s unless said):
 - **Every mutant of `Connection.hs` and `Connection/Types.hs`** (157,
   the new ones included) run against the changed timers: all caught.
 - **Duvet:** §21.6 is implemented and tested in the snapshot.
+
+## Part 6: the plan (2026-12-10; revised after Fable's review)
+
+Key update in both directions with the usage limits (Q4, "Key update
+(RFC 9001 §6; Q4)" above). The rest of step 2 is built; this part
+closes the coverage audit's Q-4 and Q-5.
+
+Fable reviewed the draft (`~/src/quic-survey/fable-step2-part6-review.md`):
+the account of what is built is accurate; one error (the 7/8 close
+would have fired for a SHOULD), two test gaps, and nits. All are
+folded in below and marked "(review N)".
+
+### What is built already
+
+Part 1 built `Keys.hs`, and part 3 wired its read side into the
+connection:
+- **Choosing a key** by phase bit and recovered number (`chooseRead`,
+  §6.5): the previous keys below the current phase's lowest number,
+  the next keys otherwise, and none for the next keys until ours could
+  answer (`wNext` derived).
+- **A peer's update:** `opened Next` advances the read phase and, when
+  the peer started it, the write phase too, before any ACK is built
+  (§6.2). The old write key is freed at once, and the next generation
+  is asked for at once (`DeriveNext`; the shell answers within the
+  step, so no packet waits on a derivation, §6.3).
+- **KEY_UPDATE_ERROR** for §6.4's old keys above newer ones
+  (`OlderKeysAbove`) and §6.2's consecutive updates
+  (`ConsecutiveUpdate`, cleared by `ackSentInPhase`).
+- **Counting:** `kFailed` (every packet that failed to open, any level)
+  and `wSealed` (1-RTT packets sealed with the current write key),
+  both tested and mutated, neither read (audit Q-4).
+- **Writing:** only the current write key is used (`writeKey`), and
+  `startUpdate` exists but nothing calls it.
+- **Sent packets** record their key phase (`sentKeyPhase`, `Space.hs`),
+  unread (audit Q-5's related item).
+
+### What part 6 adds
+
+1. **The previous read keys freed three PTOs after the phase advanced**
+   (§6.5 SHOULD; audit Q-5). A new timer, `cPreviousUntil`, set when
+   `opened Next` succeeds (the first packet under the new keys: for an
+   update we started, the peer's first packet in the new phase, as
+   decided in survey Q2) and cleared when it fires. It is re-armed by
+   every successful `opened Next`: a second update frees the older
+   previous keys at once, and the new previous keys get their own three
+   PTOs. It is cleared on closing, draining and the end, whose key
+   discards already free `rPrevious`. It goes in `deadline`'s list
+   beside the ACK timer, and `expire` calls `K.discardPrevious` and
+   emits `KeysDiscard` without ending (review 7).
+2. **Starting an update** (§6.1). `startUpdate` is called before a
+   1-RTT packet is built, when all of these hold:
+   - the connection is `Confirmed` (§6.1 MUST);
+   - no update is under way (read and write phases equal) and the next
+     write key is derived (`startUpdate`'s own checks);
+   - a packet sent in the current write phase has been acknowledged.
+     §6.1's MUST asks this only of a subsequent update; we ask it of the
+     first too, one rule, stricter than the MUST (ngtcp2, quic-go and
+     neqo exempt the first; review 6);
+   - three PTOs have passed since that acknowledgement (§6.5 SHOULD;
+     but see item 3). The connection keeps `cPhaseAcked :: Maybe Time`,
+     set by the first ACK that newly acknowledges a packet of the
+     current write generation, cleared when the write phase advances
+     (ours or the peer's);
+   - `wSealed` has reached three quarters of the confidentiality limit
+     (Q4's decision).
+3. **The confidentiality limit** (§6.6): at seven eighths, if a MUST
+   blocks the update (not confirmed, no current-phase packet
+   acknowledged, next keys not derived, an update under way), the
+   connection closes with AEAD_LIMIT_REACHED (0x0f), as §6.6
+   recommends ("before reaching a state where key updates are not
+   possible"). If only the three-PTO wait blocks it, the update starts
+   anyway: the wait is a SHOULD, and RFC 9001 §6.5 says the cost of
+   skipping it is that packets "could" be discarded, better than a
+   close (review 1).
+   - **Where:** the check is per packet, in `packet` inside `send`, since
+     limit 8 leaves one packet between 3/4 and 7/8. Rather than close
+     from inside the send loop, `packet` refuses to build at 7/8 and
+     sets a flag that `step` turns into the close after `send`, so the
+     order of `Transmit`, `SealClose` and the write keys' `KeysDiscard`
+     is the ordinary one (review 5). The close itself is sealed with
+     the current key, still under the limit, so no key ever seals past
+     it.
+   - Only 1-RTT keys are counted. §6.6's confidentiality MUST covers
+     every key, but Initial and Handshake keys cannot reach 2^23 within
+     the 10 s handshake deadline; left out on purpose (quinn counts
+     them; review 9).
+4. **The integrity limit** (§6.6 MUST; audit Q-4): when `kFailed`
+   exceeds it, the connection closes at once with AEAD_LIMIT_REACHED
+   and processes no more packets (the closing state answers, it does
+   not process). Checked on `PacketUndecryptable` while `< Closing`.
+   Both limits compare with `>`: §6.6 says "exceeds" for each, and the
+   close comes on the packet that takes the count past the limit
+   (review 9).
+   A packet never tried (no key) still does not count (decided in
+   step 2: as picoquic; ngtcp2 counts it).
+5. **An ACK under old keys acknowledging a packet sent with newer ones**
+   (§6.2 MAY; Q4 chose to raise it): KEY_UPDATE_ERROR. The phase bit
+   cannot say "newer" once two updates have happened, so sent packets
+   record their write generation (`sentKeyGen :: Maybe Word64`,
+   replacing `sentKeyPhase`; the phase is its parity), `Keys` counts
+   generations (`rGen`, `wGen`), and the carrying packet's generation
+   is `rGen - 1`, `rGen` or `rGen + 1` for `Previous`, `Current`,
+   `Next`, counted from the keys before `K.opened` runs (after it, a
+   `Next` packet's generation is `rGen`); `K.opened` returns it, so
+   there is one place that knows (review 4). `frame` needs the
+   packet's generation, so `foldFrames` takes it. The error is strict:
+   some newly acknowledged packet has `sentKeyGen > carrying`. Only
+   newly acknowledged packets are checked: Space forgets acknowledged
+   packets and ACK-only packets past the newest 1000, so a repeat or
+   an ACK of a forgotten packet passes, which a MAY allows (review 8). A conforming peer
+   never trips it: it updates its send keys before acknowledging a
+   packet received under new ones (§6.2 MUST), whatever the network
+   reorders.
+6. **Citations** for what part 1 built and duvet does not yet record:
+   §6.1's "MUST retain old keys until it has successfully unprotected a
+   packet sent using the new keys" (`opened Next` is the only rotation
+   of the read keys), §6.2's two MUSTs (`advanceWrite` in `opened`),
+   §6.3's two sets of read keys and no timing signal (`installRead`,
+   `opened`'s `DeriveNext`), §6.4's "same or newer" (`writeKey`), and
+   §6.6's counting MUSTs.
+
+### Open questions (recommendations; for Fable, then the user)
+
+The survey of step 2 (`~/src/quic-survey/notes/step2-survey.md`, Q2,
+six servers) answers most of them; Fable may ask for a wider one.
+
+1. **Which limits, when the core does not know the suite?** The core
+   is never told the AEAD. RFC 9001 §6.6: AES-GCM 2^23 confidentiality,
+   2^52 integrity; ChaCha20-Poly1305 no practical confidentiality
+   limit, 2^36 integrity. We offer the two AES-GCM suites and ChaCha20.
+   - (a) **Recommended:** the smallest of each across our suites, for
+     every suite: 2^23 and 2^36, as `ConnSettings` fields
+     (`csConfidentialityLimit`, `csIntegrityLimit`) that tests shrink.
+     A ChaCha20 connection updates every 6.3 million packets instead of
+     never; that is one key derivation. msquic uses one integrity limit
+     for every suite.
+   - (b) The shell tells the core the suite with the 1-RTT keys, and
+     the core picks its limits. Exact, and a change to `TlsEvent` and
+     the shim.
+2. **Start an early update to exercise the path?** quinn starts one
+   after a random 10 to 1,000 packets and quic-go after 100, "to
+   exercise the key update mechanism"; ngtcp2, msquic and picoquic
+   update at the limit, s2n-quic and neqo at a margin before it, and
+   quiche, lsquic, haproxy and kazu-quic never (Fable checked the five
+   trees step 2's survey left out; two of eleven update early).
+   - **Recommended: no.** It costs every connection a derivation and
+     meets peers' bugs in production rather than in our tests; the
+     shell's tests and interop exercise both directions with small
+     limits instead.
+3. **Raise KEY_UPDATE_ERROR for an ACK under old keys (item 5)?** Q4
+   said yes. None of the six surveyed servers raises it as written
+   (quic-go raises a near variant). **Recommended: yes**, as decided:
+   a conforming peer cannot trip it, and it costs a generation number
+   per sent packet.
+4. **The three-PTO wait before an update: every update, or only after
+   a previous one?** §6.5 asks for it "after receiving an
+   acknowledgment that confirms that the previous key update was
+   received". **Recommended: every update**, counted from the first
+   acknowledgement in the current write phase: one rule, and the first
+   update comes near the limit anyway. We would be the strictest of the
+   eleven, which is harmless now that the wait never causes a close
+   (item 3, review 1).
+5. **Public types:** two new `ConnSettings` fields (question 1);
+   `SentPacket`'s field changes type (internal to `hyperdrive-quic`,
+   exported for tests). Your decision, as for every public type.
+
+### Tests at the core
+
+With `csConfidentialityLimit` and `csIntegrityLimit` shrunk:
+- **Starting:** (the conditions as revised: the first update also needs
+  an acknowledgement; the wait does not close) a confirmed server with limit 8 seals its seventh
+  packet under new keys and its sixth under the old: the Key Phase bit flips, the
+  old write key is freed and the next asked for. Not before
+  confirmation (a complete, unconfirmed client at the same count),
+  not without an acknowledgement in the current phase, not within three
+  PTOs of it (one at 2.99 PTO, one at 3), not while closing, and not a
+  second while the peer has not answered.
+- **Completing ours:** the peer's first packet in the new phase opens
+  with the next read keys; previous kept; freed at exactly three PTOs
+  later (`KeysDiscard` at the time, not a nanosecond before), and the
+  `Deadline` carries it.
+- **The confidentiality limit:** with no acknowledgement ever, the
+  update never starts, and the connection closes with
+  AEAD_LIMIT_REACHED at seven eighths (a test of our rule, stricter
+  than §6.1's MUST); no packet is sealed after the close with a count
+  at or past the limit. With an acknowledgement inside the three PTOs
+  at seven eighths, the update starts instead of the close (review 1).
+- **The integrity limit:** `limit` failures keep the connection open;
+  one more closes it with AEAD_LIMIT_REACHED; a following packet is
+  answered with the close, not processed. Drops without a key (no next
+  keys, a discarded level) do not count. Failures at every level count.
+- **An ACK under old keys:** after our update, a peer that has not
+  updated acknowledges our new-generation packet under the generation
+  before, which for us is `Current`, since our read phase has not
+  advanced: KEY_UPDATE_ERROR. This is the likeliest non-conforming
+  peer, and the only test that catches `rGen + 1` for `Current`
+  (review 3). A peer packet opened with the previous keys
+  acknowledging a new-phase packet is KEY_UPDATE_ERROR too; the same ACK of an old-phase packet is not; after
+  two updates (generations 0 and 2, the same phase bit) an ACK under
+  generation 1 of a generation-2 packet is caught, which the phase bit
+  alone would miss.
+- **Peer updates, both roles, through `step`:** new tests (the existing
+  ones are in `KeysTests`, on `Keys` alone, plus the `OlderKeysAbove`
+  close; review 2). A peer's `PacketOpened ... Next` advances both
+  phases, emits `DeriveNextKeys` and the old write key's `KeysDiscard`,
+  its ACK goes under the new write key, `ConsecutiveUpdate` closes
+  from the connection, and the previous keys' timer runs, re-armed by
+  a second update.
+- **While closing:** a peer's update is dropped (`NoKeysYet`, the next
+  keys freed on closing), not counted, and the close still answered
+  (review 10).
+- **A model test:** random sequences of peer updates, our updates
+  (small limit), reordered and lost packets, against a reference that
+  numbers generations and applies §6.1-§6.6 literally: every packet
+  opens with the generation that sealed it or is dropped, no key seals
+  past the limit, and the connection closes only for the reasons
+  above. Also on the write side (review 5): each generation seals at
+  most the limit; every 1-RTT packet's phase bit is its generation's
+  parity; no `OutPacket` or `SealClose` uses a key whose `KeysDiscard`
+  came earlier in the outputs.
+
+### Tests at the shell, and interop
+
+- **Two shells** (the harness of part 3.3), both roles initiating with
+  small limits: every datagram still reads back with the sender's keys
+  at the right generation, the key table shrinks back after three PTOs,
+  and a corrupted Key Phase bit is a failed decryption, not an update.
+- **aioquic:** its client calls `request_key_update()` after the
+  handshake and our server answers in the new phase; our client with a
+  small limit updates against aioquic's server. `scripts/aioquic-peer`
+  gains the option.
+
+### The differential against ngtcp2 (decided 2026-12-10)
+
+As in "Key update both ways" in the parts list: a C helper drives an
+ngtcp2 server connection with null packet protection (as ngtcp2's own
+tests do), and the same packet sequences go to it and to our core.
+- **Compared:** which generation opens each packet, and whether it is
+  accepted, dropped or ends the connection, and with which code.
+- **Feasible** (review): ngtcp2's tests drive a server with null
+  protection (`null_encrypt`, `null_hp_mask` in
+  `tests/ngtcp2_test_helper.c`; `setup_default_server` and
+  `test_ngtcp2_conn_key_update` in `tests/ngtcp2_conn_test.c`), and
+  which key opened a packet shows in its `log_printf`.
+- **Known disagreements, recorded not failed:**
+  - ngtcp2 never raises KEY_UPDATE_ERROR (it drops such packets);
+  - a packet with the other phase between the current phase's lowest
+    number and the largest received is a forced failure there, where
+    we try the next keys (and then raise `OlderKeysAbove`);
+  - ngtcp2 derives the next keys one PTO after an update is confirmed,
+    so a second peer update inside that PTO fails there and opens (or
+    is `ConsecutiveUpdate`) here;
+  - it frees old read keys at that point, we at three PTOs, so
+    old-key packets between one and three PTOs fail there and open
+    here;
+  - its integrity close is at `>=` the limit, ours past it, and it
+    counts packets with no key;
+  - an update it starts needs neither an acknowledgement nor a wait;
+  - part 5's precedence.
+
+  Any other disagreement is read and either fixed or added to the
+  known list with a reason.
+- **Built** behind the `ngtcp2` flag, run by
+  `scripts/differential-ngtcp2`, with a survey mode as the codecs' has.
+
+### Mutants
+
+Each condition of starting an update (confirmed, phase acknowledged,
+three PTOs, three quarters), the wait closing instead of being
+skipped at seven eighths, each limit's comparison (`>` and `>=`),
+the close's code, the previous keys' timer (not armed, armed at one
+PTO, not in `deadline`), the generation of the carrying packet
+(`rGen` for `Previous`, `rGen + 1` for `Current`), the timer not
+re-armed by a second update, and checking all acknowledged packets against
+the current generation rather than the carrying one.
+
+### Decided by the user (2026-12-10)
+
+The five recommendations, as Fable also advised: one pair of limits
+for every suite, 2^23 and 2^36, as `csConfidentialityLimit` and
+`csIntegrityLimit`; no early update; KEY_UPDATE_ERROR for an ACK under
+old keys; the three-PTO wait before every update, never a reason to
+close; `sentKeyGen` replacing `sentKeyPhase`.
+
+Later the same day, after a survey of eleven stacks
+(`~/src/quic-survey/notes/step2-part6-aead-limit-survey.md`) and
+Fable's review of the build: §6.6's "If a key update is not possible
+or integrity limits are reached, the endpoint MUST stop using the
+connection and only send stateless resets" is read as met by the close
+with AEAD_LIMIT_REACHED and then the closing state, which processes
+nothing and answers with the close as sealed under the limit, so the
+key seals nothing more. Stateless resets are the endpoint's (step 5),
+carry no code, and none of the eleven sends one here on purpose: six
+answer with the close (ngtcp2, quic-go, s2n-quic and kazu-quic the same
+octets, msquic and picoquic sealed again), neqo sends it once, and
+quinn's resets come from its handling of unknown connection IDs.
+
+### Not in part 6
+
+- Updates while closing or draining (§10.2.1 does not expect them;
+  part 4 frees the other keys).
+- Appendix B's higher limits for small packets.
+- The interop runner's `keyupdate` case: step 6.
+
+### As built: part 6 (2026-12-10)
+
+- **The core** (`Keys.hs`, `Connection.hs`, `Space.hs`,
+  `Connection/Types.hs`):
+  - `Keys` numbers its generations (`rGen`, `wGen`); `generationOf`
+    gives a packet's from the keys before `opened`, `writeGeneration`
+    the one each sent packet records (`sentKeyGen`, replacing
+    `sentKeyPhase`), and `canUpdate` the checks `startUpdate` makes.
+  - `csConfidentialityLimit` 2^23 and `csIntegrityLimit` 2^36, for
+    every suite, as decided.
+  - `confidentiality`, before each 1-RTT packet: the update at three
+    quarters once confirmed, a packet of the generation acknowledged
+    (`cPhaseAcked`) and three PTOs passed; at seven eighths the wait is
+    skipped, and if a MUST blocks the update the packet is refused and
+    `step` closes with AEAD_LIMIT_REACHED after sending (`cLimitClose`).
+  - The integrity limit: past it, the close, from `PacketUndecryptable`.
+  - The previous read keys' timer, `cPreviousUntil`, set by every
+    rotation, fired by `expire`, in `deadline`. Not cleared on closing,
+    draining or the end, as the plan said, but ignored there: `expire`
+    and `deadline` look at it only below Closing, and the keys it
+    would free are already gone.
+  - KEY_UPDATE_ERROR, frame type 0x02, for an ACK carried under a
+    generation older than a packet it newly acknowledges.
+  - Citations for what part 1 built (plan item 6), and §6's new rules.
+- **Found while building, not in the plan or the review:**
+  - **A side that only acknowledges could never update.** Its packets
+    are ACK-only, which are never acknowledged, so no packet of its
+    generation ever is (§6.1's condition), and it would close at seven
+    eighths: a client downloading for long enough. From three quarters
+    until a packet of the generation is acknowledged, each ACK it sends
+    carries a PING (`needPing`). Found by the two-shell test, where the
+    side that only answers closed.
+  - **The close at seven eighths fired with nothing to send.** The send
+    loop's last look for a packet, which finds nothing owed, reached
+    the check and set the close. `packet` now asks for the close only
+    when the refused packet had frames. Found by the test above; the
+    first mutant run had the "refused packet built" mutant surviving
+    for the same reason, now caught.
+- **Core tests** (all pass, 213 in the suite), `KeyUpdateTests`, 22:
+  ours (at three quarters; one more under the old keys inside the
+  wait, then the update at seven eighths; no acknowledgement, the
+  close; not before confirmation; the previous keys freed three PTOs
+  after the peer's first new-key packet; a side that only
+  acknowledges; an older generation's acknowledgement not counted;
+  after the peer's update, its generation's own acknowledgement; the
+  wait from the generation's first acknowledgement; the previous keys'
+  timer armed only by the update), the
+  peer's (both roles through `step`; consecutive; twice, the timer
+  re-armed; a forged flip keeps the next keys), the integrity limit
+  (exceeded, not reached; failures at every level; drops without a key
+  not counted), an ACK under old keys (the peer that has not updated,
+  review 3; an old packet's ACK accepted; under the previous keys; two
+  updates on, generation 2 under 1), while closing, and the model: a
+  conforming peer, random sends, ACKs, losses, held and late packets
+  and time, a packet opening only with its own generation's key, as an
+  AEAD would; checking the write side's invariants (review 5), that a
+  wrong key is tried only for a packet two or more generations old, and
+  that no packet of the current generation or newer is dropped; with
+  coverage required (two or more generations of ours in 30% of cases,
+  of the peer's in 20%, a late packet of an older generation in 2%).
+- **The shell:** `KeyUpdateShellTests`: each side starting updates
+  with limit 16 (at least twice; every datagram read back; four keys
+  left once quiet), and a Key Phase bit flipped in flight (a failed
+  decryption, then the datagram as sent opens). The harness reads a
+  packet sealed just before an update with the receiver's current read
+  key (`Harness.readBack`), only in an entry that updated the sender's
+  keys, before any packet of it read with the new key, and only if the
+  receiver's read generation is the one before. All 39 pass.
+- **aioquic:** runs 11 and 12. aioquic's client updates three times
+  with a PING each (`--key-update`); our server follows each (read and
+  write generation 3). Our client, limit 16, PINGs every 50 ms and
+  updates three times; aioquic ends in phase 1. The driver keeps the
+  first 1-RTT write key's secret and derives later generations from it
+  to read back packets sealed just before an update, exactly the
+  generation before the current one; a generation
+  rebuilt from its own secret has the wrong header-protection key
+  (§6.1: it is not updated), which the first attempt ran into. aioquic
+  keeps no previous keys and its report now takes the key phase as it
+  goes, since its close tears the keys down. All 17 runs pass.
+- **The differential against ngtcp2** (`test-ngtcp2/conn.c`,
+  `ConnDiff.hs`): a confirmed ngtcp2 server with stand-in protection
+  whose tag names the generation, and ours, read the same packets from
+  a peer that updates, holds packets and sends them late, flips a Key
+  Phase bit, acknowledges, and waits. ngtcp2 calls decrypt with the
+  current key even for a packet it has decided to fail unopened, so
+  its choice is read from its log. 2,000 scenarios agree or differ in
+  a known way; in a survey of 5,000, 71% agree to the end, and the
+  first disagreement of the rest is one of four known differences:
+  ngtcp2's next keys not yet derived within a PTO of an update (1,234),
+  its previous keys freed a PTO after confirmation (111), our
+  KEY_UPDATE_ERROR where it drops (108), and its previous keys kept
+  until its update is confirmed (2). None unexplained. Narrowed after
+  Fable's review: our KEY_UPDATE_ERROR is known only as the peer's
+  second update (frame type 0, the next keys tried), and for a packet
+  ngtcp2 fails unopened our outcome only taken, dropped or that close;
+  an error from ngtcp2's writing is the outcome where it happens. Three
+  differences the plan listed cannot occur in these scenarios: the
+  integrity boundary (both limits the maximum), an update ngtcp2 starts
+  (its max_encryption the maximum), and part 5's precedence (no long
+  headers). The survey after narrowing: none unexplained.
+- **Mutants:** 31 new (the 28 of the plan's list as built, the PING's
+  two, the close's last look), and 7 older ones rewritten where part 6
+  changed their lines: all 38 caught. After Fable's review, 3 more
+  (every acknowledgement restarting the wait; the timer re-armed by
+  every packet; the next keys' generation) and one rewritten: all
+  caught. Then every mutant of the files
+  part 6 touched (`Connection.hs`, `Connection/Types.hs`, `Keys.hs`,
+  `Space.hs`, `Time.hs`; 265): all caught.
+- **Duvet:** §6's rules as built and tested, except the MAYs not taken,
+  Appendix B, and §6's "MUST NOT send a TLS KeyUpdate message" (TLS's,
+  not the core's). §6.6's stateless-reset sentence is cited with the
+  reading decided above.
+- **Fable's review of the build**
+  (`~/src/quic-survey/fable-step2-part6-impl-review.md`): nothing
+  serious in the core; two test gaps (the wait from the first
+  acknowledgement; the timer armed only by the update), three harnesses
+  looser than they said (the differential's known differences, the
+  shell's and the interop's read-back), and nits: the model without
+  reordering, the close's key unchecked in `noAckCloses`, a guard for
+  `generationOf Previous` at generation 0, `cLimitClose`'s lifetime,
+  `readGeneration` and `currentRead`, and the doc points above. All
+  taken.

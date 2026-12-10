@@ -48,6 +48,7 @@ test-suite hyperdrive-quic-shell-tests
   other-modules:    ClosingShellTests
                     Harness
                     HandshakeTests
+                    KeyUpdateShellTests
                     ShellTests
   default-language: GHC2021
   ghc-options:      -threaded

@@ -84,6 +84,10 @@ data ConnSettings = ConnSettings
   , csHandshakeTimeout :: !(Maybe Duration)     -- ^ the handshake's deadline from the connection's creation
                                                 --   (T4, part 5): 10 s; 'Nothing' is none, 0 ends at once;
                                                 --   a deadline past the clock's last time is never
+  , csConfidentialityLimit :: !Word64           -- ^ 1-RTT packets one key may seal (RFC 9001 Section 6.6): 2^23,
+                                                --   AES-GCM's, for every suite; an update starts at 3/4 (part 6)
+  , csIntegrityLimit :: !Word64                 -- ^ packets that may fail to open in a connection: 2^36,
+                                                --   ChaCha20-Poly1305's, for every suite; one more closes
   } deriving (Eq, Show)
 
 -- | Q9's and Q13's values where the core has them, a server's. The
@@ -118,7 +122,9 @@ defaultConnSettings = ConnSettings
   , csAmplification = 3
   , csFlightCap = Nothing
   , csInitialRtt = milliseconds 333
-  , csHandshakeTimeout = Just (milliseconds 10000) }
+  , csHandshakeTimeout = Just (milliseconds 10000)
+  , csConfidentialityLimit = 2 ^ (23 :: Int)
+  , csIntegrityLimit = 2 ^ (36 :: Int) }
 
 -- | A server connection, from the endpoint's acceptance.
 data NewConn = NewConn

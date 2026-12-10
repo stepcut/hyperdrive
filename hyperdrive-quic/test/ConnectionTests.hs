@@ -201,7 +201,9 @@ settingsDefaults = defaultConnSettings === ConnSettings
   , csAmplification = 3                                                      -- RFC 9000 Section 8.1
   , csFlightCap = Nothing
   , csInitialRtt = milliseconds 333                                          -- RFC 9002 Section 6.2.2
-  , csHandshakeTimeout = Just (milliseconds 10000) }                         -- T4, part 5
+  , csHandshakeTimeout = Just (milliseconds 10000)                           -- T4, part 5
+  , csConfidentialityLimit = 8388608                                         -- 2^23: RFC 9001 Section 6.6, AES-GCM
+  , csIntegrityLimit = 68719476736 }                                         -- 2^36: ChaCha20-Poly1305
 
 ourParameters :: Property
 ourParameters =
