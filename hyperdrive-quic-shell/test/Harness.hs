@@ -123,6 +123,7 @@ data Setup = Setup
   , suClientScid   :: ByteString
   , suClientDcid   :: ByteString
   , suIdle         :: (Word64, Word64)     -- ^ the server's and the client's max_idle_timeout, ms; 0 is none
+  , suHandshake    :: Maybe Duration       -- ^ the server's handshake deadline; none by default
   } deriving (Show)
 
 defaultSetup :: Setup
@@ -130,7 +131,7 @@ defaultSetup = Setup
   { suCert = "ec", suServerGroups = "X25519", suClientGroups = "X25519", suSuites = Nothing
   , suCap = Nothing, suClientAlpn = Nothing
   , suServerId = B.replicate 8 0x11, suClientScid = B.replicate 8 0x33, suClientDcid = B.replicate 8 0x22
-  , suIdle = (0, 0) }
+  , suIdle = (0, 0), suHandshake = Nothing }
 
 serverConfigFor :: Setup -> IO ShellConfig
 serverConfigFor su = do
@@ -139,7 +140,7 @@ serverConfigFor su = do
   either (fail . show) pure =<< newShellConfig
     (defaultConfigSettings T.Server)
       { csCertificate = Just (cert, key), csGroups = Just (suServerGroups su), csCiphersuites = suSuites su }
-    (idleOf (fst (suIdle su))) { csFlightCap = suCap su }
+    (idleOf (fst (suIdle su))) { csFlightCap = suCap su, csHandshakeTimeout = suHandshake su }
 
 clientConfigFor :: Setup -> IO ShellConfig
 clientConfigFor su = either (fail . show) pure =<< newShellConfig
@@ -147,9 +148,11 @@ clientConfigFor su = either (fail . show) pure =<< newShellConfig
   (idleOf (snd (suIdle su))) { csAlpn = fromMaybe (csAlpn defaultConnSettings) (suClientAlpn su) }
 
 -- | A 10 ms initial RTT, so that closing and draining last 90-165 ms
--- of the fake clock rather than 3 s (part 4 review G8).
+-- of the fake clock rather than 3 s (part 4 review G8). No handshake
+-- deadline, as no idle timeout: 'flush' never meets one unless a test
+-- asks for it (part 5 review C4).
 testSettings :: ConnSettings
-testSettings = defaultConnSettings { csInitialRtt = milliseconds 10 }
+testSettings = defaultConnSettings { csInitialRtt = milliseconds 10, csHandshakeTimeout = Nothing }
 
 -- | The test settings with a max_idle_timeout. With none (the default),
 -- 'flush' never meets an idle timer.

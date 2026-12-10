@@ -2164,12 +2164,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    patterns known to be problematic without using them.
 
   SECTION: [Slowloris Attacks](#section-21.6)
-    TEXT[!SHOULD]:    QUIC deployments SHOULD provide mitigations for the Slowloris
-    TEXT[!SHOULD]:    attacks, such as increasing the maximum number of clients the server
-    TEXT[!SHOULD]:    will allow, limiting the number of connections a single IP address is
-    TEXT[!SHOULD]:    allowed to make, imposing restrictions on the minimum transfer speed
-    TEXT[!SHOULD]:    a connection is allowed to have, and restricting the length of time
-    TEXT[!SHOULD]:    an endpoint is allowed to stay connected.
+    TEXT[!SHOULD,implementation,test]:    QUIC deployments SHOULD provide mitigations for the Slowloris
+    TEXT[!SHOULD,implementation,test]:    attacks, such as increasing the maximum number of clients the server
+    TEXT[!SHOULD,implementation,test]:    will allow, limiting the number of connections a single IP address is
+    TEXT[!SHOULD,implementation,test]:    allowed to make, imposing restrictions on the minimum transfer speed
+    TEXT[!SHOULD,implementation,test]:    a connection is allowed to have, and restricting the length of time
+    TEXT[!SHOULD,implementation,test]:    an endpoint is allowed to stay connected.
 
   SECTION: [Stream Fragmentation and Reassembly Attacks](#section-21.7)
     TEXT[!SHOULD]:    QUIC deployments SHOULD provide mitigations for stream fragmentation

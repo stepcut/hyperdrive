@@ -39,6 +39,7 @@ import Control.Monad (forM_, unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.Bits ((.&.))
+import Data.List (sortOn)
 import Data.Maybe (catMaybes, fromMaybe, isJust)
 import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection.Types
@@ -86,6 +87,7 @@ data Conn = Conn
   , cPing          :: !Bool                  -- ^ a 'Probe''s PING still to send
   , cNow           :: !Time                  -- ^ the step's time
   , cIdleFrom      :: !Time                  -- ^ when the idle timer last restarted (RFC 9000 Section 10.1)
+  , cStarted       :: !Time                  -- ^ the connection's creation: the handshake's deadline counts from it (part 5)
   , cElicitingSent :: !Bool                  -- ^ an ack-eliciting packet sent since the last packet processed
   , cEnd           :: !(Maybe Time)          -- ^ when closing or draining ends
   , cEndReason     :: !(Maybe CloseReason)   -- ^ what 'Closed' will say
@@ -138,7 +140,7 @@ blank role settings now path ours peer original spin = Conn
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
   , cClientHello = B.empty, cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
   , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cGotDone = False, cPing = False
-  , cNow = now, cIdleFrom = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
+  , cNow = now, cIdleFrom = now, cStarted = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
   , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0 }
 
 -- | A server connection. Its Initial keys come from the client's
@@ -391,8 +393,27 @@ idleTimeout c =
 idleAt :: Conn -> Maybe Time
 idleAt c = addDuration (cIdleFrom c) <$> idleTimeout c
 
+-- | The handshake's deadline, while the handshake is not complete: a
+-- total from the connection's creation, which packets do not restart,
+-- so a peer that keeps the idle timer going cannot hold a handshake
+-- open (part 5; RFC 9000 Section 21.6). A client is held only to
+-- completion, not to HANDSHAKE_DONE, which nothing resends before
+-- loss recovery.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-21.6
+-- # QUIC deployments SHOULD provide mitigations for the Slowloris
+-- # attacks, such as increasing the maximum number of clients the server
+-- # will allow, limiting the number of connections a single IP address is
+-- # allowed to make, imposing restrictions on the minimum transfer speed
+-- # a connection is allowed to have, and restricting the length of time
+-- # an endpoint is allowed to stay connected.
+handshakeAt :: Conn -> Maybe Time
+handshakeAt c
+  | cState c < Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
+  | otherwise = Nothing
+
 -- | The timers that have passed: closing's or draining's end, or the
--- idle timeout, which closes silently.
+-- idle timeout or the handshake's deadline, which close silently.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
 -- # If a max_idle_timeout is specified by either endpoint in its
@@ -403,10 +424,13 @@ idleAt c = addDuration (cIdleFrom c) <$> idleTimeout c
 expire :: Time -> S ()
 expire now = do
   c <- get
+  -- both silent; the earlier one's reason, and on a tie the deadline's
+  -- (sortOn is stable)
+  let timers = sortOn fst [ (t, r) | (Just t, r) <- [(handshakeAt c, HandshakeTimeout), (idleAt c, IdleTimeout)] ]
   case cState c of
     st | st == Closing || st == Draining, Just e <- cEnd c, now >= e ->
            end (fromMaybe IdleTimeout (cEndReason c))
-       | st < Closing, Just t <- idleAt c, now >= t -> end IdleTimeout
+       | st < Closing, (t, r) : _ <- timers, now >= t -> end r
        | otherwise -> pure ()
 
 -- | The connection's end: every key freed (review G7), then 'Closed'
@@ -590,7 +614,7 @@ enterDraining reason = do
     emit (DrainingUntil until')
 
 -- | The earliest timer: closing's or draining's end; otherwise the ACK
--- timer and the idle timeout.
+-- timer, the idle timeout and the handshake's deadline.
 deadline :: Time -> S ()
 deadline now = do
   c <- get
@@ -599,7 +623,7 @@ deadline now = do
         _ -> Nothing
       timers
         | cState c >= Closing = [cEnd c]
-        | otherwise = [ackAt, idleAt c]
+        | otherwise = [ackAt, idleAt c, handshakeAt c]
   case [ t | Just t <- timers ] of
     [] -> pure ()
     ts -> emit (Deadline (minimum ts))

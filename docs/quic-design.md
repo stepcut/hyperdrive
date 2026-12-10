@@ -4817,3 +4817,318 @@ audit listed the disagreement.
   bit, given 1-RTT packets with both spin values: every 1-RTT packet
   they send carries their own bit.
 - **Mutants:** a constant 0 and a constant 1; both caught.
+
+## Part 5: the plan (2026-12-09; revised after Fable's review and a survey)
+
+Part 5 was to be "the failure paths, each with its code; the precedence
+of errors" (step 2's tests, item 5), with the handshake deadline that
+part 4 left to it ("Not in part 4"). Fable reviewed the first draft
+(`~/src/quic-survey/fable-step2-part5-review.md`: 3 errors, 9 concerns,
+7 gaps, 6 suggestions), and the four questions were then put to the
+eleven surveyed servers (`~/src/quic-survey/notes/step2-part5-survey.md`).
+Both are folded in below; the user agreed to the four answers
+(2026-12-09).
+
+### What was checked first (2026-12-09)
+
+Most of the failure paths were built in part 3, and tested and mutated
+there or in the coverage audit's follow-ups (2026-12-08). Fable
+checked each test and mutant named here:
+
+| Failure | Code | Test | Mutant |
+|---|---|---|---|
+| TLS alert `a` | 0x0100 + a | `alerts` | yes |
+| TLS failure without an alert | 0x0128 | `alerts`; shell `provideRefused` (audit SH-1) | yes |
+| No ALPN in common | 0x0178 | `tlsChecks` | yes |
+| The client's parameters invalid, or not matching the IDs | TRANSPORT_PARAMETER_ERROR | `tlsChecks` (4 cases) | yes |
+| CRYPTO in 1-RTT after TLS is freed | 0x010a | `oneRttCrypto` | yes |
+| CRYPTO left unread when TLS moves on | PROTOCOL_VIOLATION | `cryptoCloses` | yes |
+| HANDSHAKE_DONE or NEW_TOKEN from a client | PROTOCOL_VIOLATION | `refused` | yes |
+| Reserved bits set | PROTOCOL_VIOLATION | `reservedBits` | yes |
+| A key update the keys refuse | KEY_UPDATE_ERROR | `keyUpdate` | yes |
+| An oversized flight | taken whole | `prop_quicLongFlight` (hyperdrive-tls, audit TLS-Q1) | yes |
+
+§6.2's other two KEY_UPDATE_ERROR cases and the AEAD limits (audit Q-4,
+Q-5) are part 6's. Missing `quic_transport_parameters` (0x016d) is
+covered by the mapping `cryptoError a` for every alert (`alerts`); a
+real 0x016d needs a ClientHello AWS-LC's client cannot send, and the
+scripted TLS the step 2 plan meant to use for it was dropped in part
+3.3 (review S4).
+
+Not built: **the handshake deadline.** With Q13's 30 s idle timeout in
+the defaults (87e8a42), a peer that goes silent is ended, but one that
+keeps sending valid Initials (a PING every few seconds) restarts the
+idle timer for ever without finishing the handshake. RFC 9000 §21.6:
+
+> QUIC deployments SHOULD provide mitigations for the Slowloris
+> attacks, such as [...] restricting the length of time an endpoint is
+> allowed to stay connected.
+
+### What the survey found (2026-12-09)
+
+Eleven servers, each from its pinned source with file:line evidence:
+- **A total deadline from the connection's creation:** quic-go (10 s,
+  besides a 5 s handshake idle timer), Kazu's quic (10 s, fixed),
+  s2n-quic (10 s), lsquic (10 s, stretched to 30 s once a Handshake
+  packet arrives), picoquic (30 s), HAProxy (`timeout client-hs`, one
+  setting for TCP and QUIC, none unless set).
+- **An idle-style timer only,** reset by every packet: msquic (10 s
+  while handshaking), quinn (30 s), neqo (30 s). These are what the
+  PING attack defeats. quiche's core has none; tokio-quiche and ngtcp2
+  have a total deadline that is off by default.
+- **At the deadline:** silent in quic-go, Kazu's quic, s2n-quic,
+  msquic, lsquic, picoquic and HAProxy; a CONNECTION_CLOSE in ngtcp2
+  (INTERNAL_ERROR, sent by the application) and tokio-quiche
+  (APPLICATION_ERROR).
+- **0:** "none" only in msquic; "at once" in ngtcp2, s2n-quic, lsquic
+  and tokio-quiche; "the default" in quic-go and picoquic. T4's
+  `timeoutHandshake` on TCP reads 0 as at once too
+  (`deadlineFrom`, `hyperdrive-server/src/Hyperdrive/Server/Timer.hs`).
+- **Start and end:** every deadline starts when the connection is
+  created for the accepted Initial, so none counts a Retry round trip,
+  and ends when the handshake completes (at a server, also its
+  confirmation).
+- **A peer's CONNECTION_CLOSE in an Initial before completion:** acted
+  on by all eleven, at the Initial and Handshake levels alike (most
+  drain; lsquic and picoquic drop the connection at once; msquic and
+  neqo send one close back). None comments on forgery.
+
+### The handshake deadline (decided 2026-12-09)
+
+- **Setting:** `csHandshakeTimeout :: Maybe Duration` in `ConnSettings`,
+  `Just` 10 s by default. `Nothing` is none (tests); `Just 0` ends at
+  once, as T4's 0 does on TCP. The endpoint (step 5) gives it `Just`
+  T4's `timeoutHandshake`, so TCP and QUIC share one setting and one
+  meaning of 0 (question 2; review C6).
+- **Counted from** the core's creation: the `Time` given to `newConn`
+  or `newClient`, when the endpoint accepted the Initial (question 3).
+  That is the QUIC form of TCP's "from the accept's clock" (789f411).
+  The core keeps it as `cStarted`. After a Retry (step 5), the core is
+  made for the Initial that carries the token, so the deadline does
+  not count the Retry round trip; the token's own validity (Q7, 10 s)
+  bounds that leg (review C7). A client's starts at `newClient`, Retry
+  included.
+- **Ends when** the handshake completes (`Complete`; a server goes on
+  to `Confirmed` in the same step), for both roles. A client is not
+  held to HANDSHAKE_DONE, which nothing retransmits before step 4: a
+  lost one would otherwise end a working client (review C3; quic-go
+  does the same).
+- **When it passes** while still handshaking and not closing: the
+  connection ends silently (question 1), as an idle timeout does: `end
+  HandshakeTimeout`, every key freed and the spaces emptied (part 4,
+  L-6), `Closed HandshakeTimeout` and `ToEndpoint ConnClosed`. The
+  shell frees TLS at any `Closed` already (`Shell.hs`, L-6).
+- **Why silent:** RFC 9000 has no error code for a timeout (§20.1); its
+  idle timeout, the same kind of end, is silent (§10.1); §10.2's
+  immediate close is for protocol violations and the application's
+  closes; and in the attack case the peer is the one the deadline is
+  for. Seven of the nine surveyed servers with a deadline end
+  silently. A real but slow client learns of it from step 5's
+  stateless reset, and until step 5 from its own idle timeout (review
+  S2). (The first draft also argued that a close in an Initial is
+  padded to 1200 octets; a server's is not, review E2.)
+- **`HandshakeTimeout`** joins `CloseReason` (`Connection/Types.hs`),
+  as `docs/quic-interface.hs` and the spike already have it. Nothing
+  outside the core takes `CloseReason` apart with a `case`, so no other
+  package changes (review G6). Step 5's count of handshakes in progress
+  (Q7) must also end at `Closed HandshakeTimeout` (review S3).
+- **Timers:** `deadline` includes it while `cState c < Complete`;
+  `expire` checks it with the idle timeout. When both have passed by a
+  late `Timeout`, the reason is the earlier one's (review C8). In
+  closing or draining only their own end counts, as now.
+- **Settings elsewhere:** the shell harness's `testSettings` sets
+  `Nothing`, as it sets no idle timeout, so `flush` never meets it
+  (review C4); a test that wants the deadline sets it. The interop
+  driver keeps the default; its runs finish well inside 10 s.
+
+### The precedence of errors, as the code has it (review C1, S1)
+
+Per packet, in order: the connection's state (closing answers through
+`closingPacket`, draining drops); a discarded level; the reserved bits;
+the whole payload's decoding (the first frame `decodeFrames` refuses,
+including a frame not permitted in the packet type, wins over every
+frame's meaning); the duplicate number (so a duplicate that does not
+decode still closes, review C9); a 1-RTT key update; then each frame's
+meaning in order, a peer's CONNECTION_CLOSE and our refusals alike. At
+the Initial level every refusal is `Dropped ForgeableInitial`, while a
+peer's CONNECTION_CLOSE is acted on (question 4). Per datagram: packets
+in order, TLS's answer to each packet's `TlsProvide` before the next
+packet is admitted (part 3, E1). Once closing starts, the rest of its
+entry datagram is neither counted nor answered (part 4, S6).
+
+### Tests at the core
+
+Precedence, each over one step:
+- **The meaning of frames, in order:** a confirmed server given a
+  1-RTT packet of HANDSHAKE_DONE then NEW_TOKEN closes with frame type
+  0x1e; the other order with 0x07 (`foldFrames`' order; in a Handshake
+  packet the decoder would refuse both, review C1).
+- **Decoding before meaning:** 1-RTT NEW_TOKEN then an unknown frame
+  type 0x1f closes with FRAME_ENCODING_ERROR and type 0x1f (review C1).
+- **A refused frame after CRYPTO:** a Handshake packet of CRYPTO then a
+  STREAM frame closes with PROTOCOL_VIOLATION and type 0x0a, and gives
+  TLS nothing (review C2).
+- **A refused meaning after CRYPTO:** a Handshake packet of CRYPTO then
+  an ACK of a packet never sent closes with PROTOCOL_VIOLATION and type
+  0x02, and gives TLS nothing (review G3).
+- **The same in an Initial:** dropped (`ForgeableInitial`), nothing
+  given to TLS, the `Deadline` unchanged.
+- **A failed Initial, then a valid Handshake packet:** the Initial
+  dropped, the Handshake packet processed.
+- **A close, then more in the same datagram** (review E1): the first
+  packet's error closes; the later packets are not answered (a
+  malformed one is `Dropped AfterClose`); the close's code is
+  unchanged; in the next datagram the answers come as closing gives
+  them.
+- **A duplicate that does not decode closes** (review C9), one more
+  case in the `duplicate` test.
+- **A server drains on an Initial CONNECTION_CLOSE** (review G2;
+  `drainingEarly` is the client's), with CRYPTO before the close given
+  to TLS nothing.
+
+The deadline (with `Just` 10 s unless said):
+- A server hearing nothing: open at 9.999 s, ended at exactly 10 s,
+  `Closed HandshakeTimeout`, nothing sent, every key freed.
+- A server given a valid Initial PING every second: an ACK sent for
+  each (review S6), open at 9.999 s, ended silently at 10 s. The idle
+  timer alone would never end it.
+- Completed at 9 s: no deadline after; open at 11 s.
+- A client in `Complete` without HANDSHAKE_DONE: open past 10 s
+  (review C3).
+- Closing at 9 s, with the default 333 ms initial RTT (so closing ends
+  after 10 s): no `HandshakeTimeout` at 10 s (review G7).
+- A packet arriving in the step at the deadline is not processed: the
+  deadline is checked first (review G7).
+- Both timers past by one late `Timeout`, idle shorter: `IdleTimeout`
+  (review C8).
+- `Nothing`: no deadline, the idle timeout ends it; `Just 0`: ended at
+  the first step after creation.
+- `silentPeer` moves to a confirmed server, so it still checks Q13's
+  30 s idle default by behaviour (review G1): open at 29.999 s, ended
+  at 30 s with `IdleTimeout`.
+- The defaults pinned: `Just` 10 s.
+- The `Deadline` output: the earliest of the deadline, the idle timeout
+  and the ACK timer while handshaking.
+
+### Tests at the shell
+
+- **TLS's verdict on one packet before the next packet's error**
+  (review E3): one datagram of two Handshake packets sealed with the
+  client's keys, as `provideRefused` (audit SH-1) builds them: the
+  first completes a flight TLS refuses, the second carries NEW_TOKEN.
+  Closed with 0x0128, frame type 6; the second packet `Dropped
+  AfterClose`; one close sent.
+- **A client that stops after its first flight** is ended at the
+  deadline, and TLS is freed (a regression check: the shell frees TLS
+  at every `Closed`, review S5).
+
+### Mutants
+
+- The deadline never passes; passes at the idle timeout's time;
+  counted from the last packet rather than the creation; `>=` written
+  `>`; still armed after completion (`< Confirmed` for `< Complete`,
+  caught by the client in `Complete`); checked while closing; checked
+  after the input rather than before.
+- `deadline` without the handshake timer.
+- `Just 0` read as none, and `Nothing` as at once.
+- The default not 10 s.
+- `end IdleTimeout` in place of `end HandshakeTimeout`; the later
+  timer's reason when both have passed.
+- An Initial's CONNECTION_CLOSE dropped as forgeable (review G2).
+
+### Not in part 5
+
+- An invalid Retry token (INVALID_TOKEN, Q7): step 5, which makes
+  Retries.
+- Handshakes in progress per endpoint and per address (Q7), ended by
+  `Closed HandshakeTimeout` too: step 5.
+- AEAD limits, the previous keys' discard and §6.2's other
+  KEY_UPDATE_ERROR cases (audit Q-4, Q-5): part 6.
+
+### Decided by the user (2026-12-09)
+
+1. **Silent at the deadline**, as the idle timeout.
+2. **`Just` 10 s by default, `Nothing` for none, 0 at once**, shared
+   with TCP's `timeoutHandshake` through the endpoint.
+3. **Counted from the core's creation**, ending at completion for both
+   roles.
+4. **A peer's CONNECTION_CLOSE in an Initial is acted on** (draining),
+   as all eleven surveyed servers do. RFC 9000 §21.1.1.3 accepts that
+   an attacker who sees the client's first Initial can end a handshake
+   ("by replacing or racing Initial packets"); refusing the close would
+   only hold a client's legitimate early abort until the deadline.
+
+### As built: part 5 (2026-12-09)
+
+- **The core** (`Connection.hs`, `Connection/Types.hs`):
+  - `csHandshakeTimeout :: Maybe Duration`, `Just` 10 s by default;
+    `cStarted`, the `Time` given to `newConn` or `newClient`;
+    `HandshakeTimeout` in `CloseReason`.
+  - `handshakeAt` arms the deadline while `cState c < Complete`.
+    `expire` checks it with the idle timeout and ends with the earlier
+    one's reason, the deadline's on a tie (the two sorted, stably);
+    `deadline` includes it. §21.6 is cited at `handshakeAt` and at the
+    test with Initial PINGs.
+  - `addDuration` and `milliseconds` (`Time.hs`) saturate: a deadline
+    past the clock's last time is never, where it used to wrap to one
+    in the past and end the connection at once (a peer's
+    max_idle_timeout can be 2^62 - 1 ms). From Fable's review below.
+- **Core tests** (all pass, 191 in the suite):
+  - "the precedence of errors (part 5)" in `ConnectionTests`: the
+    frames' meaning in order (1-RTT HANDSHAKE_DONE then NEW_TOKEN, and
+    the reverse), decoding before meaning (FRAME_ENCODING_ERROR 0x1f),
+    a refused frame after CRYPTO (PROTOCOL_VIOLATION 0x0a and 0x02, TLS
+    given nothing), the same in an Initial (dropped, the `Deadline`
+    still the creation's 10 s), a failed Initial then a valid
+    Handshake packet, and a close then more in its datagram (one
+    `SendClose`, `AfterClose`, then two answers in the next datagram).
+    The `duplicate` test gains the duplicate that does not decode.
+  - "the handshake's deadline (part 5)" in `ClosingTests`: the eight
+    deadline tests of the plan, `Deadline` while handshaking, and a
+    server draining on its client's Initial CONNECTION_CLOSE (built on
+    a server with Initial keys only: with Handshake keys installed,
+    CRYPTO at the Initial level is "past the end of a level TLS has
+    left" and drops the Initial, which is why the first attempt at
+    this test failed).
+  - `silentPeer` now checks Q13's 30 s on a confirmed server.
+  - From Fable's review: a client still handshaking ended at 10 s; the
+    deadline counted from the creation when the first step comes at
+    0.5 s; `Just maxBound` never ends; the idle timer, still armed, not
+    checked while closing or draining (each entered at 4 s, idle due at
+    5 s, ended at closing's end); a max_idle_timeout of 2^62 - 1 ms
+    never ends; and the Initial PINGs test checks that each answer
+    holds an ACK, not only that there are nine.
+- **The shell:** `testSettings` has no deadline, and `Setup` gains
+  `suHandshake` for a test that wants one. Two tests in
+  `HandshakeTests`: TLS's verdict on one packet before the next
+  packet's error (0x0128, frame type 6, the NEW_TOKEN packet
+  `AfterClose`), and a client that stops after its first flight
+  (ended at 10 s on the fake clock, TLS and keys freed). The shell's
+  suites and the aioquic interop (15 runs, with the default deadline)
+  pass.
+- **Mutants:** thirteen new ones, all caught. "Checked after the
+  input" cannot be one line; its mutant is instead the step that
+  processes a packet after the end (`if ended` written `if False`),
+  caught by the packet at the deadline. Three older mutants pointed
+  at the rewritten `expire` and the settings' last line: the idle
+  timeout's `>=` one is now the new shared one, the "closes silently"
+  one moved to the shared guard, and the initial RTT's lost its brace;
+  the last two are caught. I first judged "checked while closing"
+  (`st < Closing` written `st < Ended`) equivalent, since the deadline
+  is never armed past `Complete`; Fable found it is not, because the
+  idle timer is, and no test had a `Timeout` in closing after the idle
+  time and before closing's end. It is restored, with that test, beside
+  `cState c /= Complete` (the deadline armed while confirmed, closing
+  or draining).
+- **Fable's review of the build** (`~/src/quic-survey/fable-step2-part5-impl-review.md`):
+  nothing serious; two test gaps (the mutant above, and no client
+  ended at the deadline, so a server-only deadline passed), one minor
+  (the creation against the first step), the wrapping clock, and
+  nits: the tie's reason in the comment, `expire`'s timers as a guard
+  like the one above it, and this section's wording. All seven taken,
+  with eight new or rewritten mutants (the closing one, a server-only
+  deadline, the two saturations, and the four on the rewritten guard),
+  all eight caught; core 191 and shell 36 tests pass.
+- **Every mutant of `Connection.hs` and `Connection/Types.hs`** (157,
+  the new ones included) run against the changed timers: all caught.
+- **Duvet:** §21.6 is implemented and tested in the snapshot.

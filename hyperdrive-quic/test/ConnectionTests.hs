@@ -41,7 +41,7 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
   , testGroup "opened"
     [ testProperty "the packet number recovered from the largest received" (once packetNumber)
     , testProperty "reserved bits: an Initial dropped, a Handshake packet closes" (once reservedBits)
-    , testProperty "a duplicate is dropped before its frames" (once duplicate)
+    , testProperty "a duplicate is dropped before its frames' meaning, not their decoding" (once duplicate)
     , testProperty "CRYPTO goes to TLS in order, once" (once crypto)
     , testProperty "an ACK of a packet never sent: an Initial dropped whole, a Handshake packet closes" (once ackUnsent)
     , testProperty "frames a server refuses, and NEW_TOKEN at a client" (once refused)
@@ -49,6 +49,14 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "a key update error in 1-RTT closes" (once keyUpdate)
     , testProperty "after the end, packets are dropped" (once afterEnd)
     , testProperty "by default, a silent peer's connection ends after Q13's 30 s (L-7)" (once silentPeer)
+    ]
+  , testGroup "the precedence of errors (part 5)"
+    [ testProperty "the frames' meaning in order: the first refused frame's type" (once meaningInOrder)
+    , testProperty "the whole packet decoded before any frame's meaning" (once decodingFirst)
+    , testProperty "a frame refused after CRYPTO: closed, TLS given nothing" (once refusedAfterCrypto)
+    , testProperty "the same in an Initial: dropped, TLS given nothing, no timer moved" (once initialAfterCrypto)
+    , testProperty "a failed Initial, then a valid Handshake packet in the datagram" (once failedThenValid)
+    , testProperty "a close, then more in the same datagram: neither counted nor answered" (once closeThenMore)
     ]
   , testGroup "keys and the handshake"
     [ testProperty "a server's first Handshake packet validates and discards Initial keys" (once firstHandshake)
@@ -192,7 +200,8 @@ settingsDefaults = defaultConnSettings === ConnSettings
   , csAckDelay = milliseconds 20                                             -- Q11
   , csAmplification = 3                                                      -- RFC 9000 Section 8.1
   , csFlightCap = Nothing
-  , csInitialRtt = milliseconds 333 }                                        -- RFC 9002 Section 6.2.2
+  , csInitialRtt = milliseconds 333                                          -- RFC 9002 Section 6.2.2
+  , csHandshakeTimeout = Just (milliseconds 10000) }                         -- T4, part 5
 
 ourParameters :: Property
 ourParameters =
@@ -336,7 +345,12 @@ reservedBits =
 duplicate :: Property
 duplicate =
   let (_, outs) = feed [ opened InitialSpace 0 [Crypto 0 (B.pack [1])], opened InitialSpace 0 [Crypto 1 (B.pack [2])] ] server
-  in conjoin [ provided outs === [(InitialSpace, B.pack [1])], dropped outs === [DuplicatePacket] ]
+      -- decoding comes before the duplicate check: an authenticated
+      -- duplicate that does not decode is the peer's own doing (part 5,
+      -- review C9)
+      (_, outsH) = feed [ opened HandshakeSpace 0 [Ping], opened HandshakeSpace 0 [Ping, Stream 0 0 (B.pack [1]) False] ] serverHs
+  in conjoin [ provided outs === [(InitialSpace, B.pack [1])], dropped outs === [DuplicatePacket]
+             , closedWith outsH === Just protocolViolation ]
 
 crypto :: Property
 crypto =
@@ -427,17 +441,101 @@ afterEnd =
     confirmedClosing = fst (feed [onConfirmed [Ping], Shutdown 0 B.empty] serverDone)
     confirmedEnded = fst (step (addDuration t0 (milliseconds 20000)) Timeout confirmedClosing)
 
--- nothing heard after t0, and no handshake timeout yet (part 5): the
--- default idle timeout ends it, silently
+-- confirmed at t0, nothing heard after: the default idle timeout ends
+-- it, silently (before confirmation the handshake's deadline comes
+-- first: part 5)
 silentPeer :: Property
 silentPeer =
-  let (still, _) = step (addDuration t0 (milliseconds 29999)) Timeout serverHs
-      (ended, outs) = step (addDuration t0 (milliseconds 30000)) Timeout serverHs
+  let (still, _) = step (addDuration t0 (milliseconds 29999)) Timeout serverDone
+      (ended, outs) = step (addDuration t0 (milliseconds 30000)) Timeout serverDone
   in conjoin
        [ connState still =/= Ended
        , connState ended === Ended
        , [ r | Closed r <- outs ] === [IdleTimeout]
        , [ () | Transmit _ _ <- outs ] === [] ]
+
+------------------------------------------------------------------------
+-- The precedence of errors (part 5; docs/quic-design.md, "The
+-- precedence of errors, as the code has it")
+
+-- | The close we sealed: its code and frame type.
+closeOf :: [Output] -> Maybe (TransportError, Word64)
+closeOf outs = case [ (TransportError e, ft) | SealClose (OutDatagram ps) <- outs, p <- ps
+                                             , Right fs <- [decodeFrames OneRtt (outPayload p)]
+                                             , ConnectionClose e (Just ft) _ <- fs ] of
+  x : _ -> Just x
+  [] -> Nothing
+
+-- | Frames that decode are refused for their meaning in order: the
+-- first refused frame's type is the close's (in a Handshake packet the
+-- decoder would refuse both, which tests the decoder, not the order).
+meaningInOrder :: Property
+meaningInOrder = conjoin
+  [ closeOf (snd (feed [onConfirmed [HandshakeDone, NewToken (B.pack [1])]] serverDone)) === Just (protocolViolation, 0x1e)
+  , closeOf (snd (feed [onConfirmed [NewToken (B.pack [1]), HandshakeDone]] serverDone)) === Just (protocolViolation, 0x07) ]
+
+-- | A frame the decoder refuses anywhere in the packet wins over an
+-- earlier frame refused for its meaning.
+decodingFirst :: Property
+decodingFirst =
+  let payload = encodeFrames [NewToken (B.pack [1])] <> B.pack [0x1f]
+      (_, outs) = feed [PacketOpened path (Opening ApplicationSpace 0 Current 0x40 (ConnectionId B.empty)) payload] serverDone
+  in closeOf outs === Just (frameEncodingError, 0x1f)
+
+-- | CRYPTO, then a frame refused: by the decoder (a STREAM frame, not
+-- permitted in a Handshake packet), or for its meaning (an ACK of a
+-- packet never sent). Either closes, and TLS is given nothing.
+refusedAfterCrypto :: Property
+refusedAfterCrypto =
+  let (_, outsD) = feed [opened HandshakeSpace 0 [Crypto 0 (B.pack [1]), Stream 0 0 (B.pack [2]) False]] serverHs
+      (_, outsM) = feed [opened HandshakeSpace 0 [Crypto 0 (B.pack [1]), Ack 0 0 [(0, 0)] Nothing]] serverHs
+  in conjoin
+       [ closeOf outsD === Just (protocolViolation, 0x0a), provided outsD === []
+       , closeOf outsM === Just (protocolViolation, 0x02), provided outsM === [] ]
+
+-- | In an Initial, which anyone can forge: dropped whole, TLS given
+-- nothing, and no timer moved (the handshake's deadline is still the
+-- earliest, from the connection's creation).
+initialAfterCrypto :: Property
+initialAfterCrypto =
+  let (c, outs) = feed [opened InitialSpace 0 [Crypto 0 (B.pack [1]), Stream 0 0 (B.pack [2]) False]] server
+  in conjoin
+       [ dropped outs === [ForgeableInitial], provided outs === [], closeOf outs === Nothing
+       , connState c === Handshaking
+       , [ t | Deadline t <- outs ] === [addDuration t0 (milliseconds 10000)] ]
+
+-- | The datagram's Initial is dropped, its Handshake packet processed:
+-- the first Handshake packet validates and discards the Initial keys.
+failedThenValid :: Property
+failedThenValid =
+  let (c, outs) = feed [ DatagramArrived path 1200
+                       , opened InitialSpace 0 [Ack 0 0 [(0, 0)] Nothing]
+                       , opened HandshakeSpace 0 [Ping] ] serverHs
+  in conjoin
+       [ dropped outs === [ForgeableInitial], closeOf outs === Nothing
+       , connState c === Handshaking
+       , discarded outs === [KeyId 1, KeyId 2] ]
+
+-- | The first packet's error closes. The rest of that datagram is
+-- neither counted nor answered (part 4, S6): a packet that does not
+-- decode is dropped, one that does is silent, and the close's code is
+-- unchanged. The next datagram's packets are answered, the first and the
+-- second (part 4's answers at 1, 2, 4, 8).
+closeThenMore :: Property
+closeThenMore =
+  let (c, outs) = feed [ DatagramArrived path 1200
+                       , opened HandshakeSpace 0 [HandshakeDone]
+                       , opened HandshakeSpace 1 [NewToken (B.pack [1])]
+                       , opened HandshakeSpace 2 [Ping] ] serverHs
+      (_, outs') = feed [ DatagramArrived path 1200, opened HandshakeSpace 3 [Ping], opened HandshakeSpace 4 [Ping] ] c
+      sends o = length [ () | SendClose _ <- o ]
+  in conjoin
+       [ closeOf outs === Just (protocolViolation, 0x1e)
+       , length [ () | SealClose _ <- outs ] === 1
+       , sends outs === 1
+       , dropped outs === [AfterClose]
+       , connState c === Closing
+       , sends outs' === 2 ]
 
 ------------------------------------------------------------------------
 -- Keys and the handshake

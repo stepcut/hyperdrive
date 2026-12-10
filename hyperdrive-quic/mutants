@@ -1136,13 +1136,9 @@ why: only the first ack-eliciting packet after a receipt restarts the idle timer
 - when (any bEliciting built && not (cElicitingSent c)) $
 + when (any bEliciting built) $
 
-why: the idle timeout ends the connection at its time
-- | st < Closing, Just t <- idleAt c, now >= t -> end IdleTimeout
-+ | st < Closing, Just t <- idleAt c, now > t -> end IdleTimeout
-
-why: the idle timeout closes silently (RFC 9000 Section 10.1)
-- | st < Closing, Just t <- idleAt c, now >= t -> end IdleTimeout
-+ | st < Closing, Just t <- idleAt c, now >= t -> enterClosing (TransportCode noError 0) B.empty
+why: the idle timeout and the handshake's deadline close silently (RFC 9000 Section 10.1; part 5)
+- | st < Closing, (t, r) : _ <- timers, now >= t -> end r
++ | st < Closing, (t, r) : _ <- timers, now >= t -> enterClosing (TransportCode noError 0) B.empty
 
 why: Deadline is the earliest timer
 - ts -> emit (Deadline (minimum ts))
@@ -1263,8 +1259,8 @@ why: before validation, three times what was received (RFC 9000 Section 8.1)
 + , csAmplification = 4
 
 why: the RTT before any sample: 333 ms (RFC 9002 Section 6.2.2)
-- , csInitialRtt = milliseconds 333 }
-+ , csInitialRtt = milliseconds 300 }
+- , csInitialRtt = milliseconds 333
++ , csInitialRtt = milliseconds 300
 
 why: a datagram's size counts each packet's 16-octet tag
 - datagramSize (OutDatagram ps) = sum [ B.length (outHeader p) + B.length (outPayload p) + 16 | p <- ps ]
@@ -1343,3 +1339,77 @@ why: the client may open Q9's 100 request streams
 why: and Q9's 8 unidirectional streams
 - , tpInitialMaxStreamsUni = 8 }
 + , tpInitialMaxStreamsUni = 3 }
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: the handshake's deadline never passes (part 5)
+-   | cState c < Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
++   | False = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
+
+why: the deadline counted from the last packet, not the connection's creation: Initial PINGs would hold a handshake open (part 5)
+-   | cState c < Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
++   | cState c < Complete = addDuration (cIdleFrom c) <$> csHandshakeTimeout (cSettings c)
+
+why: a client held to HANDSHAKE_DONE, not to completion (part 5 review C3)
+-   | cState c < Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
++   | cState c < Confirmed = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
+
+why: Just 0 read as none (part 5: 0 ends at once, as T4's on TCP)
+-   | cState c < Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
++   | cState c < Complete = addDuration (cStarted c) <$> (csHandshakeTimeout (cSettings c) >>= \d -> if d == Duration 0 then Nothing else Just d)
+
+why: Nothing read as at once (part 5: Nothing is none)
+-   | cState c < Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
++   | cState c < Complete = Just (maybe (cStarted c) (addDuration (cStarted c)) (csHandshakeTimeout (cSettings c)))
+
+why: the deadline ends after, not at, its time (part 5)
+- | st < Closing, (t, r) : _ <- timers, now >= t -> end r
++ | st < Closing, (t, r) : _ <- timers, now > t -> end r
+
+why: the deadline's end given the idle timeout's reason (part 5)
+- (handshakeAt c, HandshakeTimeout)
++ (handshakeAt c, IdleTimeout)
+
+why: when both timers have passed, not the earlier one's reason (part 5 review C8)
+- let timers = sortOn fst [
++ let timers = id [
+
+why: the idle timer checked while closing or draining: only their end counts (part 5 review, finding 1)
+- | st < Closing, (t, r) : _ <- timers, now >= t -> end r
++ | st < Ended, (t, r) : _ <- timers, now >= t -> end r
+
+why: the handshake's deadline a server's alone: a client may handshake forever (part 5 review, finding 2)
+-   | cState c < Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
++   | cRole c == Server && cState c < Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
+
+why: the deadline armed after completion: while confirmed, closing or draining (part 5)
+-   | cState c < Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
++   | cState c /= Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
+
+why: a packet in the step at the deadline processed (the timers are checked first; part 5 review G7)
+-       if ended then when (isPacket input) (emit (Dropped AfterClose)) else do
++       if False then when (isPacket input) (emit (Dropped AfterClose)) else do
+
+why: the Deadline output without the handshake's deadline (part 5)
+-         | otherwise = [ackAt, idleAt c, handshakeAt c]
++         | otherwise = [ackAt, idleAt c]
+
+why: a client's CONNECTION_CLOSE in an Initial dropped as forgeable (part 5, question 4: acted on, as every surveyed server does)
+-       Left (PeerClosed reason) -> enterDraining reason
++       Left (PeerClosed reason) -> if lvl == InitialSpace then emit (Dropped ForgeableInitial) else enterDraining reason
+
+file: src/Hyperdrive/QUIC/Connection/Types.hs
+
+why: the handshake's deadline by default 10 s (part 5, T4)
+-   , csHandshakeTimeout = Just (milliseconds 10000) }
++   , csHandshakeTimeout = Just (milliseconds 30000) }
+
+file: src/Hyperdrive/QUIC/Time.hs
+
+why: a time past the clock's last wraps to one in the past: a huge timeout ends at once (part 5 review, finding 4)
+- Time (if d > maxBound - t then maxBound else t + d)
++ Time (t + d)
+
+why: a huge max_idle_timeout in nanoseconds wraps (part 5 review, finding 4)
+- Duration (if ms > maxBound `div` 1000000 then maxBound else ms * 1000000)
++ Duration (ms * 1000000)

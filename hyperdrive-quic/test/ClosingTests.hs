@@ -45,6 +45,7 @@ closingTests = testGroup "Connection: closing, draining, idle (step 2, part 4)"
   , testGroup "draining"
     [ testProperty "the peer's close: every key goes, nothing is sent, packets refused" (once draining)
     , testProperty "from the handshake, on an Initial" (once drainingEarly)
+    , testProperty "a server too, on a client's Initial, CRYPTO before the close not given to TLS (part 5, question 4)" (once serverDrainsEarly)
     , testProperty "frames before the close in its packet are not acted on (G7)" (once closeFirst)
     ]
   , testGroup "the end"
@@ -56,6 +57,20 @@ closingTests = testGroup "Connection: closing, draining, idle (step 2, part 4)"
     , testProperty "not restarted by a packet not processed: undecryptable, dropped, at a discarded level, a forged Initial (coverage audit Q-7)" (once notProcessed)
     , testProperty "during the handshake, our value alone" (once idleHandshake)
     , testProperty "expiry closes silently" (once idleExpiry)
+    , testProperty "not checked while closing or draining: only their end counts (part 5 review, finding 1)" (once idleClosing)
+    , testProperty "a max_idle_timeout of 2^62 - 1 ms is never: time saturates (part 5 review, finding 4)" (once idleHuge)
+    ]
+  , testGroup "the handshake's deadline (part 5)"
+    [ testProperty "a silent server: open at 9.999 s, ended silently at 10 s, every key freed" (once handshakeSilent)
+    , testProperty "Initial PINGs each second, each acknowledged: still ended at 10 s" (once handshakePings)
+    , testProperty "completed at 9 s: no deadline after it" (once handshakeCompleted)
+    , testProperty "a client complete without HANDSHAKE_DONE: not ended" (once handshakeClient)
+    , testProperty "a client still handshaking: ended silently at 10 s" (once handshakeClientEnded)
+    , testProperty "counted from the creation, not the first step" (once handshakeCreation)
+    , testProperty "closing at 9 s: closing's end, not the deadline" (once handshakeClosing)
+    , testProperty "a packet in the step at the deadline is not processed" (once handshakeFirst)
+    , testProperty "both timers past by one Timeout: the earlier one's reason" (once handshakeEarlier)
+    , testProperty "Nothing is none; 0 ends at once; one past the clock's last time is never" (once handshakeSettings)
     ]
   , testProperty "Deadline is the earliest timer" (once deadlines)
   , testProperty "the spin bit, disabled: the connection's random bit on every 1-RTT packet, the peer's ignored (RFC 9000 Section 17.4)" (once spinBit)
@@ -479,6 +494,26 @@ closeFirst =
        , counterexample "CRYPTO given to TLS" (null [ () | TlsProvide {} <- outs ])
        , counterexample "something sent" (transmits outs === 0) ]
 
+-- | A server drains on its client's Initial CONNECTION_CLOSE, which
+-- anyone who saw the client's first Initial could forge (RFC 9000
+-- Section 21.1.1.3 accepts that; all eleven surveyed servers act on
+-- it: part 5, question 4).
+serverDrainsEarly :: Property
+serverDrainsEarly =
+  let -- Initial keys only, so CRYPTO at the Initial level is TLS's to read
+      initialOnly = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
+                              (fst (newConn (settings 30000) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid False False))))
+      (c, outs) = feed [opened InitialSpace 0 [Crypto 0 "x", ConnectionClose 0x0a (Just 0) "no"]] initialOnly
+      -- and the same CRYPTO alone is given to TLS: the close is what
+      -- stops it above
+      (_, alone) = feed [opened InitialSpace 0 [Crypto 0 "x"]] initialOnly
+  in conjoin
+       [ connState c === Draining
+       , [ t | DrainingUntil t <- outs ] === [at threePto]
+       , counterexample "CRYPTO given to TLS" (null [ () | TlsProvide {} <- outs ])
+       , [ l | TlsProvide l _ <- alone ] === [InitialSpace]
+       , transmits outs === 0 ]
+
 drainingEarly :: Property
 drainingEarly =
   let (c, outs) = feed [opened InitialSpace 0 [ConnectionClose 0x128 (Just 6) "no"]] client
@@ -610,12 +645,158 @@ idleExpiry =
        , discarded outs === [KeyId 5, KeyId 6]
        , connState c === Ended ]
 
+-- | Closing or draining at 4 s ends three PTOs later; the idle timer,
+-- due at 5 s and still armed, is not checked.
+idleClosing :: Property
+idleClosing =
+  let s = serverDoneWith 5000 0
+      (cl, _) = feedAt (at 4000) [Shutdown 0 B.empty] s
+      (dr, _) = feedAt (at 4000) (datagram ApplicationSpace 0 [ConnectionClose 0x100 Nothing "bye"]) s
+      (cl', clOuts) = feedAt (at 5000) [Timeout] cl
+      (dr', drOuts) = feedAt (at 5000) [Timeout] dr
+      ending = at (4000 + threePtoConfirmed)
+  in conjoin
+       [ connState cl' === Closing, closed clOuts === []
+       , connState dr' === Draining, closed drOuts === []
+       , closed (snd (feedAt ending [Timeout] cl')) === [ClosedByUs (ApplicationCode 0) B.empty]
+       , closed (snd (feedAt ending [Timeout] dr')) === [ClosedByPeer (ApplicationCode 0x100) "bye"] ]
+
+idleHuge :: Property
+idleHuge =
+  let huge = 2 ^ (62 :: Int) - 1
+      (c, outs) = feedAt (Time (maxBound - 1)) [Timeout] (serverDoneWith huge huge)
+  in conjoin
+       [ addDuration t0 (Duration maxBound) === Time maxBound
+       , addDuration t0 (Duration 1) === Time 1000000001
+       , milliseconds (maxBound `div` 1000000) === Duration (maxBound `div` 1000000 * 1000000)
+       , milliseconds (maxBound `div` 1000000 + 1) === Duration maxBound
+       , closed outs === [], connState c === Confirmed ]
+
+------------------------------------------------------------------------
+-- The handshake's deadline (part 5)
+
+-- | A server with the default idle timeout (30 s) and the default
+-- deadline (10 s), its client's address validated.
+handshaking :: Conn
+handshaking = serverWith 30000 True
+
+handshakeSilent :: Property
+handshakeSilent =
+  let (still, _) = feedAt (at 9999) [Timeout] handshaking
+      (c, outs) = feedAt (at 10000) [Timeout] handshaking
+  in conjoin
+       [ connState still === Handshaking
+       , closed outs === [HandshakeTimeout]
+       , [ () | ToEndpoint ConnClosed <- outs ] === [()]
+       , sealed outs === [], transmits outs === 0, sends outs === 0
+       , discarded outs === [KeyId 1, KeyId 2, KeyId 3, KeyId 4]
+       , connState c === Ended ]
+
+-- | Each Initial processed restarts the idle timer and is acknowledged,
+-- but the deadline counts from the connection's creation.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-21.6
+-- # QUIC deployments SHOULD provide mitigations for the Slowloris
+-- # attacks, such as increasing the maximum number of clients the server
+-- # will allow, limiting the number of connections a single IP address is
+-- # allowed to make, imposing restrictions on the minimum transfer speed
+-- # a connection is allowed to have, and restricting the length of time
+-- # an endpoint is allowed to stay connected.
+handshakePings :: Property
+handshakePings =
+  let s0 = serverWith 30000 False
+      (s9, outs) = foldl (\(c, o) k -> let (c', o') = feedAt (at (k * 1000)) (datagram InitialSpace k [Ping]) c in (c', o ++ o'))
+                         (s0, []) [1 .. 9]
+      (still, _) = feedAt (at 9999) [Timeout] s9
+      (c, end') = feedAt (at 10000) [Timeout] s9
+      acks = [ () | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps
+                  , Right fs <- [decodeFrames OneRtt (outPayload p)], any isAck fs ]
+      isAck f = case f of
+        Ack {} -> True
+        _ -> False
+  in conjoin
+       [ transmits outs === 9, length acks === 9
+       , connState still === Handshaking
+       , closed end' === [HandshakeTimeout], transmits end' === 0
+       , connState c === Ended ]
+
+handshakeCompleted :: Property
+handshakeCompleted =
+  let (s, _) = feedAt (at 9000) [ opened HandshakeSpace 0 [Ping]
+                                , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+                                      , TlsDone hq (clientParams 0) ] ] handshaking
+      (c, outs) = feedAt (at 11000) [Timeout] s
+  in conjoin [ connState s === Confirmed, closed outs === [], connState c === Confirmed ]
+
+-- | A client is held to completion, not to HANDSHAKE_DONE, which
+-- nothing resends before loss recovery.
+handshakeClient :: Property
+handshakeClient =
+  let (c, outs) = feedAt (at 10000) [Timeout] clientComplete
+  in conjoin [ connState clientComplete === Complete, closed outs === [], connState c === Complete ]
+
+handshakeClientEnded :: Property
+handshakeClientEnded =
+  let (still, _) = feedAt (at 9999) [Timeout] client
+      (c, outs) = feedAt (at 10000) [Timeout] client
+  in conjoin
+       [ connState still === Handshaking
+       , closed outs === [HandshakeTimeout], transmits outs === 0
+       , connState c === Ended ]
+
+-- | Created at t0, its first step at 0.5 s: still ended at 10 s.
+handshakeCreation :: Property
+handshakeCreation =
+  let c0 = fst (newConn (settings 30000) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False))
+      (s, _) = feedAt (at 500) [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]] c0
+      (still, _) = feedAt (at 9999) [Timeout] s
+      (c, outs) = feedAt (at 10000) [Timeout] s
+  in conjoin [ connState still === Handshaking, closed outs === [HandshakeTimeout], connState c === Ended ]
+
+-- | Closing at 9 s ends three PTOs later (the default initial RTT, so
+-- after 10 s): the deadline is not checked while closing.
+handshakeClosing :: Property
+handshakeClosing =
+  let (s, _) = feedAt (at 9000) [Shutdown 0 B.empty] handshaking
+      (c, outs) = feedAt (at 10000) [Timeout] s
+  in conjoin [ connState s === Closing, closed outs === [], connState c === Closing ]
+
+-- | The timers are checked before the input: a packet in the step at
+-- the deadline is not processed.
+handshakeFirst :: Property
+handshakeFirst =
+  let (c, outs) = feedAt (at 10000) [opened HandshakeSpace 0 [Ping]] handshaking
+  in conjoin [ closed outs === [HandshakeTimeout], dropped outs === [AfterClose], connState c === Ended ]
+  where dropped outs = [ r | Dropped r <- outs ]
+
+-- | A late Timeout that finds both passed gives the earlier one's
+-- reason.
+handshakeEarlier :: Property
+handshakeEarlier = conjoin
+  [ closed (snd (feedAt (at 20000) [Timeout] (serverWith 5000 True))) === [IdleTimeout]
+  , closed (snd (feedAt (at 20000) [Timeout] (serverWith 15000 True))) === [HandshakeTimeout] ]
+
+handshakeSettings :: Property
+handshakeSettings =
+  let none = (settings 30000) { csHandshakeTimeout = Nothing }
+      start st = fst (newConn st t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False))
+      (c, _) = feedAt (at 10000) [Timeout] (start none)
+      (_, idle) = feedAt (at 30000) [Timeout] (start none)
+      (_, now) = feedAt t0 [Timeout] (start (settings 30000) { csHandshakeTimeout = Just (milliseconds 0) })
+      (h, _) = feedAt (at 10000) [Timeout] (start (settings 30000) { csHandshakeTimeout = Just (Duration maxBound) })
+  in conjoin
+       [ connState c === Handshaking, connState h === Handshaking
+       , closed idle === [IdleTimeout]
+       , closed now === [HandshakeTimeout] ]
+
 ------------------------------------------------------------------------
 -- Deadline
 
 deadlines :: Property
 deadlines =
   let s = serverDoneWith 5000 0
+      -- handshaking: the deadline, before the idle timeout
+      (_, o0) = feedAt (at 100) [opened HandshakeSpace 0 [Ping]] handshaking
       -- a 1-RTT ACK owed at +20 ms, before the idle timeout
       (s1, o1) = feed [opened ApplicationSpace 0 [Ping]] s
       (_, o2) = feed [Shutdown 0 B.empty] s1
@@ -623,7 +804,8 @@ deadlines =
       -- its end is the only timer
       (_, o3) = feedAt (at 1000) [Shutdown 0 B.empty] (serverDoneWith 1000 0)
   in conjoin
-       [ lastDeadline o1 === Just (at 20)
+       [ lastDeadline o0 === Just (at 10000)
+       , lastDeadline o1 === Just (at 20)
        , lastDeadline o2 === Just (at threePtoConfirmed)
        , lastDeadline o3 === Just (at (1000 + threePtoConfirmed))
        , counterexample "one Deadline a step" (length (deadlinesOf o1) === 1) ]

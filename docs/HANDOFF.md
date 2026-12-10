@@ -1,0 +1,337 @@
+# Handoff (updated 2026-12-10)
+
+Read this first, then `git log`. It is committed with part 5
+(2026-12-10); keep it current as each step lands.
+It is a snapshot of where things stand, not a history: the history is
+in `git log` and in each design note's "As built" and "Decided by the
+user" sections.
+
+**Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
+faster than warp/Kazu Yamamoto's stack and with stronger evidence of
+spec conformance. Branch `rfc9110-core`, pushed through c5144fb;
+the commit after it (QUIC step 2 part 5, with this file) is local
+until the user says to push. CI (`.github/workflows`) runs `nix flake
+check` on every push (about 26-30 min); its mutation job runs only on
+the weekly schedule (Mondays 06:00 UTC) or by hand
+(`workflow_dispatch`).
+
+## Start here
+
+HTTP/1.1, HTTP/2 and TLS are built, hardened and benchmarked. **The
+main line is HTTP/3, inside QUIC step 2 (the handshake), with parts
+1-5 built.** Part 5 (2026-12-09/10) added the handshake's deadline
+(`csHandshakeTimeout`, 10 s from creation, ended silently with
+`HandshakeTimeout`), tests pinning the precedence of errors, and a
+saturating clock (`Time.hs`); see "As built: part 5" in
+docs/quic-design.md. Between 2026-12-07 and 12-09 two independent
+reviews were worked through; both are closed (below).
+
+**Next, in order** (the plan is "Order of work" in docs/quic-design.md):
+1. **Part 6: key update** in both directions with the usage counters
+   (Q4). Plan it in docs/quic-design.md, have Fable review the plan,
+   then build. Step 2 is then done.
+2. **Step 3: streams and flow control** (Q9, Q13). Q13's windows and
+   stream counts are already the core's defaults (87e8a42).
+3. Then step 4 loss recovery (NewReno, pacing, simulated network),
+   step 5 the endpoint (routing, Version Negotiation, Retry, stateless
+   reset), step 6 the UDP driver and interop runner, step 7 HTTP/3 and
+   QPACK, step 8 benchmarks against Kazu's stack and tokio-quiche.
+
+**Other candidates the user has been offered (2026-12-09):**
+- Repository cleanup (surveyed 2026-12-10, awaiting the user's
+  decision): remove the pre-2026 code no build refers to
+  (`hyperdrive/`, `hyperdrive-core/`, `hyperdrive-parser-abnf/`,
+  `attic/`, `experiments/`, `Test/`, the root `Setup.hs`); add
+  `dist-ticky/` to `.gitignore`; the `tls` dev shell in `flake.nix`
+  names `scripts/tls-spike`, deleted in 22905d5 (remove the shell or
+  fix the comment); refresh `README.md`. Keep `spike/` (cited by
+  hyperdrive-tls and the QUIC plan) and the root `LICENSE`.
+- Re-measure HTTP/1.1, HTTP/2 and TLS against warp: the last timings
+  are from 2026-11-30, and about 20 commits since then added copies,
+  holds and checks (timings: ask first).
+- The open performance items below.
+- A new blind review of `hyperdrive-semantics` against the RFCs
+  (`docs/independent-review/prepare`; the last was 2026-11-17, and the
+  API has changed since: `HostNames`, `UnderscoreFields`,
+  `TargetContext`'s new field).
+
+## The process that has worked
+
+For each step: a plan section in the design note (checked against the
+RFC text and, where useful, a narrow survey of other servers'
+source in `~/src/quic-survey/`), **Fable reviews the plan**, the user
+decides the open questions, then build with duvet citations, tests
+(model-based where possible) and mutants for every check, **Fable
+reviews the change**, fixes applied, commit when the user says, push
+when the user says. Fable's reviews are kept in `~/src/quic-survey/`
+(QUIC) or summarized in the note. Fable is run as an Agent with
+`model: fable`; it must not edit, commit or push.
+
+## The reviews of 2026-12-07 (both closed)
+
+- **Coverage audit** (`docs/independent-review/coverage-2026-12-07.md`):
+  decisions and survey results without a test or mutant. Its gaps were
+  closed in 96adf0f, 66b6f87, d5439a1, 86a204a and the QUIC commits of
+  12-08; P7, P8 and P10 were built in c83e5ad.
+- **Space-leak review** (`docs/independent-review/space-leaks-2026-12-07.md`,
+  L-1 to L-14): all fixed. L-8 to L-10 were found and tested by walking
+  the heap (`Thunks.hs` in the hyperdrive-quic and hyperdrive-http2
+  tests, `thunkPaths`/`thunkPathsForcing`); L-11 (c5144fb) copies small
+  HTTP/1.1 heads, trailers and body pieces out of large buffers, as
+  HTTP/2 does (C3, L-13).
+
+Decisions the user made during them, each recorded in its note:
+- Host names: `HostNames` policy in `TargetContext`, underscores
+  allowed in host names; field names with underscores dropped by
+  default (`UnderscoreFields`), 400 on both protocols when refused.
+- QUIC: Q13's windows in the core's defaults (idle 30 s, 1 MiB
+  connection and bidi windows, 4 KiB uni, 100 bidi and 8 uni streams).
+- The TLS handshake deadline counted from a clock read at accept
+  (`serveConnectionTLS` takes the accept time; `Timer.deadlineFrom`).
+- HTTP/2: small DATA held for the credit owed (`configHoldDelay`,
+  200 ms; 0 never holds; C5). It ended the `prop_kinds` flake, a
+  nuisance-budget false positive.
+
+## Where things stand
+
+**Packages** (all in `cabal.project` and the flake):
+- `hyperdrive-abnf`: RFC 5234 ABNF parser/printer, quasiquoter,
+  recognizer, generator of valid strings and near misses, the RFC
+  9110/9112/3986 appendix grammars verbatim. Test oracle only, never
+  cited for server MUSTs.
+- `hyperdrive-semantics`: version-independent HTTP semantics (methods,
+  fields, field syntax, status, URI subset, targets, SafePath,
+  Request/Response, `ControlData` for HTTP/2 and /3 pseudo-headers,
+  RFC 9651 structured fields).
+- `hyperdrive-http1`: sans-IO HTTP/1.1 (docs/http1-core-design.md).
+  Public sub-library `hyperdrive-http1:testing` (session generators,
+  response reader, reference model).
+- `hyperdrive-hpack-codec`: HPACK's integer and Huffman codecs, shared
+  with QPACK (Q1).
+- `hyperdrive-schedule`: the RFC 9218 scheduler (`Hyperdrive.Schedule`,
+  `Hyperdrive.Priority`), shared by HTTP/2 and HTTP/3.
+- `hyperdrive-http2`: HPACK, frames, the sans-IO HTTP/2 core
+  (docs/http2-core-design.md, docs/priorities-design.md).
+- `hyperdrive-tls`: TLS over AWS-LC through a C shim (`cbits/hd_tls.c`,
+  `cbits/hd_quic.c`), `Hyperdrive.TLS` and `Hyperdrive.TLS.QUIC`
+  (docs/tls-design.md). OpenSSL 3.5 (T9) is postponed until after
+  HTTP/3 (the user, 2026-11-30).
+- `hyperdrive-quic`: the sans-IO QUIC core: codecs, keys, spaces,
+  the connection's `step` through the handshake and closing
+  (docs/quic-design.md, docs/quic-interface.hs, docs/quic-survey.md).
+- `hyperdrive-quic-shell`: the IO shell around the core and TLS, a
+  test-only UDP driver, and interop runs against aioquic
+  (`scripts/interop-aioquic`, flake check `interop-aioquic`).
+- `hyperdrive-server`: the IO driver (docs/server-design.md,
+  docs/http2-driver-design.md): thread per connection, HTTP/1.1, h2c,
+  TLS with ALPN, `Hyperdrive.Server.HTTP2`, `Hyperdrive.Server.TLS`.
+- `bench/` (`hyperdrive-bench`): the same app on hyperdrive, warp and
+  ntex, and `bench-driver` (in process). See docs/benchmarks.md, "How
+  to measure".
+
+**Outside checks:** h2spec 141/146 cleartext, 142/146 over TLS (the
+rest expected, `scripts/h2spec-expected.txt`); tlsfuzzer
+(`scripts/tlsfuzzer`, every failure listed with its reason); llhttp,
+h11 and Go differentials for HTTP/1.1; nghttp2 for HPACK and frames;
+ngtcp2 for the QUIC codecs and key derivation; aioquic for the QUIC
+handshake and closing. The differentials sit behind cabal flags and
+their own nix shells (each script's header says how to run it).
+
+**Performance** (docs/benchmarks.md has every timing and method):
+HTTP/1.1 small requests level with warp on GHC 9.14 (ahead on 9.10);
+HTTP/2 small requests 6-16x
+warp's; over TLS, HTTP/1.1 about 2.8-2.9x warp-tls, handshakes
+2.6-2.8x, h2 4.3-19x; ntex (Rust) 11-20% ahead of us on HTTP/1.1.
+All measured before the reviews of 2026-12-07; see "Other candidates".
+Open:
+- HTTP/2 small requests 3.6-7% slower than before RFC 9218; the
+  scheduler's extra 1.6 KB a small request; perhaps a cheaper path
+  when all streams share one priority.
+- About 60 µs more kernel time an upload over HTTP/2, unexplained.
+- HTTP/2 m1 over TLS: 9.1 µs user against ~6.5 cleartext (AWS-LC's
+  per-call machinery ~4k instructions, our transport ~2.3k).
+- L-11's copy: allocation through the HTTP/1.1 core 3,566 -> 4,430
+  octets a request with 16 pipelined (4,071 -> 4,151 alone); not timed.
+
+## Later
+
+- Speed experiments for a large gain (a loop per core, io_uring, ...):
+  docs/benchmarks.md, "Experiments for later". Not soon (the user,
+  2026-11-24).
+- The HTTP Garden, and with it two refusals llhttp found (an empty
+  `Content-Length` list element; framing fields in trailers).
+- `sendfile` via Happstack's package (the user maintains it); more
+  differential URI tests.
+- A dispatcher for several sites on one host without nginx (the user,
+  2026-11-25): one process owns :80/:443, reads the `Host` line or the
+  ClientHello's SNI, and passes the socket with the octets read to the
+  site's own hyperdrive process (`SCM_RIGHTS`). Needs a "serve this
+  accepted socket, starting with these octets" entry point; sites
+  answer 421 for authorities they don't serve; HTTP/3 sites advertise
+  their own UDP port with `Alt-Svc`.
+- After HTTP/3, each measured: the timer wheel, CUBIC, GSO/GRO and
+  `recvmmsg`, sockets per core, QPACK's dynamic table, flow-control
+  auto-tuning (docs/quic-design.md, "Order of work", item 9).
+
+## Working agreements
+
+- A separate commit per step; no AI attribution lines (no
+  Co-Authored-By, no "Generated with"); confirm before pushing.
+- Commit only when the user says so; representation, API and
+  behaviour changes of the public types are the user's decision.
+- Run long checks only when a change could affect them; say what was
+  skipped. When starting a long run, give the wall-clock finish time.
+- **Timings wait for the user's go-ahead** (they quiet the machine
+  first); allocation counts are fine anytime. Judge performance
+  changes by measurement, and revert ones that measure worse.
+- Don't suggest stopping because of the hour; ask what's next.
+- Copy RFC citations from the RFC text (grep
+  `.duvet/specifications/`), never from memory.
+- No placeholder hacks.
+- On disagreements with other implementations, investigate what is
+  actually correct rather than assume either side.
+- Timing method that has worked: build the baseline in a worktree
+  (`git worktree add /tmp/before <commit>`, `bench/local.project`),
+  copy each `bench-driver`, and run `scripts/compare-builds
+  base=... new=...` (5 rounds per kind, pinned to one core); report
+  means and rounds won. Over sockets: `nix develop .#bench -c
+  scripts/compare-servers base=... new=...`; HTTP/2: `scripts/compare-h2`.
+
+## Decisions and what was ruled out
+
+- Strict ByteString, no streaming library in the core: it belongs to
+  the combinator layer and plain IO is fastest.
+- Sans-IO protocol cores: testable without IO, the driver optimized
+  separately.
+- No dependency on Kazu's quic/http2/http3 packages: the aim is to beat
+  them.
+- Every HTTP/2 decision is made with HTTP/3 in mind; D4 option A (an
+  owner thread per connection, a thread per handler); D3 TLS through
+  our own C shim over AWS-LC.
+- A check belongs to the layer that hands data to another system (RFC
+  3986 7.3); see the table in docs/design-notes.md.
+- `pathSegments` decodes faithfully, and `SafePath` makes file names.
+  Dotfiles, UTF-8 and case policy go in the file server.
+- `Host` and framing fields are never in a Request/Response.
+- Bad field values are rejected, not repaired; userinfo is an error;
+  ports above 65535 are rejected; duplicates are errors
+  (`lookupSingleton`, `lookupParameter`).
+- With an absolute-form target, a disagreeing `Host` is ignored (RFC
+  9112 3.2.2 MUST), not rejected; it is still required, single, valid.
+- Timeouts and graceful shutdown never use asynchronous exceptions;
+  the shutdown grace period's end, the handler time limit and a dead
+  HTTP/2 connection's handlers (after 5 s) do.
+- RFC 952/1035/1123 aren't in duvet (it can't parse their headings);
+  their quotes are plain comments.
+- The old packages (`hyperdrive/`, `hyperdrive-core/`,
+  `hyperdrive-parser-abnf/`, `attic/`, `experiments/`, `Test/`) are
+  stale (GHC 8.4) and not in `cabal.project`.
+
+## Lessons worth keeping
+
+- `checkCoverage` only works at the top of a property; `once` runs at
+  size 0 (use `resize`).
+- RFC 9110 Appendix A has lists already expanded in the sender form;
+  recipient-form tests must define `#` rules locally.
+- A lazy value in long-lived state can chain every earlier state.
+  `writeIORef ref st { .. }` stores a thunk even when every field is
+  strict; use `$!`. A strict `Maybe T` field makes only the `Just`
+  strict (`Just $!`). `Data.Sequence` is lazy in its elements.
+- Selector thunks (`fst p` stored lazily) are removed by the GC once
+  the pair is evaluated, so mutants for them are nondeterministic;
+  omit them with a comment in the mutants file.
+- A ByteString slice keeps its whole buffer alive. HTTP/2 (C3, L-13)
+  and HTTP/1.1 (L-11) copy a slice under a quarter of its source.
+  `B.concat` and `<>` return an argument unchanged when the others are
+  empty, which a copy rule must allow for.
+- GHC's timer manager and STM over shared `TVar`s were bottlenecks at
+  hundreds of thousands of requests a second.
+- Profiling builds distort small functions: use them for proportions.
+- Allocation and time disagree often enough that both are needed.
+  Allocation counts include pinned byte arrays. A scratch program
+  timing allocation needs `-fno-full-laziness -fno-cse`, or GHC floats
+  the work out of the loop.
+- Local loops in a function GHC inlines, or that capture a pointer,
+  can become closures allocated on every call; fix with top-level
+  loops taking everything as arguments. `-ddump-simpl` shows it.
+- perf's percentages round small Haskell symbols to 0.00% and leave
+  local labels unnamed: use `scripts/perf-summary`.
+- `B.split` of an empty string is `[]`, not `[""]`.
+- In Haskell strings, `"\x1Fb"` is one character; write `"\x1F\&b"`.
+- Cabal does not rebuild for changed `-ddump-*` flags: delete the build
+  directory.
+- `duvet report --ci | tail -1` hides failures: check its exit status
+  or grep for "could not find". Duvet only sees a `-- =` citation on
+  its own line.
+- Mutants are one `-` line and one `+` line; the `-` text, whitespace
+  removed, must occur exactly once in the file, and a new line that
+  contains an existing mutant's text makes that mutant STALE. After
+  editing code, check every mutants file for stale anchors (a small
+  script that counts matches, run from the root over `*/mutants`).
+- `scripts/mutation-test` runs every buildable test suite of a
+  package; a suite behind a flag must say `buildable: False`.
+- The server's tests read `test/data/*.pem` relative to the package:
+  run `hyperdrive-server-tests` from `hyperdrive-server/`, or 15 TLS
+  tests fail with "does not exist".
+- In the HTTP/2 core tests, `serve` reports its own output as written;
+  continue with `feedAll (c, [])` or `from (c, [])`.
+- Tasty: `-p "/a/ || /b/"` selects either; two `-p` flags must both
+  match.
+- hyperdrive reads a head only when all of it has arrived, and llhttp
+  refuses as soon as it can: a differential test compares only the
+  requests both finish.
+- The intermittent hang of hyperdrive-tls-tests (threads
+  `BlockedOnBlackHole`) was a GHC 9.10 RTS bug; it does not happen on
+  9.14.1, which the project uses since 271d0a7.
+
+## Commands (from the repository root)
+
+- `nix develop -c cabal test all --offline` runs the tests; `nix flake
+  check` runs the tests and duvet's CI check.
+- `nix develop -c duvet report --ci`; commit `.duvet/snapshot.txt` when
+  coverage changes. `scripts/duvet-exceptions` and
+  `scripts/duvet-quic-exceptions` regenerate exceptions; review the diff.
+- `nix develop -c scripts/mutation-test [-j N] [--only File.hs]
+  [--mutants FILE] [PACKAGE-DIR ...]`. New mutants go in
+  `PKG/mutants-new` (`--mutants mutants-new`), then are appended to
+  `PKG/mutants` once caught. `MUTATION_TEST_TIMEOUT` marks hung runs.
+- A build at `-O0` goes in its own build directory:
+  `--builddir=<dir> --disable-optimization`.
+- Benchmarks: `nix develop .#bench -c scripts/bench`, `scripts/bench-cpu`,
+  `scripts/compare-servers`, `scripts/compare-h2`, `scripts/compare-builds`;
+  `scripts/h2-core-measure` (HTTP/2 core allocation and instructions,
+  no quiet machine needed); `scripts/profile-h2`,
+  `scripts/profile-servers`, `scripts/profile-socket`,
+  `scripts/syscall-counts`, `scripts/ticky-thunks`.
+- Conformance and differentials: `nix develop .#h2spec -c scripts/h2spec`
+  (`TLS=1` for TLS); `nix develop .#tlsfuzzer -c scripts/tlsfuzzer`;
+  `scripts/differential-llhttp`, `scripts/differential-nghttp2`,
+  `scripts/differential-ngtcp2`, `scripts/differential-http1`;
+  `scripts/interop-aioquic [--mutants]`. `*_SURVEY=N` in front of a
+  differential lists every kind of difference.
+- `scripts/http2-core-repl [FILE.ghci]`: GHCi on the HTTP/2 core with
+  StreamTests' harness in scope.
+- QUIC flow checks: `nix develop -c runghc -ispike/quic-flows
+  spike/quic-flows/Flows.hs`; the interface type-checks with `nix
+  develop -c ghc -fno-code docs/quic-interface.hs`.
+- `HYPERDRIVE_UPDATE_EXPECTED=1 cabal test --test-options='-p /reviewed/'`
+  (in `hyperdrive-semantics/`) rewrites the WPT expected differences.
+- CI: `gh run list --branch rfc9110-core`, `gh run watch <id>`.
+- If the `changeo` substituter is unreachable, add `--option
+  substituters "https://cache.nixos.org https://cache.iog.io"`.
+
+## Outside the repository
+
+- `~/src/quic-survey/`: the QUIC survey (14 projects pinned, notes,
+  `SYNTHESIS.md`), the requirement classification, and every Fable
+  review of the QUIC plans.
+- `~/.claude/settings.json` sets `"model": "claude-opus-5-5"`;
+  `~/.emacs` has `C-c a f` for a Fable agent-shell session.
+- No timing worktrees or build copies are left in `/tmp` (removed
+  2026-12-09). `dist-ticky/` in the repository is an untracked ticky
+  build.
+- Disk: `path:` flake references copy whole directories (with `dist-*`
+  and `.git`) into `/nix/store`; use the git reference (`.#…`).
+- The kernel profiling settings (`perf_event_paranoid` 1,
+  `kptr_restrict` 0, `/sys/kernel/tracing` opened) may still be set
+  from 2026-11-20; a reboot restores the defaults.

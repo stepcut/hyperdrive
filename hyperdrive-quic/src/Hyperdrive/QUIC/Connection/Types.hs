@@ -81,6 +81,9 @@ data ConnSettings = ConnSettings
   , csFlightCap       :: !(Maybe Int)           -- ^ for tests only: a lower cap on unvalidated sending
   , csInitialRtt      :: !Duration              -- ^ the RTT before any sample (RFC 9002 Section 6.2.2: 333 ms);
                                                 --   tests shorten it, and with it every PTO
+  , csHandshakeTimeout :: !(Maybe Duration)     -- ^ the handshake's deadline from the connection's creation
+                                                --   (T4, part 5): 10 s; 'Nothing' is none, 0 ends at once;
+                                                --   a deadline past the clock's last time is never
   } deriving (Eq, Show)
 
 -- | Q9's and Q13's values where the core has them, a server's. The
@@ -92,6 +95,10 @@ data ConnSettings = ConnSettings
 -- * 1 MiB for the connection and for each stream the client opens, as
 --   HTTP/2's windows (D6); 4 KiB for each unidirectional stream;
 -- * 100 bidirectional and 8 unidirectional streams (Q9).
+--
+-- The handshake's deadline is 10 s from the connection's creation, as
+-- T4's on TCP: a peer that keeps sending valid Initials restarts the
+-- idle timer, but cannot hold a handshake open past it (part 5).
 --
 -- The RFC's defaults for these are 0, which lets the client open no
 -- stream and send nothing. @max_ack_delay@ 25 ms and
@@ -110,7 +117,8 @@ defaultConnSettings = ConnSettings
   , csAckDelay = milliseconds 20
   , csAmplification = 3
   , csFlightCap = Nothing
-  , csInitialRtt = milliseconds 333 }
+  , csInitialRtt = milliseconds 333
+  , csHandshakeTimeout = Just (milliseconds 10000) }
 
 -- | A server connection, from the endpoint's acceptance.
 data NewConn = NewConn
@@ -251,12 +259,12 @@ data EndpointEvent
   | ConnClosed
   deriving (Eq, Show)
 
--- | Why a connection ended. 'HandshakeTimeout' comes with part 5, a
--- stateless reset with step 5.
+-- | Why a connection ended. A stateless reset comes with step 5.
 data CloseReason
   = ClosedByUs !CloseCode !ByteString     -- ^ the code and reason we sent
   | ClosedByPeer !CloseCode !ByteString   -- ^ the peer's CONNECTION_CLOSE
   | IdleTimeout                           -- ^ silently (RFC 9000 Section 10.1)
+  | HandshakeTimeout                      -- ^ silently: not completed by 'csHandshakeTimeout' (part 5)
   deriving (Eq, Show)
 
 -- | A CONNECTION_CLOSE's code: of type 0x1c, with the frame type that

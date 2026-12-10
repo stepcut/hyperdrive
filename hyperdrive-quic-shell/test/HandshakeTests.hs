@@ -19,6 +19,7 @@ import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), longHeade
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Shell
+import Hyperdrive.QUIC.Time (milliseconds)
 import qualified Hyperdrive.QUIC.TransportParameters as TP
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, packetKeysSecret, retryIntegrityTag, unreleasedPacketKeys)
 import Harness
@@ -47,6 +48,8 @@ handshakeTests = testGroup "Handshakes between two shells (step 2, part 3.3c)"
   , testProperty "no ALPN in common: the server closes with 0x0178" (once noAlpn)
   , testProperty "a KeyUpdate in 1-RTT CRYPTO: the client closes with 0x010a" (once keyUpdateRefused)
   , testProperty "CRYPTO TLS refuses to be given: the server closes, no shell bug (coverage audit SH-1)" (once provideRefused)
+  , testProperty "TLS's verdict on a packet before the next packet's error in the datagram (part 5)" (once verdictFirst)
+  , testProperty "a client that stops after its first flight: ended at the handshake's deadline, TLS freed (part 5)" (once stoppedClient)
     -- the keys are counted for the process: alone, after every other test
   , after AllFinish "!/SH-3/" $
       testProperty "the server's session freed at confirmation; every session and key freed by the shell, not the collector (SH-3)" (once freedByShell)
@@ -579,6 +582,62 @@ provideRefused = ioProperty $ do
   pure $ endedBy so === [cryptoError 40]
     .&&. counterexample "its keys freed" (live === 0)
     .&&. counterexample (unlines ps) (null ps)
+
+-- | One datagram of two Handshake packets: the first completes the
+-- flight TLS refuses (as 'provideRefused'), the second carries
+-- NEW_TOKEN, which a Handshake packet may not. TLS's answer to the
+-- first comes before the second is admitted, so TLS's verdict closes
+-- (0x0128, frame type 6), and the second, in the datagram closing
+-- began in, is dropped unanswered (part 5; part 3's E1, part 4's S6).
+verdictFirst :: Property
+verdictFirst = ioProperty $ do
+  l <- start defaultSetup
+  deliverAll l TheServer
+  deliverAll l TheClient
+  c <- connOf l TheClient
+  Just (k, _) <- pure (K.writeKey HandshakeSpace (connKeys c))
+  Just keys <- keyFor (lClient l) k
+  let piece = 1000
+      handshakePacket pn fs =
+        let payload = encodeFrames fs
+            header = longHeader Handshake (suServerId defaultSetup) (suClientScid defaultSetup) B.empty 2 pn (B.length payload + 16)
+        in sealWith keys (OutPacket (K.KeyId 0) pn header (B.length header - 2) payload)
+      offsets = takeWhile (< 16388) [5, 5 + piece ..]
+  first <- handshakePacket 100 [Crypto 0 (B.pack [20, 0x00, 0x3e, 0x80])]
+  held' <- mapM (\(pn, o) -> handshakePacket pn [Crypto (fromIntegral o) (B.replicate (min piece (16388 - o)) 0)]) (zip [101 ..] offsets)
+  gap <- handshakePacket 200 [Crypto 4 (B.singleton 0)]
+  token <- handshakePacket 201 [NewToken (B.pack [1])]
+  mapM_ (deliver l TheServer) (first : held')
+  deliver l TheServer (gap <> token)
+  flush l
+  so <- outputsOf l TheServer
+  ps <- linkProblems l
+  _ <- shutdown l
+  pure $ endedBy so === [cryptoError 40]
+    .&&. counterexample (show (closesSent so))
+           (let fts = [ ft | (_, ConnectionClose _ (Just ft) _) <- closesSent so ] in not (null fts) && all (== 6) fts)
+    .&&. counterexample "the NEW_TOKEN packet" (AfterClose `elem` dropsOf so)
+    .&&. counterexample (unlines ps) (null ps)
+
+-- | The client's first flight reaches the server, which answers; the
+-- answer never reaches the client, which sends nothing more. The
+-- server ends at its deadline, silently, and the shell frees its TLS
+-- (a regression check: the shell frees TLS at every 'Closed').
+stoppedClient :: Property
+stoppedClient = ioProperty $ do
+  l <- start defaultSetup { suHandshake = Just (milliseconds 10000) }
+  deliverAll l TheServer
+  _ <- held l TheClient   -- lost
+  flush l
+  so <- outputsOf l TheServer
+  now <- linkNow l
+  tls <- tlsHeld (lServer l)
+  live <- liveKeys (lServer l)
+  _ <- shutdown l
+  pure $ closedWith so === [HandshakeTimeout]
+    .&&. now === later t0 10000
+    .&&. counterexample "TLS held" (not tls)
+    .&&. counterexample "keys held" (live === 0)
 
 ------------------------------------------------------------------------
 -- The property
