@@ -1,8 +1,10 @@
 -- | One stream's receiving part (RFC 9000 Sections 2-4): reassembly,
 -- the final size, its flow control, and the credit it gives back
--- (docs/quic-design.md, step 3, part 3a; R2, R7, R8, R15). The
--- connection keeps the table of streams, the connection's flow control
--- and the counts across streams. Pure.
+-- (docs/quic-design.md, step 3, part 3a; R2, R7, R8, R15); and its
+-- sending part: the data held until acknowledged, what goes next within
+-- the peer's limit, and the acknowledged prefix (part 3b-i; R12, R13).
+-- The connection keeps the table of streams, the connection's flow
+-- control and the counts across streams. Pure.
 module Hyperdrive.QUIC.Stream
   ( -- * Stream IDs
     Initiator(..)
@@ -26,12 +28,28 @@ module Hyperdrive.QUIC.Stream
   , recvFinal
   , recvCredited
   , recvDelivered
+    -- * Sending
+  , Send
+  , newSend
+  , sendAppend
+  , sendTake
+  , sendAcked
+  , sendHeld
+  , sendInFlight
+  , sendNext
+  , sendAvailable
+  , sendFinPending
+  , sendWants
+  , sendFin
+  , sendDone
   ) where
 
 import Data.Bits (shiftR, testBit)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.Map.Strict as M
+import Data.Sequence (Seq, ViewL(..), (|>))
+import qualified Data.Sequence as Seq
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Space (uncovered)
 
@@ -228,3 +246,149 @@ recvDelivered = rDelivered
 
 recvFinal :: Recv -> Maybe Word64
 recvFinal = rFinal
+
+------------------------------------------------------------------------
+-- Sending
+
+-- | The sending part of a stream. The application's octets are kept by
+-- reference until acknowledged (R12: they are its own, not a receive
+-- buffer), and freed from the front as the acknowledged prefix passes
+-- them (R13).
+data Send = Send
+  { sAcked    :: !Word64                  -- ^ every octet below acknowledged, and freed
+  , sFlight   :: !(Seq ByteString)        -- ^ sent, from 'sAcked' up to 'sNext', none empty
+  , sNext     :: !Word64                  -- ^ the next octet to send for the first time
+  , sQueue    :: !(Seq ByteString)        -- ^ not yet sent, from 'sNext', none empty
+  , sQueued   :: !Int                     -- ^ octets in 'sQueue'
+  , sFin      :: !Bool                    -- ^ the application ended the stream
+  , sFinSent  :: !Bool
+  , sFinAcked :: !Bool                    -- ^ a frame carrying the fin acknowledged
+  , sRanges   :: !(M.Map Word64 Word64)   -- ^ acknowledged above 'sAcked', start to end, apart and not touching
+  , sLimit    :: !Word64                  -- ^ the peer's limit on the stream (its MAX_STREAM_DATA)
+  } deriving (Eq, Show)
+
+-- | A sending part, given the peer's limit on it.
+newSend :: Word64 -> Send
+newSend = Send 0 Seq.empty 0 Seq.empty 0 False False False M.empty
+
+-- | The application's octets, and whether they end the stream.
+sendAppend :: [ByteString] -> Bool -> Send -> Send
+sendAppend ds fin s =
+  let ds' = filter (not . B.null) ds
+  in s { sQueue = foldl' (|>) (sQueue s) ds', sQueued = sQueued s + sum (map B.length ds')
+       , sFin = sFin s || fin }
+
+-- | Octets held: sent and not yet acknowledged as a prefix, and not
+-- yet sent (Q9's room counts both).
+sendHeld :: Send -> Int
+sendHeld s = fromIntegral (sNext s - sAcked s) + sQueued s
+
+-- | Octets kept of those sent and not yet acknowledged as a prefix:
+-- step 4 resends from them. Always the offsets' difference.
+sendInFlight :: Send -> Int
+sendInFlight = sum . fmap B.length . sFlight
+
+-- | The offset the next new octet goes at.
+sendNext :: Send -> Word64
+sendNext = sNext
+
+-- | How many new octets could go now: those queued, within the peer's
+-- limit on the stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # Senders MUST NOT send data in excess of either limit.
+sendAvailable :: Send -> Int
+sendAvailable s = min (sQueued s) (fromIntegral (sLimit s - min (sLimit s) (sNext s)))
+
+-- | Whether the fin is still to go: ended by the application, not yet
+-- sent.
+sendFinPending :: Send -> Bool
+sendFinPending s = sFin s && not (sFinSent s)
+
+-- | Whether the application ended the stream.
+sendFin :: Send -> Bool
+sendFin = sFin
+
+-- | Whether the stream has something to send that its own limit
+-- allows: new octets, or the fin after the last of them.
+sendWants :: Send -> Bool
+sendWants s = sendAvailable s > 0 || sQueued s == 0 && sendFinPending s
+
+-- | Up to @n@ new octets, within the peer's limit, as pieces, from
+-- 'sendNext' on; with the fin if they are the last and the application
+-- ended the stream. With nothing to send, no octets and no fin.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.8
+-- # The FIN bit (0x01) indicates that the frame marks the end of the
+-- #    stream.  The final size of the stream is the sum of the offset and
+-- #    the length of this frame.
+sendTake :: Int -> Send -> ([ByteString], Bool, Send)
+sendTake n s =
+  let k = max 0 (min n (sendAvailable s))
+      (pieces, rest) = splitQueue k (sQueue s)
+      fin = sFin s && not (sFinSent s) && k == sQueued s
+      s' = s { sQueue = rest, sQueued = sQueued s - k, sNext = sNext s + fromIntegral k
+             , sFlight = foldl' (|>) (sFlight s) pieces, sFinSent = sFinSent s || fin }
+  in (pieces, fin, s')
+
+-- the first k octets of the chunks, as pieces, and the rest
+splitQueue :: Int -> Seq ByteString -> ([ByteString], Seq ByteString)
+splitQueue = go []
+  where
+    go acc 0 q = (reverse acc, q)
+    go acc k q = case Seq.viewl q of
+      EmptyL -> (reverse acc, q)
+      b :< rest
+        | B.length b <= k -> go (b : acc) (k - B.length b) rest
+        | otherwise -> (reverse (B.take k b : acc), B.drop k b Seq.<| rest)
+
+-- | A range the peer acknowledged: its offset, its length, and whether
+-- its frame carried the fin. The octets of the acknowledged prefix's
+-- growth are freed; it gives how many. A range already acknowledged, or
+-- below the prefix, frees nothing.
+sendAcked :: Word64 -> Word64 -> Bool -> Send -> (Int, Send)
+sendAcked off len fin s0
+  | len == 0 || end <= sAcked s = (0, s)
+  | otherwise =
+      let start = max off (sAcked s)
+          ranges = addRange start end (sRanges s)
+      in case M.lookupMin ranges of
+           Just (a, b) | a <= sAcked s ->
+             let freed = fromIntegral (b - sAcked s)
+             in (freed, s { sAcked = b, sRanges = M.delete a ranges, sFlight = dropFront freed (sFlight s) })
+           _ -> (0, s { sRanges = ranges })
+  where
+    end = off + len
+    s = if fin then s0 { sFinAcked = True } else s0
+
+-- | Every octet and the fin acknowledged: the sending part's "Data
+-- Recvd", terminal (3c frees a stream by it).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.1
+-- # Once all stream data has been successfully acknowledged, the sending
+-- # part of the stream enters the "Data Recvd" state, which is a terminal
+-- # state.
+sendDone :: Send -> Bool
+sendDone s = sFinAcked s && sAcked s == sNext s
+
+-- a range into the set, joined with those it overlaps or touches
+addRange :: Word64 -> Word64 -> M.Map Word64 Word64 -> M.Map Word64 Word64
+addRange a b m =
+  let (lo, hi) = case M.lookupLE a m of
+        Just (a', b') | b' >= a -> (a', max b b')
+        _ -> (a, b)
+      -- the ranges starting within it, joined
+      (inside, _) = M.spanAntitone (<= hi) (snd (M.split lo m))
+      hi' = maybe hi (max hi . snd) (M.lookupMax inside)
+      m' = foldr M.delete m (M.keys inside)
+  in M.insert lo hi' m'
+
+-- the first k octets of the chunks dropped
+dropFront :: Int -> Seq ByteString -> Seq ByteString
+dropFront k q
+  | k <= 0 = q
+  | otherwise = case Seq.viewl q of
+      EmptyL -> q
+      b :< rest
+        | B.length b <= k -> dropFront (k - B.length b) rest
+        | otherwise -> B.drop k b Seq.<| rest

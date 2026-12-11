@@ -34,6 +34,7 @@ frameTests rfc = testGroup "Frame (RFC 9000 Sections 12.4, 19)"
   , testProperty "stream counts above 2^60 are FRAME_ENCODING_ERROR" (once streamCounts)
   , testProperty "STREAM and CRYPTO past 2^62 - 1 are FRAME_ENCODING_ERROR" (once offsets)
   , testProperty "an application's CONNECTION_CLOSE only in 0-RTT and 1-RTT" (once appClose)
+  , testProperty "a STREAM frame without its Length runs to the packet's end; from pieces; the overhead counted" prop_streamLast
   ]
 
 ------------------------------------------------------------------------
@@ -379,3 +380,21 @@ prop_goodThenBad fs0 = not (null fs0) ==>
   in case decodeFrames OneRtt (good <> bad) of
        Left (FrameError code _ _) -> code === frameEncodingError
        other -> counterexample (show other) False
+
+-- | A packet's frames, then a STREAM frame without its Length: decoded
+-- back, the data to the end. 'encodeStreamPieces' is 'encodeFrame' of
+-- the pieces joined. 'streamFrameOverhead' is the encoding's size less
+-- the data, with the Length; 'streamLastOverhead' without it.
+prop_streamLast :: Property
+prop_streamLast =
+  forAll (choose (0, 2 ^ (62 :: Int) - 1)) $ \s ->
+  forAll (oneof [pure 0, choose (1, 2 ^ (40 :: Int))]) $ \off ->
+  forAll (B.pack <$> listOf arbitrary) $ \d ->
+  forAll arbitrary $ \fin ->
+  let pieces = [B.take 3 d, B.drop 3 d]
+      packet = encodeFrame Ping <> encodeStreamLast s off pieces fin
+  in conjoin
+       [ decodeFrames OneRtt packet === Right [Ping, Stream s off d fin]
+       , encodeStreamPieces s off pieces fin === encodeFrame (Stream s off d fin)
+       , streamFrameOverhead s off (B.length d) === B.length (encodeFrame (Stream s off d fin)) - B.length d
+       , streamLastOverhead s off === B.length (encodeStreamLast s off pieces fin) - B.length d ]

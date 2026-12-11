@@ -1,5 +1,7 @@
 -- | A stream's receiving part (step 3, part 3a): reassembly, the final
--- size, flow control, the credit given back, a reset, and a stop.
+-- size, flow control, the credit given back, a reset, and a stop. Its
+-- sending part (part 3b-i): what goes next within the peer's limit, the
+-- fin once, the acknowledged prefix.
 module StreamTests (streamTests) where
 
 import qualified Data.ByteString as B
@@ -14,7 +16,19 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.QuickCheck (testProperty)
 
 streamTests :: TestTree
-streamTests = testGroup "a stream's receiving part (step 3, part 3a)"
+streamTests = testGroup "a stream" [receiving, sending]
+
+sending :: TestTree
+sending = testGroup "its sending part (step 3, part 3b-i)"
+  [ testProperty "a model: the octets appended are taken once, in order, within the limit; acknowledged in any order, the prefix frees them all" (withMaxSuccess 500 sendModel)
+  , testProperty "the peer's limit: no octet past it; the fin only with the last octet, or alone after it" (once sendLimit)
+  , testProperty "acknowledgements: only the prefix's growth frees; repeats, overlaps and ranges below it nothing" (once sendAcks)
+  , testProperty "empty chunks are not held" (once sendEmpty)
+  , testProperty "done: the fin's frame and every octet acknowledged, in either order; a fin alone counts" (once sendFinAcked)
+  ]
+
+receiving :: TestTree
+receiving = testGroup "its receiving part (step 3, part 3a)"
   [ testProperty "stream IDs: initiator, direction, index (RFC 9000 Section 2.1)" (once ids)
   , testProperty "a model: a string split, overlapped, duplicated and reordered arrives once, in order, the fin last" (withMaxSuccess 500 reassembly)
   , testProperty "delivered data is a copy, never a slice of the packet's plaintext (Q3)" (once copied)
@@ -195,3 +209,89 @@ creditTotal = forAll (vectorOf 12 (choose (0, 999))) $ \offs ->
                  (c, _, r') = recvConsumed 1000 r
              in (r', credit1 + gotCredit g + c)
   in counterexample (show (ending, credit2)) $ conjoin [ credit2 === size, recvCredited r2 === size ]
+
+-- | Chunks appended (the last with the fin) and takes of random sizes
+-- interleaved, the limit raised past the total; then the ranges taken
+-- acknowledged in a random order, some twice.
+sendModel :: Property
+sendModel =
+  forAll (listOf1 (B.pack <$> listOf arbitrary)) $ \chunks ->
+  forAll (vectorOf (length chunks) (choose (0, 300))) $ \takes ->
+  let total = sum (map B.length chunks)
+      limit = fromIntegral total
+      appendAt i s = sendAppend [chunks !! i] (i == length chunks - 1) s
+      -- append one, take some, for each chunk; then take the rest
+      step (s, acc) (i, n) = let (ps, f, s') = sendTake n (appendAt i s) in (s', (sendNext s, ps, f) : acc)
+      (s1, acc1) = foldl' step (newSend limit, []) (zip [0 ..] takes)
+      (ps2, f2, s2) = sendTake maxBound s1
+      frames = reverse ((sendNext s1, ps2, f2) : acc1)
+      ranges = [ (o, fromIntegral (sum (map B.length ps)), f) | (o, ps, f) <- frames, f || not (null ps) ]
+  in forAll (shuffle (ranges ++ take 3 ranges)) $ \order ->
+     let (freed, s3) = foldl' (\(t, s) (o, l, f) -> let (n, s') = sendAcked o l f s in (t + n, s')) (0, s2) order
+     in conjoin
+          [ counterexample "in order, once" (B.concat [ B.concat ps | (_, ps, _) <- frames ] === B.concat chunks)
+          , counterexample "offsets follow" (and [ o' == o + fromIntegral (sum (map B.length ps)) | ((o, ps, _), (o', _, _)) <- zip frames (drop 1 frames) ])
+          , counterexample "no empty piece" (all (all (not . B.null)) [ ps | (_, ps, _) <- frames ])
+          , counterexample "the fin once, last" (map (\(_, _, f) -> f) (filter (\(_, _, f) -> f) frames) === [True] .&&. (\(_, _, f) -> f) (last (filter (\(_, ps, f) -> f || not (null ps)) frames)) === True)
+          , counterexample "held before acknowledging" (sendHeld s2 === total .&&. sendInFlight s2 === total)
+          , counterexample "kept in flight: the offsets' difference, as acknowledgements come"
+              (snd (foldl' (\(s, ok) (o, l, f) -> let s' = snd (sendAcked o l f s) in (s', ok .&&. sendInFlight s' === sendHeld s')) (s2, property True) order))
+          , counterexample "all freed" (freed === total .&&. sendHeld s3 === 0)
+          , counterexample "done once all is acknowledged, the fin with it" (sendDone s2 === False .&&. sendDone s3 === True)
+          , counterexample "nothing more wanted" (sendWants s2 === False) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.8
+-- # The FIN bit (0x01) indicates that the frame marks the end of the
+-- #    stream.  The final size of the stream is the sum of the offset and
+-- #    the length of this frame.
+sendLimit :: Property
+sendLimit =
+  let s = sendAppend [bytes 10] True (newSend 6)
+      (ps1, f1, s1) = sendTake 100 s
+      atLimit = sendAppend [bytes 6] True (newSend 6)
+      (ps2, f2, _) = sendTake 100 atLimit
+      noData = sendAppend [] True (newSend 0)
+      (ps3, f3, s3) = sendTake 100 noData
+  in conjoin
+       [ (B.concat ps1, f1) === (bytes 6, False)
+       , counterexample "nothing more until the limit rises" (sendWants s1 === False .&&. sendAvailable s1 === 0)
+       , counterexample "the fin with the last octet at the limit" ((B.concat ps2, f2) === (bytes 6, True))
+       , counterexample "the fin alone, with no credit" ((B.concat ps3, f3) === (B.empty, True) .&&. sendWants s3 === False)
+       , counterexample "a take of 2" ((\(ps, f, _) -> (B.concat ps, f)) (sendTake 2 s) === (bytes 2, False)) ]
+
+sendAcks :: Property
+sendAcks =
+  let (_, _, s) = sendTake 100 (sendAppend [bytes 10, bytes 10] False (newSend 100))
+      (n1, s1) = sendAcked 5 5 False s       -- above the prefix
+      (n2, s2) = sendAcked 12 3 False s1     -- apart
+      (n3, s3) = sendAcked 0 5 False s2      -- the prefix: to 10
+      (n4, s4) = sendAcked 0 8 False s3      -- below it
+      (n5, s5) = sendAcked 9 4 False s4      -- across it, touching 12
+      (n6, s6) = sendAcked 15 5 False s5     -- touching 15: to 20
+  in conjoin
+       [ (n1, n2, n3, n4, n5, n6) === (0, 0, 10, 0, 5, 5)
+       , map sendHeld [s1, s3, s5, s6] === [20, 10, 5, 0] ]
+
+sendEmpty :: Property
+sendEmpty =
+  let (ps, _, s) = sendTake 100 (sendAppend [B.empty, bytes 3, B.empty] False (newSend 100))
+  in conjoin [ ps === [bytes 3], sendHeld s === 3 ]
+
+-- | Ten octets sent as two frames, the second with the fin; then a
+-- stream whose fin goes alone, after its octets.
+sendFinAcked :: Property
+sendFinAcked =
+  let (_, _, s0) = sendTake 5 (sendAppend [bytes 10] True (newSend 100))
+      (_, f, s) = sendTake 100 s0
+      finFirst = snd (sendAcked 5 5 True s)
+      dataFirst = snd (sendAcked 0 5 False s)
+      (_, _, a0) = sendTake 100 (sendAppend [bytes 4] False (newSend 100))
+      (_, aloneFin, a) = sendTake 100 (sendAppend [] True a0)
+      a1 = snd (sendAcked 0 4 False a)
+  in conjoin
+       [ counterexample "the fin on the second frame" (f === True)
+       , counterexample "the fin's frame first: not done" (sendDone finFirst === False)
+       , counterexample "then the rest: done" (sendDone (snd (sendAcked 0 5 False finFirst)) === True)
+       , counterexample "the octets first: not done" (sendDone (snd (sendAcked 5 5 False dataFirst)) === False)
+       , counterexample "then the fin's frame: done" (sendDone (snd (sendAcked 5 5 True dataFirst)) === True)
+       , counterexample "the fin alone" (aloneFin === True .&&. sendDone a1 === False .&&. sendDone (snd (sendAcked 4 0 True a1)) === True) ]

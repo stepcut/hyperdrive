@@ -20,9 +20,11 @@ module Hyperdrive.QUIC.Space
   , ackSent
     -- * Sent packets
   , SentPacket(..)
+  , Carried(..)
   , nextPacketNumber
   , largestAcked
   , packetSent
+  , packetSentCarrying
   , ackReceived
   , AckError(..)
     -- * CRYPTO
@@ -206,7 +208,16 @@ data SentPacket = SentPacket
   , sentAt          :: !Time
   , sentAckEliciting :: !Bool
   , sentKeyGen      :: !(Maybe Word64) -- ^ 1-RTT packets' key generation; the Key Phase bit is its parity (part 6)
+  , sentCarried     :: ![Carried]      -- ^ what it carried that is acknowledged, or, from step 4, resent
   } deriving (Eq, Show)
+
+-- | What a packet carried, kept for its acknowledgement and, from step
+-- 4, its loss (R13): a loss re-emits from the current state, not from
+-- the octets sent. Stream ranges so far (step 3, part 3b-i); control
+-- frames come with 3b-ii, CRYPTO with step 4.
+data Carried
+  = CarriedStream !Word64 !Word64 !Word64 !Bool   -- ^ stream, offset, length, fin
+  deriving (Eq, Show)
 
 nextPacketNumber :: Space -> Word64
 nextPacketNumber = spNext
@@ -225,9 +236,13 @@ maxAckOnly = 1000
 -- | A packet was sent with the next packet number. An ACK-only packet
 -- past the newest 'maxAckOnly' pushes the oldest one out.
 packetSent :: Time -> Bool -> Maybe Word64 -> Space -> Space
-packetSent now eliciting gen sp =
+packetSent now eliciting gen = packetSentCarrying now eliciting gen []
+
+-- | 'packetSent', with what the packet carried.
+packetSentCarrying :: Time -> Bool -> Maybe Word64 -> [Carried] -> Space -> Space
+packetSentCarrying now eliciting gen carried sp =
   let pn = spNext sp
-      sent = M.insert pn (SentPacket pn now eliciting gen) (spSent sp)
+      sent = M.insert pn (SentPacket pn now eliciting gen carried) (spSent sp)
       queued = if eliciting then spAckOnly sp else spAckOnly sp |> pn
       (ackOnly, sent') = case Seq.viewl queued of
         oldest :< rest | Seq.length queued > maxAckOnly -> (rest, M.delete oldest sent)

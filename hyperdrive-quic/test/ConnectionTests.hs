@@ -12,7 +12,7 @@ import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error
-import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
+import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames, encodeStreamLast)
 import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..), writeKey)
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..))
 import qualified Hyperdrive.QUIC.Space as S
@@ -87,6 +87,21 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "a MAX_STREAM_DATA owed is dropped once the final size is known (R8)" (once dueAfterEnd)
     , testProperty "MAX_DATA and MAX_STREAM_DATA only in 1-RTT packets, though Initial keys are live" (once flowOneRttOnly)
     , testProperty "the frames that fit, in order: the room shrinks with each" (once fitting)
+    ]
+  , testGroup "streams: sending (step 3, part 3b-i)"
+    [ testProperty "octets sent in order, the fin with the last; no answer to a send that ends the stream" (once sendBasic)
+    , testProperty "each send answered by StreamWritable with the room left, at once while there is room (R12)" (once sendAnswered)
+    , testProperty "past the room: no answer until acknowledgements free some; a send meanwhile is misuse, the fin alone is not" (once sendWaiting)
+    , testProperty "acknowledgements in any order: StreamAcknowledged for the prefix's growth, then StreamWritable" (once sendAcknowledged)
+    , testProperty "the peer's limits: each stream's and the connection's; the fin withheld, or alone" (once sendLimits)
+    , testProperty "the schedule: non-incremental streams one after another, in ascending order (RFC 9218)" (once sendOrder)
+    , testProperty "room of exactly nothing is no answer: a stream at 1 MiB, the connection at 2 MiB" (once sendRoomZero)
+    , testProperty "a stream waiting on the connection's room answered by another stream's acknowledgement" (once sendOthersAck)
+    , testProperty "two streams in one packet share the connection's credit" (once sendCreditShared)
+    , testProperty "a frame that takes the rest of the packet has no Length (R19)" (once sendNoLength)
+    , testProperty "no frame under 128 octets cut short by the packet: the next packet instead (R19)" (once sendFloor)
+    , testProperty "misuse: after the fin, on the peer's unidirectional stream, on a stream not opened" (once sendMisuse)
+    , testProperty "a send once closing is ignored" (once sendClosing)
     ]
   ]
 
@@ -869,6 +884,11 @@ streamDelivery =
 -- # The receiver MUST use the final size of the stream to
 -- # account for all bytes sent on the stream in its connection-level flow
 -- # controller.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.9
+-- # An endpoint MUST terminate a connection with an error of type
+-- # FLOW_CONTROL_ERROR if it receives more data than the maximum data
+-- # value that it has sent.
 connFlow :: Property
 connFlow = conjoin
   [ closeOf (snd (feed (packets [[Stream 0 600000 "" True], [Stream 4 448576 "" True]]) serverDone)) === Nothing
@@ -986,3 +1006,280 @@ fitting = conjoin
   [ map fst (takeFitting 4 [(1 :: Int, "aaa"), (2, "bbb")]) === [1]
   , map fst (takeFitting 6 [(1 :: Int, "aaa"), (2, "bbb")]) === [1, 2]
   , counterexample "in order: one too large stops the rest" (map fst (takeFitting 4 [(1 :: Int, "aaaaa"), (2, "b")]) === []) ]
+
+------------------------------------------------------------------------
+-- Streams: sending (step 3, part 3b-i)
+
+-- | The client's limits on what we send: 10 MiB on the connection and
+-- on each stream it opens, unless changed.
+clientLimits :: (TransportParameters -> TransportParameters) -> ByteString
+clientLimits f = encodeTransportParameters (f tp) []
+  where tp = defaultTransportParameters { tpInitialSourceConnectionId = Just (bytesOf clientScid)
+                                        , tpInitialMaxData = 10485760, tpInitialMaxStreamDataBidiLocal = 10485760 }
+
+-- | A server after TLS completes with the client's limits, its address
+-- validated by a Handshake packet, with the client's streams 0 and 4
+-- open.
+serving :: (TransportParameters -> TransportParameters) -> Conn
+serving f = fst (feed [ opened HandshakeSpace 0 [Ping]
+                      , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+                            , TlsDone hq (clientLimits f) ]
+                      , oneRtt 1 [Stream 0 0 "GET" True, Stream 4 0 "GET" True] ] serverHs)
+
+-- | The same, its address not validated: it sends only as datagrams
+-- arrive.
+servingUnvalidated :: (TransportParameters -> TransportParameters) -> Conn
+servingUnvalidated f = fst (feed [ Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+                                       , TlsDone hq (clientLimits f) ]
+                                 , oneRtt 1 [Stream 0 0 "GET" True, Stream 4 0 "GET" True] ] serverHs)
+
+-- | The STREAM frames sent.
+streamsSent :: [Output] -> [(Word64, Word64, ByteString, Bool)]
+streamsSent outs = [ (s, o, d, f) | Stream s o d f <- sentFrames outs ]
+
+-- | A stream's octets sent, in order.
+octetsSent :: Word64 -> [Output] -> ByteString
+octetsSent sid outs = B.concat [ d | (s, _, d, _) <- streamsSent outs, s == sid ]
+
+-- | The 1-RTT packets sent: number, payload, frames.
+oneRttSent :: [Output] -> [(Word64, ByteString, [Frame])]
+oneRttSent outs = [ (outNumber p, outPayload p, fs) | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps
+                  , outKey p == KeyId 6, Right fs <- [decodeFrames OneRtt (outPayload p)] ]
+
+-- | The numbers of the 1-RTT packets that carried stream data.
+dataPacketsOf :: [Output] -> [Word64]
+dataPacketsOf outs = [ n | (n, _, fs) <- oneRttSent outs, any isStream fs ]
+  where isStream f = case f of
+          Stream {} -> True
+          _ -> False
+
+-- | The numbers of the 1-RTT packets that carried a stream's data.
+packetsOf :: Word64 -> [Output] -> [Word64]
+packetsOf sid outs = [ n | (n, _, fs) <- oneRttSent outs, or [ s == sid | Stream s _ _ _ <- fs ] ]
+
+-- | The sizes of the datagrams sent.
+datagramSizes :: [Output] -> [Int]
+datagramSizes outs = [ datagramSize d | Transmit _ ds <- outs, d <- ds ]
+
+-- | An ACK of these packet numbers, as the client's packet n.
+ackOf :: Word64 -> [Word64] -> Input
+ackOf n pns = oneRtt n [Ack (maximum pns) 0 (ranges (reverse (sortedUnique pns))) Nothing]
+  where
+    sortedUnique = foldr insert []
+    insert x [] = [x]
+    insert x (y : ys) | x < y = x : y : ys | x == y = y : ys | otherwise = y : insert x ys
+    -- highest first
+    ranges [] = []
+    ranges (h : rest) = let run = takeRun h rest in (h - fromIntegral (length run), h) : ranges (drop (length run) rest)
+    takeRun h rest = [ x | (x, i) <- zip rest [1 ..], x == h - i ]
+
+misuses :: [Output] -> [Misuse]
+misuses outs = [ m | ProtocolMisuse m <- outs ]
+
+writables :: [Output] -> [(Word64, Int)]
+writables outs = [ (s, n) | StreamWritable (StreamId s) n <- outs ]
+
+acknowledged :: [Output] -> [(Word64, Int)]
+acknowledged outs = [ (s, n) | StreamAcknowledged (StreamId s) n <- outs ]
+
+sendBasic :: Property
+sendBasic =
+  let (_, outs) = feed [StreamSend (StreamId 0) ["hel", "lo"] True] (serving id)
+  in conjoin [ streamsSent outs === [(0, 0, "hello", True)], writables outs === [] ]
+
+sendAnswered :: Property
+sendAnswered =
+  let (c, o1) = feed [StreamSend (StreamId 0) ["abc"] False] (serving id)
+      (_, o2) = feed [StreamSend (StreamId 0) ["de"] True] c
+  in conjoin
+       [ writables o1 === [(0, 1048576 - 3)], streamsSent o1 === [(0, 0, "abc", False)]
+       , streamsSent o2 === [(0, 3, "de", True)], writables o2 === [] ]
+
+-- | 1.5 MiB on stream 0: more than its 1 MiB of room, so no answer.
+big :: Int
+big = 1572864
+
+sendWaiting :: Property
+sendWaiting =
+  let (c, o1) = feed [StreamSend (StreamId 0) [B.replicate big 1] False] (serving id)
+      (_, o2) = feed [StreamSend (StreamId 0) ["x"] False] c
+      (_, o3) = feed [StreamSend (StreamId 0) [] False] c
+      (_, o4) = feed [StreamSend (StreamId 0) [] True] c
+      (_, o5) = feed [StreamSend (StreamId 4) ["y"] False] c
+      (c4, _) = feed [StreamSend (StreamId 0) [] True] c
+      (_, o6) = feed [ackOf 2 (dataPacketsOf o1)] c4
+  in conjoin
+       [ counterexample "all sent, no answer" (B.length (octetsSent 0 o1) === big .&&. writables o1 === [])
+       , counterexample "octets before the answer" (misuses o2 === [SentBeforeWritable (StreamId 0)] .&&. closeOf o2 === Just (internalError, 0))
+       , counterexample "nothing before the answer" (misuses o3 === [SentBeforeWritable (StreamId 0)])
+       , counterexample "the fin alone" (misuses o4 === [] .&&. streamsSent o4 === [(0, fromIntegral big, "", True)])
+       , counterexample "another stream: the connection's 2 MiB less 1.5"
+           (writables o5 === [(4, 2097152 - big - 1)])
+       , counterexample "after the fin, room freed answers nothing" (acknowledged o6 === [(0, big)] .&&. writables o6 === []) ]
+
+sendAcknowledged :: Property
+sendAcknowledged =
+  let (c, o1) = feed [StreamSend (StreamId 0) [B.replicate big 1] False] (serving id)
+      pns = dataPacketsOf o1
+      (lastOne, rest) = (last pns, init pns)
+      (c2, o2) = feed [ackOf 2 [lastOne]] c
+      (c3, o3) = feed [ackOf 3 (take 10 rest)] c2
+      (c4, o4) = feed [ackOf 4 (drop 10 rest)] c3
+      (_, o5) = feed [ackOf 5 pns] c4
+      firstTen = sum [ B.length d | (n, _, fs) <- oneRttSent o1, n `elem` take 10 rest, Stream 0 _ d _ <- fs ]
+  in conjoin
+       [ counterexample "the last packet: not the prefix" (acknowledged o2 === [] .&&. writables o2 === [])
+       , counterexample "the first ten: freed, still past the room" (acknowledged o3 === [(0, firstTen)] .&&. writables o3 === [])
+       , counterexample "the rest: all freed, and the answer" (acknowledged o4 === [(0, big - firstTen)] .&&. writables o4 === [(0, 1048576)])
+       , counterexample "answered once: a repeated ACK answers nothing" (acknowledged o5 === [] .&&. writables o5 === [])
+       , counterexample "no datagram over 1200 octets" (all (<= 1200) (datagramSizes o1))
+       , counterexample "packets of stream data alone are ack-eliciting"
+           (fmap (all S.sentAckEliciting . fst) (S.ackReceived [(head pns, lastOne)] (connSpace ApplicationSpace c)) === Right True) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-2.2
+-- # An endpoint MUST NOT send data on any stream without ensuring that it
+-- # is within the flow control limits set by its peer.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # Senders MUST NOT send data in excess of either limit.
+sendLimits :: Property
+sendLimits =
+  let limited = serving (\tp -> tp { tpInitialMaxData = 5000, tpInitialMaxStreamDataBidiLocal = 3000 })
+      (_, o1) = feed [StreamSend (StreamId 0) [bytes 10000] False, StreamSend (StreamId 4) [bytes 10000] False] limited
+      (_, o2) = feed [StreamSend (StreamId 0) [bytes 3000] True] limited
+      (_, o3) = feed [StreamSend (StreamId 0) [bytes 3001] True] limited
+      (_, o4) = feed [StreamSend (StreamId 0) [bytes 5000] False, StreamSend (StreamId 4) [] True] (serving (\tp -> tp { tpInitialMaxData = 3000 }))
+      bytes n = B.replicate n 7
+      fins o = [ s | (s, _, _, True) <- streamsSent o ]
+  in conjoin
+       [ counterexample "the stream's 3000, the connection's 5000" ((B.length (octetsSent 0 o1), B.length (octetsSent 4 o1)) === (3000, 2000))
+       , counterexample "the fin with the last octet at the limit" (B.length (octetsSent 0 o2) === 3000 .&&. fins o2 === [0])
+       , counterexample "withheld with an octet left" (B.length (octetsSent 0 o3) === 3000 .&&. fins o3 === [])
+       , counterexample "alone with the connection's credit spent" (B.length (octetsSent 0 o4) === 3000 .&&. [ f | f@(4, _, _, _) <- streamsSent o4 ] === [(4, 0, "", True)]) ]
+
+sendOrder :: Property
+sendOrder =
+  let (c, o1) = feed [StreamSend (StreamId 4) [B.replicate 3000 4] True, StreamSend (StreamId 0) [B.replicate 3000 0] True] (servingUnvalidated id)
+      (_, o2) = feed [DatagramArrived path 100000] c
+      order = [ s | (s, _, _, _) <- streamsSent (o1 ++ o2) ]
+      runs = foldr (\x acc -> case acc of { y : _ | y == x -> acc; _ -> x : acc }) [] order
+  in conjoin
+       [ counterexample "blocked first" (length (streamsSent o1) < 3)
+       , counterexample (show order) (runs === [0, 4] .||. (take 1 order === [4] .&&. drop 1 runs === [0, 4]))
+       , B.length (octetsSent 0 (o1 ++ o2)) === 3000, B.length (octetsSent 4 (o1 ++ o2)) === 3000 ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.8
+-- # If this bit is set to 0, the Length
+-- #       field is absent and the Stream Data field extends to the end of
+-- #       the packet.
+sendNoLength :: Property
+sendNoLength =
+  let (_, outs) = feed [StreamSend (StreamId 0) [B.replicate 5000 1] False] (serving id)
+      full = [ (payload, f) | (_, payload, fs) <- oneRttSent outs, f@(Stream _ _ d _) <- [last fs], B.length d > 500 ]
+      fullDatagrams = [ datagramSize d | Transmit _ ds <- outs, d@(OutDatagram ps) <- ds
+                      , or [ B.length sd > 500 | p <- ps, outKey p == KeyId 6, Right fs@(_ : _) <- [decodeFrames OneRtt (outPayload p)]
+                                               , Stream _ _ sd _ <- [last fs] ] ]
+  in counterexample (show (length full)) $
+       length full >= 3
+       .&&. conjoin [ counterexample (show (s, o, B.length d)) (encodeStreamLast s o [d] fin `B.isSuffixOf` payload)
+                    | (payload, Stream s o d fin) <- full ]
+       .&&. counterexample "each full datagram exactly 1200 octets: the room used to the last" (fullDatagrams === map (const 1200) full)
+
+-- | Stream 0 with k octets and stream 4 with more than a packet, sent
+-- together: the first packet's room left after stream 0's frame
+-- decides whether stream 4 has a frame in it.
+sendFloor :: Property
+sendFloor =
+  let firstPacket k = case oneRttSent (snd (feed [DatagramArrived path 100000] queued)) of
+        (_, _, fs) : _ -> [ (s, B.length d) | Stream s _ d _ <- fs ]
+        [] -> []
+        where queued = fst (feed [ StreamSend (StreamId 0) [B.replicate k 0] True
+                                 , StreamSend (StreamId 4) [B.replicate 5000 4] True ] (servingUnvalidated id))
+      -- alone, stream 4 fills a packet with its data and 2 octets more
+      -- (type and ID; no Length)
+      alone = case oneRttSent (snd (feed [DatagramArrived path 100000]
+                (fst (feed [StreamSend (StreamId 4) [B.replicate 5000 4] True] (servingUnvalidated id))))) of
+        (_, _, fs) : _ -> sum [ B.length d | Stream _ _ d _ <- fs ]
+        [] -> 0
+      -- stream 0's frame takes k + 4 (type, ID, a 2-octet Length);
+      -- stream 4's room is then alone + 2 - k - 4, less its 2 octets
+      withRoom r = firstPacket (alone - 4 - r)
+  in counterexample (show (alone, withRoom 127, withRoom 128)) $ conjoin
+       [ map fst (withRoom 127) === [0]
+       , withRoom 128 === [(0, alone - 4 - 128), (4, 128)]
+       , counterexample "all a stream has, however small" (map fst (firstPacket 10) === [0, 4]) ]
+
+-- | Stream 0 sends exactly 1 MiB: its room is 0, so it waits. Stream 4
+-- sends exactly 1 MiB: the connection holds 2 MiB, so it waits too.
+-- Stream 4's packets acknowledged: it is answered, stream 0 (its own
+-- room still 0) not.
+sendRoomZero :: Property
+sendRoomZero =
+  let (c1, o1) = feed [StreamSend (StreamId 0) [B.replicate 1048576 0] False] (serving id)
+      (c2, o2) = feed [StreamSend (StreamId 4) [B.replicate 1048576 4] False] c1
+      (_, o3) = feed [ackOf 2 (packetsOf 4 o2)] c2
+  in conjoin
+       [ counterexample "stream 0 at 1 MiB" (writables o1 === [])
+       , counterexample "the connection at 2 MiB" (writables o2 === [])
+       , counterexample "stream 4 freed: answered; stream 0 not"
+           (acknowledged o3 === [(4, 1048576)] .&&. writables o3 === [(4, 1048576)]) ]
+
+-- | Stream 0 sends 1.5 MiB and ends; stream 4's 600 KiB then passes the
+-- connection's 2 MiB, though not its own 1 MiB. Stream 0's packets
+-- acknowledged answer stream 4.
+sendOthersAck :: Property
+sendOthersAck =
+  let (c1, o1) = feed [StreamSend (StreamId 0) [B.replicate big 0] True] (serving id)
+      (c2, o2) = feed [StreamSend (StreamId 4) [B.replicate 614400 4] False] c1
+      (_, o3) = feed [ackOf 2 (packetsOf 0 o1)] c2
+  in conjoin
+       [ counterexample "stream 4 waits" (writables o2 === [])
+       , counterexample "stream 0's acknowledgement answers it"
+           (acknowledged o3 === [(0, big)] .&&. writables o3 === [(4, 1048576 - 614400)]) ]
+
+-- | The connection's credit is 1000: stream 0's 600 and stream 4's 400
+-- go in the first packet, which has room for more.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.9
+-- # All data sent in STREAM frames counts toward this limit.  The sum of
+-- # the final sizes on all streams -- including streams in terminal
+-- # states -- MUST NOT exceed the value advertised by a receiver.
+sendCreditShared :: Property
+sendCreditShared =
+  let (c, o1) = feed [ StreamSend (StreamId 0) [B.replicate 600 0] True
+                     , StreamSend (StreamId 4) [B.replicate 10000 4] False ] (servingUnvalidated (\tp -> tp { tpInitialMaxData = 1000 }))
+      (_, o2) = feed [DatagramArrived path 100000] c
+      firstPacket = case oneRttSent o2 of
+        (_, _, fs) : _ -> [ (s, B.length d) | Stream s _ d _ <- fs ]
+        [] -> []
+  in conjoin
+       [ counterexample "nothing before the datagram" (streamsSent o1 === [])
+       , counterexample "both in the first packet" (firstPacket === [(0, 600), (4, 400)])
+       , counterexample "no more" (B.length (octetsSent 4 o2) === 400) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.5
+-- # An endpoint MUST NOT send data on a stream at or beyond the final
+-- # size.
+sendMisuse :: Property
+sendMisuse =
+  let c = serving id
+      (_, afterFin) = feed [StreamSend (StreamId 0) [] True, StreamSend (StreamId 0) [] True] c
+      (_, uni) = feed [oneRtt 2 [Stream 2 0 "x" False], StreamSend (StreamId 2) ["y"] False] c
+      (_, ours) = feed [StreamSend (StreamId 1) ["y"] False] c
+      (_, oursUni) = feed [StreamSend (StreamId 3) ["y"] False] c
+      (_, unopened) = feed [StreamSend (StreamId 8) ["y"] False] c
+  in conjoin
+       [ misuses afterFin === [SentAfterFin (StreamId 0)], closeOf afterFin === Just (internalError, 0)
+       , misuses uni === [SentOnReceiveOnly (StreamId 2)]
+       , misuses ours === [SentOnUnopened (StreamId 1)]
+       , misuses oursUni === [SentOnUnopened (StreamId 3)]
+       , misuses unopened === [SentOnUnopened (StreamId 8)] ]
+
+sendClosing :: Property
+sendClosing =
+  let (c, _) = feed [Shutdown 0 ""] (serving id)
+      (_, outs) = feed [StreamSend (StreamId 0) ["late"] False] c
+      notDeadline o = case o of
+        Deadline _ -> False
+        _ -> True
+  in conjoin [ filter notDeadline outs === [], connState c === Closing ]

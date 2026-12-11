@@ -30,6 +30,7 @@ module Hyperdrive.QUIC.Connection.Types
   , TlsEvent(..)
   , Input(..)
   , Output(..)
+  , Misuse(..)
   , EndpointEvent(..)
   , CloseReason(..)
   , CloseCode(..)
@@ -242,6 +243,8 @@ data Input
   | KeysDerived !KeyId !KeyId                         -- ^ the old, the next
   | Timeout
   | Shutdown !Word64 !ByteString                      -- ^ an application close (0x1d): its code and reason
+  | StreamSend !StreamId ![ByteString] !Bool          -- ^ octets to send on a stream, and whether they end it:
+                                                      --   answered by one 'StreamWritable', unless they end it
   | StreamConsumed !StreamId !Int                     -- ^ the application consumed this much of a stream's data:
                                                       --   credit back (Q13, D6)
   | Probe                                             -- ^ the application's PING: one ack-eliciting packet at the
@@ -269,6 +272,23 @@ data Output
   | StreamOpened !StreamId                           -- ^ a stream the peer opened, lowest first
   | StreamData !StreamId !ByteString !Bool           -- ^ in order, a copy (Q3); with the fin
   | StreamResetByPeer !StreamId !Word64              -- ^ its RESET_STREAM's application error code
+  | StreamWritable !StreamId !Int                    -- ^ the answer to a 'StreamSend': send again, this much
+                                                     --   room left (Q9's bounds, R12)
+  | StreamAcknowledged !StreamId !Int                -- ^ this many more of a stream's octets acknowledged, as a
+                                                     --   prefix (Q13a)
+  | ProtocolMisuse !Misuse                           -- ^ the application's bug: the connection closes with
+                                                     --   INTERNAL_ERROR (as HTTP/2's)
+  deriving (Eq, Show)
+
+-- | An input that makes no sense in the connection's state: the
+-- application's bug (as HTTP/2's and HTTP/1.1's). The connection
+-- closes with INTERNAL_ERROR.
+data Misuse
+  = SentBeforeWritable !StreamId     -- ^ octets sent before the last 'StreamSend' was answered (R12, as HTTP/2's C5)
+  | SentAfterFin !StreamId           -- ^ a 'StreamSend' after one that ended the stream
+  | SentOnReceiveOnly !StreamId      -- ^ a 'StreamSend' on the peer's unidirectional stream
+  | SentOnUnopened !StreamId         -- ^ a 'StreamSend' on a stream not yet opened: the peer's, or,
+                                     --   until part 3b-ii opens them, ours
   deriving (Eq, Show)
 
 data EndpointEvent

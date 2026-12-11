@@ -6058,3 +6058,114 @@ to earlier decisions:
   after everything was delivered) guarded. For 3b-ii: `recvStop` must
   drop the stream from `cStreamDataDue` and subtract `recvPieces` from
   `cStreamPieces` before it is called, as a reset does.
+
+### As built: part 3b-i, sending data (2026-12-10)
+
+- **`Hyperdrive.QUIC.Stream`'s sending part, `Send`** (pure): the
+  application's chunks kept by reference (R12) in two queues, sent and
+  not yet sent; `sendTake` gives the next octets within the peer's limit
+  on the stream, with the fin only with the last octet or alone after
+  it; `sendAcked` adds a range to the acknowledged set (joined with
+  those it overlaps or touches) and frees the octets the acknowledged
+  prefix passes (R13), giving how many, and notes the fin's
+  acknowledgement when the range's frame carried it; `sendDone` is
+  RFC 9000 Section 3.1's "Data Recvd" (every octet and the fin
+  acknowledged), for 3c.
+- **The interface** (Q2's sketch, with R12's misuse): the input
+  `StreamSend sid chunks fin`; the outputs `StreamWritable sid room`,
+  `StreamAcknowledged sid n` and `ProtocolMisuse m`, with `Misuse`:
+  `SentBeforeWritable`, `SentAfterFin`, `SentOnReceiveOnly`,
+  `SentOnUnopened`. Misuse closes the connection with INTERNAL_ERROR, as
+  HTTP/2's closes it.
+- **The room (R12, HTTP/2's C5):** each `StreamSend` that does not end
+  the stream is answered by one `StreamWritable` with the room left
+  (the lesser of 1 MiB less what the stream holds and 2 MiB less what
+  the connection holds), at once while it is positive, else when
+  acknowledgements free some. While a send waits for its answer, only
+  the fin may come, without octets; it cancels the answer. A send is
+  taken whatever its size, so a stream holds at most 1 MiB and one
+  send. A send once closing is ignored, without an answer: unlike
+  HTTP/2's C5, where a write to a response no longer sent is discarded
+  and answered. The close is reported, so HTTP/3's driver must not wait
+  for the answer once it is. One function, `answerWaiting`, answers the
+  waiting streams that have room, after acknowledgements now and when a
+  reset stream's held data leaves the room in 3b-ii.
+- **Frames:** STREAM frames last in each 1-RTT packet, after ACK, PING,
+  HANDSHAKE_DONE, MAX_DATA, MAX_STREAM_DATA and CRYPTO; several streams
+  a packet; the frame that takes the rest of the packet without its
+  Length, the others with it (R19); none under 128 octets because the
+  packet is nearly full, unless it is all the stream or the connection
+  could send (R19). The room of the frame without a Length is counted
+  without one, so a full packet is exactly full (Fable's review). The
+  frames with a Length are encoded from the send buffer's pieces,
+  copied once. Padding now goes before a packet's frames, both the
+  header protection's and a datagram's 1200, since a STREAM frame
+  without a Length runs to the packet's end.
+- **The schedule:** `hyperdrive-schedule`, every stream at the default
+  priority until `StreamPriority` (3b-ii): non-incremental, so in
+  ascending order of ID. A stream leaves it when it has nothing it may
+  send: when its queue is empty, it comes back with its next send; when
+  its own limit is reached, it stays out, even when sent to, until the
+  limit rises (3b-ii). One stopped only by the connection's credit
+  keeps its place.
+- **Flow control:** each stream within the peer's limit for the streams
+  it opens (`initial_max_stream_data_bidi_local`), all within its
+  `initial_max_data`; the octets sent counted by offset.
+- **What a packet records:** `SentPacket`'s `sentCarried`, with
+  `CarriedStream sid offset length fin` so far (R13); on its ACK the
+  ranges go to their streams, `StreamAcknowledged` for each prefix's
+  growth, then `StreamWritable` for the streams waiting that now have
+  room.
+- **Not yet:** the peer's MAX_DATA and MAX_STREAM_DATA (3b-ii): until
+  then a sender stops for good at the initial limits; the BLOCKED
+  frames, our own streams, `StreamReset`, `StopSending` and
+  `StreamPriority` (3b-ii); congestion control (step 4): everything the
+  limits and the amplification allowance let go is sent in one step, in
+  as many datagrams as it takes; lost packets' records stay until step 4
+  declares them lost.
+- **Found for 3b-ii:** our `defaultConnSettings` advertise no
+  `initial_max_stream_data_bidi_local`, so the server could send nothing
+  back on a stream a client of ours opens. Q13's 1 MiB belongs there
+  when 3b-ii opens our streams.
+- **The padding's order:** putting it after the frames, as before, only
+  goes wrong with a Length-less STREAM frame followed by padding. Header
+  protection's padding never follows one (such a frame fills the
+  packet). A datagram's padding to 1200 can, at a client, once 3b-ii
+  has client streams: an Initial ACK, the Handshake Finished and a
+  1-RTT packet with stream data can share a datagram while the Initial
+  keys last, and the length counted conservatively leaves a few octets
+  to pad. No test reaches it in 3b-i; 3b-ii's client streams test it.
+- **Fable's review, for later parts** (`~/src/quic-survey/fable-step3bi-impl-review.md`,
+  finding 7), requirements:
+  - 3b-ii: MAX_STREAM_DATA received raises the stream's limit and puts
+    it back in the schedule when it has something it may send again;
+    MAX_DATA needs nothing (credit-blocked streams keep their place).
+  - 3b-ii: `StreamReset` and the answer to STOP_SENDING take the stream
+    out of the waiting set, take its held octets from the connection's
+    count, and call `answerWaiting`.
+  - 3b-ii: each stream's priority kept, and every insert into the
+    schedule made with it; today each send inserts at the default,
+    which would undo a `StreamPriority`.
+  - 3b-ii: our streams get sending parts with the peer's
+    `initial_max_stream_data_bidi_remote` or `_uni`; `SentOnUnopened`
+    for our next ID becomes the opening.
+  - Step 4: the octets in flight are kept without offsets; resending a
+    lost range means walking from the acknowledged prefix, and a lost
+    range partly below it must be clipped. Keyed by offset, it would be
+    a split. A lost fin is resent from the record's flag, not from
+    `sFinSent`.
+  - 3c: the connection passes the fin flag to `sendAcked`, but nothing
+    reads `sendDone` yet, so a mutant dropping the flag there survives
+    until 3c frees streams by it; it is listed then.
+- **Tests** (all pass, 254 in the core suite): `StreamTests`' sending
+  part, 5, among them a model (chunks appended and taken in random
+  sizes, acknowledged in a random order with repeats: every octet once,
+  in order, the fin once and last, all freed, done only at the end, the
+  octets kept always the offsets' difference); "streams: sending" in
+  `ConnectionTests`, 13 (among them room of exactly 0, a stream waiting
+  on the connection's room answered by another's acknowledgement, two
+  streams sharing the connection's credit in one packet, a repeated ACK
+  answering nothing, full datagrams exactly 1200 octets and none over);
+  `FrameTests`, 1 (a STREAM frame without a Length, one from pieces, and
+  the overheads counted).
+- **Mutants:** 52 new, all caught.

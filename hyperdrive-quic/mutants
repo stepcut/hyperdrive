@@ -923,8 +923,8 @@ why: the packet number's offset is the header's end less its length
 + in OutPacket (bKey b) (bNumber b) header (B.length header - 1) (bPayload b)
 
 why: padding fills the datagram to 1200 (RFC 9000 Section 14.1)
-- in init bs ++ [lastB { bPayload = bPayload lastB <> B.replicate short 0 }]
-+ in init bs ++ [lastB { bPayload = bPayload lastB <> B.replicate (short - 1) 0 }]
+- in init bs ++ [lastB { bPayload = B.replicate short 0 <> bPayload lastB }]
++ in init bs ++ [lastB { bPayload = B.replicate (short - 1) 0 <> bPayload lastB }]
 
 why: a client pads every datagram with an Initial (RFC 9000 Section 14.1)
 - needs = not (null initials) && (role == Client || any bEliciting initials)
@@ -955,7 +955,7 @@ why: HANDSHAKE_DONE is ack-eliciting (RFC 9002 Section 2)
 + eliciting = ping || not (B.null cryptoBytes)
 
 why: at least 4 - pnLen octets of frames, for the sample (RFC 9001 Section 5.4.2; review E3)
-- let payload = frames <> B.replicate (4 - pnLen - B.length frames) 0
+- let payload = B.replicate (4 - pnLen - B.length frames) 0 <> frames
 + let payload = frames
 
 why: an ACK sent clears what is owed
@@ -1543,8 +1543,8 @@ why: acknowledged packets compared with the current read keys, not the carrying 
 + | Just _ <- carrying, let g = K.generationOf K.Current (cKeys c), any
 
 why: sent packets record generation 0 (part 6)
-- (S.packetSent now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) sp')
-+ (S.packetSent now eliciting (if lvl == ApplicationSpace then Just 0 else Nothing) sp')
+- (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) carried sp')
++ (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just 0 else Nothing) carried sp')
 
 file: src/Hyperdrive/QUIC/Connection/Types.hs
 
@@ -1623,8 +1623,8 @@ why: consumption of a stopped or reset stream credited again (R2)
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: frames for our own streams taken as the peer's (RFC 9000 Section 19.8: STREAM_STATE_ERROR)
-- ours = (St.initiator sid == St.ByServer) == (cRole c == Server)
-+ ours = False
+- ourStream c sid = (St.initiator sid == St.ByServer) == (cRole c == Server)
++ ourStream c sid = False
 
 why: MAX_STREAM_DATA and STOP_SENDING accepted on the peer's unidirectional streams (RFC 9000 Sections 19.10, 19.5)
 - | uni, ft == 0x11 || ft == 0x05 = Left
@@ -1679,8 +1679,8 @@ why: a fin arriving alone, after the data, never reaches the application (review
 + | not (B.null (St.gotData got)) || False ]
 
 why: the role dropped: at a client the server's streams taken for ours (R11)
-- ours = (St.initiator sid == St.ByServer) == (cRole c == Server)
-+ ours = St.initiator sid == St.ByServer
+- ourStream c sid = (St.initiator sid == St.ByServer) == (cRole c == Server)
++ ourStream c sid = St.initiator sid == St.ByServer
 
 why: a reset's final size not counted toward the connection's limit (RFC 9000 Section 4.5)
 - c' <- flowReceived 0x04 new c
@@ -1711,3 +1711,217 @@ file: src/Hyperdrive/QUIC/Stream.hs
 why: the connection charged each frame's end, not how far the largest offset moved: duplicates counted again (R20, RFC 9000 Section 19.10)
 - new = highest - rHighest r
 + new = end
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: empty chunks held, and taken as empty pieces
+- let ds' = filter (not . B.null) ds
++ let ds' = ds
+
+why: the application's fin forgotten
+- , sFin = sFin s || fin }
++ , sFin = sFin s }
+
+why: the peer's limit on the stream ignored (RFC 9000 Section 4.1)
+- sendAvailable s = min (sQueued s) (fromIntegral (sLimit s - min (sLimit s) (sNext s)))
++ sendAvailable s = sQueued s
+
+why: the fin before the last octet is taken (RFC 9000 Section 19.8)
+- fin = sFin s && not (sFinSent s) && k == sQueued s
++ fin = sFin s && not (sFinSent s)
+
+why: the fin taken again after it was sent
+- fin = sFin s && not (sFinSent s) && k == sQueued s
++ fin = sFin s && k == sQueued s
+
+why: the octets sent not kept for step 4's resending
+- , sFlight = foldl' (|>) (sFlight s) pieces, sFinSent = sFinSent s || fin }
++ , sFinSent = sFinSent s || fin }
+
+why: a chunk exactly the size asked split, leaving an empty piece
+- | B.length b <= k -> go (b : acc) (k - B.length b) rest
++ | B.length b < k -> go (b : acc) (k - B.length b) rest
+
+why: a range starting at the acknowledged prefix not freed
+- Just (a, b) | a <= sAcked s ->
++ Just (a, b) | a < sAcked s ->
+
+why: a range touching the one below it not joined: the prefix stops at the join
+- Just (a', b') | b' >= a -> (a', max b b')
++ Just (a', b') | b' > a -> (a', max b b')
+
+why: a range touching the one above it not joined
+- (inside, _) = M.spanAntitone (<= hi) (snd (M.split lo m))
++ (inside, _) = M.spanAntitone (< hi) (snd (M.split lo m))
+
+why: acknowledged octets never freed from the octets kept
+- in (freed, s { sAcked = b, sRanges = M.delete a ranges, sFlight = dropFront freed (sFlight s) })
++ in (freed, s { sAcked = b, sRanges = M.delete a ranges })
+
+why: the fin's acknowledgement dropped: never done
+- s = if fin then s0 { sFinAcked = True } else s0
++ s = s0
+
+why: done with octets unacknowledged
+- sendDone s = sFinAcked s && sAcked s == sNext s
++ sendDone s = sFinAcked s
+
+why: done without the fin's acknowledgement
+- sendDone s = sFinAcked s && sAcked s == sNext s
++ sendDone s = sAcked s == sNext s
+
+why: the fin wanted while octets wait for the peer's limit
+- sendWants s = sendAvailable s > 0 || sQueued s == 0 && sendFinPending s
++ sendWants s = sendAvailable s > 0 || sendFinPending s
+
+file: src/Hyperdrive/QUIC/Frame.hs
+
+why: the fin lost from a STREAM frame without its Length
+- [ encodeVarint (0x08 .|. (if off /= 0 then 0x04 else 0) .|. (if fin then 0x01 else 0))
++ [ encodeVarint (0x08 .|. (if off /= 0 then 0x04 else 0))
+
+why: a zero offset counted in a STREAM frame's overhead
+- streamLastOverhead s off = 1 + varintLength s + (if off /= 0 then varintLength off else 0)
++ streamLastOverhead s off = 1 + varintLength s + varintLength off
+
+why: a STREAM frame from pieces without its Length, the LEN bit set
+- , encodeVarint (fromIntegral (sum (map B.length ds))) ] ++ ds
++ ] ++ ds
+
+why: a STREAM frame from pieces without the LEN bit
+- [ encodeVarint (0x08 .|. (if off /= 0 then 0x04 else 0) .|. 0x02 .|. (if fin then 0x01 else 0))
++ [ encodeVarint (0x08 .|. (if off /= 0 then 0x04 else 0) .|. (if fin then 0x01 else 0))
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a send after the fin taken (misuse)
+- | St.sendFin s -> misuse (SentAfterFin (StreamId sid))
++ | False -> misuse (SentAfterFin (StreamId sid))
+
+why: an empty send before the answer taken: two sends, one answer (R12)
+- | waiting && (octets || not fin) -> misuse (SentBeforeWritable (StreamId sid))
++ | waiting && octets -> misuse (SentBeforeWritable (StreamId sid))
+
+why: what a stream holds not counted toward the connection's 2 MiB (Q9)
+- , cHeld = cHeld c + St.sendHeld s' - St.sendHeld s
++ , cHeld = cHeld c
+
+why: a stream with octets to send not scheduled
+- , cSchedule = if St.sendWants s' then Sch.insert sid defaultPriority (cSchedule c) else cSchedule c
++ , cSchedule = cSchedule c
+
+why: a stream that ended still answered once room frees
+- , cWaiting = Set.delete sid (cWaiting c) }
++ }
+
+why: a send that ends the stream answered
+- if fin then pure ()
++ if False then pure ()
+
+why: a send past the room answered at once (R12)
+- else if room > 0 then emit (StreamWritable (StreamId sid) room)
++ else if True then emit (StreamWritable (StreamId sid) room)
+
+why: a send that leaves a room of exactly 0 answered at once (R12)
+- else if room > 0 then emit (StreamWritable (StreamId sid) room)
++ else if room >= 0 then emit (StreamWritable (StreamId sid) room)
+
+why: a send on our own unidirectional stream called the peer's
+- | not (ourStream c sid), St.isUnidirectional sid -> misuse (SentOnReceiveOnly (StreamId sid))
++ | St.isUnidirectional sid -> misuse (SentOnReceiveOnly (StreamId sid))
+
+why: misuse told, the connection not closed
+- closeUs internalError Nothing "the application misused a stream"
++ pure ()
+
+why: the room only the connection's (Q9: 1 MiB a stream)
+- roomOf sid c = min (maxStreamHeld - maybe 0 St.sendHeld (M.lookup sid (cSends c))) (maxConnHeld - cHeld c)
++ roomOf sid c = maxConnHeld - cHeld c
+
+why: the room only the stream's (Q9: 2 MiB a connection)
+- roomOf sid c = min (maxStreamHeld - maybe 0 St.sendHeld (M.lookup sid (cSends c))) (maxConnHeld - cHeld c)
++ roomOf sid c = maxStreamHeld - maybe 0 St.sendHeld (M.lookup sid (cSends c))
+
+why: octets acknowledged not freed from the connection's count
+- else (c { cSends = M.insert sid s' (cSends c), cHeld = cHeld c - n }, M.insertWith (+) sid n fr)
++ else (c { cSends = M.insert sid s' (cSends c) }, M.insertWith (+) sid n fr)
+
+why: StreamAcknowledged for nothing acknowledged
+- in if n == 0 then (c { cSends = M.insert sid s' (cSends c) }, fr)
++ in if False then (c { cSends = M.insert sid s' (cSends c) }, fr)
+
+why: every waiting stream answered, room or not
+- let ready = [ sid | sid <- Set.toAscList (cWaiting c), roomOf sid c > 0 ]
++ let ready = Set.toAscList (cWaiting c)
+
+why: a room of exactly 0 answered after acknowledgements (R12)
+- let ready = [ sid | sid <- Set.toAscList (cWaiting c), roomOf sid c > 0 ]
++ let ready = [ sid | sid <- Set.toAscList (cWaiting c), roomOf sid c >= 0 ]
+
+why: a stream answered stays waiting, and every later ACK answers it again (R12)
+- c' = c { cWaiting = foldr Set.delete (cWaiting c) ready }
++ c' = c
+
+why: acknowledgements not given to the streams
+- in Right (streamsAcked acked (setSpace lvl sp c) { cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
++ in Right ((setSpace lvl sp c) { cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }, [])
+
+why: the connection's limit ignored (RFC 9000 Section 4.1)
+- could = min (St.sendAvailable s) credit
++ could = St.sendAvailable s
+
+why: octets sent not counted against the connection's limit
+- c' = c { cSends = M.insert sid s' (cSends c), cSentData = cSentData c + len
++ c' = c { cSends = M.insert sid s' (cSends c), cSentData = cSentData c
+
+why: every frame with its Length, and none cut short by the room stopped (R19)
+- fills = could > room - streamFrameOverhead sid off room
++ fills = False
+
+why: no floor on frames cut short by the room (R19)
+- in if could > dataRoom && dataRoom < minStreamFrame then go 0 c out carried []
++ in if could > dataRoom && dataRoom < 0 then go 0 c out carried []
+
+why: the Length-less frame's room counted with a Length: the packet 2 octets short
+- dataRoom = room - (if fills then streamLastOverhead sid off else streamFrameOverhead sid off room)
++ dataRoom = room - streamFrameOverhead sid off room
+
+why: the Length-less frame one octet past the packet's room
+- dataRoom = room - (if fills then streamLastOverhead sid off else streamFrameOverhead sid off room)
++ dataRoom = room + 1 - (if fills then streamLastOverhead sid off else streamFrameOverhead sid off room)
+
+why: the connection's credit as at the packet's start: two streams in one packet pass it (RFC 9000 Section 19.9)
+- credit = fromIntegral (min (fromIntegral (maxBound :: Int)) (cSendLimit c - cSentData c)) :: Int
++ credit = fromIntegral (min (fromIntegral (maxBound :: Int)) (cSendLimit c0 - cSentData c0)) :: Int
+
+why: a stream that sent leaves the schedule though it has more
+- , cSchedule = if St.sendWants s' then Sch.sent sid (cSchedule c) else Sch.done sid (cSchedule c) }
++ , cSchedule = Sch.done sid (cSchedule c) }
+
+why: the stream ranges not recorded in the packet
+- carried' = S.CarriedStream sid off len fin : carried
++ carried' = carried
+
+why: a stream range recorded at the wrong offset
+- carried' = S.CarriedStream sid off len fin : carried
++ carried' = S.CarriedStream sid 0 len fin : carried
+
+why: a packet of stream data alone not ack-eliciting
+- || not (B.null controlBytes) || not (null carried)
++ || not (B.null controlBytes)
+
+why: stream data in Initial and Handshake packets
+- if lvl == ApplicationSpace then streamFrames (afterFixed - B.length cryptoBytes) c else (B.empty, [], c)
++ streamFrames (afterFixed - B.length cryptoBytes) c
+
+why: the peer's connection limit not read from its parameters
+- , cSendLimit = tpInitialMaxData tp })
++ })
+
+why: the peer's limit for its own streams taken from the wrong parameter
+- sendLimit = maybe 0 tpInitialMaxStreamDataBidiLocal (cPeerParams c)
++ sendLimit = maybe 0 tpInitialMaxStreamDataBidiRemote (cPeerParams c)
+
+why: a sending part for the peer's unidirectional streams
+- sends = if uni then cSends c else foldr
++ sends = if False then cSends c else foldr

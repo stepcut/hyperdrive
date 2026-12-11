@@ -19,6 +19,10 @@ module Hyperdrive.QUIC.Frame
   , decodeFrames
   , encodeFrame
   , encodeFrames
+  , encodeStreamPieces
+  , encodeStreamLast
+  , streamFrameOverhead
+  , streamLastOverhead
   , maxOffset
   , maxStreamCount
   ) where
@@ -373,3 +377,33 @@ encodeFrame f = case f of
 
 encodeFrames :: [Frame] -> ByteString
 encodeFrames = B.concat . map encodeFrame
+
+-- | A STREAM frame without its Length, its data reaching the packet's
+-- end: only as a packet's last frame (R19).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.8
+-- # If this bit is set to 0, the Length
+-- #       field is absent and the Stream Data field extends to the end of
+-- #       the packet.
+encodeStreamLast :: Word64 -> Word64 -> [ByteString] -> Bool -> ByteString
+encodeStreamLast s off ds fin = B.concat $
+  [ encodeVarint (0x08 .|. (if off /= 0 then 0x04 else 0) .|. (if fin then 0x01 else 0))
+  , encodeVarint s, if off /= 0 then encodeVarint off else B.empty ] ++ ds
+
+-- | A STREAM frame with its Length, its data given as pieces: as
+-- 'encodeFrame' would encode their concatenation, copied once.
+encodeStreamPieces :: Word64 -> Word64 -> [ByteString] -> Bool -> ByteString
+encodeStreamPieces s off ds fin = B.concat $
+  [ encodeVarint (0x08 .|. (if off /= 0 then 0x04 else 0) .|. 0x02 .|. (if fin then 0x01 else 0))
+  , encodeVarint s, if off /= 0 then encodeVarint off else B.empty
+  , encodeVarint (fromIntegral (sum (map B.length ds))) ] ++ ds
+
+-- | The octets of a STREAM frame's type, stream ID, offset and Length,
+-- for @n@ octets of data.
+streamFrameOverhead :: Word64 -> Word64 -> Int -> Int
+streamFrameOverhead s off n = streamLastOverhead s off + varintLength (fromIntegral n)
+
+-- | The octets of a STREAM frame's type, stream ID and offset: the
+-- overhead of one without its Length.
+streamLastOverhead :: Word64 -> Word64 -> Int
+streamLastOverhead s off = 1 + varintLength s + (if off /= 0 then varintLength off else 0)

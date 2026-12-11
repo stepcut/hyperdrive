@@ -323,6 +323,14 @@ data Input
 
 data SendError = MessageTooLarge | OtherSendError deriving (Eq, Show)
 
+-- | A stream used against R12 (part 3b-i): closed with INTERNAL_ERROR.
+data Misuse
+  = SentBeforeWritable StreamId                  -- octets while a send waits for its `StreamWritable`
+  | SentAfterFin StreamId
+  | SentOnReceiveOnly StreamId                   -- the peer's unidirectional stream
+  | SentOnUnopened StreamId
+  deriving (Eq, Show)
+
 data Output
   = Transmit PathId [OutDatagram]
       -- all but the last of one size: GSO's rule (Q16). Step 2 has one
@@ -355,6 +363,7 @@ data Output
   | StreamAcknowledged StreamId Int              -- octets acknowledged (Q13a)
   | StreamResetByPeer StreamId ErrorCode
   | StreamStopSending StreamId ErrorCode         -- RESET_STREAM already sent with the client's code
+  | ProtocolMisuse Misuse                        -- the application's bug; the connection closes (R12, part 3b-i)
   -- Counted drops inside the connection (third review, part of CONCERN 16)
   | Dropped DropReason
   -- To the endpoint, through the dispatcher's inbox

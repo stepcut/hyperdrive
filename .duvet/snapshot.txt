@@ -474,14 +474,17 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    multiple times; an endpoint MAY treat receipt of different data at
     TEXT[!MUST]:    the same offset within a stream as a connection error of type
     TEXT[!MUST]:    PROTOCOL_VIOLATION.
-    TEXT[!MUST]:    An endpoint MUST NOT send data on any stream without ensuring that it
-    TEXT[!MUST]:    is within the flow control limits set by its peer.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST NOT send data on any stream without ensuring that it
+    TEXT[!MUST,implementation,test]:    is within the flow control limits set by its peer.
 
   SECTION: [Stream Prioritization](#section-2.3)
     TEXT[!SHOULD]:    A QUIC implementation SHOULD provide ways in which an application can
     TEXT[!SHOULD]:    indicate the relative priority of streams.
 
   SECTION: [Sending Stream States](#section-3.1)
+    TEXT[implementation]:    Once all stream data has been successfully acknowledged, the sending
+    TEXT[implementation]:    part of the stream enters the "Data Recvd" state, which is a terminal
+    TEXT[implementation]:    state.
     TEXT[!MAY]:    An endpoint MAY send a RESET_STREAM as the first frame that mentions
     TEXT[!MAY]:    a stream; this causes the sending part of that stream to open and
     TEXT[!MAY]:    then immediately transition to the "Reset Sent" state.
@@ -543,7 +546,7 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    implementation to communicate its buffering limits.
 
   SECTION: [Data Flow Control](#section-4.1)
-    TEXT[!MUST]:    Senders MUST NOT send data in excess of either limit.
+    TEXT[!MUST,implementation,test]:    Senders MUST NOT send data in excess of either limit.
     TEXT[!MUST,implementation,test]:    A receiver MUST close the connection with an error of type
     TEXT[!MUST,implementation,test]:    FLOW_CONTROL_ERROR if the sender violates the advertised connection
     TEXT[!MUST,implementation,test]:    or stream data limits; see Section 11 for details on error handling.
@@ -575,8 +578,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]: The receiver MUST use the final size of the stream to
     TEXT[!MUST,implementation,test]:    account for all bytes sent on the stream in its connection-level flow
     TEXT[!MUST,implementation,test]:    controller.
-    TEXT[!MUST]:    An endpoint MUST NOT send data on a stream at or beyond the final
-    TEXT[!MUST]:    size.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST NOT send data on a stream at or beyond the final
+    TEXT[!MUST,implementation,test]:    size.
     TEXT[implementation]:    Once a final size for a stream is known, it cannot change.
     TEXT[!SHOULD,implementation]: If a
     TEXT[!SHOULD,implementation]:    RESET_STREAM or STREAM frame is received indicating a change in the
@@ -2005,6 +2008,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]:    PROTOCOL_VIOLATION.
 
   SECTION: [STREAM Frames](#section-19.8)
+    TEXT[implementation,test]: If this bit is set to 0, the Length
+    TEXT[implementation,test]:       field is absent and the Stream Data field extends to the end of
+    TEXT[implementation,test]:       the packet.
+    TEXT[implementation,test]: The FIN bit (0x01) indicates that the frame marks the end of the
+    TEXT[implementation,test]:       stream.  The final size of the stream is the sum of the offset and
+    TEXT[implementation,test]:       the length of this frame.
     TEXT[!MUST,implementation,test]:    An endpoint MUST terminate the connection with error
     TEXT[!MUST,implementation,test]:    STREAM_STATE_ERROR if it receives a STREAM frame for a locally
     TEXT[!MUST,implementation,test]:    initiated stream that has not yet been created, or for a send-only
@@ -2014,13 +2023,14 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]:    FLOW_CONTROL_ERROR.
 
   SECTION: [MAX_DATA Frames](#section-19.9)
-    TEXT[!MUST]: The sum of
-    TEXT[!MUST]:    the final sizes on all streams -- including streams in terminal
-    TEXT[!MUST]:    states -- MUST NOT exceed the value advertised by a receiver.
-    TEXT[!MUST]: An
-    TEXT[!MUST]:    endpoint MUST terminate a connection with an error of type
-    TEXT[!MUST]:    FLOW_CONTROL_ERROR if it receives more data than the maximum data
-    TEXT[!MUST]:    value that it has sent.
+    TEXT[implementation,test]:    All data sent in STREAM frames counts toward this limit.
+    TEXT[!MUST,implementation,test]: The sum of
+    TEXT[!MUST,implementation,test]:    the final sizes on all streams -- including streams in terminal
+    TEXT[!MUST,implementation,test]:    states -- MUST NOT exceed the value advertised by a receiver.
+    TEXT[!MUST,implementation,test]: An
+    TEXT[!MUST,implementation,test]:    endpoint MUST terminate a connection with an error of type
+    TEXT[!MUST,implementation,test]:    FLOW_CONTROL_ERROR if it receives more data than the maximum data
+    TEXT[!MUST,implementation,test]:    value that it has sent.
 
   SECTION: [MAX_STREAM_DATA Frames](#section-19.10)
     TEXT[!MUST,implementation,test]: Receiving a MAX_STREAM_DATA frame for a locally
