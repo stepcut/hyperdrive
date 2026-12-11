@@ -6077,6 +6077,24 @@ to earlier decisions:
   `SentBeforeWritable`, `SentAfterFin`, `SentOnReceiveOnly`,
   `SentOnUnopened`. Misuse closes the connection with INTERNAL_ERROR, as
   HTTP/2's closes it.
+- **Decision (2026-12-11): misuse closes the connection.** As HTTP/1.1's
+  Q4 and HTTP/2's core have it, `ProtocolMisuse` is a bug in
+  hyperdrive's own driver, never the application's or the client's:
+  the core has one caller, and after misuse its state for the
+  connection cannot be trusted, so it closes and the server logs it
+  (HTTP/2's `HTTP2DriverBug` through `settingsOnException`). A survey of
+  the eleven stacks (2026-12-11) found that none closes the connection
+  on application misuse of a stream's sending part: most return an
+  error and leave the stream and connection alone; quinn and haproxy
+  assert; picoquic, lsquic and kazu-quic accept some sends that break
+  the protocol. They hand their transport API to arbitrary application
+  code; ours does not. One layer up they agree with us: h3-quinn closes
+  with H3_INTERNAL_ERROR when its own driver writes out of turn. Unlike
+  HTTP/2's misuse, which closes without a GOAWAY, QUIC's sends
+  CONNECTION_CLOSE, since without it the client waits for its idle
+  timeout. The alternative considered, dropping the send and reporting
+  it with the connection kept, would leave a `SentBeforeWritable`
+  stream with a gap that only the driver could repair by a reset.
 - **The room (R12, HTTP/2's C5):** each `StreamSend` that does not end
   the stream is answered by one `StreamWritable` with the room left
   (the lesser of 1 MiB less what the stream holds and 2 MiB less what
@@ -6154,6 +6172,15 @@ to earlier decisions:
     range partly below it must be clipped. Keyed by offset, it would be
     a split. A lost fin is resent from the record's flag, not from
     `sFinSent`.
+  - Step 7 (from the misuse decision above): the HTTP/3 driver's write
+    blocks until its `StreamWritable` or the stream's end, as HTTP/2's
+    server `write` does (`hyperdrive-server`'s `HTTP2.hs`), and nothing
+    else reaches `StreamSend`, so no handler can cause misuse; it also
+    cuts bodies into pieces (a single send is taken whatever its size)
+    and copies small pieces out of large buffers (as HTTP/1.1's L-11),
+    since the room counts octets, not the memory they keep alive. If
+    handlers ever reach `StreamSend` more directly, the decision is
+    revisited.
   - 3c: the connection passes the fin flag to `sendAcked`, but nothing
     reads `sendDone` yet, so a mutant dropping the flag there survives
     until 3c frees streams by it; it is listed then.
