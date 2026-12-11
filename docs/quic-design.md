@@ -5583,3 +5583,478 @@ quinn's resets come from its handling of unknown connection IDs.
   `generationOf Previous` at generation 0, `cLimitClose`'s lifetime,
   `readGeneration` and `currentRead`, and the doc points above. All
   taken.
+
+## Step 3: streams and flow control (plan, 2026-12-10; revised after Fable's review)
+
+The plan as first written follows; "Changes after Fable's review" at its
+end overrides it wherever they differ, and "Decided by the user" records
+the decisions that changed earlier ones.
+
+Streams and flow control at the connection (RFC 9000 Sections 2-4,
+19.4-19.14), with the stream inputs and outputs of Q2's interface
+(`StreamSend`, `StreamConsumed`, `StreamRelease`, `StreamReset`,
+`StopSending`, `StreamPriority`; `StreamOpened`, `StreamData`,
+`StreamWritable`, `StreamAcknowledged`, `StreamResetByPeer`,
+`StreamStopSending`). Loss recovery is step 4, so in step 3 nothing is
+resent; what step 4 needs to resend is recorded now (Part 3b).
+
+### What is decided already
+
+- **Limits (Q9):** 100 bidirectional and 8 unidirectional streams the
+  client may open; out-of-order data bounded in bytes by the window and
+  in pieces by 1024 a stream and 4096 a connection (CRYPTO's pieces
+  counting toward the 4096); response data held until acknowledged, 1
+  MiB a stream and 2 MiB a connection, which `StreamWritable` reports.
+- **Windows (Q13):** 1 MiB for the connection and each bidirectional
+  stream, 4 KiB for each unidirectional stream; already the core's
+  defaults (87e8a42). No tuning.
+- **Credit (Q13, HTTP/2's D6):** given back as the application reads
+  (`StreamConsumed`), not as data arrives; MAX_STREAM_DATA and MAX_DATA
+  once the credit not yet given back reaches half the window. Credit
+  the application can never return (a reset stream's) comes back at
+  once.
+- **Stream credit (missing decision 2):** a bidirectional stream counts
+  against MAX_STREAMS until `StreamRelease` (its handler returned, or
+  HTTP/3 refused it) and both directions are closed; a unidirectional
+  stream until it ends, normally or by reset. Every peer-initiated
+  stream gets `StreamRelease` exactly once.
+- **Stream errors as a table (missing decision 3):** STREAM_STATE_ERROR,
+  FINAL_SIZE_ERROR, FLOW_CONTROL_ERROR, STREAM_LIMIT_ERROR and
+  FRAME_ENCODING_ERROR, each case with what the application sees, with
+  a model test like HTTP/2's `test/StateTests.hs`.
+- **STOP_SENDING (requirements check):** the core answers with
+  RESET_STREAM carrying the client's code and reports
+  `StreamStopSending`.
+- **Priorities (Q17):** RFC 9218 with `hyperdrive-schedule`, the
+  scheduler HTTP/2 uses, in the core; `StreamPriority` passes a
+  stream's priority down.
+- **The nuisance budget (Q9):** STREAM frames for closed streams and
+  empty STREAM frames without a fin are charged to D9's leaky bucket;
+  PROTOCOL_VIOLATION when it runs out, until HTTP/3 (H3_EXCESSIVE_LOAD).
+- **Copies (Q3):** `StreamData` is a copy, never a slice of a receive
+  buffer.
+- **The ordered-delivery MAY (RFC 9000 Section 2.2):** not taken; data
+  goes to the application in order only.
+
+### What is built already
+
+- **The codecs (step 1):** every stream and flow-control frame is
+  decoded and encoded, with the offset-plus-length check (2^62 - 1) and
+  stream counts above 2^60 refused.
+- **Transport parameters (step 1):** ours from `defaultConnSettings`,
+  the peer's validated and kept (`cPeerParams`).
+- **The connection:** stream frames decode, are acknowledged and are
+  otherwise ignored (`Connection.hs`, `frame`'s last case).
+- **The sent packets** keep their number, time, whether ack-eliciting,
+  and key generation; nothing yet of what they carried.
+
+### Parts, each committed when its tests and mutants pass
+
+**3a. Receiving.** A stream table in the connection, keyed by stream ID
+(`Stream.hs`, pure, with its own tests):
+- Peer-initiated streams opened implicitly in order (Section 3.2):
+  `StreamOpened` for each, lowest first.
+- STREAM frames reassembled: an ordered map of pieces; contiguous data
+  from the read offset delivered at once as `StreamData` (a copy); the
+  fin with the last. Overlaps keep the first copy (the MAY check of
+  identical bytes not taken).
+- Limits: the window (FLOW_CONTROL_ERROR); the pieces (1024 a stream,
+  4096 a connection with CRYPTO's: the close, as for CRYPTO's buffer,
+  with which code is open, below); the final size (FINAL_SIZE_ERROR).
+- Credit back on `StreamConsumed`: MAX_STREAM_DATA at half; the
+  connection's MAX_DATA at half.
+- RESET_STREAM received: the final size checked, buffered data dropped,
+  `StreamResetByPeer`, and the connection credit for everything up to
+  the final size not yet consumed given back at once.
+- Stream limits: STREAM_LIMIT_ERROR above ours.
+- The error table and its model test, on the receive side.
+
+**3b. Sending.**
+- `StreamSend` appends to a stream's send buffer, within Q9's 1 MiB a
+  stream and 2 MiB a connection (an input beyond the room
+  `StreamWritable` gave is a programming error: refused, as HTTP/2's
+  core does).
+- Frames: STREAM frames sized to the packet's room, within the peer's
+  MAX_STREAM_DATA and MAX_DATA; after ACK, HANDSHAKE_DONE and control
+  frames in each packet.
+- Which stream next: `hyperdrive-schedule` by RFC 9218 priority, the
+  default for a stream without one.
+- Each sent packet records what it carried that can be acknowledged or
+  resent: stream ranges with fin, and control frames (MAX_DATA,
+  MAX_STREAM_DATA, MAX_STREAMS, RESET_STREAM, STOP_SENDING,
+  *_BLOCKED). On ACK: the ranges acknowledged, `StreamAcknowledged`,
+  the room grows (`StreamWritable`). In step 3 nothing is resent; step 4
+  resends from the same records.
+- The peer's MAX_DATA and MAX_STREAM_DATA raise our limits (a smaller
+  value ignored, Section 4.1); DATA_BLOCKED and STREAM_DATA_BLOCKED
+  sent once per limit when blocked.
+- Our streams: server-initiated unidirectional streams for HTTP/3's
+  control and QPACK streams, opened by the first `StreamSend` on the
+  next ID (or a new input; open, below), within the client's
+  MAX_STREAMS; STREAMS_BLOCKED once per limit.
+- `StreamReset` (RESET_STREAM; buffered data dropped), `StopSending`
+  (STOP_SENDING), and the client's STOP_SENDING answered by
+  RESET_STREAM with its code and `StreamStopSending`.
+- `StreamPriority` into the scheduler.
+
+**3c. Lifetime and the budget.**
+- `StreamRelease` and stream credit as decided (missing decision 2):
+  MAX_STREAMS sent (when, open below).
+- A stream's state freed once both directions are terminal and, for a
+  peer's bidirectional stream, released; a frame for a freed stream
+  (its ID below the highest opened) ignored and charged to the budget.
+- The nuisance budget (D9's leaky bucket) for stream frames, and
+  PROTOCOL_VIOLATION when it runs out.
+- The rapid-reset case: a client opening and resetting streams faster
+  than handlers end is held by `StreamRelease`.
+
+**3d. Between shells, against aioquic, against ngtcp2.**
+- **Two shells:** a test application above each core (echo, sink,
+  source) over the harness's link: every octet delivered once and in
+  order, windows held, credit returned, streams released.
+- **aioquic (runs 13-):** aioquic's client opens bidirectional streams
+  to an echo application in the driver, with uploads larger than the
+  window; our client to aioquic's server likewise; a reset and a
+  STOP_SENDING each way.
+- **ngtcp2:** the connection differential gains STREAM, RESET_STREAM,
+  STOP_SENDING, MAX_* and *_BLOCKED frames: what each implementation
+  does with a peer that exceeds flow control, changes a final size,
+  sends on a closed stream or above the stream limit, with the
+  differences found named as for part 6.
+
+### Open questions, with the survey (recommendations)
+
+The survey of eleven stacks is `~/src/quic-survey/notes/step3-survey.md`
+(questions Q1-Q10, file:line for each fact).
+
+1. **When credit goes back.** All but picoquic follow application
+   reads. The threshold: half the window in quiche, lsquic, kazu and
+   haproxy; a quarter in ngtcp2, neqo, quic-go and msquic; an eighth in
+   quinn, a tenth in s2n. No timers (kazu alone resends each 50 ms
+   later). **Recommended: half, as D6** for HTTP/2: one rule for both,
+   and a 1 MiB window leaves 512 KiB in flight before an update.
+2. **When MAX_STREAMS goes back.** Most count a peer's stream until the
+   application is done and both directions are terminal, the ACK of our
+   FIN or RESET_STREAM included, as missing decision 2 has it. Sent on
+   every close by neqo, quic-go and msquic; at half the limit by quiche,
+   haproxy, kazu, picoquic and lsquic; an eighth by quinn, a tenth by
+   s2n (with a token bucket). **Recommended: for each released stream,
+   one frame a packet carrying the newest limit**, so 100 stays the
+   number of concurrent requests (at half, a client could have only 50
+   new ones in flight at times). Rapid reset stays bounded by
+   `StreamRelease`.
+3. **The pieces limit's error code.** INTERNAL_ERROR in most (neqo
+   PROTOCOL_VIOLATION; msquic drops the packet). Only picoquic has a
+   connection-wide limit, a heuristic; ours (4096, Q9, from the second
+   review's CONCERN 8) would be unusual but stays. **Recommended:
+   INTERNAL_ERROR**: fragmenting within the window is not a protocol
+   violation, so the close says we could not go on.
+4. **Frames for freed streams.** All eleven ignore them silently; only
+   ngtcp2 charges its glitch budget (10,000 tokens, 330 a second).
+   None keeps the final size after freeing (RFC 9000 Section 4.5 allows
+   it). **Recommended: ignore, and charge the budget as Q9 decided**,
+   with D9's bucket sized so that a peer's ordinary retransmissions of
+   data we had already taken never empty it.
+5. **Opening our streams.** HTTP/3 opens three unidirectional streams,
+   and a client must allow at least three (RFC 9114 Section 6.2).
+   **Recommended: no new input; a `StreamSend` on the next unused ID of
+   ours opens it**, and an ID beyond the client's MAX_STREAMS is a
+   programming error the core refuses; STREAMS_BLOCKED once per limit
+   if it ever is blocked (four stacks send it once per limit, four
+   never).
+6. **BLOCKED frames.** Once per limit value in most; s2n and msquic
+   repeat while blocked; haproxy never sends them. Only neqo, lsquic and
+   msquic answer one with a MAX_* frame. **Recommended: once per limit
+   value; received ones ignored** (credit follows reads, Section 4.2's
+   MUST).
+7. **A reset received.** Buffered data is discarded everywhere; kazu
+   alone lets the application read what was already in order. Most
+   give the connection credit for everything up to the final size back
+   at once (ngtcp2 when both directions close; haproxy never, a leak).
+   **Recommended: undelivered data dropped, `StreamResetByPeer`, the
+   credit back at once**; data already delivered is the application's.
+
+Also from the survey, folded in above or noted:
+- **A peer stream counts until the ACK of our FIN or RESET_STREAM**
+  (most), not until it is sent (haproxy, kazu, picoquic).
+- **Control frames before stream data** in every stack.
+- **No STREAM frame smaller than 128 octets** unless it ends the data
+  or is all that fits the stream's credit (ngtcp2 256, quic-go 128,
+  picoquic 512): **recommended**, so a nearly full packet does not
+  carry a 3-octet fragment.
+- **Overlapping data compared:** only haproxy; not taken (Section 2.2's
+  MAY).
+- **Lost MAX_DATA or MAX_STREAM_DATA** before step 4 would stall a
+  sender for good; in step 3 the tests run without loss, and step 4
+  resends them first (they are recorded in 3b).
+
+### Tests and mutants
+
+As for step 2: each check with a test and a mutant; the stream error
+table's model test; a model of a conforming peer for flow control
+(every octet once, in order, never beyond a window, credit back as
+consumed); duvet citations for Sections 2-4 and 19.4-19.14.
+
+### Not in step 3
+
+- Resending lost data and control frames (step 4).
+- Connection IDs, paths and migration (step 5).
+- HTTP/3 and its streams' meaning (step 7); the test applications stand
+  in until then.
+- Window tuning (Q13: later, measured).
+
+### Changes after Fable's review (2026-12-10)
+
+Fable reviewed the plan (`~/src/quic-survey/fable-step3-plan-review.md`,
+RFC 9000 line numbers below are the duvet copy's): four errors, eleven
+gaps, five nits; all taken.
+
+**Errors**
+- **R1. Freed streams are not charged** (open question 4, and part of
+  Q9). One lost ACK of ours makes the client resend up to a window,
+  about 870 STREAM frames for a stream we have freed; D9's bucket (a
+  burst of 1,000, 100 a second) would nearly empty, two would close an
+  honest connection. HTTP/2's C10 did not count frames on closed
+  streams for the same reason, and all eleven surveyed stacks ignore
+  them. Ignored, not charged, no final size kept.
+- **R2. One rule for credit an application can no longer consume.**
+  D6 returns connection credit as the application consumes. When it no
+  longer can (RESET_STREAM received, `StreamRelease`, our `StopSending`,
+  or a unidirectional stream's end), the core credits `finalSize -
+  consumed` at once, or `highestReceived - consumed` now and each later
+  octet on arrival while the final size is unknown (as quinn's stopped
+  streams, `state.rs:302-303`); it delivers no more `StreamData`, and a
+  later `StreamConsumed` for the stream is ignored. This removes a
+  double count on reset and the leak a handler that never reads would
+  cause (haproxy's, survey Q8). Invariant: credit returned over the
+  connection's life equals the final sizes of the streams ended.
+- **R3. The peer's stream limit is not a programming error** (open
+  question 5). A client may allow us fewer than three unidirectional
+  streams (valid QUIC, though RFC 9114 Section 6.2's MUST forbids it).
+  A `StreamSend` on the next ID of a type the role may open is taken
+  whatever the limit; the stream waits in Ready, STREAMS_BLOCKED goes
+  once per limit, and a new output, `PeerStreamLimit dir n` (at
+  `TlsDone`, and on each MAX_STREAMS that raises it), lets HTTP/3 close
+  with H3_GENERAL_PROTOCOL_ERROR when fewer than three (as haproxy,
+  `h3.c:3404-3409`). Misuse is only an ID out of order or a type the
+  role may not open.
+- **R4. No RESET_STREAM from a terminal send state.** "A sender MUST NOT
+  send any of these frames from a terminal state" (891-892); the answer
+  to STOP_SENDING is a MUST only in Ready or Send (985-989). RESET_STREAM
+  and `StreamStopSending` only while the send side is Ready, Send or
+  Data Sent; otherwise the STOP_SENDING is ignored; `StreamStopSending`
+  once a stream (as s2n and ngtcp2).
+
+**Gaps**
+- **R5. BLOCKED frames received are validated, then ignored:**
+  STREAM_DATA_BLOCKED for a send-only stream is STREAM_STATE_ERROR
+  (6425-6426, MUST); it opens a peer's stream and is limit-checked
+  (813-816, 1220-1222); STREAMS_BLOCKED above 2^60 refused by the codec
+  as MAX_STREAMS is.
+- **R6. The error table, written out** (both roles, types swapped for
+  the client):
+  - STREAM, RESET_STREAM, STREAM_DATA_BLOCKED: for our send-only stream,
+    or our stream not yet created, STREAM_STATE_ERROR; for a peer's
+    stream above the limit we sent, STREAM_LIMIT_ERROR; within it, the
+    stream and every lower one opened.
+  - MAX_STREAM_DATA, STOP_SENDING: for a peer's receive-only stream, or
+    our stream not yet created, STREAM_STATE_ERROR; a peer's
+    bidirectional stream above the limit, STREAM_LIMIT_ERROR; within
+    it, opened (824-825).
+  - Flow control: the largest received offset (not octets received)
+    above the MAX_STREAM_DATA or MAX_DATA we have sent,
+    FLOW_CONTROL_ERROR; a RESET_STREAM's final size counts (1183-1185).
+  - Final size (1190-1196): a FIN at a size other than the known one, a
+    FIN below the highest offset received, data at or past the final
+    size, a RESET_STREAM's size other than the known one or below the
+    highest received: FINAL_SIZE_ERROR. A repeated RESET_STREAM with the
+    same size is ignored.
+  - MAX_STREAMS and STREAMS_BLOCKED above 2^60: FRAME_ENCODING_ERROR (the
+    codec). A MAX_STREAMS, MAX_DATA or MAX_STREAM_DATA that does not
+    raise the limit is ignored.
+- **R7. Empty STREAM frames:** one opens the stream (limit-checked, lower
+  IDs opened), is checked against a known final size, does not advance
+  the largest received offset, and is charged only when it does nothing
+  (the stream already open, the offset not past what is held). A fin
+  with no data sets the final size as any FIN. msquic sends empty
+  frames only to open a stream at once when its application asks
+  (`QUIC_STREAM_START_FLAG_IMMEDIATE`, `stream.c:352`,
+  `stream_send.c:830-843`), which opens and so is not charged.
+- **R8. MAX_STREAM_DATA only in Recv** (901-902): once the final size is
+  known none goes out; MAX_DATA still does.
+- **R9. Unidirectional streams get no `StreamRelease`** (amends missing
+  decision 2 and `quic-interface.hs:305-308`): a client's control and
+  QPACK streams never end, so "exactly once" could not hold. They are
+  freed when the receive side is terminal, with R2's credit.
+- **R10. Our RESET_STREAM:** its final size is the highest offset sent;
+  queued, unsent data is dropped and never counted against the peer's
+  MAX_DATA; the stream's held data leaves the room (`StreamWritable` to
+  waiting streams); no STREAM or STREAM_DATA_BLOCKED after it (892-894);
+  the send side is terminal when its packet is acknowledged; a
+  `StreamReset` after our FIN is acknowledged, or after
+  `StreamStopSending`, is ignored. It may be a stream's first frame
+  (760-762), for HTTP/3's H3_REQUEST_REJECTED.
+- **R11. Either role opens its own types:** the client role opens
+  client bidirectional (and unidirectional) streams by the same rule,
+  against the peer's MAX_STREAMS of that type.
+- **R12. The room and `StreamWritable`:** room is the lesser of 1 MiB
+  less what the stream holds and 2 MiB less what the connection holds.
+  HTTP/2's C5 rule: a `StreamSend` that fills the room marks the stream
+  waiting; `StreamWritable` goes to waiting streams as room frees; a
+  send while waiting is the misuse output (as HTTP/2's
+  `WroteBeforeWritable`), not an exception. The room does not depend on
+  the peer's credit, so a client that never raises MAX_DATA pins up to
+  2 MiB: bounded, and Q13a's progress timer on acknowledged data ends
+  it. `StreamSend` data is kept by reference until acknowledged (the
+  handler's own octets); Q3's copy rule is for receive buffers only.
+- **R13. What a sent packet records, for step 4:** stream ranges
+  `(stream, offset, length, fin)`, CRYPTO ranges per level, and control
+  frames by kind (MAX_DATA, MAX_STREAM_DATA of a stream, MAX_STREAMS of
+  a direction, RESET_STREAM, STOP_SENDING, the BLOCKED frames,
+  HANDSHAKE_DONE), so that a loss re-emits from current state (the
+  newest limit; nothing for a stream since freed) rather than stale
+  octets (as quiche, `lib.rs:4351-4367`, and neqo, `fc.rs:330-334`).
+  The send buffer per stream: a base offset, a `Seq` of the
+  `StreamSend` chunks, an acknowledged-range set; chunks freed from
+  the front as the acknowledged prefix passes them;
+  `StreamAcknowledged` is that prefix's growth. Until step 4,
+  ack-eliciting packets stay tracked until acknowledged, bounded by the
+  2 MiB and the 10,000 control frames.
+- **R14. Which frames open a peer's stream** (813-820): STREAM,
+  STREAM_DATA_BLOCKED, RESET_STREAM, and for a bidirectional stream
+  MAX_STREAM_DATA and STOP_SENDING. A RESET_STREAM first gives
+  `StreamOpened` then `StreamResetByPeer`. The limit check comes before
+  the freed-stream check: above the limit is STREAM_LIMIT_ERROR, never
+  "freed".
+- **R15. A reset after everything was delivered** (875-877): with the
+  final size known and every octet delivered, a RESET_STREAM only has
+  its final size checked; no `StreamResetByPeer`, so HTTP/3 does not
+  abort a complete request.
+
+**Nits**
+- **R16. The periodic BLOCKED SHOULD** (1090-1092): recorded as a duvet
+  exception rather than built (only s2n and msquic repeat, survey Q7);
+  a blocked server with a silent client ends at the idle timeout.
+- **R17. Pieces counted apart:** CRYPTO keeps its count per level as
+  built (`maxCryptoPieces`, CRYPTO_BUFFER_EXCEEDED); streams have their
+  own 4096 a connection, INTERNAL_ERROR (amends Q9's shared count; a
+  server frees CRYPTO's spaces at confirmation, so sharing mattered only
+  during the handshake).
+- **R18. `hyperdrive-schedule`'s `Priority`** replaces the sketch's;
+  `StreamPriority` for a stream not yet open is HTTP/3's to hold
+  (bounded); the core ignores it.
+- **R19. Frame sizing:** the last STREAM frame in a packet has no Length;
+  several streams a packet; the 128-octet floor's exception includes
+  "all that fits the connection's credit".
+- **R20. Limits checked are the ones sent:** FLOW_CONTROL_ERROR and
+  STREAM_LIMIT_ERROR against what we have sent, by the largest received
+  offset.
+
+**Parts and tests, revised**
+- **3a receiving; 3b-i sending data** (the send buffer, STREAM frames,
+  the scheduler, what packets record, ACK to `StreamAcknowledged` and
+  `StreamWritable`); **3b-ii the control frames** (MAX_* both ways, the
+  BLOCKED frames, opening our streams, STREAMS_BLOCKED and
+  `PeerStreamLimit`, `StreamReset`, `StopSending`, the STOP_SENDING
+  answer, `StreamPriority`); **3c lifetime; 3d the cross-checks.** The
+  error table's model test completes in 3b-ii, which has our streams.
+- **Model tests:** the conforming peer; a reassembly model (a known
+  string split, reordered, duplicated and overlapped at random;
+  delivered once, in order; pieces never above the caps); the
+  accounting invariants (credit returned = final sizes of ended streams;
+  MAX_STREAMS = initial + released; room + held = 2 MiB).
+- **Two shells:** the link reorders and duplicates datagrams, but loses
+  none, since nothing is resent before step 4.
+- **aioquic:** check its stream window defaults so uploads exercise
+  MAX_STREAM_DATA both ways.
+- **ngtcp2:** `conn.c` gains the stream callbacks, extends credit after
+  each delivery and streams at close; verdicts compared, not timing.
+  Known differences to name: its fragmentation heuristic
+  (INTERNAL_ERROR), its glitch charges, STREAM_DATA_BLOCKED's offset
+  charged to flow control, its 256-octet minimum fragment.
+
+### Decided by the user (2026-12-10)
+
+The seven open questions as recommended, with R1-R20, and these changes
+to earlier decisions:
+- frames for freed streams are ignored, not charged (Q9 amended, R1);
+- `PeerStreamLimit` added to the interface's outputs (R3);
+- unidirectional streams get no `StreamRelease`; they are freed when
+  their receive side ends (missing decision 2 amended, R9);
+- the periodic BLOCKED SHOULD becomes a duvet exception (R16);
+- CRYPTO's and streams' out-of-order pieces counted apart (Q9 amended,
+  R17);
+- 3b split into 3b-i and 3b-ii.
+
+
+### As built: part 3a, receiving (2026-12-10)
+
+- **`Hyperdrive.QUIC.Stream`** (new, pure): stream IDs (initiator,
+  direction, index) and a stream's receiving part, `Recv`:
+  - reassembly with CRYPTO's `uncovered` (exported from `Space`): the
+    first copy of an octet kept, pieces copied (Q3, L-4), delivered in
+    order with the fin last, once;
+  - pieces kept apart, not joined as CRYPTO's are: joining copies the
+    whole run on each piece added in front, so a peer sending a window
+    backwards would cost quadratic copying; counted instead (1024 a
+    stream, 4096 a connection, INTERNAL_ERROR, R17);
+  - the final size and flow control (R6, R20): a fin below the largest
+    offset received, data past the final size, a reset at another size
+    or below what arrived, FINAL_SIZE_ERROR; the largest offset past
+    the limit sent, FLOW_CONTROL_ERROR. A known final size is also the
+    largest offset received (an invariant, noted on `rFinal`), so two
+    mutants were equivalent and are not in the file: a case of its own
+    for "a fin at another size" (it is either below what arrived or
+    past the final size), and `recvStop` crediting up to the final size
+    when known rather than the largest offset (the same number);
+  - an empty frame without fin moves nothing (R7), but is still checked
+    against the limit: past it, FLOW_CONTROL_ERROR, as in quiche (its
+    offset claims data the limit forbids). `gotNothing` is true for
+    every such frame; R7 charges only one on a stream open before it,
+    at or below the largest offset, which 3c tells apart;
+  - credit (R2, R8): `recvConsumed` gives connection credit back and a
+    new MAX_STREAM_DATA at half the window, only while the final size
+    is unknown; `recvStop` and a reset give back everything up to the
+    largest offset at once, and a stopped stream's later data as it
+    arrives; consumption after either is ignored;
+  - a reset after everything was delivered is checked and ignored
+    (R15).
+- **The connection:** the peer's streams' receiving parts
+  (`cStreams`), opened implicitly lowest first by STREAM, RESET_STREAM
+  and STREAM_DATA_BLOCKED (and MAX_STREAM_DATA and STOP_SENDING on a
+  bidirectional stream, R14); STREAM_LIMIT_ERROR past the limit sent;
+  STREAM_STATE_ERROR for a frame on a stream of ours (none exist until
+  3b-ii) and for MAX_STREAM_DATA or STOP_SENDING on the peer's
+  unidirectional streams; the connection's limit on the sum of largest
+  offsets, a RESET_STREAM's final size counted there too (Section
+  4.5); MAX_DATA at half the window as credit comes back; the raised
+  limits sent once, after the ACK, in the next 1-RTT packet only; a
+  MAX_STREAM_DATA owed is dropped once the stream's final size is known
+  (R8, Section 3.3). A close for a STREAM frame names 0x08 for all of
+  0x08-0x0f, since the decoder keeps no type octet (ngtcp2 does the
+  same). New:
+  `StreamId`, the input `StreamConsumed`, the outputs `StreamOpened`,
+  `StreamData` and `StreamResetByPeer`; `takeFitting`, exported for
+  its test.
+- **Not yet:** MAX_STREAM_DATA and STOP_SENDING received are only
+  validated (their effect is on our sending part, 3b); `recvStop` is
+  built and tested but nothing calls it until `StopSending` and
+  `StreamRelease` (3b-ii, 3c); freed streams (3c).
+- **Tests** (all pass, 235 in the core suite): `StreamTests`, 10,
+  among them a reassembly model (a string split, overlapped, duplicated
+  and reordered arrives once and in order) and a credit model (over a
+  stream's life the credit given back is its final size, whatever ends
+  it); "streams: receiving" in `ConnectionTests`, 12.
+- **Mutants:** 36 new, all caught (two more were equivalent, above).
+- **Fable's review** (`~/src/quic-survey/fable-step3a-impl-review.md`):
+  nothing serious; twelve findings, all taken. Tests and mutants for a
+  fin arriving alone, the client's role, a reset's size against the
+  connection's limit, duplicates counted once, and the packet builder
+  (control frames ack-eliciting, 1-RTT only, the room shrinking); the
+  owed MAX_STREAM_DATA dropped once the size is known; citations for
+  Sections 2.1, 3.2, 19.4, 19.5, 19.8, 19.10 and 19.13 at the code; the
+  notes above on the empty frame, the frame type and the equivalent
+  mutants; and the credit model's rare false failure (a reset ignored
+  after everything was delivered) guarded. For 3b-ii: `recvStop` must
+  drop the stream from `cStreamDataDue` and subtract `recvPieces` from
+  `cStreamPieces` before it is called, as a reset does.

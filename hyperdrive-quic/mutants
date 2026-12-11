@@ -1555,3 +1555,159 @@ why: the confidentiality limit by default AES-GCM's 2^23 (RFC 9001 Section 6.6; 
 why: the integrity limit by default ChaCha20-Poly1305's 2^36 (RFC 9001 Section 6.6; part 6 question 1)
 - , csIntegrityLimit = 2 ^ (36 :: Int) }
 + , csIntegrityLimit = 2 ^ (52 :: Int) }
+
+# Step 3, part 3a: receiving on streams (StreamTests, ConnectionTests' "streams: receiving")
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: a fin below the data already received accepted (RFC 9000 Section 4.5)
+- | fin, end < rHighest r = Left FinalSize
++ | fin, False = Left FinalSize
+
+why: data past the final size accepted (RFC 9000 Section 4.5)
+- | Just f <- rFinal r, end > f = Left FinalSize
++ | Just f <- rFinal r, end > f + 1 = Left FinalSize
+
+why: the stream's data limit one octet loose (RFC 9000 Section 4.1)
+- | end > rLimit r = Left FlowControl
++ | end > rLimit r + 1 = Left FlowControl
+
+why: an empty frame without fin moves the largest offset (R7)
+- | B.null d, not fin = Right (Received B.empty False 0 0 True, r)
++ | False = Right (Received B.empty False 0 0 True, r)
+
+why: data held and delivered as slices of the packet's plaintext, not copies (Q3, space-leak review L-4)
+- M.insert o (B.copy b)
++ M.insert o b
+
+why: the fin given again by a repeated fin frame
+- finNow = final == Just delivered && not (finDelivered r)
++ finNow = final == Just delivered
+
+why: a reset at a size other than the known one accepted (RFC 9000 Section 4.5)
+- | Just f <- rFinal r, f /= size = Left FinalSize
++ | Just f <- rFinal r, False = Left FinalSize
+
+why: a reset below the data already received accepted (RFC 9000 Section 4.5)
+- | size < rHighest r = Left FinalSize
++ | False = Left FinalSize
+
+why: a reset's final size past the stream's limit accepted (RFC 9000 Section 4.5: it counts)
+- | size > rLimit r = Left FlowControl
++ | False = Left FlowControl
+
+why: a reset after everything was delivered aborts a complete stream (R15)
+- | finDelivered r = Right (ResetIgnored, r)
++ | False = Right (ResetIgnored, r)
+
+why: a repeated reset taken again: its credit twice
+- | rReset r = Right (ResetIgnored, r)
++ | False = Right (ResetIgnored, r)
+
+why: MAX_STREAM_DATA after the final size is known (RFC 9000 Section 3.2: only in Recv; R8)
+- raise = rFinal r == Nothing && limit - rLimit r >= rWindow r `div` 2
++ raise = limit - rLimit r >= rWindow r `div` 2
+
+why: MAX_STREAM_DATA only past half the window, not at it (D6)
+- raise = rFinal r == Nothing && limit - rLimit r >= rWindow r `div` 2
++ raise = rFinal r == Nothing && limit - rLimit r > rWindow r `div` 2
+
+why: consumption beyond what was delivered credited
+- consumed = min (rDelivered r) (rConsumed r + n)
++ consumed = rConsumed r + n
+
+why: consumption of a stopped or reset stream credited again (R2)
+- | rStopped r = (0, Nothing, r)
++ | False = (0, Nothing, r)
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: frames for our own streams taken as the peer's (RFC 9000 Section 19.8: STREAM_STATE_ERROR)
+- ours = (St.initiator sid == St.ByServer) == (cRole c == Server)
++ ours = False
+
+why: MAX_STREAM_DATA and STOP_SENDING accepted on the peer's unidirectional streams (RFC 9000 Sections 19.10, 19.5)
+- | uni, ft == 0x11 || ft == 0x05 = Left
++ | False = Left
+
+why: one stream past the limit accepted (RFC 9000 Section 4.6)
+- | idx >= limit = Left
++ | idx > limit = Left
+
+why: only the stream named opened, not the lower ones (RFC 9000 Section 3.2)
+- | idx' <- [next .. idx] ]
++ | idx' <- [idx] ]
+
+why: the connection's data limit one octet loose (RFC 9000 Section 4.1)
+- | total > cFlowLimit c = Left
++ | total > cFlowLimit c + 1 = Left
+
+why: one more piece than 1024 held on a stream (Q9)
+- | St.recvPieces after > maxStreamPieces = Left
++ | St.recvPieces after > maxStreamPieces + 1 = Left
+
+why: one more piece than 4096 held on the connection (Q9, R17)
+- | total > maxConnPieces = Left
++ | total > maxConnPieces + 1 = Left
+
+why: the pieces cap closes with PROTOCOL_VIOLATION, not INTERNAL_ERROR (open question 3)
+- Left (Fail internalError (Just ft) "too many pieces held on a stream")
++ Left (Fail protocolViolation (Just ft) "too many pieces held on a stream")
+
+why: a reset's held pieces still counted against the connection
+- sizeKnown sid r' c' { cStreamPieces = cStreamPieces c' - St.recvPieces r }
++ sizeKnown sid r' c' { cStreamPieces = cStreamPieces c' }
+
+why: MAX_DATA only past half the window, not at it (D6)
+- | credited + window - cFlowLimit c >= window `div` 2 =
++ | credited + window - cFlowLimit c > window `div` 2 =
+
+why: a raised MAX_STREAM_DATA never sent
+- , cStreamDataDue = maybe id (const (Set.insert sid)) raised (cStreamDataDue c') })
++ , cStreamDataDue = cStreamDataDue c' })
+
+why: MAX_DATA sent again in every packet once raised
+- , cMaxDataDue = cMaxDataDue c' && Nothing `notElem` sentControl
++ , cMaxDataDue = cMaxDataDue c'
+
+# Step 3, part 3a: Fable's review (fable-step3a-impl-review.md)
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a fin arriving alone, after the data, never reaches the application (review of 3a, finding 1)
+- | not (B.null (St.gotData got)) || St.gotFin got ]
++ | not (B.null (St.gotData got)) || False ]
+
+why: the role dropped: at a client the server's streams taken for ours (R11)
+- ours = (St.initiator sid == St.ByServer) == (cRole c == Server)
++ ours = St.initiator sid == St.ByServer
+
+why: a reset's final size not counted toward the connection's limit (RFC 9000 Section 4.5)
+- c' <- flowReceived 0x04 new c
++ let c' = c
+
+why: a packet carrying only MAX_DATA or MAX_STREAM_DATA recorded as not ack-eliciting
+- || not (B.null controlBytes)
++ || False
+
+why: MAX_DATA and MAX_STREAM_DATA allowed in Handshake packets (RFC 9000 Section 12.4)
+- (if lvl == ApplicationSpace then flowFrames c else [])
++ (flowFrames c)
+
+why: each frame taken against the whole room, not what is left of it
+- f : takeFitting (room - B.length b) rest
++ f : takeFitting room rest
+
+why: a MAX_STREAM_DATA owed still sent once the final size is known (R8, RFC 9000 Section 3.3)
+- , cStreamDataDue = if isJust (St.recvFinal r) then Set.delete sid (cStreamDataDue c) else cStreamDataDue c }
++ , cStreamDataDue = cStreamDataDue c }
+
+why: a MAX_STREAM_DATA owed dropped while the stream goes on
+- , cStreamDataDue = if isJust (St.recvFinal r) then Set.delete sid (cStreamDataDue c) else cStreamDataDue c }
++ , cStreamDataDue = Set.delete sid (cStreamDataDue c) }
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: the connection charged each frame's end, not how far the largest offset moved: duplicates counted again (R20, RFC 9000 Section 19.10)
+- new = highest - rHighest r
++ new = end

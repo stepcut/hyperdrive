@@ -33,14 +33,17 @@ module Hyperdrive.QUIC.Connection
   , connDiscarded
   , connBuffered
   , connSent
+  , takeFitting
   ) where
 
 import Control.Monad (forM_, unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
-import Data.Bits ((.&.))
+import Data.Bits (shiftL, (.&.))
 import Data.List (sortOn)
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
+import qualified Data.Map.Strict as M
+import qualified Data.Set as Set
 import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error
@@ -52,6 +55,7 @@ import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), decodePacketNumber, k
                                packetNumberLengthFor, reservedBitsClear, shortHeader)
 import Hyperdrive.QUIC.Space (Received(..), Space, SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
+import qualified Hyperdrive.QUIC.Stream as St
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters
 
@@ -97,6 +101,14 @@ data Conn = Conn
   , cAnswerCount   :: !Int                   -- ^ packets counted toward the closing state's answers
   , cPreviousUntil :: !(Maybe Time)          -- ^ when the previous 1-RTT read keys go (part 6)
   , cPhaseAcked    :: !(Maybe Time)          -- ^ when a packet of the current write generation was first acknowledged
+  , cStreams       :: !(M.Map Word64 St.Recv) -- ^ the peer's streams' receiving parts (step 3, part 3a)
+  , cPeerNext      :: !(Word64, Word64)      -- ^ the index of the peer's next bidirectional and unidirectional stream
+  , cFlowReceived  :: !Word64                -- ^ the sum of the streams' largest received offsets (Section 4.1)
+  , cFlowLimit     :: !Word64                -- ^ the MAX_DATA we have sent: the initial one first
+  , cFlowCredited  :: !Word64                -- ^ connection credit given back
+  , cMaxDataDue    :: !Bool                  -- ^ a raised MAX_DATA to send
+  , cStreamDataDue :: !(Set.Set Word64)      -- ^ streams with a raised MAX_STREAM_DATA to send
+  , cStreamPieces  :: !Int                   -- ^ out-of-order pieces held across the streams (Q9, R17)
   , cLimitClose    :: !Bool                  -- ^ the confidentiality limit refused a packet: close after sending;
                                              --   set and acted on in one step, never read once closing
   }
@@ -146,7 +158,10 @@ blank role settings now path ours peer original spin = Conn
   , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cGotDone = False, cPing = False
   , cNow = now, cIdleFrom = now, cStarted = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
   , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0
-  , cPreviousUntil = Nothing, cPhaseAcked = Nothing, cLimitClose = False }
+  , cPreviousUntil = Nothing, cPhaseAcked = Nothing, cLimitClose = False
+  , cStreams = M.empty, cPeerNext = (0, 0), cFlowReceived = 0
+  , cFlowLimit = tpInitialMaxData (csParameters settings), cFlowCredited = 0
+  , cMaxDataDue = False, cStreamDataDue = Set.empty, cStreamPieces = 0 }
 
 -- | A server connection. Its Initial keys come from the client's
 -- original Destination Connection ID, or after a Retry from the Retry's
@@ -368,6 +383,16 @@ input' now input = case input of
     else modify (\c -> c { cKeys = K.keysDerived old new (cKeys c) })
   Timeout -> pure ()   -- the timers are 'expire''s
   Probe -> modify (\c -> c { cPing = True })
+  StreamConsumed (StreamId sid) n -> do
+    c <- get
+    case M.lookup sid (cStreams c) of
+      -- a stream unknown, or no longer anyone's to consume, is ignored
+      Nothing -> pure ()
+      Just r -> do
+        let (credit, raised, r') = St.recvConsumed (fromIntegral (max 0 n)) r
+        modify (\c' -> creditBack credit c'
+                         { cStreams = M.insert sid r' (cStreams c')
+                         , cStreamDataDue = maybe id (const (Set.insert sid)) raised (cStreamDataDue c') })
   Shutdown code phrase -> enterClosing (ApplicationCode code) phrase
 
 closeUs :: TransportError -> Maybe Word64 -> String -> S ()
@@ -859,10 +884,196 @@ frame lvl carrying f c = case f of
     | B.null t -> Left (Fail frameEncodingError (Just 0x07) "an empty NEW_TOKEN")
     | otherwise -> Right (c, [])   -- kept by step 5
   F.ConnectionClose e ft why -> Left (PeerClosed (peerClose e ft why))
-  -- Streams, flow control, connection IDs and paths are later steps'
+  F.Stream sid off d fin -> streamFrame 0x08 sid c >>= \(c', outs) -> streamData sid off d fin c' outs
+  F.ResetStream sid e size -> streamFrame 0x04 sid c >>= \(c', outs) -> streamReset sid e size c' outs
+  F.StreamDataBlocked sid _ -> streamFrame 0x15 sid c
+  F.MaxStreamData sid _ -> streamFrame 0x11 sid c       -- our sending part: part 3b
+  F.StopSending sid _ -> streamFrame 0x05 sid c         -- likewise
+  -- Our own flow control, connection IDs and paths are later steps'
   -- (docs/quic-design.md, step 2 part 3, D4): checked by the decoder,
   -- acknowledged, otherwise ignored until then.
   _ -> Right (c, [])
+
+------------------------------------------------------------------------
+-- Streams (step 3)
+
+-- | A stream frame's stream, checked against the table of errors (R6)
+-- and opened if it is the peer's and new (R14): the peer's streams up to
+-- it, lowest first. Frames for our own streams, which part 3b-ii
+-- creates, are STREAM_STATE_ERROR until then; on the peer's unidirectional
+-- streams, which only it sends on, MAX_STREAM_DATA and STOP_SENDING are
+-- too. The frame type names the frame in the close: 0x08 for every
+-- STREAM frame (0x08-0x0f), since the decoder keeps no type octet, as
+-- in ngtcp2.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
+-- # The receiving part of a stream initiated by a peer (types 1 and 3 for
+-- # a client, or 0 and 2 for a server) is created when the first STREAM,
+-- # STREAM_DATA_BLOCKED, or RESET_STREAM frame is received for that
+-- # stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.6
+-- # Endpoints MUST NOT exceed the limit set by their peer.  An endpoint
+-- # that receives a frame with a stream ID exceeding the limit it has
+-- # sent MUST treat this as a connection error of type
+-- # STREAM_LIMIT_ERROR; see Section 11 for details on error handling.
+--
+-- Our own streams, none created yet, and the send-only ones among
+-- them:
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.8
+-- # An endpoint MUST terminate the connection with error
+-- # STREAM_STATE_ERROR if it receives a STREAM frame for a locally
+-- # initiated stream that has not yet been created, or for a send-only
+-- # stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.4
+-- # An endpoint that receives a RESET_STREAM frame for a send-only stream
+-- # MUST terminate the connection with error STREAM_STATE_ERROR.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.13
+-- # An endpoint that receives a STREAM_DATA_BLOCKED frame for a send-only
+-- # stream MUST terminate the connection with error STREAM_STATE_ERROR.
+--
+-- Our streams not yet created, and the peer's unidirectional ones,
+-- which are receive-only to us:
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.10
+-- # Receiving a MAX_STREAM_DATA frame for a locally
+-- # initiated stream that has not yet been created MUST be treated as a
+-- # connection error of type STREAM_STATE_ERROR.  An endpoint that
+-- # receives a MAX_STREAM_DATA frame for a receive-only stream MUST
+-- # terminate the connection with error STREAM_STATE_ERROR.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.5
+-- # Receiving a STOP_SENDING frame for a
+-- # locally initiated stream that has not yet been created MUST be
+-- # treated as a connection error of type STREAM_STATE_ERROR.  An
+-- # endpoint that receives a STOP_SENDING frame for a receive-only stream
+-- # MUST terminate the connection with error STREAM_STATE_ERROR.
+--
+-- The peer's bidirectional streams, opened by any of the five frames,
+-- and those below the one named:
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
+-- # For bidirectional streams initiated by a peer, receipt of a
+-- # MAX_STREAM_DATA or STOP_SENDING frame for the sending part of the
+-- # stream also creates the receiving part.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-2.1
+-- # A stream ID that is
+-- # used out of order results in all streams of that type with lower-
+-- # numbered stream IDs also being opened.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
+-- # Before a stream is created, all streams of the same type with lower-
+-- # numbered stream IDs MUST be created.
+streamFrame :: Word64 -> Word64 -> Conn -> Either Stop (Conn, [Output])
+streamFrame ft sid c
+  | ours = Left (Fail streamStateError (Just ft) "a frame for a stream of ours not yet opened")
+  | uni, ft == 0x11 || ft == 0x05 = Left (Fail streamStateError (Just ft) "a sending frame for the peer's own unidirectional stream")
+  | idx >= limit = Left (Fail streamLimitError (Just ft) "a stream past the limit")
+  | idx < next = Right (c, [])   -- open, or freed (part 3c)
+  | otherwise =
+      let newIds = [ (idx' `shiftL` 2) + (sid .&. 3) | idx' <- [next .. idx] ]
+          window = if uni then tpInitialMaxStreamDataUni params else tpInitialMaxStreamDataBidiRemote params
+          streams = foldr (\s -> M.insert s (St.newRecv window)) (cStreams c) newIds
+          peerNext = if uni then (fst (cPeerNext c), idx + 1) else (idx + 1, snd (cPeerNext c))
+      in Right (c { cStreams = streams, cPeerNext = peerNext }, map (StreamOpened . StreamId) newIds)
+  where
+    ours = (St.initiator sid == St.ByServer) == (cRole c == Server)
+    uni = St.isUnidirectional sid
+    idx = St.streamIndex sid
+    params = csParameters (cSettings c)
+    limit = if uni then tpInitialMaxStreamsUni params else tpInitialMaxStreamsBidi params
+    next = if uni then snd (cPeerNext c) else fst (cPeerNext c)
+
+-- | A STREAM frame's data, on an open stream of the peer's (a freed
+-- one's is ignored).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # A receiver MUST close the connection with an error of type
+-- # FLOW_CONTROL_ERROR if the sender violates the advertised connection
+-- # or stream data limits; see Section 11 for details on error handling.
+streamData :: Word64 -> Word64 -> ByteString -> Bool -> Conn -> [Output] -> Either Stop (Conn, [Output])
+streamData sid off d fin c outs = case M.lookup sid (cStreams c) of
+  Nothing -> Right (c, outs)
+  Just r -> case St.recvData off d fin r of
+    Left e -> Left (recvFail 0x08 e)
+    Right (got, r') -> do
+      c' <- flowReceived 0x08 (St.gotNew got) c
+      pieces <- piecesHeld 0x08 r r' c'
+      let delivered = [ StreamData (StreamId sid) (St.gotData got) (St.gotFin got)
+                      | not (B.null (St.gotData got)) || St.gotFin got ]
+      Right (creditBack (St.gotCredit got) (sizeKnown sid r' pieces), outs ++ delivered)
+
+-- | A stream's receiving part kept; once its final size is known, no
+-- MAX_STREAM_DATA for it is owed any more (R8).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.3
+-- # The receiver only sends MAX_STREAM_DATA frames in the "Recv" state.
+sizeKnown :: Word64 -> St.Recv -> Conn -> Conn
+sizeKnown sid r c = c
+  { cStreams = M.insert sid r (cStreams c)
+  , cStreamDataDue = if isJust (St.recvFinal r) then Set.delete sid (cStreamDataDue c) else cStreamDataDue c }
+
+-- | A RESET_STREAM: its final size checked and charged to the
+-- connection; the stream's credit back at once (R2); the application
+-- told, unless everything was already delivered (R15).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.5
+-- # The receiver MUST use the final size of the stream to
+-- # account for all bytes sent on the stream in its connection-level flow
+-- # controller.
+streamReset :: Word64 -> Word64 -> Word64 -> Conn -> [Output] -> Either Stop (Conn, [Output])
+streamReset sid e size c outs = case M.lookup sid (cStreams c) of
+  Nothing -> Right (c, outs)
+  Just r -> case St.recvReset size r of
+    Left err -> Left (recvFail 0x04 err)
+    Right (St.ResetIgnored, r') -> Right (c { cStreams = M.insert sid r' (cStreams c) }, outs)
+    Right (St.ResetTaken new credit, r') -> do
+      c' <- flowReceived 0x04 new c
+      let c'' = sizeKnown sid r' c' { cStreamPieces = cStreamPieces c' - St.recvPieces r }
+      Right (creditBack credit c'', outs ++ [StreamResetByPeer (StreamId sid) e])
+
+recvFail :: Word64 -> St.RecvError -> Stop
+recvFail ft e = case e of
+  St.FlowControl -> Fail flowControlError (Just ft) "past the stream's data limit"
+  St.FinalSize -> Fail finalSizeError (Just ft) "the final size changed, or data at or past it"
+
+-- | Data counted toward the connection's limit: the sum of the largest
+-- received offsets.
+flowReceived :: Word64 -> Word64 -> Conn -> Either Stop Conn
+flowReceived ft new c
+  | total > cFlowLimit c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
+  | otherwise = Right c { cFlowReceived = total }
+  where total = cFlowReceived c + new
+
+-- | Q9's caps on pieces held out of order: 1024 a stream, 4096 a
+-- connection (R17), else INTERNAL_ERROR: fragmenting within the window
+-- breaks no rule, so the close says we could not go on.
+piecesHeld :: Word64 -> St.Recv -> St.Recv -> Conn -> Either Stop Conn
+piecesHeld ft before after c
+  | St.recvPieces after > maxStreamPieces = Left (Fail internalError (Just ft) "too many pieces held on a stream")
+  | total > maxConnPieces = Left (Fail internalError (Just ft) "too many pieces held on the connection")
+  | otherwise = Right c { cStreamPieces = total }
+  where total = cStreamPieces c - St.recvPieces before + St.recvPieces after
+
+maxStreamPieces, maxConnPieces :: Int
+maxStreamPieces = 1024
+maxConnPieces = 4096
+
+-- | Connection credit given back: a raised MAX_DATA once the credit not
+-- yet given back reaches half the window (Q13, D6).
+creditBack :: Word64 -> Conn -> Conn
+creditBack n c
+  | n == 0 = c
+  | credited + window - cFlowLimit c >= window `div` 2 =
+      c { cFlowCredited = credited, cFlowLimit = credited + window, cMaxDataDue = True }
+  | otherwise = c { cFlowCredited = credited }
+  where
+    credited = cFlowCredited c + n
+    window = tpInitialMaxData (csParameters (cSettings c))
 
 -- | A client confirms on HANDSHAKE_DONE (RFC 9001 Section 4.1.2), and
 -- discards its Handshake keys then.
@@ -1161,11 +1372,16 @@ packet now lvl room cryptoAllowed = do
               ping = (cPing c && cryptoAllowed && Just lvl == highestWritable c)
                      || (needPing && (isJust ack || done))
               pingBytes = if ping then encodeFrame F.Ping else B.empty
-              afterFixed = frameRoom - B.length ackBytes - B.length pingBytes - B.length doneBytes
+              -- the raised limits, newest values (step 3)
+              control = takeFitting (frameRoom - B.length ackBytes - B.length pingBytes - B.length doneBytes)
+                          (if lvl == ApplicationSpace then flowFrames c else [])
+              controlBytes = B.concat (map snd control)
+              sentControl = map fst control
+              afterFixed = frameRoom - B.length ackBytes - B.length pingBytes - B.length doneBytes - B.length controlBytes
               (cryptoBytes, sp') =
                 if cryptoAllowed then cryptoFrames afterFixed sp else (B.empty, sp)
-              frames = ackBytes <> pingBytes <> doneBytes <> cryptoBytes
-              eliciting = done || ping || not (B.null cryptoBytes)
+              frames = ackBytes <> pingBytes <> doneBytes <> controlBytes <> cryptoBytes
+              eliciting = done || ping || not (B.null cryptoBytes) || not (B.null controlBytes)
           -- refused by the confidentiality limit: the close, if this
           -- packet had anything to carry (not for the send loop's last
           -- look, which finds nothing owed)
@@ -1183,8 +1399,25 @@ packet now lvl room cryptoAllowed = do
               { cKeys = (if lvl == ApplicationSpace && isJust ack then K.ackSentInPhase else id)
                           ((if lvl == ApplicationSpace then K.sealed else id) (cKeys c'))
               , cSendDone = cSendDone c' && not done
-              , cPing = cPing c' && not ping }
+              , cPing = cPing c' && not ping
+              , cMaxDataDue = cMaxDataDue c' && Nothing `notElem` sentControl
+              , cStreamDataDue = foldr (maybe id Set.delete) (cStreamDataDue c') sentControl }
             pure (Just (Built lvl key pn pnLen header payload eliciting))
+
+-- | The flow-control frames owed, each with what it settles: MAX_DATA
+-- (Nothing) and each stream's MAX_STREAM_DATA (Just its ID), at their
+-- newest values.
+flowFrames :: Conn -> [(Maybe Word64, ByteString)]
+flowFrames c =
+  [ (Nothing, encodeFrame (F.MaxData (cFlowLimit c))) | cMaxDataDue c ]
+  ++ [ (Just s, encodeFrame (F.MaxStreamData s (St.recvLimit r)))
+     | s <- Set.toAscList (cStreamDataDue c), Just r <- [M.lookup s (cStreams c)] ]
+
+-- | As many of the frames, in order, as fit the room.
+takeFitting :: Int -> [(a, ByteString)] -> [(a, ByteString)]
+takeFitting room fs = case fs of
+  f@(_, b) : rest | B.length b <= room -> f : takeFitting (room - B.length b) rest
+  _ -> []
 
 -- | Before a 1-RTT packet: the key update at three quarters of the
 -- confidentiality limit, or at seven eighths, if an update cannot start,

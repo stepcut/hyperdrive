@@ -7,12 +7,13 @@ module ConnectionTests (connectionTests) where
 
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
+import Data.Maybe (isJust)
 import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
-import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..))
+import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..), writeKey)
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..))
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Space (SpaceKind(..))
@@ -72,6 +73,20 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
   , testGroup "Retry, at a client (RFC 9000 Section 17.2.5)"
     [ testProperty "acted on: new Initial keys, the same ClientHello, the Retry's ID" (once retryActed)
     , testProperty "discarded: a second, after a server Initial, an empty token, its ID ours, at a server" (once retryDiscarded)
+    ]
+  , testGroup "streams: receiving (step 3, part 3a)"
+    [ testProperty "the peer's streams open implicitly, lowest first, by STREAM, RESET_STREAM and STREAM_DATA_BLOCKED (R14)" (once streamsOpen)
+    , testProperty "past the limit sent: STREAM_LIMIT_ERROR, bidirectional and unidirectional" (once streamLimits)
+    , testProperty "frames for our streams not yet opened, and sending frames on the peer's unidirectional ones: STREAM_STATE_ERROR (R6)" (once streamStates)
+    , testProperty "data in order to the application, the fin with the last; a copy" (once streamDelivery)
+    , testProperty "the connection's limit: the sum of the largest offsets (FLOW_CONTROL_ERROR)" (once connFlow)
+    , testProperty "consumed: MAX_STREAM_DATA and MAX_DATA at half the window, in the next packet" (once creditFrames)
+    , testProperty "a reset: the application told, the credit back at once, MAX_DATA when due" (once resetCredit)
+    , testProperty "pieces out of order: 1024 a stream, 4096 a connection, then INTERNAL_ERROR" (once piecesCaps)
+    , testProperty "at a client: the server's streams open, ours are STREAM_STATE_ERROR, the limit (R11)" (once clientStreams)
+    , testProperty "a MAX_STREAM_DATA owed is dropped once the final size is known (R8)" (once dueAfterEnd)
+    , testProperty "MAX_DATA and MAX_STREAM_DATA only in 1-RTT packets, though Initial keys are live" (once flowOneRttOnly)
+    , testProperty "the frames that fit, in order: the room shrinks with each" (once fitting)
     ]
   ]
 
@@ -727,3 +742,247 @@ retryDiscarded =
        , d clientHello (B.pack [9]) original === [RetryDiscarded]
        , d server (B.pack [9]) retryId === [RetryDiscarded]
        , d clientHello (B.pack [9]) retryId === [] ]
+
+------------------------------------------------------------------------
+-- Streams: receiving (step 3, part 3a)
+
+-- | A 1-RTT packet from the client, numbered.
+oneRtt :: Word64 -> [Frame] -> Input
+oneRtt n fs = PacketOpened path (Opening ApplicationSpace n Current 0x40 (ConnectionId B.empty)) (encodeFrames fs)
+
+-- | Frames in packets numbered from 1, one each, each in a datagram of
+-- 1200 octets: the fixture's address is not validated, and each
+-- datagram lets the server send three times as much.
+packets :: [[Frame]] -> [Input]
+packets fss = concat [ [DatagramArrived path 1200, oneRtt n fs] | (n, fs) <- zip [1 ..] fss ]
+
+opens :: [Output] -> [Word64]
+opens outs = [ s | StreamOpened (StreamId s) <- outs ]
+
+streamOutputs :: [Output] -> [(Word64, ByteString, Bool)]
+streamOutputs outs = [ (s, d, f) | StreamData (StreamId s) d f <- outs ]
+
+-- | The frames of the 1-RTT packets we sent.
+sentFrames :: [Output] -> [Frame]
+sentFrames outs = [ f | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps
+                      , Right fs <- [decodeFrames OneRtt (outPayload p)], f <- fs ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
+-- # The receiving part of a stream initiated by a peer (types 1 and 3 for
+-- # a client, or 0 and 2 for a server) is created when the first STREAM,
+-- # STREAM_DATA_BLOCKED, or RESET_STREAM frame is received for that
+-- # stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
+-- # Before a stream is created, all streams of the same type with lower-
+-- # numbered stream IDs MUST be created.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-2.1
+-- # A stream ID that is
+-- # used out of order results in all streams of that type with lower-
+-- # numbered stream IDs also being opened.
+streamsOpen :: Property
+streamsOpen =
+  let (_, o1) = feed (packets [[Stream 8 0 "x" False]]) serverDone
+      (_, o2) = feed (packets [[StreamDataBlocked 6 0]]) serverDone
+      (_, o3) = feed (packets [[ResetStream 4 9 0]]) serverDone
+      (c4, o4) = feed (packets [[Stream 8 0 "x" False], [Stream 4 0 "y" False]]) serverDone
+  in conjoin
+       [ opens o1 === [0, 4, 8]
+       , opens o2 === [2, 6]
+       , opens o3 === [0, 4], [ s | StreamResetByPeer (StreamId s) _ <- o3 ] === [4]
+       , counterexample "a lower stream already opened is not opened again" (opens o4 === [0, 4, 8])
+       , connState c4 === Confirmed ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.6
+-- # Endpoints MUST NOT exceed the limit set by their peer.  An endpoint
+-- # that receives a frame with a stream ID exceeding the limit it has
+-- # sent MUST treat this as a connection error of type
+-- # STREAM_LIMIT_ERROR; see Section 11 for details on error handling.
+streamLimits :: Property
+streamLimits = conjoin
+  [ closeOf (snd (feed (packets [[Stream (4 * 99) 0 "x" False]]) serverDone)) === Nothing
+  , closeOf (snd (feed (packets [[Stream (4 * 100) 0 "x" False]]) serverDone)) === Just (streamLimitError, 0x08)
+  , closeOf (snd (feed (packets [[Stream (4 * 7 + 2) 0 "x" False]]) serverDone)) === Nothing
+  , closeOf (snd (feed (packets [[ResetStream (4 * 8 + 2) 0 0]]) serverDone)) === Just (streamLimitError, 0x04) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.8
+-- # An endpoint MUST terminate the connection with error
+-- # STREAM_STATE_ERROR if it receives a STREAM frame for a locally
+-- # initiated stream that has not yet been created, or for a send-only
+-- # stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.10
+-- # Receiving a MAX_STREAM_DATA frame for a locally
+-- # initiated stream that has not yet been created MUST be treated as a
+-- # connection error of type STREAM_STATE_ERROR.  An endpoint that
+-- # receives a MAX_STREAM_DATA frame for a receive-only stream MUST
+-- # terminate the connection with error STREAM_STATE_ERROR.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.5
+-- # Receiving a STOP_SENDING frame for a
+-- # locally initiated stream that has not yet been created MUST be
+-- # treated as a connection error of type STREAM_STATE_ERROR.  An
+-- # endpoint that receives a STOP_SENDING frame for a receive-only stream
+-- # MUST terminate the connection with error STREAM_STATE_ERROR.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.4
+-- # An endpoint that receives a RESET_STREAM frame for a send-only stream
+-- # MUST terminate the connection with error STREAM_STATE_ERROR.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.13
+-- # An endpoint that receives a STREAM_DATA_BLOCKED frame for a send-only
+-- # stream MUST terminate the connection with error STREAM_STATE_ERROR.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
+-- # For bidirectional streams initiated by a peer, receipt of a
+-- # MAX_STREAM_DATA or STOP_SENDING frame for the sending part of the
+-- # stream also creates the receiving part.
+streamStates :: Property
+streamStates = conjoin
+  [ counterexample (show f) (closeOf (snd (feed (packets [[f]]) serverDone)) === Just (streamStateError, ft))
+  | (f, ft) <- [ (Stream 1 0 "x" False, 0x08), (Stream 3 0 "x" False, 0x08), (ResetStream 3 0 0, 0x04)
+               , (StreamDataBlocked 1 0, 0x15), (StreamDataBlocked 3 0, 0x15), (MaxStreamData 1 5, 0x11), (StopSending 3 0, 0x05)
+               , (MaxStreamData 2 5, 0x11), (StopSending 2 0, 0x05) ] ]
+  .&&. counterexample "the sending frames on the peer's bidirectional stream open it"
+         (opens (snd (feed (packets [[MaxStreamData 0 5], [StopSending 4 0]]) serverDone)) === [0, 4])
+
+streamDelivery :: Property
+streamDelivery =
+  let (_, outs) = feed (packets [[Stream 0 3 "def" True], [Stream 0 0 "abc" False]]) serverDone
+      (_, empty) = feed (packets [[Stream 0 0 "" False]]) serverDone
+      (_, finAlone) = feed (packets [[Stream 0 0 "abc" False], [Stream 0 3 "" True]]) serverDone
+  in conjoin
+       [ streamOutputs outs === [(0, "abcdef", True)]
+       , counterexample "the fin alone, after the data" (streamOutputs finAlone === [(0, "abc", False), (0, "", True)])
+       , counterexample "an empty frame opens, delivers nothing" (streamOutputs empty === [] .&&. opens empty === [0]) ]
+
+-- | Two streams whose final sizes, set by empty frames with the fin, add
+-- up past the connection's 1 MiB.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # A receiver MUST close the connection with an error of type
+-- # FLOW_CONTROL_ERROR if the sender violates the advertised connection
+-- # or stream data limits; see Section 11 for details on error handling.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.5
+-- # The receiver MUST use the final size of the stream to
+-- # account for all bytes sent on the stream in its connection-level flow
+-- # controller.
+connFlow :: Property
+connFlow = conjoin
+  [ closeOf (snd (feed (packets [[Stream 0 600000 "" True], [Stream 4 448576 "" True]]) serverDone)) === Nothing
+  , closeOf (snd (feed (packets [[Stream 0 600000 "" True], [Stream 4 448577 "" True]]) serverDone)) === Just (flowControlError, 0x08)
+  , closeOf (snd (feed (packets [[Stream 0 1048577 "" True]]) serverDone)) === Just (flowControlError, 0x08)
+  , counterexample "a reset's final size counts"
+      (closeOf (snd (feed (packets [[Stream 0 600000 "" True], [ResetStream 4 0 448577]]) serverDone)) === Just (flowControlError, 0x04))
+  , counterexample "a reset's final size within"
+      (closeOf (snd (feed (packets [[Stream 0 600000 "" True], [ResetStream 4 0 448576]]) serverDone)) === Nothing)
+  , counterexample "a repeated frame counts once (R20)"
+      (closeOf (snd (feed (packets [[Stream 0 600000 "" True], [Stream 0 600000 "" True], [Stream 4 448576 "" True]]) serverDone)) === Nothing) ]
+
+-- | 524,288 octets on stream 0, half of each window: consuming 524,287
+-- sends nothing; one more, both limits raised, in the next packet.
+creditFrames :: Property
+creditFrames =
+  let half = 524288
+      (c, _) = feed (packets [[Stream 0 0 (B.replicate half 1) False]]) serverDone
+      (c1, o1) = feed [StreamConsumed (StreamId 0) (half - 1)] c
+      (c2, o2) = feed [StreamConsumed (StreamId 0) 1] c1
+      (c3, o3) = feed [Probe] c2
+      -- the packet carrying them alone is ack-eliciting
+      eliciting = [ fmap (map S.sentAckEliciting . fst) (S.ackReceived [(n, n)] (connSpace ApplicationSpace c3))
+                  | Transmit _ ds <- o2, OutDatagram ps <- ds, p <- ps
+                  , Right fs <- [decodeFrames OneRtt (outPayload p)], all isLimit fs, let n = outNumber p ]
+      limits = [ f | f <- sentFrames o2, isLimit f ]
+      isLimit f = case f of
+        MaxData _ -> True
+        MaxStreamData _ _ -> True
+        _ -> False
+  in conjoin
+       [ [ f | f <- sentFrames o1, isLimit f ] === []
+       , limits === [MaxData (fromIntegral half + 1048576), MaxStreamData 0 (fromIntegral half + 1048576)]
+       , counterexample "sent once, not in every later packet" ([ f | f <- sentFrames o3, isLimit f ] === [])
+       , counterexample "ack-eliciting" (eliciting === [Right [True]]) ]
+
+-- | A reset at 600,000 of a stream with 10 octets delivered: the credit
+-- for all of it back at once, so MAX_DATA (past half the window).
+resetCredit :: Property
+resetCredit =
+  let (_, outs) = feed (packets [[Stream 0 0 "0123456789" False], [ResetStream 0 7 600000]]) serverDone
+  in conjoin
+       [ [ (s, e) | StreamResetByPeer (StreamId s) e <- outs ] === [(0, 7)]
+       , [ m | MaxData m <- sentFrames outs ] === [600000 + 1048576] ]
+
+-- | 1024 one-octet pieces out of order on a stream are held; one more
+-- closes. Five streams of 819 each are 4095; one more on a sixth fits,
+-- two more close.
+piecesCaps :: Property
+piecesCaps =
+  let pieces s k = [ Stream s (2 * i + 1) "x" False | i <- [0 .. k - 1] ]
+      oneStream k = closeOf (snd (feed (packets (map pure (pieces 0 k))) serverDone))
+      across extra = closeOf (snd (feed (packets (map pure (concat [ pieces (4 * s) 819 | s <- [0 .. 4] ] ++ pieces 20 extra))) serverDone))
+      -- four streams' 1024 each, the first reset, then 1024 on a fifth
+      afterReset = closeOf (snd (feed (packets (map pure (concat [ pieces (4 * s) 1024 | s <- [0 .. 3] ]
+                                                         ++ [ResetStream 0 0 4000] ++ pieces 16 1024))) serverDone))
+  in conjoin
+       [ oneStream 1024 === Nothing
+       , oneStream 1025 === Just (internalError, 0x08)
+       , across 1 === Nothing
+       , across 2 === Just (internalError, 0x08)
+       , counterexample "a reset's pieces no longer count" (afterReset === Nothing) ]
+
+-- | At a client the server's streams are the peer's: 1 and 5 open, 0
+-- and 2 are ours, 3 is the server's unidirectional.
+clientStreams :: Property
+clientStreams = conjoin
+  [ opens (snd (feed [oneRtt 1 [Stream 1 0 "x" False]] clientDone)) === [1]
+  , opens (snd (feed [oneRtt 1 [Stream 5 0 "x" False]] clientDone)) === [1, 5]
+  , conjoin [ counterexample (show f) (closeOf (snd (feed [oneRtt 1 [f]] clientDone)) === Just (streamStateError, ft))
+            | (f, ft) <- [ (Stream 0 0 "x" False, 0x08), (ResetStream 2 0 0, 0x04)
+                         , (MaxStreamData 3 5, 0x11), (StopSending 3 0, 0x05) ] ]
+  , closeOf (snd (feed [oneRtt 1 [Stream (4 * 100 + 1) 0 "x" False]] clientDone)) === Just (streamLimitError, 0x08) ]
+
+-- | A raise owed but not sent (no datagram counted, so no
+-- amplification allowance), then, still with none, the stream's size
+-- becomes known: when a datagram gives room, the raise is not sent, the
+-- MAX_DATA is.
+dueAfterEnd :: Property
+dueAfterEnd =
+  let half = 524288
+      (c, _) = feed [oneRtt 1 [Stream 0 0 (B.replicate half 1) False]] serverDone
+      (c1, o1) = feed [StreamConsumed (StreamId 0) half] c
+      ended f = sentFrames (snd (feed [oneRtt 2 [f], DatagramArrived path 1200] c1))
+      streamLimit fs = [ () | MaxStreamData _ _ <- fs ]
+  in conjoin
+       [ counterexample "owed, not sent" (streamLimit (sentFrames o1) === [])
+       , counterexample "after a reset" (streamLimit (ended (ResetStream 0 0 600000)) === [])
+       , counterexample "after a fin" (streamLimit (ended (Stream 0 (fromIntegral half) "" True)) === [])
+       , counterexample "MAX_DATA still sent" (length [ () | MaxData _ <- ended (ResetStream 0 0 600000) ] === 1)
+       , counterexample "and the raise when the stream goes on"
+           (streamLimit (ended (Stream 0 (fromIntegral half) "y" False)) === [()]) ]
+
+-- | The server fixture still has its Initial keys (it has processed no
+-- Handshake packet; its Handshake keys went at confirmation): data on
+-- stream 0 consumed to half the window, and the limits go in a 1-RTT
+-- packet, not the Initial packet built first.
+flowOneRttOnly :: Property
+flowOneRttOnly =
+  let half = 524288
+      (c, _) = feed (packets [[Stream 0 0 (B.replicate half 1) False]]) serverDone
+      (_, outs) = feed [StreamConsumed (StreamId 0) half] c
+      limitsBy = [ outKey p | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps
+                            , Right fs <- [decodeFrames OneRtt (outPayload p)], any isLimit fs ]
+      isLimit f = case f of
+        MaxData _ -> True
+        MaxStreamData _ _ -> True
+        _ -> False
+  in conjoin
+       [ counterexample "Initial keys still there" (isJust (writeKey InitialSpace (connKeys c)))
+       , limitsBy === [KeyId 6] ]
+
+fitting :: Property
+fitting = conjoin
+  [ map fst (takeFitting 4 [(1 :: Int, "aaa"), (2, "bbb")]) === [1]
+  , map fst (takeFitting 6 [(1 :: Int, "aaa"), (2, "bbb")]) === [1, 2]
+  , counterexample "in order: one too large stops the rest" (map fst (takeFitting 4 [(1 :: Int, "aaaaa"), (2, "b")]) === []) ]

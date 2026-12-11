@@ -456,6 +456,14 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
   SECTION: [Stream Types and Identifiers](#section-2.1)
     TEXT[!MUST]: A QUIC
     TEXT[!MUST]:    endpoint MUST NOT reuse a stream ID within a connection.
+    TEXT[implementation]:    The least significant bit (0x01) of the stream ID identifies the
+    TEXT[implementation]:    initiator of the stream.
+    TEXT[implementation]:    The second least significant bit (0x02) of the stream ID
+    TEXT[implementation]:    distinguishes between bidirectional streams (with the bit set to 0)
+    TEXT[implementation]:    and unidirectional streams (with the bit set to 1).
+    TEXT[implementation,test]: A stream ID that is
+    TEXT[implementation,test]:    used out of order results in all streams of that type with lower-
+    TEXT[implementation,test]:    numbered stream IDs also being opened.
 
   SECTION: [Sending and Receiving Data](#section-2.2)
     TEXT[!MUST]:    Endpoints MUST be able to deliver stream data to an application as an
@@ -479,12 +487,22 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    then immediately transition to the "Reset Sent" state.
 
   SECTION: [Receiving Stream States](#section-3.2)
-    TEXT[!MUST]:    Before a stream is created, all streams of the same type with lower-
-    TEXT[!MUST]:    numbered stream IDs MUST be created.
+    TEXT[implementation,test]:    The receiving part of a stream initiated by a peer (types 1 and 3 for
+    TEXT[implementation,test]:    a client, or 0 and 2 for a server) is created when the first STREAM,
+    TEXT[implementation,test]:    STREAM_DATA_BLOCKED, or RESET_STREAM frame is received for that
+    TEXT[implementation,test]:    stream.
+    TEXT[implementation,test]: For bidirectional streams initiated by a peer, receipt of a
+    TEXT[implementation,test]:    MAX_STREAM_DATA or STOP_SENDING frame for the sending part of the
+    TEXT[implementation,test]:    stream also creates the receiving part.
+    TEXT[!MUST,implementation,test]:    Before a stream is created, all streams of the same type with lower-
+    TEXT[!MUST,implementation,test]:    numbered stream IDs MUST be created.
     TEXT[!MAY]: An
     TEXT[!MAY]:    implementation MAY interrupt delivery of stream data, discard any
     TEXT[!MAY]:    data that was not consumed, and signal the receipt of the
     TEXT[!MAY]:    RESET_STREAM.
+    TEXT[implementation]: A RESET_STREAM signal might be suppressed or withheld
+    TEXT[implementation]:    if stream data is completely received and is buffered to be read by
+    TEXT[implementation]:    the application.
 
   SECTION: [Permitted Frame Types](#section-3.3)
     TEXT[!MUST]:    A sender MUST NOT send any of these frames from a terminal state
@@ -492,6 +510,7 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]: A sender MUST NOT send a STREAM or
     TEXT[!MUST]:    STREAM_DATA_BLOCKED frame for a stream in the "Reset Sent" state or
     TEXT[!MUST]:    any terminal state -- that is, after sending a RESET_STREAM frame.
+    TEXT[implementation]:    The receiver only sends MAX_STREAM_DATA frames in the "Recv" state.
     TEXT[!MAY]:    A receiver MAY send a STOP_SENDING frame in any state where it has
     TEXT[!MAY]:    not received a RESET_STREAM frame -- that is, states other than
     TEXT[!MAY]:    "Reset Recvd" or "Reset Read".
@@ -525,9 +544,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
 
   SECTION: [Data Flow Control](#section-4.1)
     TEXT[!MUST]:    Senders MUST NOT send data in excess of either limit.
-    TEXT[!MUST]:    A receiver MUST close the connection with an error of type
-    TEXT[!MUST]:    FLOW_CONTROL_ERROR if the sender violates the advertised connection
-    TEXT[!MUST]:    or stream data limits; see Section 11 for details on error handling.
+    TEXT[!MUST,implementation,test]:    A receiver MUST close the connection with an error of type
+    TEXT[!MUST,implementation,test]:    FLOW_CONTROL_ERROR if the sender violates the advertised connection
+    TEXT[!MUST,implementation,test]:    or stream data limits; see Section 11 for details on error handling.
     TEXT[!MUST]:    A sender MUST ignore any MAX_STREAM_DATA or MAX_DATA frames that do
     TEXT[!MUST]:    not increase flow control limits.
     TEXT[!SHOULD]: A sender SHOULD send a
@@ -553,19 +572,20 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    enters a terminal state.
 
   SECTION: [Stream Final Size](#section-4.5)
-    TEXT[!MUST]: The receiver MUST use the final size of the stream to
-    TEXT[!MUST]:    account for all bytes sent on the stream in its connection-level flow
-    TEXT[!MUST]:    controller.
+    TEXT[!MUST,implementation,test]: The receiver MUST use the final size of the stream to
+    TEXT[!MUST,implementation,test]:    account for all bytes sent on the stream in its connection-level flow
+    TEXT[!MUST,implementation,test]:    controller.
     TEXT[!MUST]:    An endpoint MUST NOT send data on a stream at or beyond the final
     TEXT[!MUST]:    size.
-    TEXT[!SHOULD]: If a
-    TEXT[!SHOULD]:    RESET_STREAM or STREAM frame is received indicating a change in the
-    TEXT[!SHOULD]:    final size for the stream, an endpoint SHOULD respond with an error
-    TEXT[!SHOULD]:    of type FINAL_SIZE_ERROR; see Section 11 for details on error
-    TEXT[!SHOULD]:    handling.
-    TEXT[!SHOULD]: A receiver SHOULD treat receipt of data at or beyond the
-    TEXT[!SHOULD]:    final size as an error of type FINAL_SIZE_ERROR, even after a stream
-    TEXT[!SHOULD]:    is closed.
+    TEXT[implementation]:    Once a final size for a stream is known, it cannot change.
+    TEXT[!SHOULD,implementation]: If a
+    TEXT[!SHOULD,implementation]:    RESET_STREAM or STREAM frame is received indicating a change in the
+    TEXT[!SHOULD,implementation]:    final size for the stream, an endpoint SHOULD respond with an error
+    TEXT[!SHOULD,implementation]:    of type FINAL_SIZE_ERROR; see Section 11 for details on error
+    TEXT[!SHOULD,implementation]:    handling.
+    TEXT[!SHOULD,implementation]: A receiver SHOULD treat receipt of data at or beyond the
+    TEXT[!SHOULD,implementation]:    final size as an error of type FINAL_SIZE_ERROR, even after a stream
+    TEXT[!SHOULD,implementation]:    is closed.
 
   SECTION: [Controlling Concurrency](#section-4.6)
     TEXT[!MUST,implementation,test]: If either is received, the connection MUST be closed
@@ -573,11 +593,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]:    if the offending value was received in a transport parameter or of
     TEXT[!MUST,implementation,test]:    type FRAME_ENCODING_ERROR if it was received in a frame; see
     TEXT[!MUST,implementation,test]:    Section 10.2.
-    TEXT[!MUST]:    Endpoints MUST NOT exceed the limit set by their peer.
-    TEXT[!MUST]: An endpoint
-    TEXT[!MUST]:    that receives a frame with a stream ID exceeding the limit it has
-    TEXT[!MUST]:    sent MUST treat this as a connection error of type
-    TEXT[!MUST]:    STREAM_LIMIT_ERROR; see Section 11 for details on error handling.
+    TEXT[!MUST,implementation,test]:    Endpoints MUST NOT exceed the limit set by their peer.
+    TEXT[!MUST,implementation,test]: An endpoint
+    TEXT[!MUST,implementation,test]:    that receives a frame with a stream ID exceeding the limit it has
+    TEXT[!MUST,implementation,test]:    sent MUST treat this as a connection error of type
+    TEXT[!MUST,implementation,test]:    STREAM_LIMIT_ERROR; see Section 11 for details on error handling.
     TEXT[!MUST]: MAX_STREAMS frames
     TEXT[!MUST]:    that do not increase the stream limit MUST be ignored.
     TEXT[!SHOULD]:    An endpoint that is unable to open a new stream due to the peer's
@@ -1958,16 +1978,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]:    a connection error of type FRAME_ENCODING_ERROR.
 
   SECTION: [RESET_STREAM Frames](#section-19.4)
-    TEXT[!MUST]:    An endpoint that receives a RESET_STREAM frame for a send-only stream
-    TEXT[!MUST]:    MUST terminate the connection with error STREAM_STATE_ERROR.
+    TEXT[!MUST,implementation,test]:    An endpoint that receives a RESET_STREAM frame for a send-only stream
+    TEXT[!MUST,implementation,test]:    MUST terminate the connection with error STREAM_STATE_ERROR.
 
   SECTION: [STOP_SENDING Frames](#section-19.5)
-    TEXT[!MUST]: Receiving a STOP_SENDING frame for a
-    TEXT[!MUST]:    locally initiated stream that has not yet been created MUST be
-    TEXT[!MUST]:    treated as a connection error of type STREAM_STATE_ERROR.
-    TEXT[!MUST]: An
-    TEXT[!MUST]:    endpoint that receives a STOP_SENDING frame for a receive-only stream
-    TEXT[!MUST]:    MUST terminate the connection with error STREAM_STATE_ERROR.
+    TEXT[!MUST,implementation,test]: Receiving a STOP_SENDING frame for a
+    TEXT[!MUST,implementation,test]:    locally initiated stream that has not yet been created MUST be
+    TEXT[!MUST,implementation,test]:    treated as a connection error of type STREAM_STATE_ERROR.
+    TEXT[!MUST,implementation,test]: An
+    TEXT[!MUST,implementation,test]:    endpoint that receives a STOP_SENDING frame for a receive-only stream
+    TEXT[!MUST,implementation,test]:    MUST terminate the connection with error STREAM_STATE_ERROR.
 
   SECTION: [CRYPTO Frames](#section-19.6)
     TEXT[!MUST,implementation,test]: Receipt of a frame that exceeds
@@ -1985,10 +2005,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]:    PROTOCOL_VIOLATION.
 
   SECTION: [STREAM Frames](#section-19.8)
-    TEXT[!MUST]:    An endpoint MUST terminate the connection with error
-    TEXT[!MUST]:    STREAM_STATE_ERROR if it receives a STREAM frame for a locally
-    TEXT[!MUST]:    initiated stream that has not yet been created, or for a send-only
-    TEXT[!MUST]:    stream.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST terminate the connection with error
+    TEXT[!MUST,implementation,test]:    STREAM_STATE_ERROR if it receives a STREAM frame for a locally
+    TEXT[!MUST,implementation,test]:    initiated stream that has not yet been created, or for a send-only
+    TEXT[!MUST,implementation,test]:    stream.
     TEXT[!MUST,implementation,test]: Receipt of a frame that exceeds this limit
     TEXT[!MUST,implementation,test]:    MUST be treated as a connection error of type FRAME_ENCODING_ERROR or
     TEXT[!MUST,implementation,test]:    FLOW_CONTROL_ERROR.
@@ -2003,12 +2023,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    value that it has sent.
 
   SECTION: [MAX_STREAM_DATA Frames](#section-19.10)
-    TEXT[!MUST]: Receiving a MAX_STREAM_DATA frame for a locally
-    TEXT[!MUST]:    initiated stream that has not yet been created MUST be treated as a
-    TEXT[!MUST]:    connection error of type STREAM_STATE_ERROR.
-    TEXT[!MUST]: An endpoint that
-    TEXT[!MUST]:    receives a MAX_STREAM_DATA frame for a receive-only stream MUST
-    TEXT[!MUST]:    terminate the connection with error STREAM_STATE_ERROR.
+    TEXT[!MUST,implementation,test]: Receiving a MAX_STREAM_DATA frame for a locally
+    TEXT[!MUST,implementation,test]:    initiated stream that has not yet been created MUST be treated as a
+    TEXT[!MUST,implementation,test]:    connection error of type STREAM_STATE_ERROR.
+    TEXT[!MUST,implementation,test]: An endpoint that
+    TEXT[!MUST,implementation,test]:    receives a MAX_STREAM_DATA frame for a receive-only stream MUST
+    TEXT[!MUST,implementation,test]:    terminate the connection with error STREAM_STATE_ERROR.
+    TEXT[implementation]:    When counting data toward this limit, an endpoint accounts for the
+    TEXT[implementation]:    largest received offset of data that is sent or received on the
+    TEXT[implementation]:    stream.
     TEXT[!MUST]:    The data sent on a stream MUST NOT exceed the largest maximum stream
     TEXT[!MUST]:    data value advertised by the receiver.
     TEXT[!MUST]: An endpoint MUST terminate a
@@ -2037,8 +2060,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    A sender SHOULD send a STREAM_DATA_BLOCKED frame (type=0x15) when it
     TEXT[!SHOULD]:    wishes to send data but is unable to do so due to stream-level flow
     TEXT[!SHOULD]:    control.
-    TEXT[!MUST]:    An endpoint that receives a STREAM_DATA_BLOCKED frame for a send-only
-    TEXT[!MUST]:    stream MUST terminate the connection with error STREAM_STATE_ERROR.
+    TEXT[!MUST,implementation,test]:    An endpoint that receives a STREAM_DATA_BLOCKED frame for a send-only
+    TEXT[!MUST,implementation,test]:    stream MUST terminate the connection with error STREAM_STATE_ERROR.
 
   SECTION: [STREAMS_BLOCKED Frames](#section-19.14)
     TEXT[!SHOULD]:    A sender SHOULD send a STREAMS_BLOCKED frame (type=0x16 or 0x17) when

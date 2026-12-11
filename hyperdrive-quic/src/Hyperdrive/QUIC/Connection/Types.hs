@@ -6,6 +6,7 @@ module Hyperdrive.QUIC.Connection.Types
   ( -- * Common
     Level
   , Direction(..)
+  , StreamId(..)
   , ConnectionId(..)
   , ResetToken(..)
   , Address(..)
@@ -225,6 +226,11 @@ data TlsEvent
   | TlsFailed                            -- ^ a failure without an alert: 0x0128
   deriving (Eq, Show)
 
+-- | A stream's ID (RFC 9000 Section 2.1): its two low bits are its
+-- initiator and its direction.
+newtype StreamId = StreamId Word64
+  deriving (Eq, Ord, Show)
+
 data Input
   = DatagramArrived !PathInfo !Int                    -- ^ its size, before anything else
   | PacketOpened !PathInfo !Opening !ByteString       -- ^ the plaintext frames
@@ -236,6 +242,8 @@ data Input
   | KeysDerived !KeyId !KeyId                         -- ^ the old, the next
   | Timeout
   | Shutdown !Word64 !ByteString                      -- ^ an application close (0x1d): its code and reason
+  | StreamConsumed !StreamId !Int                     -- ^ the application consumed this much of a stream's data:
+                                                      --   credit back (Q13, D6)
   | Probe                                             -- ^ the application's PING: one ack-eliciting packet at the
                                                       --   highest level with keys (as quinn's @ping@), not
                                                       --   loss recovery's probe
@@ -258,6 +266,9 @@ data Output
   | ClosingUntil !Time                               -- ^ we closed; the connection ends then
   | DrainingUntil !Time                              -- ^ the peer closed; the connection ends then
   | Closed !CloseReason                              -- ^ the end: every key gone
+  | StreamOpened !StreamId                           -- ^ a stream the peer opened, lowest first
+  | StreamData !StreamId !ByteString !Bool           -- ^ in order, a copy (Q3); with the fin
+  | StreamResetByPeer !StreamId !Word64              -- ^ its RESET_STREAM's application error code
   deriving (Eq, Show)
 
 data EndpointEvent

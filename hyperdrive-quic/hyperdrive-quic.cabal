@@ -38,6 +38,7 @@ library
                     Hyperdrive.QUIC.Keys
                     Hyperdrive.QUIC.Packet
                     Hyperdrive.QUIC.Space
+                    Hyperdrive.QUIC.Stream
                     Hyperdrive.QUIC.Time
                     Hyperdrive.QUIC.TransportParameters
                     Hyperdrive.QUIC.Varint
@@ -59,6 +60,7 @@ test-suite hyperdrive-quic-tests
                     SendScenario
                     SendTests
                     SpaceTests
+                    StreamTests
                     Thunks
                     TransportParametersTests
                     VarintTests

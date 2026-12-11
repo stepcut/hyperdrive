@@ -37,6 +37,8 @@ module Hyperdrive.QUIC.Space
   , cryptoNextFrame
   , cryptoUnsent
   , cryptoHeld
+    -- * Reassembly, shared with streams
+  , uncovered
   ) where
 
 import Data.ByteString (ByteString)
