@@ -306,9 +306,10 @@ data Input
       -- exactly once per peer-initiated stream: when its handler
       -- returns, or when HTTP/3 refuses or abandons it without one
       -- (Missing 2; third review CONCERN 2)
-  | StreamReset StreamId ErrorCode
-  | StopSending StreamId ErrorCode
-  | StreamPriority StreamId Priority             -- RFC 9218 (Q17)
+  | StreamReset StreamId ErrorCode               -- our RESET_STREAM: what is held dropped; may open our next stream (R10)
+  | StopSending StreamId ErrorCode               -- the application reads no more: credit back, the frame
+                                                 -- unless all arrived or the peer reset (R2, part 3b-ii)
+  | StreamPriority StreamId Priority             -- RFC 9218 (Q17); ignored for a stream not open (R18)
   | Probe
       -- the application's PING: one ack-eliciting packet at the highest
       -- level with keys (as quinn's `ping`), not loss recovery's probe.
@@ -323,13 +324,21 @@ data Input
 
 data SendError = MessageTooLarge | OtherSendError deriving (Eq, Show)
 
--- | A stream used against R12 (part 3b-i): closed with INTERNAL_ERROR.
+-- | A stream used against R12 (part 3b-i) or the stream rules (part
+-- 3b-ii): closed with INTERNAL_ERROR. Inputs once closing are ignored
+-- before any of these is looked for.
 data Misuse
   = SentBeforeWritable StreamId                  -- octets while a send waits for its `StreamWritable`
-  | SentAfterFin StreamId
-  | SentOnReceiveOnly StreamId                   -- the peer's unidirectional stream
-  | SentOnUnopened StreamId
+  | SentAfterEnd StreamId                        -- a send after the fin or our reset
+  | NotOpened StreamId                           -- past the next of its type, ours, or the peer's not opened
+  | ReceiveOnly StreamId                         -- a send or reset on the peer's unidirectional stream
+  | SendOnly StreamId                            -- `StopSending` on our unidirectional stream
+  | ServerBidirectional StreamId                 -- a server's own bidirectional stream (RFC 9114 §6.1)
+  | BeforeHandshake StreamId                     -- our stream before `TlsDone`: the peer's limits unknown
+  | CodeTooLarge ErrorCode                       -- past 2^62 - 1: no frame carries it
   deriving (Eq, Show)
+
+data StreamKind = Bidirectional | Unidirectional deriving (Eq, Ord, Show)
 
 data Output
   = Transmit PathId [OutDatagram]
@@ -362,7 +371,11 @@ data Output
   | StreamWritable StreamId Int                  -- room, counting data not yet acknowledged (Q9)
   | StreamAcknowledged StreamId Int              -- octets acknowledged (Q13a)
   | StreamResetByPeer StreamId ErrorCode
-  | StreamStopSending StreamId ErrorCode         -- RESET_STREAM already sent with the client's code
+  | StreamStopSending StreamId ErrorCode
+      -- the peer's STOP_SENDING: RESET_STREAM owed with its code, and a
+      -- send waiting for room answered; a send or reset after it is
+      -- ignored (R4, part 3b-ii)
+  | PeerStreamLimit StreamKind Word64            -- streams of a kind we may open: at `TlsDone`, on each raise (R3)
   | ProtocolMisuse Misuse                        -- the application's bug; the connection closes (R12, part 3b-i)
   -- Counted drops inside the connection (third review, part of CONCERN 16)
   | Dropped DropReason

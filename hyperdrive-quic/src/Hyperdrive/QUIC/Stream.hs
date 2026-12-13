@@ -2,7 +2,9 @@
 -- the final size, its flow control, and the credit it gives back
 -- (docs/quic-design.md, step 3, part 3a; R2, R7, R8, R15); and its
 -- sending part: the data held until acknowledged, what goes next within
--- the peer's limit, and the acknowledged prefix (part 3b-i; R12, R13).
+-- the peer's limit, and the acknowledged prefix (part 3b-i; R12, R13);
+-- the limit raised, our reset, the peer's STOP_SENDING, the blocked
+-- state and the priority (part 3b-ii).
 -- The connection keeps the table of streams, the connection's flow
 -- control and the counts across streams. Pure.
 module Hyperdrive.QUIC.Stream
@@ -28,6 +30,9 @@ module Hyperdrive.QUIC.Stream
   , recvFinal
   , recvCredited
   , recvDelivered
+  , recvStopped
+  , recvComplete
+  , recvResetByPeer
     -- * Sending
   , Send
   , newSend
@@ -42,6 +47,17 @@ module Hyperdrive.QUIC.Stream
   , sendWants
   , sendFin
   , sendDone
+  , sendPeerLimit
+  , sendRaiseLimit
+  , sendBlocked
+  , sendReset
+  , sendStop
+  , sendResetCode
+  , sendStopped
+  , sendResetAcked
+  , sendResetRecvd
+  , sendPriority
+  , sendSetPriority
   ) where
 
 import Data.Bits (shiftR, testBit)
@@ -50,7 +66,9 @@ import qualified Data.ByteString as B
 import qualified Data.Map.Strict as M
 import Data.Sequence (Seq, ViewL(..), (|>))
 import qualified Data.Sequence as Seq
+import Data.Maybe (isJust, isNothing)
 import Data.Word (Word64)
+import Hyperdrive.Priority (Priority, defaultPriority)
 import Hyperdrive.QUIC.Space (uncovered)
 
 ------------------------------------------------------------------------
@@ -92,11 +110,13 @@ data Recv = Recv
   , rCredited  :: !Word64                       -- ^ octets given back to the connection's window
   , rStopped   :: !Bool                         -- ^ the application can no longer consume (R2)
   , rReset     :: !Bool                         -- ^ a RESET_STREAM was received and acted on
+  , rArrived   :: !Word64                       -- ^ every octet below received: 'rDelivered' until a stop,
+                                                --   then extended by what arrives in order
   } deriving (Eq, Show)
 
 -- | A receiving part with its window, which is also the first limit.
 newRecv :: Word64 -> Recv
-newRecv window = Recv 0 M.empty 0 Nothing window window 0 0 False False
+newRecv window = Recv 0 M.empty 0 Nothing window window 0 0 False False 0
 
 data RecvError
   = FlowControl   -- ^ FLOW_CONTROL_ERROR
@@ -146,17 +166,20 @@ recvData off d fin r
   | rReset r = Right (Received B.empty False new 0 False, r { rHighest = highest })
   | rStopped r =
       -- nothing more is delivered; its credit goes back as it arrives,
-      -- up to the final size once that is known
+      -- up to the final size once that is known. What arrives in order
+      -- still extends what has arrived; a gap is not kept (the pieces
+      -- are gone), so data past one never completes the stream
       let upTo = max (rCredited r) highest
+          arrived = if off <= rArrived r then max (rArrived r) end else rArrived r
       in Right ( Received B.empty False new (upTo - rCredited r) False
-               , r { rHighest = highest, rFinal = final, rCredited = upTo } )
+               , r { rHighest = highest, rFinal = final, rCredited = upTo, rArrived = arrived } )
   | otherwise =
       -- copied, so that a piece held does not keep its packet's whole
       -- plaintext alive (as CRYPTO's, space-leak review L-4)
       let held = foldr (\(o, b) -> M.insert o (B.copy b)) (rPieces r)
                        [ p | p@(_, b) <- uncovered off' d' (rPieces r), not (B.null b) ]
           (out, rest, delivered) = drain (rDelivered r) held []
-          r' = r { rDelivered = delivered, rPieces = rest, rHighest = highest, rFinal = final }
+          r' = r { rDelivered = delivered, rPieces = rest, rHighest = highest, rFinal = final, rArrived = delivered }
           finNow = final == Just delivered && not (finDelivered r)
       in Right (Received (B.concat (reverse out)) finNow new 0 False, r')
   where
@@ -178,6 +201,14 @@ recvData off d fin r
 -- size delivered before this frame.
 finDelivered :: Recv -> Bool
 finDelivered r = maybe False (== rDelivered r) (rFinal r)
+
+-- | Every octet up to the final size has arrived (Section 3.2's "Data
+-- Recvd"): delivered, since what arrives in order is delivered at once,
+-- or after a stop, arrived in order. Data that arrives after a stop past
+-- a gap is not kept, so such a stream is never seen complete: at worst
+-- one STOP_SENDING more than needed.
+recvComplete :: Recv -> Bool
+recvComplete r = rFinal r == Just (rArrived r)
 
 data ResetOutcome
   = ResetTaken !Word64 !Word64   -- ^ the stream reset: how far the largest offset moved, and the credit back now
@@ -247,6 +278,16 @@ recvDelivered = rDelivered
 recvFinal :: Recv -> Maybe Word64
 recvFinal = rFinal
 
+-- | Stopped: by our STOP_SENDING or its release, or by the peer's
+-- RESET_STREAM.
+recvStopped :: Recv -> Bool
+recvStopped = rStopped
+
+-- | Reset by the peer: its RESET_STREAM taken ('recvStopped' is also
+-- true after our own stop).
+recvResetByPeer :: Recv -> Bool
+recvResetByPeer = rReset
+
 ------------------------------------------------------------------------
 -- Sending
 
@@ -265,11 +306,16 @@ data Send = Send
   , sFinAcked :: !Bool                    -- ^ a frame carrying the fin acknowledged
   , sRanges   :: !(M.Map Word64 Word64)   -- ^ acknowledged above 'sAcked', start to end, apart and not touching
   , sLimit    :: !Word64                  -- ^ the peer's limit on the stream (its MAX_STREAM_DATA)
+  , sReset    :: !(Maybe Word64)          -- ^ our RESET_STREAM's code: everything dropped, 'sNext' the final size
+  , sResetAcked :: !Bool                  -- ^ a packet carrying it acknowledged ("Reset Recvd")
+  , sStopped  :: !Bool                    -- ^ reset at the peer's STOP_SENDING
+  , sBlockedAt :: !(Maybe Word64)         -- ^ the limit a STREAM_DATA_BLOCKED was last owed at
+  , sPriority :: !Priority                -- ^ the application's (RFC 9218), for the schedule
   } deriving (Eq, Show)
 
 -- | A sending part, given the peer's limit on it.
 newSend :: Word64 -> Send
-newSend = Send 0 Seq.empty 0 Seq.empty 0 False False False M.empty
+newSend limit = Send 0 Seq.empty 0 Seq.empty 0 False False False M.empty limit Nothing False False Nothing defaultPriority
 
 -- | The application's octets, and whether they end the stream.
 sendAppend :: [ByteString] -> Bool -> Send -> Send
@@ -279,12 +325,15 @@ sendAppend ds fin s =
        , sFin = sFin s || fin }
 
 -- | Octets held: sent and not yet acknowledged as a prefix, and not
--- yet sent (Q9's room counts both).
+-- yet sent (Q9's room counts both). None once reset.
 sendHeld :: Send -> Int
-sendHeld s = fromIntegral (sNext s - sAcked s) + sQueued s
+sendHeld s
+  | isJust (sReset s) = 0
+  | otherwise = fromIntegral (sNext s - sAcked s) + sQueued s
 
 -- | Octets kept of those sent and not yet acknowledged as a prefix:
--- step 4 resends from them. Always the offsets' difference.
+-- step 4 resends from them. The offsets' difference until a reset, none
+-- after.
 sendInFlight :: Send -> Int
 sendInFlight = sum . fmap B.length . sFlight
 
@@ -301,9 +350,9 @@ sendAvailable :: Send -> Int
 sendAvailable s = min (sQueued s) (fromIntegral (sLimit s - min (sLimit s) (sNext s)))
 
 -- | Whether the fin is still to go: ended by the application, not yet
--- sent.
+-- sent, and not reset.
 sendFinPending :: Send -> Bool
-sendFinPending s = sFin s && not (sFinSent s)
+sendFinPending s = sFin s && not (sFinSent s) && isNothing (sReset s)
 
 -- | Whether the application ended the stream.
 sendFin :: Send -> Bool
@@ -326,7 +375,7 @@ sendTake :: Int -> Send -> ([ByteString], Bool, Send)
 sendTake n s =
   let k = max 0 (min n (sendAvailable s))
       (pieces, rest) = splitQueue k (sQueue s)
-      fin = sFin s && not (sFinSent s) && k == sQueued s
+      fin = sendFinPending s && k == sQueued s
       s' = s { sQueue = rest, sQueued = sQueued s - k, sNext = sNext s + fromIntegral k
              , sFlight = foldl' (|>) (sFlight s) pieces, sFinSent = sFinSent s || fin }
   in (pieces, fin, s')
@@ -345,9 +394,11 @@ splitQueue = go []
 -- | A range the peer acknowledged: its offset, its length, and whether
 -- its frame carried the fin. The octets of the acknowledged prefix's
 -- growth are freed; it gives how many. A range already acknowledged, or
--- below the prefix, frees nothing.
+-- below the prefix, frees nothing; nor does any once the part is reset:
+-- its octets went with the reset, and it no longer reaches "Data Recvd".
 sendAcked :: Word64 -> Word64 -> Bool -> Send -> (Int, Send)
 sendAcked off len fin s0
+  | isJust (sReset s0) = (0, s0)
   | len == 0 || end <= sAcked s = (0, s)
   | otherwise =
       let start = max off (sAcked s)
@@ -370,6 +421,76 @@ sendAcked off len fin s0
 -- # state.
 sendDone :: Send -> Bool
 sendDone s = sFinAcked s && sAcked s == sNext s
+
+-- | The peer's limit on the stream.
+sendPeerLimit :: Send -> Word64
+sendPeerLimit = sLimit
+
+-- | The peer's MAX_STREAM_DATA: a larger limit; a smaller one changes
+-- nothing.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # A sender MUST ignore any MAX_STREAM_DATA or MAX_DATA frames that do
+-- # not increase flow control limits.
+sendRaiseLimit :: Word64 -> Send -> Send
+sendRaiseLimit n s = s { sLimit = max n (sLimit s) }
+
+-- | Octets queued that the peer's limit stops, at a limit not yet
+-- reported: the part, with the limit noted, when a STREAM_DATA_BLOCKED
+-- is owed (R16: once a limit).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # A sender SHOULD send a
+-- # STREAM_DATA_BLOCKED or DATA_BLOCKED frame to indicate to the receiver
+-- # that it has data to write but is blocked by flow control limits.
+sendBlocked :: Send -> Maybe Send
+sendBlocked s
+  | sQueued s > 0, sendAvailable s == 0, sBlockedAt s /= Just (sLimit s) = Just s { sBlockedAt = Just (sLimit s) }
+  | otherwise = Nothing
+
+-- | Our RESET_STREAM (R10): the octets queued and in flight and the
+-- ranges dropped, nothing more to send but the reset; the code kept,
+-- and 'sendNext' as the final size.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.3
+-- # A sender MUST NOT send a STREAM or
+-- # STREAM_DATA_BLOCKED frame for a stream in the "Reset Sent" state or
+-- # any terminal state -- that is, after sending a RESET_STREAM frame.
+sendReset :: Word64 -> Send -> Send
+sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code }
+
+-- | Reset at the peer's STOP_SENDING, with its code (R4).
+sendStop :: Word64 -> Send -> Send
+sendStop code s = (sendReset code s) { sStopped = True }
+
+-- | Our reset's code, once reset.
+sendResetCode :: Send -> Maybe Word64
+sendResetCode = sReset
+
+-- | Reset at the peer's STOP_SENDING.
+sendStopped :: Send -> Bool
+sendStopped = sStopped
+
+-- | A packet carrying our RESET_STREAM acknowledged.
+sendResetAcked :: Send -> Send
+sendResetAcked s = s { sResetAcked = isJust (sReset s) }
+
+-- | The reset acknowledged: the sending part's "Reset Recvd", terminal
+-- (3c frees a stream by it).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.1
+-- # Once a packet containing a RESET_STREAM has been acknowledged, the
+-- # sending part of the stream enters the "Reset Recvd" state, which is a
+-- # terminal state.
+sendResetRecvd :: Send -> Bool
+sendResetRecvd = sResetAcked
+
+sendPriority :: Send -> Priority
+sendPriority = sPriority
+
+-- | The application's priority for the stream (R18).
+sendSetPriority :: Priority -> Send -> Send
+sendSetPriority p s = s { sPriority = p }
 
 -- a range into the set, joined with those it overlaps or touches
 addRange :: Word64 -> Word64 -> M.Map Word64 Word64 -> M.Map Word64 Word64

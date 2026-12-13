@@ -1655,8 +1655,8 @@ why: the pieces cap closes with PROTOCOL_VIOLATION, not INTERNAL_ERROR (open que
 + Left (Fail protocolViolation (Just ft) "too many pieces held on a stream")
 
 why: a reset's held pieces still counted against the connection
-- sizeKnown sid r' c' { cStreamPieces = cStreamPieces c' - St.recvPieces r }
-+ sizeKnown sid r' c' { cStreamPieces = cStreamPieces c' }
+- let c'' = sizeKnown sid r' c' { cStreamPieces = cStreamPieces c' - St.recvPieces r
++ let c'' = sizeKnown sid r' c' { cStreamPieces = cStreamPieces c'
 
 why: MAX_DATA only past half the window, not at it (D6)
 - | credited + window - cFlowLimit c >= window `div` 2 =
@@ -1667,8 +1667,8 @@ why: a raised MAX_STREAM_DATA never sent
 + , cStreamDataDue = cStreamDataDue c' })
 
 why: MAX_DATA sent again in every packet once raised
-- , cMaxDataDue = cMaxDataDue c' && Nothing `notElem` sentControl
-+ , cMaxDataDue = cMaxDataDue c'
+- S.CarriedMaxData -> c { cMaxDataDue = False }
++ S.CarriedMaxData -> c
 
 # Step 3, part 3a: Fable's review (fable-step3a-impl-review.md)
 
@@ -1691,20 +1691,20 @@ why: a packet carrying only MAX_DATA or MAX_STREAM_DATA recorded as not ack-elic
 + || False
 
 why: MAX_DATA and MAX_STREAM_DATA allowed in Handshake packets (RFC 9000 Section 12.4)
-- (if lvl == ApplicationSpace then flowFrames c else [])
-+ (flowFrames c)
+- (if lvl == ApplicationSpace then controlFrames c else [])
++ (controlFrames c)
 
 why: each frame taken against the whole room, not what is left of it
 - f : takeFitting (room - B.length b) rest
 + f : takeFitting room rest
 
 why: a MAX_STREAM_DATA owed still sent once the final size is known (R8, RFC 9000 Section 3.3)
-- , cStreamDataDue = if isJust (St.recvFinal r) then Set.delete sid (cStreamDataDue c) else cStreamDataDue c }
-+ , cStreamDataDue = cStreamDataDue c }
+- , cStreamDataDue = if isJust (St.recvFinal r) then Set.delete sid (cStreamDataDue c) else cStreamDataDue c
++ , cStreamDataDue = cStreamDataDue c
 
 why: a MAX_STREAM_DATA owed dropped while the stream goes on
-- , cStreamDataDue = if isJust (St.recvFinal r) then Set.delete sid (cStreamDataDue c) else cStreamDataDue c }
-+ , cStreamDataDue = Set.delete sid (cStreamDataDue c) }
+- , cStreamDataDue = if isJust (St.recvFinal r) then Set.delete sid (cStreamDataDue c) else cStreamDataDue c
++ , cStreamDataDue = Set.delete sid (cStreamDataDue c)
 
 file: src/Hyperdrive/QUIC/Stream.hs
 
@@ -1727,12 +1727,12 @@ why: the peer's limit on the stream ignored (RFC 9000 Section 4.1)
 + sendAvailable s = sQueued s
 
 why: the fin before the last octet is taken (RFC 9000 Section 19.8)
-- fin = sFin s && not (sFinSent s) && k == sQueued s
-+ fin = sFin s && not (sFinSent s)
+- fin = sendFinPending s && k == sQueued s
++ fin = sendFinPending s
 
 why: the fin taken again after it was sent
-- fin = sFin s && not (sFinSent s) && k == sQueued s
-+ fin = sFin s && k == sQueued s
+- sendFinPending s = sFin s && not (sFinSent s) && isNothing (sReset s)
++ sendFinPending s = sFin s && isNothing (sReset s)
 
 why: the octets sent not kept for step 4's resending
 - , sFlight = foldl' (|>) (sFlight s) pieces, sFinSent = sFinSent s || fin }
@@ -1795,8 +1795,8 @@ why: a STREAM frame from pieces without the LEN bit
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: a send after the fin taken (misuse)
-- | St.sendFin s -> misuse (SentAfterFin (StreamId sid))
-+ | False -> misuse (SentAfterFin (StreamId sid))
+- | St.sendFin s -> misuse (SentAfterEnd (StreamId sid))
++ | False -> misuse (SentAfterEnd (StreamId sid))
 
 why: an empty send before the answer taken: two sends, one answer (R12)
 - | waiting && (octets || not fin) -> misuse (SentBeforeWritable (StreamId sid))
@@ -1807,12 +1807,12 @@ why: what a stream holds not counted toward the connection's 2 MiB (Q9)
 + , cHeld = cHeld c
 
 why: a stream with octets to send not scheduled
-- , cSchedule = if St.sendWants s' then Sch.insert sid defaultPriority (cSchedule c) else cSchedule c
-+ , cSchedule = cSchedule c
+- , cSchedule = if St.sendWants s' && not (heldBack c sid)
++ , cSchedule = if False && not (heldBack c sid)
 
 why: a stream that ended still answered once room frees
-- , cWaiting = Set.delete sid (cWaiting c) }
-+ }
+-                      , cWaiting = Set.delete sid (cWaiting c)
++                      , cWaiting = cWaiting c
 
 why: a send that ends the stream answered
 - if fin then pure ()
@@ -1827,8 +1827,8 @@ why: a send that leaves a room of exactly 0 answered at once (R12)
 + else if room >= 0 then emit (StreamWritable (StreamId sid) room)
 
 why: a send on our own unidirectional stream called the peer's
-- | not (ourStream c sid), St.isUnidirectional sid -> misuse (SentOnReceiveOnly (StreamId sid))
-+ | St.isUnidirectional sid -> misuse (SentOnReceiveOnly (StreamId sid))
+- | not (ourStream c sid), St.isUnidirectional sid -> pure (Left (ReceiveOnly (StreamId sid)))
++ | St.isUnidirectional sid -> pure (Left (ReceiveOnly (StreamId sid)))
 
 why: misuse told, the connection not closed
 - closeUs internalError Nothing "the application misused a stream"
@@ -1895,8 +1895,8 @@ why: the connection's credit as at the packet's start: two streams in one packet
 + credit = fromIntegral (min (fromIntegral (maxBound :: Int)) (cSendLimit c0 - cSentData c0)) :: Int
 
 why: a stream that sent leaves the schedule though it has more
-- , cSchedule = if St.sendWants s' then Sch.sent sid (cSchedule c) else Sch.done sid (cSchedule c) }
-+ , cSchedule = Sch.done sid (cSchedule c) }
+- , cSchedule = if St.sendWants s' then Sch.sent sid (cSchedule c) else Sch.done sid (cSchedule c)
++ , cSchedule = Sch.done sid (cSchedule c)
 
 why: the stream ranges not recorded in the packet
 - carried' = S.CarriedStream sid off len fin : carried
@@ -1907,7 +1907,7 @@ why: a stream range recorded at the wrong offset
 + carried' = S.CarriedStream sid 0 len fin : carried
 
 why: a packet of stream data alone not ack-eliciting
-- || not (B.null controlBytes) || not (null carried)
+- || not (B.null controlBytes) || not (null ranges)
 + || not (B.null controlBytes)
 
 why: stream data in Initial and Handshake packets
@@ -1915,8 +1915,8 @@ why: stream data in Initial and Handshake packets
 + streamFrames (afterFixed - B.length cryptoBytes) c
 
 why: the peer's connection limit not read from its parameters
-- , cSendLimit = tpInitialMaxData tp })
-+ })
+- , cSendLimit = tpInitialMaxData tp
++ , cSendLimit = cSendLimit c'
 
 why: the peer's limit for its own streams taken from the wrong parameter
 - sendLimit = maybe 0 tpInitialMaxStreamDataBidiLocal (cPeerParams c)
@@ -1925,3 +1925,375 @@ why: the peer's limit for its own streams taken from the wrong parameter
 why: a sending part for the peer's unidirectional streams
 - sends = if uni then cSends c else foldr
 + sends = if False then cSends c else foldr
+
+# Part 3b-ii: the control frames
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: a reset part still counted as held (F2)
+- | isJust (sReset s) = 0
++ | False = 0
+
+why: a reset part's queued fin still sent
+- sendFinPending s = sFin s && not (sFinSent s) && isNothing (sReset s)
++ sendFinPending s = sFin s && not (sFinSent s)
+
+why: ACKs after a reset free the prefix (F2)
+- | isJust (sReset s0) = (0, s0)
++ | False = (0, s0)
+
+why: the flight kept at a reset (F2)
+- sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code }
++ sendReset code s = s { sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code }
+
+why: the queue kept at a reset: sent after it once admitted or raised
+- sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code }
++ sendReset code s = s { sFlight = Seq.empty, sRanges = M.empty, sReset = Just code }
+
+why: STREAM_DATA_BLOCKED again at the same limit (R16)
+- | sQueued s > 0, sendAvailable s == 0, sBlockedAt s /= Just (sLimit s) = Just s { sBlockedAt = Just (sLimit s) }
++ | sQueued s > 0, sendAvailable s == 0 = Just s { sBlockedAt = Just (sLimit s) }
+
+why: blocked with nothing queued
+- | sQueued s > 0, sendAvailable s == 0, sBlockedAt s /= Just (sLimit s) = Just s { sBlockedAt = Just (sLimit s) }
++ | sQueued s >= 0, sendAvailable s == 0, sBlockedAt s /= Just (sLimit s) = Just s { sBlockedAt = Just (sLimit s) }
+
+why: a smaller MAX_STREAM_DATA lowers the limit (RFC 9000 Section 4.1)
+- sendRaiseLimit n s = s { sLimit = max n (sLimit s) }
++ sendRaiseLimit n s = s { sLimit = n }
+
+why: "Reset Recvd" without a reset
+- sendResetAcked s = s { sResetAcked = isJust (sReset s) }
++ sendResetAcked s = s { sResetAcked = True }
+
+why: a reset at the peer's STOP_SENDING taken for ours: a later send is misuse
+- sendStop code s = (sendReset code s) { sStopped = True }
++ sendStop code s = sendReset code s
+
+why: never complete: STOP_SENDING sent after every octet arrived
+- recvComplete r = rFinal r == Just (rArrived r)
++ recvComplete _ = False
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a code past 2^62 - 1 sent (F13)
+- | code > maxOffset = misuse (CodeTooLarge code)
++ | False = misuse (CodeTooLarge code)
+
+why: Shutdown's code unchecked (F13)
+- Shutdown code phrase -> unlessClosing (withCode code (enterClosing (ApplicationCode code) phrase))
++ Shutdown code phrase -> unlessClosing (enterClosing (ApplicationCode code) phrase)
+
+why: inputs acted on once closing: a second misuse (F12)
+- when (st < Closing) act
++ act
+
+why: an input for a freed stream is misuse (F6)
+- | idx < next = if M.member sid (cSends c) || M.member sid (cStreams c) then Here else Gone
++ | idx < next = if M.member sid (cSends c) || M.member sid (cStreams c) then Here else Beyond
+
+why: the peer's next stream opened by our send
+- | ours && idx == next = Next
++ | idx == next = Next
+
+why: a stream at the peer's limit not held (RFC 9000 Section 4.6)
+- heldBack c sid = ourStream c sid && St.streamIndex sid >= byKind (kindOf sid) (cOurLimit c)
++ heldBack c sid = ourStream c sid && St.streamIndex sid > byKind (kindOf sid) (cOurLimit c)
+
+why: the peer's streams held by our limit
+- heldBack c sid = ourStream c sid && St.streamIndex sid >= byKind (kindOf sid) (cOurLimit c)
++ heldBack c sid = St.streamIndex sid >= byKind (kindOf sid) (cOurLimit c)
+
+why: a server opens a bidirectional stream (RFC 9114 Section 6.1)
+- | cRole c == Server && not (St.isUnidirectional sid) = Just (ServerBidirectional (StreamId sid))
++ | False = Just (ServerBidirectional (StreamId sid))
+
+why: our stream opened before the peer's limits are known (F8)
+- | not (cTlsDone c) = Just (BeforeHandshake (StreamId sid))
++ | False = Just (BeforeHandshake (StreamId sid))
+
+why: our unidirectional stream within the peer's bidirectional limit
+- limit = peer (if k == Unidirectional then tpInitialMaxStreamDataUni else tpInitialMaxStreamDataBidiRemote)
++ limit = peer (if k == Unidirectional then tpInitialMaxStreamDataBidiRemote else tpInitialMaxStreamDataBidiRemote)
+
+why: our bidirectional stream within the peer's limit for its own
+- limit = peer (if k == Unidirectional then tpInitialMaxStreamDataUni else tpInitialMaxStreamDataBidiRemote)
++ limit = peer (if k == Unidirectional then tpInitialMaxStreamDataUni else tpInitialMaxStreamDataBidiLocal)
+
+why: our bidirectional stream's window from bidi_remote (F14)
+- window = tpInitialMaxStreamDataBidiLocal (csParameters (cSettings c))
++ window = tpInitialMaxStreamDataBidiRemote (csParameters (cSettings c))
+
+why: our next stream not advanced: opened again
+- , cOurNext = setKind k (St.streamIndex sid + 1) (cOurNext c) }
++ , cOurNext = setKind k (St.streamIndex sid) (cOurNext c) }
+
+why: a send after the peer's STOP_SENDING is misuse (it can cross the output)
+- | St.sendStopped s -> pure ()
++ | False -> pure ()
+
+why: a send after our reset taken
+- | isJust (St.sendResetCode s) -> misuse (SentAfterEnd (StreamId sid))
++ | False -> misuse (SentAfterEnd (StreamId sid))
+
+why: a send on a held stream inserts it into the schedule (F1)
+- , cSchedule = if St.sendWants s' && not (heldBack c sid)
++ , cSchedule = if St.sendWants s'
+
+why: a send to a stream at its limit owes nothing (F3)
+- , cStreamBlockedDue = maybe id (const (Set.insert sid)) blocked (cStreamBlockedDue c) }
++ , cStreamBlockedDue = cStreamBlockedDue c }
+
+why: a take that reaches the limit owes nothing (F3)
+- , cStreamBlockedDue = if isJust blocked then Set.insert sid (cStreamBlockedDue c) else cStreamBlockedDue c }
++ , cStreamBlockedDue = cStreamBlockedDue c }
+
+why: a reset after done (RFC 9000 Section 3.3)
+- Right (Just s) | isNothing (St.sendResetCode s), not (St.sendDone s) -> do
++ Right (Just s) | isNothing (St.sendResetCode s) -> do
+
+why: a second reset acted on
+- Right (Just s) | isNothing (St.sendResetCode s), not (St.sendDone s) -> do
++ Right (Just s) | not (St.sendDone s) -> do
+
+why: a reset's held octets left in the connection's count (F2)
+- , cHeld = cHeld c - St.sendHeld s                        -- once
++ , cHeld = cHeld c                        -- once
+
+why: a reset stream still waiting: answered (7b)
+- , cWaiting = Set.delete sid (cWaiting c)                 -- not answered
++ , cWaiting = cWaiting c                 -- not answered
+
+why: a reset keeps the owed STREAM_DATA_BLOCKED (F5)
+- , cStreamBlockedDue = Set.delete sid (cStreamBlockedDue c)   -- F5
++ , cStreamBlockedDue = cStreamBlockedDue c   -- F5
+
+why: no RESET_STREAM owed
+- , cResetDue = Set.insert sid (cResetDue c) }
++ , cResetDue = cResetDue c }
+
+why: a reset answers no other waiting stream (7b)
+- resetPart how sid s c = answerWaiting c
++ resetPart how sid s c = (\x -> (x, [])) c
+
+why: a second StopSending acted on
+- Just r | not (St.recvStopped r) -> do
++ Just r -> do
+
+why: STOP_SENDING sent when every octet arrived (F4)
+- , cStopDue = if St.recvComplete r then cStopDue c' else M.insert sid code (cStopDue c') }
++ , cStopDue = M.insert sid code (cStopDue c') }
+
+why: STOP_SENDING not sent in Size Known (F4)
+- , cStopDue = if St.recvComplete r then cStopDue c' else M.insert sid code (cStopDue c') }
++ , cStopDue = if St.recvComplete r || isJust (St.recvFinal r) then cStopDue c' else M.insert sid code (cStopDue c') }
+
+why: a stopped stream's pieces still counted (R17)
+- , cStreamPieces = cStreamPieces c' - St.recvPieces r
++ , cStreamPieces = cStreamPieces c'
+
+why: a stopped stream's MAX_STREAM_DATA still sent
+- , cStreamDataDue = Set.delete sid (cStreamDataDue c')
++ , cStreamDataDue = cStreamDataDue c'
+
+why: StopSending on our unidirectional stream ignored
+- | ourStream c sid, St.isUnidirectional sid -> misuse (SendOnly (StreamId sid))
++ | False -> misuse (SendOnly (StreamId sid))
+
+why: StopSending for a freed stream is misuse (F6)
+- Gone -> pure ()
++ Gone -> misuse (NotOpened (StreamId sid))
+
+why: a priority not moving a scheduled stream (R18)
+- , cSchedule = if Sch.member sid (cSchedule c) then Sch.insert sid p (cSchedule c) else cSchedule c })
++ , cSchedule = cSchedule c })
+
+why: a priority schedules a stream, a held one among them
+- , cSchedule = if Sch.member sid (cSchedule c) then Sch.insert sid p (cSchedule c) else cSchedule c })
++ , cSchedule = Sch.insert sid p (cSchedule c) })
+
+why: a raise inserts a held stream (F1)
+- , cSchedule = if St.sendWants s' && not (St.sendWants s) && not (heldBack c sid)
++ , cSchedule = if St.sendWants s' && not (St.sendWants s)
+
+why: a raise re-inserts at the default priority (7c)
+- then Sch.insert sid (St.sendPriority s) (cSchedule c) else cSchedule c
++ then Sch.insert sid (St.sendPriority (St.newSend 0)) (cSchedule c) else cSchedule c
+
+why: a raise keeps an owed STREAM_DATA_BLOCKED for the old limit
+- , cStreamBlockedDue = Set.delete sid (cStreamBlockedDue c) }
++ , cStreamBlockedDue = cStreamBlockedDue c }
+
+why: a MAX_STREAM_DATA that does not raise acted on
+- Just s | St.sendPeerLimit s' > St.sendPeerLimit s ->
++ Just s ->
+
+why: a smaller MAX_DATA lowers the limit (RFC 9000 Section 4.1)
+- maxData n c = c { cSendLimit = max n (cSendLimit c) }
++ maxData n c = c { cSendLimit = n }
+
+why: a MAX_STREAMS that does not raise told (R3)
+- | n <= old = (c, [])
++ | n < old = (c, [])
+
+why: MAX_STREAMS admits streams past its own limit
+- let admitted = [ ourId c k i | i <- takeWhile (< min n (byKind k (cOurNext c))) [old ..] ]
++ let admitted = [ ourId c k i | i <- takeWhile (< byKind k (cOurNext c)) [old ..] ]
+
+why: an admitted stream at the default priority (7c)
+- Just s | St.sendWants s -> Sch.insert sid (St.sendPriority s) sc
++ Just s | St.sendWants s -> Sch.insert sid (St.sendPriority (St.newSend 0)) sc
+
+why: MAX_STREAMS not told (R3)
+- , [PeerStreamLimit k n] )
++ , [] )
+
+why: MAX_STREAMS not kept: the owed frames of the streams it admits still held
+- in ( c { cOurLimit = setKind k n (cOurLimit c), cSchedule = foldl' admit (cSchedule c) admitted }
++ in ( c { cSchedule = foldl' admit (cSchedule c) admitted }
+
+why: STOP_SENDING acted on after done (RFC 9000 Section 3.3)
+- Just s | isNothing (St.sendResetCode s), not (St.sendDone s) ->
++ Just s | isNothing (St.sendResetCode s) ->
+
+why: STOP_SENDING not told (R4)
+- in (c', StreamStopSending (StreamId sid) e : outs)
++ in (c', outs)
+
+why: the RESET_STREAM's code not the STOP_SENDING's (RFC 9000 Section 3.5)
+- let (c', outs) = resetPart (St.sendStop e) sid s c
++ let (c', outs) = resetPart (St.sendStop 0) sid s c
+
+why: the peer's stream limits not read at the handshake's completion
+- , cOurLimit = (tpInitialMaxStreamsBidi tp, tpInitialMaxStreamsUni tp) })
++ })
+
+why: PeerStreamLimit not told at the handshake's completion (R3)
+- emit (PeerStreamLimit Unidirectional (tpInitialMaxStreamsUni tp))
++ pure ()
+
+why: a frame for our next stream, not yet created, taken
+- | ours, idx >= byKind (kindOf sid) (cOurNext c) = Left (Fail streamStateError (Just ft) "a frame for a stream of ours not yet opened")
++ | ours, idx > byKind (kindOf sid) (cOurNext c) = Left (Fail streamStateError (Just ft) "a frame for a stream of ours not yet opened")
+
+why: STREAM_DATA_BLOCKED on our send-only stream taken (RFC 9000 Section 19.13)
+- | ours, uni, ft == 0x08 || ft == 0x04 || ft == 0x15 = Left
++ | ours, uni, ft == 0x08 || ft == 0x04 = Left
+
+why: our created streams judged as the peer's
+- | ours = Right (c, [])
++ | False = Right (c, [])
+
+why: a held stream's MAX_STREAM_DATA sent (F1)
+- | s <- Set.toAscList (cStreamDataDue c), not (heldBack c s), Just r <- [M.lookup s (cStreams c)] ]
++ | s <- Set.toAscList (cStreamDataDue c), Just r <- [M.lookup s (cStreams c)] ]
+
+why: a held stream's RESET_STREAM sent (F1)
+- | s <- Set.toAscList (cResetDue c), not (heldBack c s), Just p <- [M.lookup s (cSends c)], Just code <- [St.sendResetCode p] ]
++ | s <- Set.toAscList (cResetDue c), Just p <- [M.lookup s (cSends c)], Just code <- [St.sendResetCode p] ]
+
+why: a held stream's STOP_SENDING sent (F1)
+- ++ [ (S.CarriedStopSending s e, encodeFrame (F.StopSending s e)) | (s, e) <- M.toAscList (cStopDue c), not (heldBack c s) ]
++ ++ [ (S.CarriedStopSending s e, encodeFrame (F.StopSending s e)) | (s, e) <- M.toAscList (cStopDue c) ]
+
+why: a held stream's STREAM_DATA_BLOCKED sent (F1)
+- | s <- Set.toAscList (cStreamBlockedDue c), not (heldBack c s), Just p <- [M.lookup s (cSends c)] ]
++ | s <- Set.toAscList (cStreamBlockedDue c), Just p <- [M.lookup s (cSends c)] ]
+
+why: the RESET_STREAM's final size not what was sent (RFC 9000 Section 4.5)
+- ++ [ (S.CarriedReset s, encodeFrame (F.ResetStream s code (St.sendNext p)))
++ ++ [ (S.CarriedReset s, encodeFrame (F.ResetStream s code 0))
+
+why: STREAMS_BLOCKED with no stream held
+- , byKind k (cOurNext c) > limit, byKind k (cStreamsBlockedAt c) /= Just limit ]
++ , byKind k (cOurNext c) >= limit, byKind k (cStreamsBlockedAt c) /= Just limit ]
+
+why: DATA_BLOCKED never re-armed by a raise (F3)
+- cSentData c == cSendLimit c && cDataBlockedAt c /= Just (cSendLimit c)
++ cSentData c == cSendLimit c && cDataBlockedAt c == Nothing
+
+why: DATA_BLOCKED though no stream wants credit
+- && any (\sid -> maybe False ((> 0) . St.sendAvailable) (M.lookup sid (cSends c))) (Sch.candidates (cSchedule c))
++ && True
+
+why: DATA_BLOCKED with credit left
+- cSentData c == cSendLimit c && cDataBlockedAt c /= Just (cSendLimit c)
++ cSentData c <= cSendLimit c && cDataBlockedAt c /= Just (cSendLimit c)
+
+why: a MAX_STREAM_DATA sent again in every packet
+- S.CarriedMaxStreamData s -> c { cStreamDataDue = Set.delete s (cStreamDataDue c) }
++ S.CarriedMaxStreamData s -> c
+
+# Part 3b-ii, after review: the owed STOP_SENDING, and the checks not listed
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: after a stop, what arrives in order not counted as arrived
+- arrived = if off <= rArrived r then max (rArrived r) end else rArrived r
++ arrived = rArrived r
+
+why: after a stop, data at the arrived end taken for a gap
+- arrived = if off <= rArrived r then max (rArrived r) end else rArrived r
++ arrived = if off < rArrived r then max (rArrived r) end else rArrived r
+
+why: after a stop, data past a gap counted as arrived
+- arrived = if off <= rArrived r then max (rArrived r) end else rArrived r
++ arrived = max (rArrived r) end
+
+why: the arrived prefix not kept with the delivered one
+- r' = r { rDelivered = delivered, rPieces = rest, rHighest = highest, rFinal = final, rArrived = delivered }
++ r' = r { rDelivered = delivered, rPieces = rest, rHighest = highest, rFinal = final }
+
+why: complete only when delivered, so never after a stop
+- recvComplete r = rFinal r == Just (rArrived r)
++ recvComplete r = finDelivered r
+
+why: our stop taken for the peer's reset
+- recvResetByPeer = rReset
++ recvResetByPeer = rStopped
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: an owed STOP_SENDING sent after the peer's RESET_STREAM
+- , cStopDue = M.delete sid (cStopDue c') }
++ , cStopDue = cStopDue c' }
+
+why: an owed STOP_SENDING sent after all the data arrived
+- , cStopDue = if St.recvComplete r then M.delete sid (cStopDue c) else cStopDue c }
++ , cStopDue = cStopDue c }
+
+why: STREAMS_BLOCKED carries the count of streams wanted, not the limit
+- ++ [ (S.CarriedStreamsBlocked k, encodeFrame (F.StreamsBlocked k limit))
++ ++ [ (S.CarriedStreamsBlocked k, encodeFrame (F.StreamsBlocked k (byKind k (cOurNext c))))
+
+why: the bidirectional limit not told at the handshake
+- emit (PeerStreamLimit Bidirectional (tpInitialMaxStreamsBidi tp))
++ pure ()
+
+why: STOP_SENDING on a stream not opened by the peer ignored
+- _ -> misuse (NotOpened (StreamId sid))
++ _ -> pure ()
+
+why: our bidirectional stream opened with no receiving part
+- cStreams = if k == Unidirectional then cStreams c else M.insert sid (St.newRecv window) (cStreams c)
++ cStreams = cStreams c
+
+why: STREAM on our unidirectional stream accepted
+- | ours, uni, ft == 0x08 || ft == 0x04 || ft == 0x15 = Left
++ | ours, uni, ft == 0x04 || ft == 0x15 = Left
+
+why: RESET_STREAM on our unidirectional stream accepted
+- | ours, uni, ft == 0x08 || ft == 0x04 || ft == 0x15 = Left
++ | ours, uni, ft == 0x08 || ft == 0x15 = Left
+
+why: the peer's stream with only a receiving part taken for gone
+- if M.member sid (cSends c) || M.member sid (cStreams c) then Here else Gone
++ if M.member sid (cSends c) then Here else Gone
+
+why: a second STOP_SENDING resets again
+- Just s | isNothing (St.sendResetCode s), not (St.sendDone s) ->
++ Just s | not (St.sendDone s) ->
+
+why: our STOP_SENDING gives no credit back
+- modify $ \c' -> creditBack credit c'
++ modify $ \c' -> id c'

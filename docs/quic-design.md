@@ -6196,3 +6196,494 @@ to earlier decisions:
   `FrameTests`, 1 (a STREAM frame without a Length, one from pieces, and
   the overheads counted).
 - **Mutants:** 52 new, all caught.
+
+
+### Plan: part 3b-ii, the control frames (2026-12-11; revised after Fable's review)
+
+What 3b-i left (its "Not yet"), with R3, R4, R5, R6 (completed), R10,
+R11, R13 (the control half), R16 and R18, the notes Fable's 3b-i review
+left for this part (7a-7d), and the misuse decision. Fable reviewed the
+first draft (`~/src/quic-survey/fable-step3bii-plan-review.md`, F1-F15
+below): four errors, seven gaps, four nits, all taken; the user agreed
+(2026-12-11).
+
+**1. The peer's limits raised.**
+- MAX_DATA raises `cSendLimit`; MAX_STREAM_DATA raises a stream's
+  `sLimit` (`St.sendRaiseLimit`); one that does not raise is ignored
+  (4.1: "A sender MUST ignore any MAX_STREAM_DATA or MAX_DATA frames
+  that do not increase flow control limits."). A stream that left the
+  schedule because its own limit stopped it goes back in, at its own
+  priority (item 7), when `sendWants` turns true (7a); a raise that
+  does not reach past `sNext` changes nothing. Streams stopped by the
+  connection's credit kept their place, so MAX_DATA needs nothing more.
+  A raise never answers a waiting send: the room is ours, not the
+  peer's (F15).
+- MAX_STREAM_DATA for a stream whose sending part is reset or done is
+  ignored (a delayed frame).
+- MAX_STREAMS raises our limit for that kind (a smaller one ignored,
+  19.11); the streams of ours it admits (item 3) go into the schedule if
+  they want, and their owed RESET_STREAM and STOP_SENDING become
+  sendable (F1). `PeerStreamLimit kind n` (R3, decided) at `TlsDone` for
+  both kinds, and on each MAX_STREAMS that raises one, never on one
+  that does not.
+- `StreamKind = Bidirectional | Unidirectional`, new, for
+  `PeerStreamLimit` and the records (F7): `Direction` in `Types.hs` is
+  the keys' `Read | Write`.
+
+**2. BLOCKED frames, once per limit value (R16, the user's decision),
+detected from state, not from the stream pass (F3).**
+- STREAM_DATA_BLOCKED, at the stream's limit (19.13: "the offset of the
+  stream at which the blocking occurred"), owed when a stream is left
+  with octets queued and `sendAvailable` 0: at the take that reaches
+  the limit, at a `sendAppend` on a stream already at it, and at a
+  `sendRaiseLimit` that leaves it so. Kept in an owed set
+  (`cStreamBlockedDue`), once per `sLimit` (`sBlockedAt`, cleared only
+  when the limit rises). The stream pass cannot find it: a stream at
+  its own limit is out of the schedule.
+- DATA_BLOCKED, at `cSendLimit` (19.12: "the connection-level limit at
+  which blocking occurred"): a predicate in `flowFrames`, not a
+  finding: `cSentData == cSendLimit`, `cDataBlockedAt /= Just
+  cSendLimit`, and a scheduled stream with `sendAvailable > 0`. So an
+  ACK-only packet carries it when nothing else is owed, and a MAX_DATA
+  that raises the limit re-arms it.
+- STREAMS_BLOCKED, at the peer's limit for the kind (19.14: "the
+  maximum number of streams allowed at the time the frame was sent";
+  not our count), when a stream of ours is held (item 3); once per
+  limit value (`cStreamsBlockedAt` per kind), re-armed by a MAX_STREAMS
+  that raises the limit but still leaves a stream held (F5).
+- All three go as control frames, before STREAM frames. A reset drops
+  the stream's owed STREAM_DATA_BLOCKED (891-894: no
+  STREAM_DATA_BLOCKED in "Reset Sent", F5).
+- The periodic SHOULD (1090-1092) a duvet exception, with R16's reason.
+
+**3. Our streams (R3, R11).**
+- **Which IDs (F6):** one rule for every stream input, by the ID's
+  index against the next of its type: `cPeerNext` for the peer's, a new
+  `cOurNext` for ours. Below it and absent from the tables (freed in 3c,
+  or ended): ignored, so an input that crosses an end is never misuse.
+  For ours, equal to it: `StreamSend` and `StreamReset` open it,
+  anything else is misuse; above it: misuse (`NotOpened`). For the
+  peer's, at or above: misuse (`NotOpened`).
+- **Which types:** a server opens its unidirectional streams (type 3);
+  a client its bidirectional and unidirectional streams (types 0 and
+  2). A server's bidirectional type (1): misuse (`ServerBidirectional`;
+  RFC 9114 Section 6.1 forbids it, and HTTP/3 is our only caller).
+- **Before `TlsDone` (F8):** the peer's limits are unknown, and HTTP/3
+  opens its streams after the handshake: misuse (`BeforeHandshake`).
+- **Their parts:** the sending part's limit is the peer's
+  `initial_max_stream_data_bidi_remote` or `_uni`. A bidirectional
+  stream of ours also gets a receiving part with our
+  `initial_max_stream_data_bidi_local`, which `defaultConnSettings`
+  gains at Q13's 1 MiB (3b-i's finding; its comment becomes "for each
+  bidirectional stream, whoever opens it", F14). No `StreamOpened` for
+  our own streams.
+- **Held past the peer's MAX_STREAMS (R3, open question 3):** the
+  stream is created, its octets taken and answered as any (the room is
+  ours), but nothing naming it is sent (F1): no STREAM frame (it is kept
+  out of the schedule; a send on it must not insert it), and its owed
+  RESET_STREAM or STOP_SENDING wait with it (1220-1223: "Endpoints
+  MUST NOT exceed the limit set by their peer."). They cannot be
+  dropped: a later stream of ours opens it at the peer implicitly. When
+  MAX_STREAMS admits it, everything owed goes. STREAMS_BLOCKED as in
+  item 2.
+- **Frames on our streams, completing R6:** for our streams not
+  created (index at or above `cOurNext`), all five stream frames are
+  STREAM_STATE_ERROR (as now). On our unidirectional streams
+  (send-only): STREAM, RESET_STREAM and STREAM_DATA_BLOCKED are
+  STREAM_STATE_ERROR (as now). On our bidirectional streams: STREAM and
+  RESET_STREAM go to the receiving part as for the peer's (counted in
+  `cFlowReceived`); STREAM_DATA_BLOCKED validated and ignored (R5).
+  MAX_STREAM_DATA and STOP_SENDING on any created stream of ours,
+  held ones included, go to the sending part. No STREAM_LIMIT_ERROR
+  for frames on our streams.
+
+**4. `StreamReset sid code` (R10).**
+- On a stream with a sending part, not yet reset and not done:
+  `St.sendReset code` empties the sending part (the queues, what is in
+  flight, the ranges: `sendHeld` 0 afterwards) and keeps the code and
+  `sNext`, the final size (F2). Its held octets leave `cHeld` once,
+  there; queued octets are never counted against MAX_DATA (6302-6303:
+  the final size is what counts). It leaves the schedule and the waiting
+  set (its pending send is not answered: the driver reset it), then
+  `answerWaiting` answers the others (7b), its owed STREAM_DATA_BLOCKED
+  is dropped, and RESET_STREAM is owed, as a control frame (held with
+  the stream, item 3).
+- Afterwards the ACKs of its in-flight ranges free nothing:
+  `sendAcked` on a reset part gives 0 and no `StreamAcknowledged`
+  follows (F2). Step 4 resends none of its ranges (6067-6068).
+- When the packet carrying the RESET_STREAM is acknowledged, the part
+  is terminal ("Reset Recvd"); a lost one stays "Reset Sent" until
+  step 4. Unobservable until 3c frees by it, so its mutant waits for
+  3c (as `sendDone`'s).
+- After the part is done ("Data Recvd") or reset (owed counts):
+  ignored. On the peer's unidirectional stream: `ReceiveOnly`. On our
+  next ID: opens the stream and resets it (R10, its first frame).
+- The other direction is untouched (1160-1162: "RESET_STREAM has no
+  effect on data flow in the opposite direction."): the peer's data on
+  it is still delivered, counted and credited (F9).
+- A `StreamSend` after `StreamReset`: misuse, `SentAfterEnd`.
+
+**5. STOP_SENDING received (R4).**
+- While the sending part is Ready, Send or Data Sent (not reset, owed
+  or sent, and not done): as `StreamReset` with the frame's code (3.5:
+  "An endpoint SHOULD copy the error code from the STOP_SENDING
+  frame"), and `StreamStopSending sid code`, once a stream. In Data
+  Sent the MAY to defer is not taken: reset at once (open question 1,
+  as ngtcp2, quiche, quic-go, neqo, kazu and s2n). Its final size is
+  then the fin's, so a peer that had everything may suppress the reset
+  (875-877).
+- `StreamStopSending` is also the answer to a send waiting for room
+  (as HTTP/2's `RequestAborted`): the stream leaves the waiting set, so
+  a later ACK answers nothing. A `StreamSend` or `StreamReset` after
+  it is ignored without misuse, since it can cross the output.
+- A STOP_SENDING that is the first frame for a peer's bidirectional
+  stream (R14) opens both parts and finds the sending part Ready:
+  `StreamOpened`, then `StreamStopSending`, and a RESET_STREAM with
+  final size 0 (F9).
+- Otherwise (reset, done): ignored.
+
+**6. `StopSending sid code` (our input; F4).**
+- On a receiving part not already stopped, whatever its state
+  ("Recv", "Size Known", or all received): `recvStop` (R2: the
+  application can no longer consume, so the credit comes back), after
+  taking the stream out of `cStreamDataDue` and its pieces out of
+  `cStreamPieces` (3a's note). No more `StreamData` for it.
+- The STOP_SENDING frame is owed (held with the stream, item 3) unless
+  the peer reset the stream (998-999) or every octet has arrived
+  (1004-1006: "once either all stream data or a RESET_STREAM frame has
+  been received for the stream ... sending a STOP_SENDING frame is
+  unnecessary"); in "Size Known" with data missing it is sent (972-974).
+- A second `StopSending`, or one after the peer's RESET_STREAM: ignored.
+  On our unidirectional stream (no receiving part): `SendOnly`.
+  `StreamConsumed` stays lenient: ignored where there is nothing to
+  consume.
+
+**7. `StreamPriority sid p` (R18, 7c).**
+- `hyperdrive-schedule`'s `Priority`, kept in the sending part
+  (`sPriority`, default `defaultPriority`); every `Sch.insert` uses it
+  (the send, the raise, the admission); a stream in the schedule moves
+  at once. For a stream without a sending part, or ended: ignored.
+  For a stream not opened: ignored (R18: HTTP/3 holds a priority for a
+  stream not yet open).
+
+**8. The closing state, and codes (F12, F13).**
+- Once closing, `StreamReset`, `StopSending` and `StreamPriority` are
+  ignored, as `StreamSend` is, checked before any misuse case, so an
+  input that crosses our close never emits a second `ProtocolMisuse`.
+- An error code above 2^62 - 1 cannot be encoded (`encodeVarint` would
+  write a wrong value): misuse (`CodeTooLarge`) for `StreamReset` and
+  `StopSending`, and the same for `Shutdown`, since only a driver bug
+  makes one.
+
+**9. What packets record (R13's control half; F10).**
+- `Carried` gains `CarriedReset sid`, `CarriedStopSending sid`,
+  `CarriedMaxData`, `CarriedMaxStreamData sid`, `CarriedDataBlocked`,
+  `CarriedStreamDataBlocked sid`, `CarriedStreamsBlocked kind` and
+  `CarriedHandshakeDone`, by kind. In step 3 only `CarriedReset` acts
+  on ACK (item 4); MAX_STREAMS waits for 3c.
+- What step 4 re-emits from each, from current state: stream ranges
+  only while the part is not reset and the range not acknowledged;
+  RESET_STREAM until acknowledged, from the code and `sNext` the part
+  keeps; STOP_SENDING only while the receiving part is "Recv" or "Size
+  Known" and not reset by the peer (1001-1006); MAX_DATA and
+  MAX_STREAM_DATA at the newest limit, the latter only while the final
+  size is unknown (R8); the BLOCKED kinds only while still blocked at
+  the same limit. So the sending part keeps `sReset :: Maybe Word64`
+  and `sNext` after a reset, and the receiving part its stopped flag.
+
+**10. Interface changes (the user's decision).**
+- Inputs: `StreamReset !StreamId !Word64`, `StopSending !StreamId
+  !Word64`, `StreamPriority !StreamId !Priority`.
+- Outputs: `StreamStopSending !StreamId !Word64`, `PeerStreamLimit
+  !StreamKind !Word64` (decided); the type `StreamKind`.
+- `Misuse` (open question 2, renamed): `SentBeforeWritable`;
+  `SentAfterEnd` (after the fin or our reset); `NotOpened` (an ID above
+  the next of its type, or the peer's not yet opened; never a freed
+  one); `ReceiveOnly` (a send or reset on the peer's unidirectional
+  stream); `SendOnly` (`StopSending` on our unidirectional stream);
+  `ServerBidirectional`; `BeforeHandshake`; `CodeTooLarge`.
+
+**11. For step 7 (F11), to the as-built's list.**
+- After the driver's own `StreamReset` no `StreamWritable` comes: the
+  driver's reset path wakes its blocked writer itself.
+- `StreamStopSending` ends the wait, as the close does, and may come
+  before any `StreamData` on a request stream.
+- `PeerStreamLimit Unidirectional n` with n < 3 at `TlsDone`: close
+  with H3_GENERAL_PROTOCOL_ERROR (R3).
+- HTTP/3 holds a `StreamPriority` for a stream not yet open (R18), and
+  gives its control and QPACK streams urgency 0.
+
+**12. Tests and mutants.**
+- `StreamTests`: `sendRaiseLimit`; `sendReset` (everything dropped,
+  final size and code kept, later ACKs free nothing); the priority
+  kept; the model extended with limit raises and a reset at a random
+  point (no octet past any limit; after the reset, nothing taken or
+  freed).
+- `ConnectionTests`, "streams: control (part 3b-ii)":
+  - limits: MAX_DATA and MAX_STREAM_DATA resume blocked streams;
+    smaller ones ignored; a raise answers no waiting send;
+  - BLOCKED: a send to a stream already at its limit owes
+    STREAM_DATA_BLOCKED; a blocked connection with only an ACK arriving
+    sends DATA_BLOCKED in that step; again after a raise that does not
+    unblock; once per limit; before STREAM frames; none after a reset;
+    STREAMS_BLOCKED's value with a limit of 0;
+  - our streams: opened in order for both roles; misuse out of order,
+    for a server's bidirectional type, before `TlsDone`; held past
+    MAX_STREAMS (no frame naming it, not even its RESET_STREAM or
+    STOP_SENDING), released by MAX_STREAMS; `PeerStreamLimit` at
+    `TlsDone` and on a raise, none on a MAX_STREAMS that does not raise;
+    a client-role stream received on with `bidi_local` and
+    `bidi_remote` set apart (F14);
+  - `StreamReset`: room freed once, waiting streams answered and not
+    the reset one, then the in-flight ACKs free nothing and give no
+    `StreamAcknowledged`; final size; ignored after done; the other
+    direction still delivers and credits;
+  - STOP_SENDING received in Ready, Send, Data Sent and after a reset;
+    as a peer stream's first frame; a waiting stream then gets no
+    answer from a later ACK;
+  - our `StopSending` in Recv, Size Known with data missing (frame,
+    pieces dropped, credit back, later data not delivered or credited
+    twice), all received (no frame, credit back), after the peer's
+    reset (ignored), once;
+  - inputs for an ID below the next of its type and absent from the
+    tables (an entry deleted by the test, standing in for 3c): ignored;
+  - inputs once closing: ignored, no second `ProtocolMisuse`; codes
+    above 2^62 - 1: misuse;
+  - `StreamPriority`: reorders the schedule, kept across a send, a
+    MAX_STREAM_DATA re-insert and an admission.
+- The error table's model test completed (R6), both roles: each frame
+  type against each kind of stream (ours created, held and not; the
+  peer's; each direction; past the limit; our bidirectional stream's
+  receiving part), the code expected.
+- The conforming-peer model gains random `StreamReset`, STOP_SENDING
+  and `StopSending` events, with `cHeld == sum sendHeld`, room plus
+  held at most 2 MiB, and R2's credit invariant.
+- Mutants for each check, among them: the hold's gate dropped (F1);
+  `sendAcked` unguarded and the flight kept at a reset (F2); each
+  BLOCKED detection point dropped and `cDataBlockedAt` not re-armed
+  (F3); the owed STREAM_DATA_BLOCKED kept at a reset (F5); the Size
+  Known case excluded (F4); `cWaiting` not cleared at STOP_SENDING and
+  at our reset; `Sch.insert sid defaultPriority` in the raise path; a
+  send on a held stream inserting it; `PeerStreamLimit` on every
+  MAX_STREAMS; `BidiLocal` for `BidiRemote` (F14). Equivalent and not
+  listed: the BLOCKED values `sNext` for `sLimit` and `cSentData` for
+  `cSendLimit` (equal whenever owed); `CarriedReset` terminal on ACK
+  (until 3c).
+- Citations for 3.1, 3.3, 3.5, 4.1, 4.6, 19.4, 19.5, 19.10-19.14.
+
+**Open questions, answered (Fable agreed; the user agreed 2026-12-11).**
+1. **Data Sent and STOP_SENDING:** reset at once.
+2. **`Misuse` names:** renamed, as item 10.
+3. **A stream of ours past the peer's MAX_STREAMS:** created and held,
+   with item 3's gate on every frame naming it.
+
+### As built: part 3b-ii, the control frames (2026-12-11)
+
+- **`Hyperdrive.QUIC.Stream`'s sending part** gains the peer's limit
+  raised (`sendRaiseLimit`, a smaller one ignored, 4.1), the blocked
+  state (`sendBlocked`: octets queued, none the limit lets go, at a
+  limit not yet reported; it notes the limit, so once a limit), our
+  reset (`sendReset code`: the queue, the flight and the ranges
+  dropped, the code kept, `sendNext` the final size; held 0 afterwards,
+  and `sendAcked` frees nothing on a reset part, so it never reaches
+  "Data Recvd", F2), the peer's STOP_SENDING (`sendStop`, a reset
+  marked as the peer's), "Reset Recvd" (`sendResetAcked`,
+  `sendResetRecvd`, for 3c) and the priority (`sendPriority`, default
+  `defaultPriority`). The receiving part gains `recvStopped` (by our
+  stop or the peer's reset), `recvResetByPeer` (the peer's reset alone,
+  for step 4) and `recvComplete` (every octet arrived: delivered, since
+  what arrives in order is delivered at once; after our stop, arrived in
+  order, `rArrived`, since nothing is delivered then. Data past a gap
+  after a stop is not kept, so such a stream is never seen complete: at
+  worst one STOP_SENDING more than needed).
+- **The interface (item 10, as planned):** inputs `StreamReset`,
+  `StopSending`, `StreamPriority`; outputs `StreamStopSending`,
+  `PeerStreamLimit`; `StreamKind`; `Misuse` renamed and completed
+  (`SentBeforeWritable`, `SentAfterEnd`, `NotOpened`, `ReceiveOnly`,
+  `SendOnly`, `ServerBidirectional`, `BeforeHandshake`, `CodeTooLarge`).
+  `StreamKind` is the frame module's type, renamed from its
+  `Direction` and re-exported by `Connection.Types`: one type for the
+  frames and the application, not two. The input `StopSending` and the
+  frame share a name; the tests import the input qualified.
+- **One rule for every stream input (F6):** `place`, by the ID's index
+  against the next of its type (`cPeerNext`, and `cOurNext`, new):
+  below it and in the tables, there; below it and gone, ignored; our
+  next, opened by `StreamSend` or `StreamReset` (misuse for the
+  others, `NotOpened`); past it, `NotOpened`. Before `place`, the
+  misuse that does not depend on the ID's index: for a stream of ours,
+  a server's bidirectional type (`ServerBidirectional`) or no
+  `TlsDone` yet (`BeforeHandshake`), whatever the input; `ReceiveOnly`
+  for a send or reset on the peer's unidirectional stream; `SendOnly`
+  for `StopSending` on ours. `StreamPriority` is never misuse: for a
+  stream without a sending part, or not opened, it is ignored (R18).
+- **Our streams:** a sending part within the peer's
+  `initial_max_stream_data_bidi_remote` or `_uni`; a bidirectional one
+  also a receiving part with our `initial_max_stream_data_bidi_local`,
+  which `defaultConnSettings` now advertises at 1 MiB (F14). No
+  `StreamOpened`. The peer's MAX_STREAMS for each kind is `cOurLimit`,
+  from its parameters at `TlsDone` and raised by MAX_STREAMS; a stream
+  of ours at or past it is held (`heldBack`): created, its octets taken
+  and answered, never inserted into the schedule, and every frame naming
+  it (STREAM, RESET_STREAM, STOP_SENDING, STREAM_DATA_BLOCKED,
+  MAX_STREAM_DATA) filtered out of what is sent until MAX_STREAMS
+  admits it (F1). `PeerStreamLimit` at `TlsDone` for both kinds and on
+  each MAX_STREAMS that raises one (R3).
+- **Frames on our streams (R6 completed):** for one not yet created,
+  all five are STREAM_STATE_ERROR; on our unidirectional streams,
+  STREAM, RESET_STREAM and STREAM_DATA_BLOCKED; otherwise they are
+  taken, held streams among them, with no STREAM_LIMIT_ERROR: STREAM and
+  RESET_STREAM on our bidirectional stream go to its receiving part,
+  MAX_STREAM_DATA and STOP_SENDING to the sending part.
+- **The limits raised:** MAX_DATA raises `cSendLimit` and needs nothing
+  more; MAX_STREAM_DATA raises the stream's limit and puts a stream its
+  own limit had stopped back into the schedule at its own priority,
+  unless held. The plan's third detection point for STREAM_DATA_BLOCKED,
+  a raise that leaves the stream blocked, cannot happen: the limit never
+  trails `sendNext`, so a raise always lets an octet go. A raise drops
+  instead an owed STREAM_DATA_BLOCKED for the old limit (one owed and
+  not yet sent: a held stream's). A raise on a reset or done part is
+  not refused by name: it changes nothing that is sent.
+- **BLOCKED frames (R16, F3, F5):** STREAM_DATA_BLOCKED owed
+  (`cStreamBlockedDue`) at a take that reaches the stream's limit with
+  octets left and at a send to a stream already at it, with the limit
+  as its value; DATA_BLOCKED a predicate when the control frames are
+  built (the credit spent, not yet reported at this limit, a scheduled
+  stream its own limit would let send), so a packet of ACKs alone
+  carries it; STREAMS_BLOCKED while a stream of a kind is held, at the
+  peer's limit, once a limit. A reset drops the stream's owed
+  STREAM_DATA_BLOCKED. All go as control frames before STREAM frames;
+  one found by a take goes in the step's next packet. The periodic
+  SHOULD is a duvet exception (`scripts/duvet-quic-exceptions`, with
+  R16's reason).
+- **`StreamReset` and the peer's STOP_SENDING (R10, R4):** one function,
+  `resetPart`: the part reset, its held octets out of `cHeld` once, out
+  of the schedule and the waiting set (its own send not answered), its
+  owed STREAM_DATA_BLOCKED dropped, RESET_STREAM owed, then
+  `answerWaiting` for the others. Ours is ignored after done or a reset;
+  a send after it is `SentAfterEnd`. STOP_SENDING resets with the
+  frame's code at once in Ready, Send or Data Sent, and gives
+  `StreamStopSending`, which also ends a waiting send; a send or reset
+  after it is ignored, since either can cross the output (a send after
+  the fin is still `SentAfterEnd`). As a peer stream's first frame:
+  `StreamOpened`, `StreamStopSending`, RESET_STREAM of final size 0.
+  The other direction is untouched (F9).
+- **Our `StopSending` (F4):** on a receiving part not already stopped,
+  whatever its state: its MAX_STREAM_DATA no longer owed, its pieces out
+  of the connection's count, `recvStop`'s credit back; STOP_SENDING owed
+  unless every octet has arrived (a reset by the peer stops the part, so
+  the input is ignored then). A second is ignored. An owed STOP_SENDING
+  is owed no more once the peer's RESET_STREAM is taken or every octet
+  has arrived (`streamReset`, `sizeKnown`; RFC 9000 Section 3.5's
+  SHOULD and "unnecessary"), so it is not sent in a later step
+  (Fable's review, finding 1).
+- **`StreamPriority` (R18, 7c):** kept in the sending part; a stream in
+  the schedule moves at once; every insertion (a send, a raise, an
+  admission) uses it.
+- **Closing and codes (F12, F13):** the four stream inputs and
+  `Shutdown` are ignored once closing, before any misuse is looked for;
+  a code above 2^62 - 1 in `StreamReset`, `StopSending` or `Shutdown` is
+  `CodeTooLarge`.
+- **What packets record (R13's control half):** `Carried` gains a kind
+  for each control frame and HANDSHAKE_DONE (Space.hs gives step 4's
+  rule for each). `CarriedStopSending` carries its code: the receiving
+  part keeps only its stopped flag, so step 4 re-emits from the record.
+  On ACK only `CarriedReset` acts (to "Reset Recvd"). A control frame
+  sent is settled from its record (`settle`): no longer owed, or, for a
+  BLOCKED frame, sent at this limit.
+- **The shell** passes the stream outputs on to its caller. It had no
+  case for them, and `PeerStreamLimit` at `TlsDone` now reaches it in
+  every handshake.
+- **For the tests:** `connHeld` (the connection's count and the sum
+  over the parts), `connCredit` (received, limit, credited), and
+  `connForget`, a stand-in for 3c's freeing.
+- **For step 7 (F11),** to the list in 3b-i's as-built: after the
+  driver's own `StreamReset` no `StreamWritable` comes, so its reset
+  path wakes its blocked writer itself; `StreamStopSending` ends the
+  wait, as the close does, and may come before any `StreamData` on a
+  request stream; `PeerStreamLimit Unidirectional n` with n < 3 at
+  `TlsDone` closes with H3_GENERAL_PROTOCOL_ERROR (R3); HTTP/3 holds a
+  `StreamPriority` for a stream not yet open (R18), and gives its
+  control and QPACK streams urgency 0; it opens streams only within
+  `PeerStreamLimit`, since a held stream is the core's tolerance of a
+  crossing, not a queue. From Fable's review (finding 5): (a)
+  `StreamResetByPeer` can follow the driver's own `StopSending` (the
+  credit is counted once); only a reset after everything was delivered
+  is not told (R15), so the driver's stopped request stream must take
+  it. (b) At a server, `PeerStreamLimit` for both kinds comes before
+  `HandshakeConfirmed` and `HandshakeCompleted`: the driver's first
+  sight of the connection is the limit. (c) `StreamData` can arrive on
+  a held bidirectional stream of ours, since every frame is taken on
+  our created streams: the HTTP/3 client must not take a response to
+  mean its request was sent. (d) `StreamStopSending` can name a held
+  stream, its RESET_STREAM waiting for admission.
+- **For 3c:** "Reset Recvd" and "Data Recvd" are read when streams are
+  freed; `connForget` goes then. Freeing a stream must prune every set
+  that can name it (Fable's review, finding 3): `cSends`, `cStreams`,
+  `cSchedule`, `cWaiting`, `cResetDue`, `cStopDue`,
+  `cStreamBlockedDue`, `cStreamDataDue`, and its pieces out of
+  `cStreamPieces`, in one `forgetStream` that the tests' `connForget`
+  also calls. `cStopDue` is the one that would show a miss: the other
+  owed kinds look their stream up when the frames are built and skip a
+  freed one (a leak, not a frame), but STOP_SENDING's has no lookup, so
+  a freed stream with one owed and held would be named after it is
+  gone.
+- **For step 4:** STOP_SENDING is re-emitted while it is not reset by
+  the peer (`recvResetByPeer`) and not complete (`recvComplete`), the
+  rule that also removes it from `cStopDue` (finding 4).
+- **The padding's order (3b-i's note):** tested at a client
+  (`ctlClientPadding`): an Initial ACK and stream data in one datagram,
+  the 1-RTT packet ending in a STREAM frame without a Length. The frame
+  fills the room the Initial packet leaves exactly, so no padding
+  follows it, and none is needed; the test holds any padding to the
+  front. A Length-less frame is only written when it fills the room, so
+  the case 3b-i feared does not arise.
+- **Tests** (all pass: 279 in the core suite, 39 in the shell's; the
+  ngtcp2 differential suite passes): `StreamTests`, 5 (the raise, the
+  blocked state, a reset, a model of appends, takes, raises and a reset
+  at random, and the receiving part's complete and stopped); "streams:
+  control" in `ConnectionTests`, 20, among them the error table for
+  both roles (each of the five frames on each kind of stream, ours
+  created, held and not created, the peer's open, new and past the
+  limit) and a model of a conforming peer and application (sends that
+  respect the answers, ACKs, our resets, the peer's STOP_SENDING, our
+  `StopSending`, the peer's data and raises of the streams that exist,
+  an admission), checked each step (no misuse or close, `cHeld` the
+  sum of the parts, each answer within the room and to a waiting send,
+  once, no octet past a limit, nothing after a RESET_STREAM sent in an
+  earlier step or the same one, its final size what was sent, nothing
+  on a held stream)
+  and at the end (every stream stopped, all the credit back, R2), with
+  its coverage required.
+- **Mutants:** 73 new, all caught; the 11 that 3b-i's and earlier parts'
+  mutants lost to the edits re-anchored and caught again (530 in all).
+  Equivalent, and not listed: the BLOCKED values `sNext` for `sLimit`
+  and `cSentData` for `cSendLimit` (equal whenever one is owed);
+  `CarriedReset` taking the part to "Reset Recvd" (until 3c reads it);
+  a reset leaving its stream in the schedule (it has nothing to send,
+  so the cost is a look each packet); the raise's `not (sendWants s)`
+  (an insert at the same priority keeps the place); our unidirectional
+  stream given a receiving part (no input reaches it). Not listed
+  because they hang the send loop rather than fail a test (the script
+  waits 900 s): a BLOCKED, RESET_STREAM or STOP_SENDING frame never
+  settled once sent, which is then owed in every packet (MAX_DATA's and
+  MAX_STREAM_DATA's are listed and caught: a test fails first). A
+  timeout on the "streams" test groups (tasty's `mkTimeout`, or one in
+  the script's test invocation) would turn each into a failure in
+  seconds and let them be listed (Fable's review, finding 7); left for
+  when the test harness next changes.
+- **After Fable's review:** 17 more mutants, all caught: the eight
+  checks its finding 2 found unlisted (STREAMS_BLOCKED's value, the
+  bidirectional `PeerStreamLimit`, `StopSending`'s `NotOpened`, our
+  bidirectional stream's receiving part, STREAM and RESET_STREAM on
+  our unidirectional stream, `place`'s receiving-only stream, a second
+  STOP_SENDING, our stop's credit) and nine for finding 1's fix and
+  `rArrived`; 4 earlier ones re-anchored and caught again (547 in all).
+  The deletion on an ignored reset is not made: a reset is ignored only
+  after one taken or after everything was delivered, and neither leaves
+  a STOP_SENDING owed.
+- **The plan's "a packet of ACKs alone carries DATA_BLOCKED" (item 12)**
+  is overtaken by the predicate: the frame goes in the packet after the
+  take that spends the credit, in the data's own step, so by the time an
+  ACK arrives it has gone (`ctlBlocked` asserts "not again"). It goes
+  alone in a step only when nothing could be sent in the data's step
+  (finding 8).

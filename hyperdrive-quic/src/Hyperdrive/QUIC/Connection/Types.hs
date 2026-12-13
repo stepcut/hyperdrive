@@ -7,6 +7,7 @@ module Hyperdrive.QUIC.Connection.Types
     Level
   , Direction(..)
   , StreamId(..)
+  , StreamKind(..)
   , ConnectionId(..)
   , ResetToken(..)
   , Address(..)
@@ -40,7 +41,9 @@ module Hyperdrive.QUIC.Connection.Types
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.Word (Word16, Word32, Word64, Word8)
+import Hyperdrive.Priority (Priority)
 import Hyperdrive.QUIC.Error (TransportError)
+import Hyperdrive.QUIC.Frame (StreamKind(..))
 import Hyperdrive.QUIC.Keys (Generation, KeyId)
 import Hyperdrive.QUIC.Packet (Discard)
 import Hyperdrive.QUIC.Space (SpaceKind(..))
@@ -98,8 +101,9 @@ data ConnSettings = ConnSettings
 -- * idle timeout 30 s, not the RFC's default of none: with none, a peer
 --   that goes silent holds its connection for ever (space-leak review
 --   L-7); a test that wants none sets 0;
--- * 1 MiB for the connection and for each stream the client opens, as
---   HTTP/2's windows (D6); 4 KiB for each unidirectional stream;
+-- * 1 MiB for the connection and for each bidirectional stream,
+--   whoever opens it, as HTTP/2's windows (D6); 4 KiB for each
+--   unidirectional stream;
 -- * 100 bidirectional and 8 unidirectional streams (Q9).
 --
 -- The handshake's deadline is 10 s from the connection's creation, as
@@ -115,6 +119,7 @@ defaultConnSettings = ConnSettings
   , csParameters = defaultTransportParameters
       { tpMaxIdleTimeout = 30000
       , tpInitialMaxData = 1048576
+      , tpInitialMaxStreamDataBidiLocal = 1048576
       , tpInitialMaxStreamDataBidiRemote = 1048576
       , tpInitialMaxStreamDataUni = 4096
       , tpInitialMaxStreamsBidi = 100
@@ -250,6 +255,10 @@ data Input
   | Probe                                             -- ^ the application's PING: one ack-eliciting packet at the
                                                       --   highest level with keys (as quinn's @ping@), not
                                                       --   loss recovery's probe
+  | StreamReset !StreamId !Word64                     -- ^ our RESET_STREAM, with its code: what is held is dropped (R10)
+  | StopSending !StreamId !Word64                     -- ^ our STOP_SENDING, with its code: the application reads no
+                                                      --   more, and the stream's credit comes back (R2)
+  | StreamPriority !StreamId !Priority                -- ^ the stream's priority for sending (RFC 9218, R18)
   deriving (Eq, Show)
 
 data Output
@@ -278,6 +287,10 @@ data Output
                                                      --   prefix (Q13a)
   | ProtocolMisuse !Misuse                           -- ^ the application's bug: the connection closes with
                                                      --   INTERNAL_ERROR (as HTTP/2's)
+  | StreamStopSending !StreamId !Word64              -- ^ the peer's STOP_SENDING, with its code: the stream is
+                                                     --   reset with it, and a send waiting is answered (R4)
+  | PeerStreamLimit !StreamKind !Word64              -- ^ how many streams of a kind the peer lets us open: at
+                                                     --   the handshake's completion, and as it raises it (R3)
   deriving (Eq, Show)
 
 -- | An input that makes no sense in the connection's state: the
@@ -285,10 +298,14 @@ data Output
 -- closes with INTERNAL_ERROR.
 data Misuse
   = SentBeforeWritable !StreamId     -- ^ octets sent before the last 'StreamSend' was answered (R12, as HTTP/2's C5)
-  | SentAfterFin !StreamId           -- ^ a 'StreamSend' after one that ended the stream
-  | SentOnReceiveOnly !StreamId      -- ^ a 'StreamSend' on the peer's unidirectional stream
-  | SentOnUnopened !StreamId         -- ^ a 'StreamSend' on a stream not yet opened: the peer's, or,
-                                     --   until part 3b-ii opens them, ours
+  | SentAfterEnd !StreamId           -- ^ a 'StreamSend' after one that ended the stream, or after our 'StreamReset'
+  | NotOpened !StreamId              -- ^ a stream of ours past the next of its type, or the peer's not yet opened
+                                     --   (never one freed)
+  | ReceiveOnly !StreamId            -- ^ a 'StreamSend' or 'StreamReset' on the peer's unidirectional stream
+  | SendOnly !StreamId               -- ^ a 'StopSending' on our unidirectional stream
+  | ServerBidirectional !StreamId    -- ^ a server's own bidirectional stream: RFC 9114 Section 6.1 forbids it
+  | BeforeHandshake !StreamId        -- ^ a stream of ours before the handshake completed: the peer's limits unknown
+  | CodeTooLarge !Word64             -- ^ an error code past 2^62 - 1, which no frame can carry
   deriving (Eq, Show)
 
 data EndpointEvent

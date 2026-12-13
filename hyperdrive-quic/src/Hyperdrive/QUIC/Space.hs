@@ -49,7 +49,7 @@ import qualified Data.Map.Strict as M
 import Data.Sequence (Seq, ViewL(..), (|>))
 import qualified Data.Sequence as Seq
 import Data.Word (Word64)
-import Hyperdrive.QUIC.Frame (AckRange, Frame(..))
+import Hyperdrive.QUIC.Frame (AckRange, Frame(..), StreamKind)
 import Hyperdrive.QUIC.Time
 
 data SpaceKind = InitialSpace | HandshakeSpace | ApplicationSpace
@@ -213,10 +213,27 @@ data SentPacket = SentPacket
 
 -- | What a packet carried, kept for its acknowledgement and, from step
 -- 4, its loss (R13): a loss re-emits from the current state, not from
--- the octets sent. Stream ranges so far (step 3, part 3b-i); control
--- frames come with 3b-ii, CRYPTO with step 4.
+-- the octets sent. Stream ranges (step 3, part 3b-i) and the control
+-- frames, by kind (3b-ii); CRYPTO with step 4. Step 4 re-emits each
+-- from the state it names: a range while its part is not reset and the
+-- range not acknowledged; a RESET_STREAM until acknowledged, from the
+-- code and final size its part keeps; a STOP_SENDING while the receiving
+-- part is not reset by the peer and not complete (recvResetByPeer,
+-- recvComplete: the same rule that removes it from the owed set; a
+-- stream whose data arrived past a gap after our stop is never seen
+-- complete, so at worst one more is sent); MAX_DATA and
+-- MAX_STREAM_DATA at the newest limit, the latter while the final size
+-- is unknown; a BLOCKED frame while still blocked at the same limit.
 data Carried
   = CarriedStream !Word64 !Word64 !Word64 !Bool   -- ^ stream, offset, length, fin
+  | CarriedReset !Word64                          -- ^ RESET_STREAM, its stream
+  | CarriedStopSending !Word64 !Word64            -- ^ STOP_SENDING, its stream and code
+  | CarriedMaxData
+  | CarriedMaxStreamData !Word64
+  | CarriedDataBlocked
+  | CarriedStreamDataBlocked !Word64
+  | CarriedStreamsBlocked !StreamKind
+  | CarriedHandshakeDone
   deriving (Eq, Show)
 
 nextPacketNumber :: Space -> Word64

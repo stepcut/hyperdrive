@@ -1,7 +1,8 @@
 -- | A stream's receiving part (step 3, part 3a): reassembly, the final
 -- size, flow control, the credit given back, a reset, and a stop. Its
 -- sending part (part 3b-i): what goes next within the peer's limit, the
--- fin once, the acknowledged prefix.
+-- fin once, the acknowledged prefix; the limit raised, the blocked state,
+-- a reset, the priority (part 3b-ii).
 module StreamTests (streamTests) where
 
 import qualified Data.ByteString as B
@@ -9,7 +10,9 @@ import qualified Data.ByteString.Internal as BI
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Ptr (minusPtr)
 import Data.ByteString (ByteString)
+import Data.Maybe (isJust)
 import Data.Word (Word64)
+import Hyperdrive.Priority (defaultPriority, mkPriority)
 import Hyperdrive.QUIC.Stream
 import Test.QuickCheck
 import Test.Tasty (TestTree, testGroup)
@@ -25,6 +28,10 @@ sending = testGroup "its sending part (step 3, part 3b-i)"
   , testProperty "acknowledgements: only the prefix's growth frees; repeats, overlaps and ranges below it nothing" (once sendAcks)
   , testProperty "empty chunks are not held" (once sendEmpty)
   , testProperty "done: the fin's frame and every octet acknowledged, in either order; a fin alone counts" (once sendFinAcked)
+  , testProperty "the limit raised: a smaller one ignored; the priority kept (part 3b-ii)" (once sendRaise)
+  , testProperty "blocked: octets queued at the limit, once a limit; none with nothing queued (R16)" (once sendBlockedOnce)
+  , testProperty "a reset: everything dropped, the code and final size kept, later ACKs free nothing (R10, F2)" (once sendResetDrops)
+  , testProperty "a model: appends, takes, raises and a reset at random; no octet past the limit, nothing after the reset" (withMaxSuccess 500 sendResetModel)
   ]
 
 receiving :: TestTree
@@ -39,6 +46,7 @@ receiving = testGroup "its receiving part (step 3, part 3a)"
   , testProperty "a reset: the size checked, held data dropped, the credit back; ignored once all was delivered" (once reset)
   , testProperty "a stop: held data dropped, credit back now and as more arrives, up to the final size" (once stop)
   , testProperty "a model: credit given back over a stream's life is its final size, whatever ends it" (withMaxSuccess 500 creditTotal)
+  , testProperty "complete once every octet has arrived; stopped by a stop or a reset (part 3b-ii)" (once completeStopped)
   ]
 
 ids :: Property
@@ -295,3 +303,122 @@ sendFinAcked =
        , counterexample "the octets first: not done" (sendDone (snd (sendAcked 5 5 False dataFirst)) === False)
        , counterexample "then the fin's frame: done" (sendDone (snd (sendAcked 5 5 True dataFirst)) === True)
        , counterexample "the fin alone" (aloneFin === True .&&. sendDone a1 === False .&&. sendDone (snd (sendAcked 4 0 True a1)) === True) ]
+
+-- | Four octets of ten taken at a limit of 4.
+atFour :: Send
+atFour = let (_, _, s) = sendTake 100 (sendAppend [bytes 10] False (newSend 4)) in s
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # A sender MUST ignore any MAX_STREAM_DATA or MAX_DATA frames that do
+-- # not increase flow control limits.
+sendRaise :: Property
+sendRaise =
+  let p = maybe defaultPriority id (mkPriority 0 True)
+  in counterexample "urgency 0 incremental" (p /= defaultPriority) .&&. conjoin
+       [ counterexample "stopped at its limit" (sendWants atFour === False)
+       , counterexample "a smaller limit ignored" (sendPeerLimit (sendRaiseLimit 3 atFour) === 4 .&&. sendWants (sendRaiseLimit 3 atFour) === False)
+       , counterexample "a larger one: two more" (sendAvailable (sendRaiseLimit 6 atFour) === 2 .&&. sendWants (sendRaiseLimit 6 atFour) === True)
+       , counterexample "the priority: the default, then kept across a raise and a take"
+           (sendPriority atFour === defaultPriority
+            .&&. sendPriority ((\(_, _, s) -> s) (sendTake 1 (sendRaiseLimit 6 (sendSetPriority p atFour)))) === p) ]
+
+sendBlockedOnce :: Property
+sendBlockedOnce =
+  let noted = sendBlocked atFour
+      raised = (\(_, _, s) -> s) (sendTake 100 (sendRaiseLimit 6 (maybe atFour id noted)))
+      finAlone = (\(_, _, s) -> s) (sendTake 100 (sendAppend [] True (sendAppend [bytes 4] False (newSend 4))))
+  in conjoin
+       [ counterexample "at the limit with octets queued" (isJust noted)
+       , counterexample "once a limit" (fmap sendBlocked noted === Just Nothing)
+       , counterexample "again at the raised limit" (fmap sendPeerLimit (sendBlocked raised) === Just 6)
+       , counterexample "under the limit" (sendBlocked (sendAppend [bytes 10] False (newSend 4)) === Nothing)
+       , counterexample "nothing queued, the fin sent" (sendBlocked finAlone === Nothing) ]
+
+-- | Six octets of ten sent, the fin queued; then all ten sent with the
+-- fin.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.3
+-- # A sender MUST NOT send a STREAM or
+-- # STREAM_DATA_BLOCKED frame for a stream in the "Reset Sent" state or
+-- # any terminal state -- that is, after sending a RESET_STREAM frame.
+sendResetDrops :: Property
+sendResetDrops =
+  let (_, _, s) = sendTake 6 (sendAppend [bytes 10] True (newSend 100))
+      r = sendReset 9 s
+      (_, _, whole) = sendTake 100 (sendAppend [bytes 10] True (newSend 100))
+      afterFin = sendReset 9 whole
+      (ps, f, _) = sendTake 100 r
+  in conjoin
+       [ counterexample "nothing held or in flight" (sendHeld r === 0 .&&. sendInFlight r === 0)
+       , counterexample "nothing to send, not even the fin" (sendWants r === False .&&. (ps, f) === ([], False))
+       , counterexample "the final size and the code" (sendNext r === 6 .&&. sendResetCode r === Just 9 .&&. sendStopped r === False)
+       , counterexample "an ACK frees nothing" (sendAcked 0 6 False r === (0, r))
+       , counterexample "nor makes it done, the fin's frame acknowledged after the reset"
+           (sendDone (snd (sendAcked 0 10 True afterFin)) === False .&&. sendDone (snd (sendAcked 0 10 True whole)) === True)
+       , counterexample "the peer's STOP_SENDING" (sendStopped (sendStop 3 s) === True .&&. sendResetCode (sendStop 3 s) === Just 3)
+       -- = https://www.rfc-editor.org/rfc/rfc9000#section-3.1
+       -- # Once a packet containing a RESET_STREAM has been acknowledged, the
+       -- # sending part of the stream enters the "Reset Recvd" state, which is a
+       -- # terminal state.
+       , counterexample "Reset Recvd once acknowledged, only after a reset"
+           (sendResetRecvd r === False .&&. sendResetRecvd (sendResetAcked r) === True .&&. sendResetRecvd (sendResetAcked s) === False) ]
+
+data SendOp = OpAppend ByteString Bool | OpTake Int | OpRaise Word64 | OpReset
+  deriving Show
+
+-- | What a take gave: its offset, octets and fin, the limit then, and
+-- whether it came after the reset.
+data Took = Took Word64 [ByteString] Bool Word64 Bool
+  deriving Show
+
+-- | Appends (never after the fin or the reset, as the connection
+-- ensures), takes and raises of the peer's limit at random, with one
+-- reset at a random point; then every range taken acknowledged in a
+-- random order.
+sendResetModel :: Property
+sendResetModel =
+  forAll (choose (0, 500)) $ \limit0 ->
+  forAll (listOf1 op) $ \ops0 ->
+  forAll (choose (0, length ops0)) $ \at ->
+  let ops = take at ops0 ++ [OpReset] ++ drop at ops0
+      step (s, ended, appended, took) o = case o of
+        OpAppend d fin
+          | ended || sendFin s -> (s, ended, appended, took)
+          | otherwise -> (sendAppend [d] fin s, ended, d : appended, took)
+        OpTake n -> let (ps, f, s') = sendTake n s in (s', ended, appended, Took (sendNext s) ps f (sendPeerLimit s) ended : took)
+        OpRaise n -> (sendRaiseLimit n s, ended, appended, took)
+        OpReset -> (sendReset 7 s, True, appended, took)
+      (s1, _, appendedR, tookR) = foldl' step (newSend limit0, False, [], []) ops
+      tooks = reverse tookR
+      taken = B.concat [ B.concat ps | Took _ ps _ _ _ <- tooks ]
+      ranges = [ (o, fromIntegral (sum (map B.length ps)), f) | Took o ps f _ _ <- tooks ]
+  in forAll (shuffle ranges) $ \order ->
+     let (freed, s2) = foldl' (\(t, s) (o, l, f) -> let (n, s') = sendAcked o l f s in (t + n, s')) (0, s1) order
+     in conjoin
+          [ counterexample "no octet past the limit of its take"
+              (and [ o + fromIntegral (sum (map B.length ps)) <= l | Took o ps _ l _ <- tooks ])
+          , counterexample "the octets taken: those appended, in order" (taken `B.isPrefixOf` B.concat (reverse appendedR))
+          , counterexample "nothing taken after the reset" (and [ null ps && not f | Took _ ps f _ True <- tooks ])
+          , counterexample "the final size: what was taken" (sendNext s1 === fromIntegral (B.length taken))
+          , counterexample "nothing held, nothing freed, never done" (sendHeld s2 === 0 .&&. freed === 0 .&&. sendDone s2 === False)
+          , sendResetCode s2 === Just 7 ]
+  where
+    op = frequency [ (3, OpAppend <$> (B.pack <$> listOf arbitrary) <*> frequency [(1, pure True), (5, pure False)])
+                   , (3, OpTake <$> choose (0, 300))
+                   , (1, OpRaise <$> choose (0, 2000)) ]
+
+completeStopped :: Property
+completeStopped =
+  let (_, r1) = right (recvData 0 (bytes 5) False (newRecv 100))
+      (_, r2) = right (recvData 5 (bytes 5) True r1)
+      (_, gap) = right (recvData 5 (bytes 5) True (newRecv 100))
+  in conjoin
+       [ counterexample "not before the fin" (recvComplete r1 === False)
+       , counterexample "every octet" (recvComplete r2 === True)
+       , counterexample "the size known, data missing" (recvComplete gap === False)
+       , counterexample "stopped" (map recvStopped [r1, snd (recvStop r1), snd (right (recvReset 5 r1))] === [False, True, True])
+       , counterexample "after a stop, the rest in order" (recvComplete (after (snd (recvStop r1))) === True)
+       , counterexample "after a stop, past a gap" (recvComplete (after (snd (recvStop (newRecv 100)))) === False)
+       , counterexample "reset by the peer, not by our stop"
+           (map recvResetByPeer [r1, snd (recvStop r1), snd (right (recvReset 5 r1))] === [False, False, True]) ]
+  where after = snd . right . recvData 5 (bytes 5) True

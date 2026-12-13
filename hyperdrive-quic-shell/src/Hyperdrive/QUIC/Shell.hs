@@ -267,6 +267,15 @@ handle now outs st0 = go outs st0
       Dropped _ -> pure (out o st)
       ClosingUntil _ -> pure (out o st)
       DrainingUntil _ -> pure (out o st)
+      -- the application's (step 3), passed on
+      StreamOpened _ -> pure (out o st)
+      StreamData {} -> pure (out o st)
+      StreamResetByPeer _ _ -> pure (out o st)
+      StreamWritable _ _ -> pure (out o st)
+      StreamAcknowledged _ _ -> pure (out o st)
+      StreamStopSending _ _ -> pure (out o st)
+      PeerStreamLimit _ _ -> pure (out o st)
+      ProtocolMisuse _ -> pure (out o st)
       -- the end: TLS freed now, not when the endpoint lets the shell go
       -- (space-leak review L-6); the core has discarded every key
       Closed _ -> out o <$> freeAll st

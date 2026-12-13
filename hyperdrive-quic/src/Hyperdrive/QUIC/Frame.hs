@@ -13,7 +13,7 @@
 -- slices of the payload; the core copies what it keeps.
 module Hyperdrive.QUIC.Frame
   ( Frame(..)
-  , Direction(..)
+  , StreamKind(..)
   , AckRange
   , FrameError(..)
   , decodeFrames
@@ -36,8 +36,10 @@ import Hyperdrive.QUIC.Error
 import Hyperdrive.QUIC.Packet (PacketType(..))
 import Hyperdrive.QUIC.Varint
 
-data Direction = Bidirectional | Unidirectional
-  deriving (Eq, Show)
+-- | A stream's kind, for the frames that count streams and for the
+-- application's 'PeerStreamLimit'.
+data StreamKind = Bidirectional | Unidirectional
+  deriving (Eq, Ord, Show)
 
 -- | Packet numbers from the first to the last, inclusive.
 type AckRange = (Word64, Word64)
@@ -63,10 +65,10 @@ data Frame
       }
   | MaxData !Word64
   | MaxStreamData !Word64 !Word64       -- ^ stream, maximum
-  | MaxStreams !Direction !Word64
+  | MaxStreams !StreamKind !Word64
   | DataBlocked !Word64
   | StreamDataBlocked !Word64 !Word64   -- ^ stream, limit
-  | StreamsBlocked !Direction !Word64
+  | StreamsBlocked !StreamKind !Word64
   | NewConnectionId
       { ncidSequence      :: !Word64
       , ncidRetirePriorTo :: !Word64

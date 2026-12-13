@@ -52,6 +52,7 @@ FEATURES = [
 OVERRIDES = {
     ("rfc9000", "section-8.2.2", 1): "Deliberately not followed: one PATH_RESPONSE is kept per path, and a newer PATH_CHALLENGE replaces an unanswered one, so a flood of challenges cannot queue responses without bound. picoquic, msquic and lsquic do the same; quic-go's CVE-2023-49295 and quiche's CVE-2023-6193 were unbounded queues here (docs/quic-design.md, Q9, decided 2026-12-02).",
     ("rfc9000", "section-19.17", 1): "Deliberately not followed, as Section 8.2.2's same requirement: one PATH_RESPONSE is kept per path, and a newer PATH_CHALLENGE replaces an unanswered one (docs/quic-design.md, Q9, decided 2026-12-02).",
+    ("rfc9000", "section-4.1", 5): "Deliberately not followed: a BLOCKED frame goes once for each limit value, not periodically; only s2n and msquic repeat one, and a blocked server whose client stays silent ends at the idle timeout (docs/quic-design.md, R16, decided 2026-12-10).",
     ("rfc9001", "section-8.4", 2): "Not followed, because AWS-LC refuses such a ClientHello itself, with an illegal_parameter alert (error 0x012f) rather than PROTOCOL_VIOLATION; the connection is refused either way (docs/quic-design.md, Q18).",
 }
 

@@ -7,10 +7,14 @@ module ConnectionTests (connectionTests) where
 
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
+import Data.List (nub)
+import qualified Data.Map.Strict as M
 import Data.Maybe (isJust)
 import Data.Word (Word64, Word8)
+import Hyperdrive.Priority (Priority, mkPriority)
 import Hyperdrive.QUIC.Connection
-import Hyperdrive.QUIC.Connection.Types
+import Hyperdrive.QUIC.Connection.Types hiding (StopSending)
+import qualified Hyperdrive.QUIC.Connection.Types as T
 import Hyperdrive.QUIC.Error
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames, encodeStreamLast)
 import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..), writeKey)
@@ -100,8 +104,30 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "two streams in one packet share the connection's credit" (once sendCreditShared)
     , testProperty "a frame that takes the rest of the packet has no Length (R19)" (once sendNoLength)
     , testProperty "no frame under 128 octets cut short by the packet: the next packet instead (R19)" (once sendFloor)
-    , testProperty "misuse: after the fin, on the peer's unidirectional stream, on a stream not opened" (once sendMisuse)
+    , testProperty "misuse: after the fin, on the peer's unidirectional stream, a server's bidirectional stream, a stream not opened" (once sendMisuse)
     , testProperty "a send once closing is ignored" (once sendClosing)
+    ]
+  , testGroup "streams: control (step 3, part 3b-ii)"
+    [ testProperty "the peer's limits raised resume what they stopped; smaller ones ignored; no waiting send answered (F15)" (once ctlLimits)
+    , testProperty "STREAM_DATA_BLOCKED and DATA_BLOCKED once a limit, before STREAM frames, from state (R16, F3)" (once ctlBlocked)
+    , testProperty "a held stream's owed STREAM_DATA_BLOCKED dropped by a reset and by a raise (F5)" (once ctlBlockedDropped)
+    , testProperty "STREAMS_BLOCKED at the peer's limit while a stream is held; MAX_STREAMS admits it (F1, F5)" (once ctlStreamsBlocked)
+    , testProperty "our streams open in order with their first send or reset, both roles; misuse out of order or before the handshake" (once ctlOpen)
+    , testProperty "held past MAX_STREAMS: nothing naming it, not even its RESET_STREAM or STOP_SENDING, until admitted (F1)" (once ctlHeld)
+    , testProperty "PeerStreamLimit at TlsDone and on each raise, never on a MAX_STREAMS that does not raise (R3)" (once ctlLimitTold)
+    , testProperty "a client's stream: received on within bidi_local, the server's within bidi_remote (F14)" (once ctlClientWindows)
+    , testProperty "StreamReset: the room freed once, the others answered, later ACKs free nothing (R10, F2)" (once ctlReset)
+    , testProperty "StreamReset: after done ignored; the other direction still delivers and credits (F9)" (once ctlResetOther)
+    , testProperty "STOP_SENDING received: reset in Ready, Send and Data Sent; ignored after; as a first frame (R4)" (once ctlStopReceived)
+    , testProperty "STOP_SENDING received answers a waiting send; a later send or reset is ignored" (once ctlStopWaiting)
+    , testProperty "StopSending: the frame unless all arrived or reset; the credit back; nothing delivered after (R2, F4)" (once ctlStopSending)
+    , testProperty "StopSending drops the stream's pieces from the connection's count (R17)" (once ctlStopPieces)
+    , testProperty "an input for a stream below the next and gone is ignored, ours or the peer's (F6)" (once ctlGone)
+    , testProperty "inputs once closing are ignored; one misuse closes once; codes past 2^62 - 1 are misuse (F12, F13)" (once ctlClosing)
+    , testProperty "StreamPriority: reorders the schedule; kept across a send, a raise and an admission (R18)" (once ctlPriority)
+    , testProperty "a client's datagram with an Initial ACK and a Length-less STREAM frame: the padding first (3b-i's note)" (once ctlClientPadding)
+    , testProperty "the error table (R6), both roles: each stream frame on each kind of stream" (once ctlErrorTable)
+    , testProperty "a model: a conforming peer and application, sends, ACKs, resets, stops and raises at random" (withMaxSuccess 200 (checkCoverage ctlModel))
     ]
   ]
 
@@ -224,6 +250,7 @@ settingsDefaults = defaultConnSettings === ConnSettings
   { csAlpn = ["hq-interop"]
   , csParameters = defaultTransportParameters                                -- Q13
       { tpMaxIdleTimeout = 30000, tpInitialMaxData = 1048576
+      , tpInitialMaxStreamDataBidiLocal = 1048576                              -- 3b-ii: our own bidirectional streams'
       , tpInitialMaxStreamDataBidiRemote = 1048576, tpInitialMaxStreamDataUni = 4096
       , tpInitialMaxStreamsBidi = 100, tpInitialMaxStreamsUni = 8 }
   , csBufferedMax = 10                                                       -- Q9
@@ -245,7 +272,7 @@ ourParameters =
       ours' = TransportParameters
         { tpOriginalDestinationConnectionId = Nothing, tpMaxIdleTimeout = 30000
         , tpStatelessResetToken = Nothing, tpMaxUdpPayloadSize = 65527, tpInitialMaxData = 1048576
-        , tpInitialMaxStreamDataBidiLocal = 0, tpInitialMaxStreamDataBidiRemote = 1048576
+        , tpInitialMaxStreamDataBidiLocal = 1048576, tpInitialMaxStreamDataBidiRemote = 1048576
         , tpInitialMaxStreamDataUni = 4096, tpInitialMaxStreamsBidi = 100, tpInitialMaxStreamsUni = 8
         , tpAckDelayExponent = 3, tpMaxAckDelay = 25, tpDisableActiveMigration = False
         , tpPreferredAddress = Nothing, tpActiveConnectionIdLimit = 2
@@ -1265,15 +1292,15 @@ sendMisuse =
   let c = serving id
       (_, afterFin) = feed [StreamSend (StreamId 0) [] True, StreamSend (StreamId 0) [] True] c
       (_, uni) = feed [oneRtt 2 [Stream 2 0 "x" False], StreamSend (StreamId 2) ["y"] False] c
-      (_, ours) = feed [StreamSend (StreamId 1) ["y"] False] c
-      (_, oursUni) = feed [StreamSend (StreamId 3) ["y"] False] c
+      (_, serverBidi) = feed [StreamSend (StreamId 1) ["y"] False] c
+      (_, oursUni) = feed [StreamSend (StreamId 7) ["y"] False] c
       (_, unopened) = feed [StreamSend (StreamId 8) ["y"] False] c
   in conjoin
-       [ misuses afterFin === [SentAfterFin (StreamId 0)], closeOf afterFin === Just (internalError, 0)
-       , misuses uni === [SentOnReceiveOnly (StreamId 2)]
-       , misuses ours === [SentOnUnopened (StreamId 1)]
-       , misuses oursUni === [SentOnUnopened (StreamId 3)]
-       , misuses unopened === [SentOnUnopened (StreamId 8)] ]
+       [ misuses afterFin === [SentAfterEnd (StreamId 0)], closeOf afterFin === Just (internalError, 0)
+       , misuses uni === [ReceiveOnly (StreamId 2)]
+       , misuses serverBidi === [ServerBidirectional (StreamId 1)]
+       , counterexample "our unidirectional stream past the next" (misuses oursUni === [NotOpened (StreamId 7)])
+       , misuses unopened === [NotOpened (StreamId 8)] ]
 
 sendClosing :: Property
 sendClosing =
@@ -1283,3 +1310,724 @@ sendClosing =
         Deadline _ -> False
         _ -> True
   in conjoin [ filter notDeadline outs === [], connState c === Closing ]
+
+------------------------------------------------------------------------
+-- Streams: control (step 3, part 3b-ii)
+
+octets :: Int -> ByteString
+octets n = B.replicate n 7
+
+-- | Urgency 0, not incremental: before the default's 3.
+urgent :: Priority
+urgent = case mkPriority 0 False of
+  Just p -> p
+  Nothing -> error "urgency 0 is in range"
+
+-- | The server serving, the client letting it open n unidirectional
+-- streams of 10 MiB each, unless f changes it.
+servingUni :: Word64 -> (TransportParameters -> TransportParameters) -> Conn
+servingUni n f = serving (\tp -> f tp { tpInitialMaxStreamsUni = n, tpInitialMaxStreamDataUni = 10485760 })
+
+-- | The server's parameters for a client: 10 MiB on the connection and
+-- on each stream, unless f changes them.
+serverLimits :: (TransportParameters -> TransportParameters) -> ByteString
+serverLimits f = encodeTransportParameters (f tp) []
+  where tp = defaultTransportParameters
+          { tpInitialSourceConnectionId = Just (bytesOf ours), tpOriginalDestinationConnectionId = Just (bytesOf original)
+          , tpInitialMaxData = 10485760, tpInitialMaxStreamDataBidiRemote = 10485760, tpInitialMaxStreamDataUni = 10485760 }
+
+-- | A client with these settings after TLS completes with the server's
+-- parameters: what it emitted at completion too.
+clientOf :: ConnSettings -> (TransportParameters -> TransportParameters) -> (Conn, [Output])
+clientOf settings f = feed
+  [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])
+  , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
+  , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
+        , TlsDone hq (serverLimits f) ] ]
+  (fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
+             (either error fst (newClient settings t0 (ClientStart path original clientScid "localhost" False)))))
+
+clientWith :: (TransportParameters -> TransportParameters) -> Conn
+clientWith = fst . clientOf defaultConnSettings
+
+resetsSent :: [Output] -> [(Word64, Word64, Word64)]
+resetsSent outs = [ (s, e, n) | ResetStream s e n <- sentFrames outs ]
+
+stopsSent :: [Output] -> [(Word64, Word64)]
+stopsSent outs = [ (s, e) | StopSending s e <- sentFrames outs ]
+
+streamBlockedSent :: [Output] -> [(Word64, Word64)]
+streamBlockedSent outs = [ (s, n) | StreamDataBlocked s n <- sentFrames outs ]
+
+dataBlockedSent :: [Output] -> [Word64]
+dataBlockedSent outs = [ n | DataBlocked n <- sentFrames outs ]
+
+streamsBlockedSent :: [Output] -> [(StreamKind, Word64)]
+streamsBlockedSent outs = [ (k, n) | StreamsBlocked k n <- sentFrames outs ]
+
+maxDataSent :: [Output] -> [Word64]
+maxDataSent outs = [ n | MaxData n <- sentFrames outs ]
+
+stopsTold :: [Output] -> [(Word64, Word64)]
+stopsTold outs = [ (s, e) | StreamStopSending (StreamId s) e <- outs ]
+
+limitsTold :: [Output] -> [(StreamKind, Word64)]
+limitsTold outs = [ (k, n) | PeerStreamLimit k n <- outs ]
+
+-- | The frames sent that name a stream.
+naming :: Word64 -> [Output] -> [Frame]
+naming sid outs = [ f | f <- sentFrames outs, frameStream f == Just sid ]
+  where
+    frameStream f = case f of
+      Stream s _ _ _ -> Just s
+      ResetStream s _ _ -> Just s
+      StopSending s _ -> Just s
+      MaxStreamData s _ -> Just s
+      StreamDataBlocked s _ -> Just s
+      _ -> Nothing
+
+-- | The streams of the first STREAM frames sent, in order, each once.
+streamOrder :: [Output] -> [Word64]
+streamOrder outs = foldr (\s acc -> s : filter (/= s) acc) [] [ s | (s, _, _, _) <- streamsSent outs ]
+
+-- | A stream's octets sent, as offsets and lengths.
+spans :: Word64 -> [Output] -> [(Word64, Int)]
+spans sid outs = [ (o, B.length d) | (s, o, d, _) <- streamsSent outs, s == sid ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # A sender MUST ignore any MAX_STREAM_DATA or MAX_DATA frames that do
+-- # not increase flow control limits.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.9
+-- # A MAX_DATA frame (type=0x10) is used in flow control to inform the
+-- # peer of the maximum amount of data that can be sent on the connection
+-- # as a whole.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.10
+-- # A MAX_STREAM_DATA frame (type=0x11) is used in flow control to inform
+-- # a peer of the maximum amount of data that can be sent on a stream.
+ctlLimits :: Property
+ctlLimits =
+  let limited = serving (\tp -> tp { tpInitialMaxStreamDataBidiLocal = 3000 })
+      (c1, o1) = feed [StreamSend (StreamId 0) [octets 5000] False] limited
+      (c2, o2) = feed [oneRtt 2 [MaxStreamData 0 4000]] c1
+      (_, o3) = feed [oneRtt 3 [MaxStreamData 0 3500]] c2
+      conn = serving (\tp -> tp { tpInitialMaxData = 5000 })
+      (d1, p1) = feed [StreamSend (StreamId 0) [octets 10000] False] conn
+      (d2, p2) = feed [oneRtt 2 [MaxData 8000]] d1
+      (_, p3) = feed [oneRtt 3 [MaxData 7000]] d2
+      (w1, q1) = feed [StreamSend (StreamId 0) [B.replicate big 1] False] limited
+      (_, q2) = feed [oneRtt 2 [MaxStreamData 0 (fromIntegral big)]] w1
+  in conjoin
+       [ counterexample "the stream's limit" (B.length (octetsSent 0 o1) === 3000)
+       , counterexample "MAX_STREAM_DATA: the rest to the new limit" (spans 0 o2 === [(3000, 1000)])
+       , counterexample "a smaller MAX_STREAM_DATA ignored" (streamsSent o3 === [])
+       , counterexample "the connection's limit" (B.length (octetsSent 0 p1) === 5000)
+       , counterexample "MAX_DATA: the rest to the new limit" (sum (map snd (spans 0 p2)) === 3000)
+       , counterexample "a smaller MAX_DATA ignored" (streamsSent p3 === [])
+       , counterexample "a raise answers no waiting send"
+           (writables q1 === [] .&&. sum (map snd (spans 0 q2)) === big - 3000 .&&. writables q2 === []) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.13
+-- # Maximum Stream Data:  A variable-length integer indicating the offset
+-- #    of the stream at which the blocking occurred.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.12
+-- # Maximum Data:  A variable-length integer indicating the connection-
+-- #    level limit at which blocking occurred.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # A sender SHOULD send a
+-- # STREAM_DATA_BLOCKED or DATA_BLOCKED frame to indicate to the receiver
+-- # that it has data to write but is blocked by flow control limits.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.12
+-- # A sender SHOULD send a DATA_BLOCKED frame (type=0x14) when it wishes
+-- # to send data but is unable to do so due to connection-level flow
+-- # control; see Section 4.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.13
+-- # A sender SHOULD send a STREAM_DATA_BLOCKED frame (type=0x15) when it
+-- # wishes to send data but is unable to do so due to stream-level flow
+-- # control.
+ctlBlocked :: Property
+ctlBlocked =
+  let lim = serving (\tp -> tp { tpInitialMaxStreamDataBidiLocal = 3000 })
+      (b1, o1) = feed [StreamSend (StreamId 0) [octets 3000] False] lim
+      (b2, o2) = feed [StreamSend (StreamId 0) ["x"] False] b1
+      (b3, o3) = feed [StreamSend (StreamId 0) ["y"] False] b2
+      (_, o4) = feed [oneRtt 2 [MaxStreamData 0 3001]] b3
+      (_, o5) = feed [StreamSend (StreamId 0) [octets 5000] False] lim
+      -- stream 3 held at a limit of 0 with an octet queued, stream 0
+      -- stopped by the connection's credit: one packet from the client
+      -- admits 3 and raises the credit, and the BLOCKED frame goes
+      -- before stream 0's data
+      unv = servingUni 0 (\tp -> tp { tpInitialMaxStreamDataUni = 0, tpInitialMaxData = 1000 })
+      (u1, _) = feed [StreamSend (StreamId 0) [octets 1100] False, StreamSend (StreamId 3) ["x"] False] unv
+      (_, uo) = feed [oneRtt 2 [MaxStreams Unidirectional 1, MaxData 1100]] u1
+      firstPacket = case oneRttSent uo of
+        (_, _, fs) : _ -> [ f | f <- fs, isBlockedOrStream f ]
+        [] -> []
+      isBlockedOrStream f = case f of
+        StreamDataBlocked _ _ -> True
+        Stream {} -> True
+        _ -> False
+      cr = serving (\tp -> tp { tpInitialMaxData = 5000 })
+      (d1, p1) = feed [StreamSend (StreamId 0) [octets 6000] False] cr
+      (d2, p2) = feed [ackOf 2 (dataPacketsOf p1)] d1
+      (_, p3) = feed [oneRtt 3 [MaxData 5500]] d2
+      carrying = [ fs | (_, _, fs) <- oneRttSent p1, not (null [ () | DataBlocked _ <- fs ]) ]
+      (e1, p5) = feed [StreamSend (StreamId 0) [octets 5000] False] cr
+      (_, p4) = feed [StreamSend (StreamId 4) ["z"] False] e1
+  in conjoin
+       [ counterexample "all sent, nothing queued: not blocked" (streamBlockedSent o1 === [])
+       , counterexample "a send to a stream at its limit" (streamBlockedSent o2 === [(0, 3000)])
+       , counterexample "once a limit" (streamBlockedSent o3 === [])
+       , counterexample "again at the raised limit" (spans 0 o4 === [(3000, 1)] .&&. streamBlockedSent o4 === [(0, 3001)])
+       , counterexample "the take that reaches the limit" (streamBlockedSent o5 === [(0, 3000)])
+       , counterexample "before the STREAM frames" (firstPacket === [StreamDataBlocked 3 0, Stream 0 1000 (octets 100) False])
+       , counterexample "DATA_BLOCKED at the connection's limit, in a packet of its own" (dataBlockedSent p1 === [5000] .&&. all (all (not . isStream)) carrying)
+       , counterexample "an ACK arriving: not again" (dataBlockedSent p2 === [])
+       , counterexample "a raise that does not unblock: again" (sum (map snd (spans 0 p3)) === 500 .&&. dataBlockedSent p3 === [5500])
+       , counterexample "the credit spent exactly, nothing more to send: not blocked" (dataBlockedSent p5 === [])
+       , counterexample "then another stream's send: blocked, by the connection only"
+           (dataBlockedSent p4 === [5000] .&&. streamBlockedSent p4 === []) ]
+  where
+    isStream f = case f of
+      Stream {} -> True
+      _ -> False
+
+-- | Our unidirectional stream 3, held (the client allows none), at a
+-- limit of 0 with an octet queued: its STREAM_DATA_BLOCKED is owed.
+-- Admitted, it goes; after a reset or a raise, it does not.
+ctlBlockedDropped :: Property
+ctlBlockedDropped =
+  let held = fst (feed [StreamSend (StreamId 3) ["x"] False] (servingUni 0 (\tp -> tp { tpInitialMaxStreamDataUni = 0 })))
+      admit c = snd (feed [oneRtt 9 [MaxStreams Unidirectional 1]] c)
+      plain = admit held
+      reset = admit (fst (feed [StreamReset (StreamId 3) 4] held))
+      raised = admit (fst (feed [oneRtt 2 [MaxStreamData 3 10]] held))
+      notRaised = admit (fst (feed [oneRtt 2 [MaxStreamData 3 0]] held))
+  in conjoin
+       [ counterexample "admitted: owed, it goes" (streamBlockedSent plain === [(3, 0)])
+       , counterexample "a MAX_STREAM_DATA that does not raise keeps it" (streamBlockedSent notRaised === [(3, 0)])
+       , counterexample "after a reset: the reset, not the BLOCKED frame" (resetsSent reset === [(3, 4, 0)] .&&. streamBlockedSent reset === [])
+       , counterexample "after a raise: the octet, not the BLOCKED frame" (spans 3 raised === [(0, 1)] .&&. streamBlockedSent raised === []) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.14
+-- # Maximum Streams:  A variable-length integer indicating the maximum
+-- #    number of streams allowed at the time the frame was sent.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.11
+-- # MAX_STREAMS frames that do not increase the stream limit MUST be
+-- # ignored.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.14
+-- # A sender SHOULD send a STREAMS_BLOCKED frame (type=0x16 or 0x17) when
+-- # it wishes to open a stream but is unable to do so due to the maximum
+-- # stream limit set by its peer; see Section 19.11.
+ctlStreamsBlocked :: Property
+ctlStreamsBlocked =
+  let (c1, o1) = feed [StreamSend (StreamId 3) ["a"] True] (servingUni 0 id)
+      (c2, o2) = feed [StreamSend (StreamId 7) ["b"] True] c1
+      (c3, o3) = feed [oneRtt 2 [MaxStreams Unidirectional 1]] c2
+      (c4, o4) = feed [oneRtt 3 [MaxStreams Unidirectional 1]] c3
+      (_, o5) = feed [oneRtt 4 [MaxStreams Unidirectional 2]] c4
+  in conjoin
+       [ counterexample "at a limit of 0, stream 3 not sent" (streamsBlockedSent o1 === [(Unidirectional, 0)] .&&. naming 3 o1 === [])
+       , counterexample "once a limit" (streamsBlockedSent o2 === [])
+       , counterexample "raised to 1: stream 3 goes, stream 7 still held" (spans 3 o3 === [(0, 1)] .&&. naming 7 o3 === [] .&&. streamsBlockedSent o3 === [(Unidirectional, 1)])
+       , counterexample "not raised" (streamsBlockedSent o4 === [] .&&. sentFrames o4 === [])
+       , counterexample "raised to 2: stream 7 goes, nothing held" (spans 7 o5 === [(0, 1)] .&&. streamsBlockedSent o5 === []) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.1
+-- # An endpoint MAY send a RESET_STREAM as the first frame that mentions
+-- # a stream; this causes the sending part of that stream to open and
+-- # then immediately transition to the "Reset Sent" state.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
+-- # This limit applies to newly
+-- #       created bidirectional streams opened by the endpoint that receives
+-- #       the transport parameter.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
+-- # This limit applies to newly created unidirectional
+-- #       streams opened by the endpoint that receives the transport
+-- #       parameter.
+ctlOpen :: Property
+ctlOpen =
+  let s = servingUni 2 id
+      (_, o1) = feed [StreamSend (StreamId 3) ["a"] False, StreamSend (StreamId 7) ["b"] True] s
+      cl = clientWith (\tp -> tp { tpInitialMaxStreamsBidi = 2, tpInitialMaxStreamsUni = 1 })
+      (_, co) = feed [StreamSend (StreamId 0) ["q"] False, StreamSend (StreamId 4) ["r"] True, StreamSend (StreamId 2) ["u"] True] cl
+  in conjoin
+       [ counterexample "server: 3, then 7, no StreamOpened" (streamOrder o1 === [3, 7] .&&. opens o1 === [] .&&. misuses o1 === [])
+       , counterexample "client: 0, 4, 2" (streamOrder co === [0, 4, 2] .&&. misuses co === [])
+       , counterexample "out of order" (misuses (snd (feed [StreamSend (StreamId 7) ["b"] False] s)) === [NotOpened (StreamId 7)])
+       , counterexample "a client's out of order" (misuses (snd (feed [StreamSend (StreamId 8) ["b"] False] cl)) === [NotOpened (StreamId 8)])
+       , counterexample "the server's stream at a client, not opened" (misuses (snd (feed [StreamSend (StreamId 1) ["b"] False] cl)) === [NotOpened (StreamId 1)])
+       , counterexample "before the handshake" (misuses (snd (feed [StreamSend (StreamId 3) ["a"] False] serverHs)) === [BeforeHandshake (StreamId 3)])
+       , counterexample "a reset before the handshake" (misuses (snd (feed [StreamReset (StreamId 3) 1] serverHs)) === [BeforeHandshake (StreamId 3)])
+       , counterexample "a reset as the first frame" (resetsSent (snd (feed [StreamReset (StreamId 3) 5] s)) === [(3, 5, 0)])
+       , counterexample "a reset of the peer's unidirectional stream" (misuses (snd (feed [StreamReset (StreamId 2) 5] s)) === [ReceiveOnly (StreamId 2)]) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.6
+-- # Endpoints MUST NOT exceed the limit set by their peer.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.11
+-- # An endpoint MUST NOT open more streams than permitted by the current
+-- # stream limit set by its peer.
+ctlHeld :: Property
+ctlHeld =
+  let (c1, o1) = feed [StreamSend (StreamId 3) ["a"] False, StreamSend (StreamId 7) ["b"] False] (servingUni 1 id)
+      (c2, o2) = feed [StreamReset (StreamId 7) 6] c1
+      (_, o3) = feed [oneRtt 2 [MaxStreams Unidirectional 2]] c2
+      cl = clientWith (\tp -> tp { tpInitialMaxStreamsBidi = 1 })
+      (k1, p1) = feed [StreamSend (StreamId 0) ["q"] True, StreamSend (StreamId 4) ["r"] True, T.StopSending (StreamId 4) 8] cl
+      (_, p2) = feed [oneRtt 1 [MaxStreams Bidirectional 2]] k1
+      -- the server sends on the client's held stream 4 (a peer out of
+      -- turn), half its window is consumed: the raise waits too
+      (k3, p3) = feed [ StreamSend (StreamId 0) ["q"] True, StreamSend (StreamId 4) ["r"] False
+                      , oneRtt 1 [Stream 4 0 (B.replicate 524288 1) False], StreamConsumed (StreamId 4) 524288 ] cl
+      (_, p4) = feed [oneRtt 2 [MaxStreams Bidirectional 2]] k3
+  in conjoin
+       [ counterexample "held: taken and answered, not sent" (writables o1 === [(3, 1048575), (7, 1048575)] .&&. naming 7 o1 === [])
+       , counterexample "its reset held" (naming 7 o2 === [])
+       , counterexample "admitted: its reset goes, its data does not" (resetsSent o3 === [(7, 6, 0)] .&&. spans 7 o3 === [])
+       , counterexample "a client's held stream: nothing" (naming 4 p1 === [])
+       , counterexample "admitted: its data and its STOP_SENDING" (spans 4 p2 === [(0, 1)] .&&. stopsSent p2 === [(4, 8)])
+       , counterexample "a held stream's MAX_STREAM_DATA waits"
+           ([ s | MaxStreamData s _ <- sentFrames p3 ] === [] .&&. [ s | MaxStreamData s _ <- sentFrames p4 ] === [4]) ]
+
+ctlLimitTold :: Property
+ctlLimitTold =
+  let (_, atDone) = feed [ opened HandshakeSpace 0 [Ping]
+                         , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+                               , TlsDone hq (clientLimits (\tp -> tp { tpInitialMaxStreamsBidi = 5, tpInitialMaxStreamsUni = 3 })) ] ] serverHs
+      (_, clientDoneOuts) = clientOf defaultConnSettings (\tp -> tp { tpInitialMaxStreamsBidi = 7, tpInitialMaxStreamsUni = 2 })
+      s = servingUni 3 id
+      (c1, o1) = feed [oneRtt 2 [MaxStreams Unidirectional 5]] s
+      (_, o2) = feed [oneRtt 3 [MaxStreams Unidirectional 4, MaxStreams Unidirectional 5, MaxStreams Bidirectional 0]] c1
+  in conjoin
+       [ limitsTold atDone === [(Bidirectional, 5), (Unidirectional, 3)]
+       , limitsTold clientDoneOuts === [(Bidirectional, 7), (Unidirectional, 2)]
+       , limitsTold o1 === [(Unidirectional, 5)]
+       , counterexample "none that does not raise" (limitsTold o2 === []) ]
+
+-- | Our receiving window for our own bidirectional streams is
+-- initial_max_stream_data_bidi_local, the peer's
+-- initial_max_stream_data_bidi_remote.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-18.2
+-- # This limit applies to
+-- #       newly created bidirectional streams opened by the endpoint that
+-- #       sends the transport parameter.
+ctlClientWindows :: Property
+ctlClientWindows =
+  let settings = defaultConnSettings { csParameters = (csParameters defaultConnSettings)
+                                         { tpInitialMaxStreamDataBidiLocal = 1000, tpInitialMaxStreamDataBidiRemote = 2000 } }
+      (cl, _) = clientOf settings (\tp -> tp { tpInitialMaxStreamsBidi = 1 })
+      (c1, _) = feed [StreamSend (StreamId 0) ["GET"] True] cl
+      on f = snd (feed [oneRtt 1 [f]] c1)
+  in conjoin
+       [ counterexample "ours: 1000" (streamOutputs (on (Stream 0 0 (octets 1000) True)) === [(0, octets 1000, True)])
+       , counterexample "ours: not 1001" (closeOf (on (Stream 0 0 (octets 1001) False)) === Just (flowControlError, 0x08))
+       , counterexample "the server's: 2000" (streamOutputs (on (Stream 1 0 (octets 2000) True)) === [(1, octets 2000, True)]) ]
+
+-- | Stream 0 waits on its own room, stream 4 on the connection's; stream
+-- 0 is reset.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.4
+-- # After sending a RESET_STREAM, an endpoint ceases transmission and
+-- # retransmission of STREAM frames on the identified stream.
+ctlReset :: Property
+ctlReset =
+  let (c1, o1) = feed [StreamSend (StreamId 0) [B.replicate big 0] False] (serving id)
+      (c2, o2) = feed [StreamSend (StreamId 4) [B.replicate 614400 4] False] c1
+      (c3, o3) = feed [StreamReset (StreamId 0) 9] c2
+      (c4, o4) = feed [ackOf 2 (packetsOf 0 o1)] c3
+  in conjoin
+       [ counterexample "both waiting" (writables o1 === [] .&&. writables o2 === [])
+       , counterexample "the reset: its final size, what was sent" (resetsSent o3 === [(0, 9, fromIntegral big)])
+       , counterexample "stream 4 answered, not stream 0" (writables o3 === [(4, 1048576 - 614400)])
+       , counterexample "held: stream 4's alone" (connHeld c3 === (614400, 614400))
+       , counterexample "its ACKs free nothing, answer nothing" (acknowledged o4 === [] .&&. writables o4 === [] .&&. connHeld c4 === (614400, 614400))
+       , counterexample "a send after it" (misuses (snd (feed [StreamSend (StreamId 0) ["x"] False] c3)) === [SentAfterEnd (StreamId 0)])
+       , counterexample "a second reset: ignored" (let o = snd (feed [StreamReset (StreamId 0) 1] c3) in misuses o === [] .&&. resetsSent o === []) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.3
+-- # A sender MUST NOT send any of these frames from a terminal state
+-- # ("Data Recvd" or "Reset Recvd").
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.4
+-- # RESET_STREAM has no effect on data flow in the
+-- # opposite direction.
+ctlResetOther :: Property
+ctlResetOther =
+  let s = serving id
+      (d1, p1) = feed [StreamSend (StreamId 0) ["x"] True] s
+      (d2, _) = feed [ackOf 2 (packetsOf 0 p1)] d1
+      (e1, _) = feed [oneRtt 2 [Stream 8 0 "abc" False]] s
+      (e2, q2) = feed [StreamReset (StreamId 8) 1] e1
+      (e3, q3) = feed [oneRtt 3 [Stream 8 3 (B.replicate 600000 1) False]] e2
+      (_, q4) = feed [StreamConsumed (StreamId 8) 600003] e3
+  in conjoin
+       [ counterexample "after done: ignored" (resetsSent (snd (feed [StreamReset (StreamId 0) 1] d2)) === [])
+       , counterexample "reset" (resetsSent q2 === [(8, 1, 0)])
+       , counterexample "the peer's data still delivered" (map (\(sid, d, f) -> (sid, B.length d, f)) (streamOutputs q3) === [(8, 600000, False)])
+       , counterexample "and credited" ([ n | MaxStreamData 8 n <- sentFrames q4 ] === [600003 + 1048576]) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.5
+-- # An endpoint that receives a STOP_SENDING frame
+-- # MUST send a RESET_STREAM frame if the stream is in the "Ready" or
+-- # "Send" state.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.5
+-- # If the stream is in the "Data Sent" state, the
+-- # endpoint MAY defer sending the RESET_STREAM frame until the packets
+-- # containing outstanding data are acknowledged or declared lost.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.5
+-- # An endpoint SHOULD copy the error code from the STOP_SENDING frame to
+-- # the RESET_STREAM frame it sends, but it can use any application error
+-- # code.
+ctlStopReceived :: Property
+ctlStopReceived =
+  let s = serving id
+      stop c = snd (feed [oneRtt 2 [StopSending 0 7]] c)
+      ready = stop s
+      sending = stop (fst (feed [StreamSend (StreamId 0) ["abc"] False] s))
+      dataSent = stop (fst (feed [StreamSend (StreamId 0) ["abc"] True] s))
+      afterReset = stop (fst (feed [StreamReset (StreamId 0) 1] s))
+      (d1, p1) = feed [StreamSend (StreamId 0) ["x"] True] s
+      done = snd (feed [oneRtt 3 [StopSending 0 7]] (fst (feed [ackOf 2 (packetsOf 0 p1)] d1)))
+      firstFrame = snd (feed [oneRtt 2 [StopSending 8 7]] s)
+      told o = case o of
+        StreamOpened _ -> True
+        StreamStopSending _ _ -> True
+        _ -> False
+  in conjoin
+       [ counterexample "Ready" (stopsTold ready === [(0, 7)] .&&. resetsSent ready === [(0, 7, 0)])
+       , counterexample "Send" (stopsTold sending === [(0, 7)] .&&. resetsSent sending === [(0, 7, 3)])
+       , counterexample "Data Sent: reset at once" (stopsTold dataSent === [(0, 7)] .&&. resetsSent dataSent === [(0, 7, 3)])
+       , counterexample "after our reset" (stopsTold afterReset === [] .&&. resetsSent afterReset === [])
+       , counterexample "after done" (stopsTold done === [] .&&. resetsSent done === [])
+       , counterexample "a peer stream's first frame" (filter told firstFrame === [StreamOpened (StreamId 8), StreamStopSending (StreamId 8) 7]
+                                                      .&&. resetsSent firstFrame === [(8, 7, 0)]) ]
+
+ctlStopWaiting :: Property
+ctlStopWaiting =
+  let (w1, o1) = feed [StreamSend (StreamId 0) [B.replicate big 0] False] (serving id)
+      (w2, o2) = feed [oneRtt 2 [StopSending 0 7]] w1
+      (_, o3) = feed [ackOf 3 (packetsOf 0 o1)] w2
+      (_, o4) = feed [StreamSend (StreamId 0) ["x"] False, StreamReset (StreamId 0) 1, StreamSend (StreamId 0) [] True] w2
+  in conjoin
+       [ counterexample "waiting" (writables o1 === [])
+       , counterexample "the answer" (stopsTold o2 === [(0, 7)] .&&. writables o2 === [] .&&. connHeld w2 === (0, 0))
+       , counterexample "a later ACK answers nothing" (writables o3 === [] .&&. acknowledged o3 === [])
+       , counterexample "a send or reset after it: ignored" (misuses o4 === [] .&&. resetsSent o4 === [] .&&. streamsSent o4 === []) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.5
+-- # If the stream is in the "Recv" or "Size Known" state, the transport
+-- # SHOULD signal this by sending a STOP_SENDING frame to prompt closure
+-- # of the stream in the opposite direction.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.5
+-- # STREAM frames received after sending a STOP_SENDING frame are still
+-- # counted toward connection and stream flow control, even though these
+-- # frames can be discarded upon receipt.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.5
+-- # STOP_SENDING SHOULD only be sent for a stream that has not been reset
+-- # by the peer.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.5
+-- # However, once
+-- # either all stream data or a RESET_STREAM frame has been received for
+-- # the stream -- that is, the stream is in any state other than "Recv"
+-- # or "Size Known" -- sending a STOP_SENDING frame is unnecessary.
+ctlStopSending :: Property
+ctlStopSending =
+  let s = serving id
+      stop c = feed [T.StopSending (StreamId 8) 5] c
+      -- 600000 octets back: past half the 1 MiB window, so MAX_DATA
+      raised = [1048576 + 600000]
+      (r1, _) = feed [oneRtt 2 [Stream 8 0 (octets 600000) False]] s
+      (r2, o2) = stop r1
+      (_, o3) = feed [oneRtt 3 [Stream 8 600000 "x" False]] r2
+      (k1, _) = feed [oneRtt 2 [Stream 8 599995 "fghij" True]] s
+      (k2, ok2) = stop k1
+      (_, ok3) = feed [oneRtt 3 [Stream 8 0 (octets 1000) False]] k2
+      (a1, _) = feed [oneRtt 2 [Stream 8 0 (octets 600000) True]] s
+      (_, oa) = stop a1
+      (p1, _) = feed [oneRtt 2 [Stream 8 0 "abc" False, ResetStream 8 0 10]] s
+      (_, twice) = feed [T.StopSending (StreamId 8) 5, T.StopSending (StreamId 8) 6] r1
+      (u1, _) = feed [oneRtt 2 [Stream 2 0 "abc" False]] s
+      -- as dueAfterEnd: no datagram counted, so the raise waits
+      (q1, _) = feed [oneRtt 1 [Stream 0 0 (B.replicate 524288 1) False], StreamConsumed (StreamId 0) 524288] serverDone
+      owedThenStopped = sentFrames (snd (feed [T.StopSending (StreamId 0) 5, DatagramArrived path 1200] q1))
+      streamLimit fs = [ () | MaxStreamData _ _ <- fs ]
+      -- owed, unvalidated: nothing goes until a datagram is counted
+      (y1, oy1) = feed [oneRtt 1 [Stream 0 0 "abc" False], T.StopSending (StreamId 0) 5] serverDone
+      owedThen fs = stopsSent (snd (feed [DatagramArrived path 1200] (fst (feed [oneRtt 2 fs] y1))))
+  in conjoin
+       [ counterexample "Recv: the frame, the credit back" (stopsSent o2 === [(8, 5)] .&&. maxDataSent o2 === raised)
+       , counterexample "nothing delivered after, nor credited again" (streamOutputs o3 === [] .&&. maxDataSent o3 === [])
+       , counterexample "Size Known, data missing: the frame, the credit to the final size" (stopsSent ok2 === [(8, 5)] .&&. maxDataSent ok2 === raised)
+       , counterexample "the missing data: not delivered, not credited twice" (streamOutputs ok3 === [] .&&. maxDataSent ok3 === [])
+       , counterexample "all arrived: no frame, the credit back" (stopsSent oa === [] .&&. maxDataSent oa === raised)
+       , counterexample "after the peer's reset, data missing: ignored" (stopsSent (snd (stop p1)) === [])
+       , counterexample "a MAX_STREAM_DATA owed is dropped" (streamLimit owedThenStopped === [])
+       , counterexample "once" (stopsSent twice === [(8, 5)])
+       , counterexample "owed, and still owed" (stopsSent oy1 === [] .&&. owedThen [Ping] === [(0, 5)])
+       , counterexample "owed, then the peer's reset: not sent" (owedThen [ResetStream 0 0 10] === [])
+       , counterexample "owed, then the rest in order: not sent" (owedThen [Stream 0 3 "de" True] === [])
+       , counterexample "owed, then the fin past a gap: sent" (owedThen [Stream 0 4 "e" True] === [(0, 5)])
+       , counterexample "on the peer's unidirectional stream" (stopsSent (snd (feed [T.StopSending (StreamId 2) 5] u1)) === [(2, 5)])
+       , counterexample "on our unidirectional stream"
+           (misuses (snd (feed [StreamSend (StreamId 3) ["a"] False, T.StopSending (StreamId 3) 5] (servingUni 1 id))) === [SendOnly (StreamId 3)])
+       , counterexample "on our next stream, not opened by it"
+           (misuses (snd (feed [T.StopSending (StreamId 0) 5] (clientWith (\tp -> tp { tpInitialMaxStreamsBidi = 1 })))) === [NotOpened (StreamId 0)]) ]
+
+-- | Four streams' 1024 pieces each, the first stopped, then 1024 on a
+-- fifth: within the connection's 4096 (as piecesCaps's reset).
+ctlStopPieces :: Property
+ctlStopPieces =
+  let pieces s k = [ Stream s (2 * i + 1) "x" False | i <- [0 .. k - 1] ]
+      (c1, _) = feed (packets (map pure (concat [ pieces (4 * s) 1024 | s <- [0 .. 3] ]))) serverDone
+      (c2, _) = feed [T.StopSending (StreamId 0) 1] c1
+      fifth = [ DatagramArrived path 1200 | _ <- [1 :: Int] ] ++ [ oneRtt n [f] | (n, f) <- zip [5000 ..] (pieces 16 1024) ]
+  in closeOf (snd (feed fifth c2)) === Nothing
+
+-- | An input for a stream below the next of its type and gone from the
+-- tables (connForget, standing in for part 3c) is ignored: it can cross
+-- the stream's end.
+ctlGone :: Property
+ctlGone =
+  let g = connForget 0 (serving id)
+      (gc, go) = feed [ StreamSend (StreamId 0) ["x"] False, StreamReset (StreamId 0) 1, T.StopSending (StreamId 0) 1
+                      , StreamPriority (StreamId 0) urgent, oneRtt 2 [MaxStreamData 0 99, StopSending 0 1, Stream 0 3 "x" False] ] g
+      (o1, _) = feed [StreamSend (StreamId 3) ["a"] True] (servingUni 1 id)
+      ourGone = snd (feed [StreamSend (StreamId 3) ["b"] False, StreamReset (StreamId 3) 1, oneRtt 2 [StopSending 3 1, MaxStreamData 3 9]] (connForget 3 o1))
+  in conjoin
+       [ counterexample "the peer's" (misuses go === [] .&&. closeOf go === Nothing .&&. naming 0 go === [] .&&. stopsTold go === [] .&&. connState gc === Confirmed)
+       , counterexample "ours" (misuses ourGone === [] .&&. closeOf ourGone === Nothing .&&. naming 3 ourGone === []) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-20
+-- # QUIC transport error codes and application error codes are 62-bit
+-- # unsigned integers.
+ctlClosing :: Property
+ctlClosing =
+  let s = serving id
+      (c, _) = feed [Shutdown 0 ""] s
+      tooLarge = 4611686018427387904
+      (_, late) = feed [ StreamReset (StreamId 0) 1, T.StopSending (StreamId 0) 1, StreamPriority (StreamId 0) urgent
+                       , StreamReset (StreamId 0) tooLarge, Shutdown tooLarge "", StreamSend (StreamId 8) [] False ] c
+      notDeadline o = case o of
+        Deadline _ -> False
+        _ -> True
+      once' = snd (feed [StreamSend (StreamId 8) ["x"] False, StreamReset (StreamId 12) 1, StreamReset (StreamId 0) tooLarge] s)
+      code i = let o = snd (feed [i] s) in (misuses o, closeOf o)
+  in conjoin
+       [ counterexample "once closing: nothing" (filter notDeadline late === [])
+       , counterexample "one misuse, one close" (misuses once' === [NotOpened (StreamId 8)])
+       , code (StreamReset (StreamId 0) tooLarge) === ([CodeTooLarge tooLarge], Just (internalError, 0))
+       , code (T.StopSending (StreamId 0) tooLarge) === ([CodeTooLarge tooLarge], Just (internalError, 0))
+       , code (Shutdown tooLarge "") === ([CodeTooLarge tooLarge], Just (internalError, 0))
+       , counterexample "the largest code" (resetsSent (snd (feed [StreamReset (StreamId 0) (tooLarge - 1)] s)) === [(0, tooLarge - 1, 0)]) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9218#section-10
+-- # It is RECOMMENDED that, when possible, servers respect the urgency
+-- # parameter (Section 4.1), sending higher-urgency responses before
+-- # lower-urgency responses.
+ctlPriority :: Property
+ctlPriority =
+  let prio = StreamPriority (StreamId 4) urgent
+      both = [StreamSend (StreamId 4) [octets 3000] True, StreamSend (StreamId 0) [octets 3000] True]
+      unv ins = streamOrder (snd (feed [DatagramArrived path 100000] (fst (feed ins (servingUnvalidated id)))))
+      lim = serving (\tp -> tp { tpInitialMaxStreamDataBidiLocal = 1000 })
+      raise ins = streamOrder (snd (feed [oneRtt 2 [MaxStreamData 0 3000, MaxStreamData 4 3000]] (fst (feed ins lim))))
+      held = fst (feed [ StreamSend (StreamId 3) [octets 3000] True, StreamSend (StreamId 7) [octets 3000] True
+                       , StreamPriority (StreamId 7) urgent ] (servingUni 0 id))
+      admitted = streamOrder (snd (feed [oneRtt 2 [MaxStreams Unidirectional 2]] held))
+  in conjoin
+       [ counterexample "by default: ascending" (unv both === [0, 4])
+       , counterexample "moved in the schedule" (unv (both ++ [prio]) === [4, 0])
+       , counterexample "set before the send" (unv (prio : both) === [4, 0])
+       , counterexample "a MAX_STREAM_DATA re-insert, by default" (raise both === [0, 4])
+       , counterexample "a MAX_STREAM_DATA re-insert, kept" (raise (both ++ [prio]) === [4, 0])
+       , counterexample "an admission, kept" (admitted === [7, 3]) ]
+
+-- | Each stream frame on each kind of stream, at a server and at a
+-- client (R6): Nothing, or the close's code. A server's fixture has its
+-- unidirectional stream 3 admitted and 7 held, the client's 0, 4 and 8
+-- open; a client's has 0 and 2 admitted, 4 and 6 held. The frames in the
+-- order STREAM, RESET_STREAM, STREAM_DATA_BLOCKED, MAX_STREAM_DATA,
+-- STOP_SENDING.
+ctlErrorTable :: Property
+ctlErrorTable =
+  let sv = fst (feed [StreamSend (StreamId 3) ["a"] False, StreamSend (StreamId 7) ["b"] False, oneRtt 2 [Stream 8 0 "y" False]] (servingUni 1 id))
+      cl = fst (feed [ StreamSend (StreamId 0) ["a"] False, StreamSend (StreamId 4) ["a"] False
+                     , StreamSend (StreamId 2) ["a"] False, StreamSend (StreamId 6) ["a"] False ]
+                     (clientWith (\tp -> tp { tpInitialMaxStreamsBidi = 1, tpInitialMaxStreamsUni = 1 })))
+      frames sid = [ (Stream sid 0 "x" False, 0x08), (ResetStream sid 0 1, 0x04), (StreamDataBlocked sid 0, 0x15)
+                   , (MaxStreamData sid 5, 0x11), (StopSending sid 0, 0x05) ]
+      ok = Nothing
+      st = Just streamStateError
+      lim = Just streamLimitError
+      sendOnly = [st, st, st, ok, ok]
+      receiveOnly = [ok, ok, ok, st, st]
+      serverTable =
+        [ (3, "our unidirectional, admitted", sendOnly), (7, "our unidirectional, held", sendOnly)
+        , (11, "our unidirectional, not created", replicate 5 st), (1, "our bidirectional type", replicate 5 st)
+        , (8, "the peer's bidirectional, open", replicate 5 ok), (12, "the peer's bidirectional, new", replicate 5 ok)
+        , (2, "the peer's unidirectional, new", receiveOnly)
+        , (400, "the peer's bidirectional, past the limit", replicate 5 lim)
+        , (34, "the peer's unidirectional, past the limit", [lim, lim, lim, st, st]) ]
+      clientTable =
+        [ (0, "our bidirectional, admitted", replicate 5 ok), (4, "our bidirectional, held", replicate 5 ok)
+        , (8, "our bidirectional, not created", replicate 5 st)
+        , (2, "our unidirectional, admitted", sendOnly), (6, "our unidirectional, held", sendOnly)
+        , (10, "our unidirectional, not created", replicate 5 st)
+        , (1, "the peer's bidirectional", replicate 5 ok), (3, "the peer's unidirectional", receiveOnly)
+        , (401, "the peer's bidirectional, past the limit", replicate 5 lim)
+        , (35, "the peer's unidirectional, past the limit", [lim, lim, lim, st, st]) ]
+      check role c (sid, what, expected) =
+        conjoin [ counterexample (role ++ ", " ++ what ++ ": " ++ show f)
+                    (closeOf (snd (feed [oneRtt 9 [f]] c)) === fmap (\e -> (e, ft)) want)
+                | ((f, ft), want) <- zip (frames sid) expected ]
+  in conjoin (map (check "server" sv) serverTable ++ map (check "client" cl) clientTable)
+
+-- | The model's events. Streams: the client's 0, 4 and 8 (it opened 8
+-- with data and no fin), our unidirectional 3 (admitted) and 7 (held
+-- until 'EvAdmit').
+data Ev
+  = EvSend Int Int Bool   -- ^ a send on a stream, if the driver may: its octets, its fin
+  | EvAck                 -- ^ the client acknowledges everything sent
+  | EvReset Int           -- ^ our reset, if the stream has not ended
+  | EvPeerStop Int        -- ^ the client's STOP_SENDING
+  | EvStop Int            -- ^ our StopSending on the client's 0, 4 or 8
+  | EvPeerData Int        -- ^ the client's octets on stream 8
+  | EvRaise               -- ^ MAX_DATA and MAX_STREAM_DATA up by 50000
+  | EvAdmit               -- ^ MAX_STREAMS lets stream 7 go
+  deriving Show
+
+data Model = Model
+  { mConn      :: Conn
+  , mPn        :: Word64                -- ^ the client's next packet number
+  , mUnacked   :: [Word64]              -- ^ our 1-RTT packets not yet acknowledged
+  , mWaiting   :: [Word64]              -- ^ streams whose send is not answered
+  , mEnded     :: [Word64]              -- ^ fin sent, reset, or stopped by the peer
+  , mResets    :: [Word64]              -- ^ streams whose RESET_STREAM has gone
+  , mEnds      :: M.Map Word64 Word64   -- ^ the end of the octets sent on each stream
+  , mLimits    :: M.Map Word64 Word64   -- ^ the client's limit on each stream
+  , mConnLimit :: Word64
+  , mAdmitted  :: Bool
+  , mPeerAt    :: Word64                -- ^ the client's next offset on stream 8
+  , mCreated   :: [Word64]              -- ^ the streams that exist: ours once sent on or reset, in order
+  }
+
+ctlModel :: Property
+ctlModel =
+  forAll (listOf ev) $ \evs ->
+  let limits tp = tp { tpInitialMaxData = 100000, tpInitialMaxStreamDataBidiLocal = 60000, tpInitialMaxStreamDataUni = 60000 }
+      start = fst (feed [oneRtt 2 [Stream 8 0 "hello" False]] (servingUni 1 limits))
+      m0 = Model start 3 [] [] [] [] M.empty (M.fromList [ (s, 60000) | s <- sending ]) 100000 False 5 [0, 4, 8]
+      (mEnd, props, allOuts, late) = foldl' (\(m, ps, os, l) e -> let (m', p, o, l') = event m e in (m', ps ++ [counterexample (show e) p], os ++ o, l || l'))
+                                            (m0, [], [], False) evs
+      (cFinal, _) = feed [ T.StopSending (StreamId s) 1 | s <- [0, 4, 8] ] (mConn mEnd)
+      (received, _, credited) = connCredit cFinal
+  in cover 20 (any (\(_, _, n) -> n > 0) (resetsSent allOuts)) "a reset with octets sent"
+     $ cover 10 (not (null (stopsTold allOuts))) "a STOP_SENDING told"
+     $ cover 10 (not (null (spans 7 allOuts))) "stream 7 admitted and sent"
+     $ cover 10 (not (null (streamBlockedSent allOuts))) "STREAM_DATA_BLOCKED"
+     $ cover 10 (not (null (dataBlockedSent allOuts))) "DATA_BLOCKED"
+     $ cover 5 late "a waiting send answered in a later step"
+     $ conjoin props .&&. counterexample "every stream stopped: all the credit back (R2)" (credited === received)
+  where
+    sending = [0, 4, 8, 3, 7] :: [Word64]
+    ev = frequency
+      [ (5, EvSend <$> choose (0, 4) <*> frequency [(6, choose (0, 5000)), (1, pure 1200000)] <*> frequency [(1, pure True), (6, pure False)])
+      , (3, pure EvAck), (1, EvReset <$> choose (0, 4)), (1, EvPeerStop <$> choose (0, 4))
+      , (1, EvStop <$> choose (0, 2)), (1, EvPeerData <$> choose (1, 3000)), (1, pure EvRaise), (1, pure EvAdmit) ]
+    event m e =
+      let peerSays fs = (oneRtt (mPn m) fs, m { mPn = mPn m + 1 })
+          -- our streams in order: 7 only after 3
+          mayOpen s = s `elem` mCreated m || s == 3 || (s == 7 && 3 `elem` mCreated m)
+          created s = if s `elem` mCreated m then mCreated m else mCreated m ++ [s]
+          (inputs, m1) = case e of
+            EvSend i n fin
+              | let s = sending !! i, mayOpen s, s `notElem` mEnded m, s `notElem` mWaiting m || (n == 0 && fin) ->
+                  ( [StreamSend (StreamId s) [octets n] fin]
+                  , m { mEnded = [ s | fin ] ++ mEnded m, mWaiting = [ s | not fin ] ++ filter (/= s) (mWaiting m)
+                      , mCreated = created s } )
+            EvReset i
+              | let s = sending !! i, mayOpen s, s `notElem` mEnded m ->
+                  ([StreamReset (StreamId s) 9], m { mEnded = s : mEnded m, mWaiting = filter (/= s) (mWaiting m), mCreated = created s })
+            EvPeerStop i | sending !! i `elem` mCreated m -> let (inp, m') = peerSays [StopSending (sending !! i) 3] in ([inp], m')
+            EvStop i -> ([T.StopSending (StreamId ([0, 4, 8] !! i)) 2], m)
+            EvPeerData n ->
+              let (inp, m') = peerSays [Stream 8 (mPeerAt m) (octets n) False]
+              in ([inp], m' { mPeerAt = mPeerAt m + fromIntegral n })
+            EvRaise ->
+              -- the client raises only the streams that exist; a stream
+              -- created later starts at the initial limit
+              let limits' = M.mapWithKey (\s l -> if s `elem` mCreated m then l + 50000 else l) (mLimits m)
+                  (inp, m') = peerSays (MaxData (mConnLimit m + 50000) : [ MaxStreamData s l | (s, l) <- M.toList limits', s `elem` mCreated m ])
+              in ([inp], m' { mLimits = limits', mConnLimit = mConnLimit m + 50000 })
+            EvAdmit -> let (inp, m') = peerSays [MaxStreams Unidirectional 2] in ([inp], m' { mAdmitted = True })
+            EvAck | not (null (mUnacked m)) ->
+              ([ackOf (mPn m) (mUnacked m)], m { mPn = mPn m + 1, mUnacked = [] })
+            _ -> ([], m)
+          (c', outs) = feed inputs (mConn m1)
+          stopped = map fst (stopsTold outs)
+          answered = [ s | (s, _) <- writables outs ] ++ stopped
+          ends = foldl' (\mp (s, o, d, _) -> M.insertWith max s (o + fromIntegral (B.length d)) mp) (mEnds m1) (streamsSent outs)
+          m2 = m1 { mConn = c', mWaiting = filter (`notElem` answered) (mWaiting m1), mEnded = stopped ++ mEnded m1
+                  , mResets = [ s | (s, _, _) <- resetsSent outs ] ++ mResets m1, mEnds = ends
+                  , mUnacked = mUnacked m1 ++ [ n | (n, _, _) <- oneRttSent outs ] }
+          (heldNow, parts) = connHeld c'
+          p = conjoin
+                [ counterexample "no misuse, no close" (misuses outs === [] .&&. closeOf outs === Nothing)
+                , counterexample "held: the count is the sum" (heldNow === parts)
+                , counterexample "each answer within the room"
+                    (conjoin [ counterexample (show (s, n, heldNow)) (n > 0 && n <= 1048576 && n + heldNow <= 2097152) | (s, n) <- writables outs ])
+                , counterexample "no octet past a stream's limit"
+                    (conjoin [ counterexample (show (s, o)) (o + fromIntegral (B.length d) <= M.findWithDefault 0 s (mLimits m1)) | (s, o, d, _) <- streamsSent outs ])
+                , counterexample "nor past the connection's" (sum (M.elems ends) <= mConnLimit m1)
+                , counterexample "one answer, to a waiting send"
+                    (let ws = map fst (writables outs) in conjoin [ counterexample (show s) (s `elem` mWaiting m1) | s <- ws ] .&&. length ws === length (nub ws))
+                , counterexample "nothing on a stream after its RESET_STREAM, in an earlier step or this one"
+                    (conjoin [ counterexample (show s) (s `notElem` (mResets m1 ++ [ r | (r, _, _) <- resetsSent outs ])) | (s, _, _, _) <- streamsSent outs ])
+                , counterexample "a RESET_STREAM's final size: what was sent" (conjoin [ n === M.findWithDefault 0 s ends | (s, _, n) <- resetsSent outs ])
+                , counterexample "stream 7 named only once admitted" (mAdmitted m1 || null (naming 7 outs)) ]
+          -- answers to sends made in earlier steps
+          late = any (`elem` mWaiting m1) (map fst (writables outs)) && null [ () | StreamSend {} <- inputs ]
+      in (m2, p, outs, late)
+
+-- | The client's stream 0 at the server's limit of 100, 4900 octets
+-- queued. A 1-RTT packet with CRYPTO (which asks TLS, so its step sends
+-- nothing) raises the limit; the server's Initial PING's step then
+-- sends the Initial ACK and the stream data in one datagram, padded to
+-- 1200 because it carries an Initial. The STREAM frame that ends the
+-- 1-RTT packet has no Length, so padding after it would be read as its
+-- data. Here the frame fills the room left exactly and no padding is
+-- needed; any would go before the frames.
+ctlClientPadding :: Property
+ctlClientPadding =
+  let cl = clientWith (\tp -> tp { tpInitialMaxStreamsBidi = 1, tpInitialMaxStreamDataBidiRemote = 100 })
+      (c1, _) = feed [StreamSend (StreamId 0) [octets 5000] False] cl
+      (_, outs) = feed [ oneRtt 1 [Crypto 0 "t", MaxStreamData 0 5000]
+                       , PacketOpened path (Opening InitialSpace 1 Current 0xc0 ours) (encodeFrames [Ping]) ] c1
+      mixed = [ (datagramSize d, [ fs | p <- ps, outKey p == KeyId 6, Right fs <- [decodeFrames OneRtt (outPayload p)] ])
+              | Transmit _ ds <- outs, d@(OutDatagram ps) <- ds, any (\p -> outKey p == KeyId 2) ps ]
+  in case mixed of
+       [(size, [fs@(_ : _)])] -> counterexample (show (size, map frameName fs)) $ conjoin
+         [ size === 1200
+         , counterexample "padding, if any, first" (null [ () | Padding _ <- drop 1 fs ])
+         , case last fs of
+             Stream 0 100 d False -> counterexample "the stream's octets alone" (B.all (== 7) d .&&. B.length d > 500)
+             f -> counterexample (frameName f) False ]
+       other -> counterexample (show [ (s, map (map frameName) f) | (s, f) <- other ]) False
+  where
+    frameName f = takeWhile (/= ' ') (show f)
