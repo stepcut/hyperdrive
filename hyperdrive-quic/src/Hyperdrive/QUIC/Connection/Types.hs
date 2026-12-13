@@ -259,6 +259,10 @@ data Input
   | StopSending !StreamId !Word64                     -- ^ our STOP_SENDING, with its code: the application reads no
                                                       --   more, and the stream's credit comes back (R2)
   | StreamPriority !StreamId !Priority                -- ^ the stream's priority for sending (RFC 9218, R18)
+  | StreamRelease !StreamId                           -- ^ the handler is done with a peer's bidirectional stream:
+                                                      --   once, after our sending part ended (a fin or a reset);
+                                                      --   read no more, as 'StopSending' but with no frame; the
+                                                      --   stream freed once both parts are terminal (part 3c)
   deriving (Eq, Show)
 
 data Output
@@ -306,6 +310,10 @@ data Misuse
   | ServerBidirectional !StreamId    -- ^ a server's own bidirectional stream: RFC 9114 Section 6.1 forbids it
   | BeforeHandshake !StreamId        -- ^ a stream of ours before the handshake completed: the peer's limits unknown
   | CodeTooLarge !Word64             -- ^ an error code past 2^62 - 1, which no frame can carry
+  | NotReleasable !StreamId          -- ^ a 'StreamRelease' for a stream of ours or the peer's unidirectional
+                                     --   stream: only the peer's bidirectional streams are released (R9)
+  | ReleasedTwice !StreamId          -- ^ a second 'StreamRelease'
+  | ReleasedOpen !StreamId           -- ^ a 'StreamRelease' before our sending part ended
   deriving (Eq, Show)
 
 data EndpointEvent

@@ -35,7 +35,7 @@ module Hyperdrive.QUIC.Connection
   , connSent
   , connHeld
   , connCredit
-  , connForget
+  , connMentions
   , takeFitting
   ) where
 
@@ -129,6 +129,8 @@ data Conn = Conn
   , cStreamBlockedDue :: !(Set.Set Word64)    -- ^ streams whose STREAM_DATA_BLOCKED is owed
   , cDataBlockedAt :: !(Maybe Word64)         -- ^ the connection's limit a DATA_BLOCKED was last sent at
   , cStreamsBlockedAt :: !(Maybe Word64, Maybe Word64)   -- ^ the limits a STREAMS_BLOCKED was last sent at, by kind
+  , cPeerLimit     :: !(Word64, Word64)       -- ^ the MAX_STREAMS we have sent, by kind: our initial_max_streams first (3c)
+  , cPeerFreed     :: !(Word64, Word64)       -- ^ the peer's streams freed, by kind
   , cLimitClose    :: !Bool                  -- ^ the confidentiality limit refused a packet: close after sending;
                                              --   set and acted on in one step, never read once closing
   }
@@ -184,7 +186,9 @@ blank role settings now path ours peer original spin = Conn
   , cMaxDataDue = False, cStreamDataDue = Set.empty, cStreamPieces = 0
   , cSends = M.empty, cSchedule = Sch.empty, cWaiting = Set.empty, cHeld = 0, cSentData = 0, cSendLimit = 0
   , cOurNext = (0, 0), cOurLimit = (0, 0), cResetDue = Set.empty, cStopDue = M.empty, cStreamBlockedDue = Set.empty
-  , cDataBlockedAt = Nothing, cStreamsBlockedAt = (Nothing, Nothing) }
+  , cDataBlockedAt = Nothing, cStreamsBlockedAt = (Nothing, Nothing)
+  , cPeerLimit = (tpInitialMaxStreamsBidi (csParameters settings), tpInitialMaxStreamsUni (csParameters settings))
+  , cPeerFreed = (0, 0) }
 
 -- | A server connection. Its Initial keys come from the client's
 -- original Destination Connection ID, or after a Retry from the Retry's
@@ -413,13 +417,14 @@ input' now input = case input of
       Nothing -> pure ()
       Just r -> do
         let (credit, raised, r') = St.recvConsumed (fromIntegral (max 0 n)) r
-        modify (\c' -> creditBack credit c'
+        modify (\c' -> freeIfEnded sid (creditBack credit c'
                          { cStreams = M.insert sid r' (cStreams c')
-                         , cStreamDataDue = maybe id (const (Set.insert sid)) raised (cStreamDataDue c') })
+                         , cStreamDataDue = maybe id (const (Set.insert sid)) raised (cStreamDataDue c') }))
   StreamSend (StreamId sid) ds fin -> unlessClosing (streamSend sid ds fin)
   StreamReset (StreamId sid) code -> unlessClosing (withCode code (streamReset' sid code))
   StopSending (StreamId sid) code -> unlessClosing (withCode code (stopSending sid code))
   StreamPriority (StreamId sid) p -> unlessClosing (streamPriority sid p)
+  StreamRelease (StreamId sid) -> unlessClosing (streamRelease sid)
   Shutdown code phrase -> unlessClosing (withCode code (enterClosing (ApplicationCode code) phrase))
 
 -- | The application's inputs once closing are ignored before any misuse
@@ -444,8 +449,9 @@ withCode code act
 -- | Where an application's input for a stream lands, by the one rule
 -- for every stream input (F6): the ID's index against the next of its
 -- type, ours or the peer's. Below it, in the tables or not (freed in
--- 3c, so an input that crosses a stream's end is never misuse); our
--- next stream; or past what is open.
+-- 3c, so an input that crosses a stream's end is not misuse; only
+-- 'StreamRelease' treats 'Gone' as misuse, a second release); our next
+-- stream; or past what is open.
 data Place = Here | Gone | Next | Beyond
 
 place :: Conn -> Word64 -> Place
@@ -628,8 +634,9 @@ resetPart how sid s c = answerWaiting c
 -- | Our 'StopSending' (R2, F4): the application reads no more, so the
 -- stream's held data goes and its credit comes back, whatever its
 -- state; no more 'StreamData'. The frame is owed unless the peer reset
--- the stream or every octet has arrived. A second, or one after the
--- peer's reset: ignored. It never opens a stream.
+-- the stream or every octet has arrived. A second, one after the
+-- peer's reset, or one after the release (3c; so HTTP/3 sends it
+-- first): ignored. It never opens a stream.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-3.5
 -- # If the stream is in the "Recv" or "Size Known" state, the transport
@@ -656,7 +663,7 @@ stopSending sid code = do
           Here -> case M.lookup sid (cStreams c) of
             Just r | not (St.recvStopped r) -> do
               let (credit, r') = St.recvStop r
-              modify $ \c' -> creditBack credit c'
+              modify $ \c' -> freeIfEnded sid $ creditBack credit c'
                 { cStreams = M.insert sid r' (cStreams c')
                 , cStreamDataDue = Set.delete sid (cStreamDataDue c')
                 , cStreamPieces = cStreamPieces c' - St.recvPieces r
@@ -664,6 +671,107 @@ stopSending sid code = do
             _ -> pure ()
           Gone -> pure ()
           _ -> misuse (NotOpened (StreamId sid))
+
+-- | The handler is done with a peer's bidirectional stream (3c, F3 of
+-- Fable's review of the plan, for the order of the checks): only those
+-- are released (R9); not before the peer opened it; once; and only
+-- after our sending part ended, by a fin or a reset. Its receiving part
+-- then reads no more, as after our 'StopSending' (R2): the credit for
+-- what was received and not consumed back at once, later octets' as
+-- they arrive; but no STOP_SENDING, which HTTP/3 sends first when it
+-- wants the rest of the body stopped. Freed at once if both parts are
+-- already terminal. A freed stream of this kind was released, so 'Gone'
+-- is a second release.
+streamRelease :: Word64 -> S ()
+streamRelease sid = do
+  c <- get
+  if ourStream c sid || St.isUnidirectional sid then misuse (NotReleasable (StreamId sid))
+  else case place c sid of
+    Here -> case (M.lookup sid (cStreams c), M.lookup sid (cSends c)) of
+      (Just r, Just s)
+        | St.recvReleased r -> misuse (ReleasedTwice (StreamId sid))
+        | not (St.sendFin s || isJust (St.sendResetCode s)) -> misuse (ReleasedOpen (StreamId sid))
+        | otherwise -> do
+            let (credit, r') = St.recvRelease r
+            -- spelt apart from 'stopSending''s like lines, for the mutants' anchors
+            modify $ \now -> freeIfEnded sid $ creditBack credit now
+              { cStreams = M.insert sid r' (cStreams now)
+              , cStreamDataDue = Set.delete sid (cStreamDataDue now)
+              , cStreamPieces = cStreamPieces now - St.recvPieces r }
+      -- a peer's bidirectional stream has both parts until it is freed
+      _ -> pure ()
+    Gone -> misuse (ReleasedTwice (StreamId sid))
+    _ -> misuse $ NotOpened (StreamId sid)
+
+-- | A stream freed once it has ended (3c; missing decision 2, R9): each
+-- part it has terminal (a sending part at "Data Recvd" or "Reset Recvd",
+-- a receiving part by 'St.recvEnded'), and a peer's bidirectional
+-- stream released too. A peer's stream freed raises the limit owed for
+-- its kind by one (MAX_STREAMS). Inputs and frames for it are then
+-- ignored ('place''s 'Gone', R1).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.4
+-- # The simplest
+-- # model presents the stream as "open" when either sending or receiving
+-- # parts are in a non-terminal state and "closed" when both sending and
+-- # receiving streams are in terminal states.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.4
+-- # Both endpoints MUST maintain flow control state
+-- # for the stream in the unterminated direction until that direction
+-- # enters a terminal state.
+freeIfEnded :: Word64 -> Conn -> Conn
+freeIfEnded sid c
+  | ended = (forgetStream sid c)
+      { cPeerFreed = if ourStream c sid then cPeerFreed c else setKind k (byKind k (cPeerFreed c) + 1) (cPeerFreed c) }
+  | otherwise = c
+  where
+    k = kindOf sid
+    receiving = M.lookup sid (cStreams c)
+    sending = M.lookup sid (cSends c)
+    released = ourStream c sid || St.isUnidirectional sid || maybe False St.recvReleased receiving
+    ended = (isJust receiving || isJust sending) && released
+            && all St.recvEnded receiving && all (\s -> St.sendDone s || St.sendResetRecvd s) sending
+
+-- | After a frame for a stream: freed if it has ended.
+freeing :: Word64 -> Either Stop (Conn, [Output]) -> Either Stop (Conn, [Output])
+freeing sid = fmap (\(c, outs) -> (freeIfEnded sid c, outs))
+
+-- | A stream's state gone: out of every table and set that can name it
+-- (Fable's 3b-ii review, finding 3), and what it held out of the
+-- connection's counts, unconditionally (F12).
+forgetStream :: Word64 -> Conn -> Conn
+forgetStream sid c = c
+  { cSends = M.delete sid (cSends c), cStreams = M.delete sid (cStreams c)
+  , cSchedule = Sch.delete sid (cSchedule c), cWaiting = Set.delete sid (cWaiting c)
+  , cResetDue = Set.delete sid (cResetDue c), cStopDue = M.delete sid (cStopDue c)
+  , cStreamBlockedDue = Set.delete sid (cStreamBlockedDue c), cStreamDataDue = Set.delete sid (cStreamDataDue c)
+  , cHeld = cHeld c - maybe 0 St.sendHeld (M.lookup sid (cSends c))
+  , cStreamPieces = cStreamPieces c - maybe 0 St.recvPieces (M.lookup sid (cStreams c)) }
+
+-- | The newest limit on the peer's streams of a kind: ours at the start,
+-- one more for each freed, at most 2^60. A MAX_STREAMS is owed while
+-- it is above the one sent (F1: capped before the comparison).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.6
+-- # Implementations might choose
+-- # to increase limits as streams are closed, to keep the number of
+-- # streams available to peers roughly consistent.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.11
+-- # The limit includes streams that have been closed as
+-- # well as those that are open.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.11
+-- # Maximum Streams:  A count of the cumulative number of streams of the
+-- #    corresponding type that can be opened over the lifetime of the
+-- #    connection.  This value cannot exceed 2^60, as it is not possible
+-- #    to encode stream IDs larger than 2^62-1.
+peerLimitNewest :: Conn -> StreamKind -> Word64
+peerLimitNewest c k = min F.maxStreamCount (initial + byKind k (cPeerFreed c))
+  where
+    params = csParameters (cSettings c)
+    initial = byKind k (tpInitialMaxStreamsBidi params, tpInitialMaxStreamsUni params)
 
 -- | The application's priority for a stream (R18), kept in its sending
 -- part for every insertion into the schedule; one in the schedule moves
@@ -1187,8 +1295,8 @@ frame lvl carrying f c = case f of
     | B.null t -> Left (Fail frameEncodingError (Just 0x07) "an empty NEW_TOKEN")
     | otherwise -> Right (c, [])   -- kept by step 5
   F.ConnectionClose e ft why -> Left (PeerClosed (peerClose e ft why))
-  F.Stream sid off d fin -> streamFrame 0x08 sid c >>= \(c', outs) -> streamData sid off d fin c' outs
-  F.ResetStream sid e size -> streamFrame 0x04 sid c >>= \(c', outs) -> streamReset sid e size c' outs
+  F.Stream sid off d fin -> streamFrame 0x08 sid c >>= \(c', outs) -> freeing sid (streamData sid off d fin c' outs)
+  F.ResetStream sid e size -> streamFrame 0x04 sid c >>= \(c', outs) -> freeing sid (streamReset sid e size c' outs)
   F.StreamDataBlocked sid _ -> streamFrame 0x15 sid c   -- validated, otherwise ignored (R5)
   F.MaxStreamData sid n -> streamFrame 0x11 sid c >>= \(c', outs) -> Right (maxStreamData sid n c', outs)
   F.StopSending sid e -> streamFrame 0x05 sid c >>= \(c', outs) ->
@@ -1220,6 +1328,11 @@ frame lvl carrying f c = case f of
 -- # a client, or 0 and 2 for a server) is created when the first STREAM,
 -- # STREAM_DATA_BLOCKED, or RESET_STREAM frame is received for that
 -- # stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.11
+-- # An endpoint MUST terminate a connection
+-- # with an error of type STREAM_LIMIT_ERROR if a peer opens more streams
+-- # than was permitted.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-4.6
 -- # Endpoints MUST NOT exceed the limit set by their peer.  An endpoint
@@ -1299,7 +1412,8 @@ streamFrame ft sid c
     uni = St.isUnidirectional sid
     idx = St.streamIndex sid
     params = csParameters (cSettings c)
-    limit = if uni then tpInitialMaxStreamsUni params else tpInitialMaxStreamsBidi params
+    -- the limit we have sent, not one owed and not yet sent
+    limit = byKind (kindOf sid) (cPeerLimit c)
     next = if uni then snd (cPeerNext c) else fst (cPeerNext c)
 
 -- | A STREAM frame's data, on an open stream of the peer's (a freed
@@ -1319,7 +1433,10 @@ streamData sid off d fin c outs = case M.lookup sid (cStreams c) of
       pieces <- piecesHeld 0x08 r r' c'
       let delivered = [ StreamData (StreamId sid) (St.gotData got) (St.gotFin got)
                       | not (B.null (St.gotData got)) || St.gotFin got ]
-      Right (creditBack (St.gotCredit got) (sizeKnown sid r' pieces), outs ++ delivered)
+          -- a peer's unidirectional stream at its end: what was not
+          -- consumed is credited at once, and the stream is terminal (R9)
+          (ended, r'') = if St.isUnidirectional sid && St.gotFin got then St.recvStop r' else (0, r')
+      Right (creditBack (St.gotCredit got + ended) (sizeKnown sid r'' pieces), outs ++ delivered)
 
 -- | A stream's receiving part kept; once its final size is known, no
 -- MAX_STREAM_DATA for it is owed any more (R8); once all its data has
@@ -1370,7 +1487,8 @@ streamReset sid e size c outs = case M.lookup sid (cStreams c) of
 -- passes is freed, and the streams waiting for room that now have some
 -- are answered ('StreamWritable', R12). A RESET_STREAM acknowledged
 -- takes its part to "Reset Recvd"; the other control frames need
--- nothing until step 4.
+-- nothing until step 4. Each stream reached is freed if it has ended
+-- (3c); the records of a freed one are ignored.
 streamsAcked :: [S.SentPacket] -> Conn -> (Conn, [Output])
 streamsAcked acked c0 =
   let ranges = [ r | p <- acked, r <- S.sentCarried p ]
@@ -1383,7 +1501,8 @@ streamsAcked acked c0 =
         S.CarriedReset sid | Just s <- M.lookup sid (cSends c) ->
           (c { cSends = M.insert sid (St.sendResetAcked s) (cSends c) }, fr)
         _ -> (c, fr)
-      (c2, writable) = answerWaiting c1
+      touched = Set.fromList ([ sid | S.CarriedStream sid _ _ _ <- ranges ] ++ [ sid | S.CarriedReset sid <- ranges ])
+      (c2, writable) = answerWaiting (foldr freeIfEnded c1 (Set.toAscList touched))
   in (c2, [ StreamAcknowledged (StreamId sid) n | (sid, n) <- M.toAscList freed ] ++ writable)
 
 -- | The streams waiting for room that now have some, answered
@@ -1883,6 +2002,14 @@ controlFrames c =
   [ (S.CarriedMaxData, encodeFrame (F.MaxData (cFlowLimit c))) | cMaxDataDue c ]
   ++ [ (S.CarriedMaxStreamData s, encodeFrame (F.MaxStreamData s (St.recvLimit r)))
      | s <- Set.toAscList (cStreamDataDue c), not (heldBack c s), Just r <- [M.lookup s (cStreams c)] ]
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-4.6
+  -- # An endpoint MUST NOT wait
+  -- # to receive this signal before advertising additional credit, since
+  -- # doing so will mean that the peer will be blocked for at least an
+  -- # entire round trip, and potentially indefinitely if the peer chooses
+  -- # not to send STREAMS_BLOCKED frames.
+  ++ [ (S.CarriedMaxStreams k n, encodeFrame (F.MaxStreams k n))
+     | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, n > byKind k (cPeerLimit c) ]
   ++ [ (S.CarriedReset s, encodeFrame (F.ResetStream s code (St.sendNext p)))
      | s <- Set.toAscList (cResetDue c), not (heldBack c s), Just p <- [M.lookup s (cSends c)], Just code <- [St.sendResetCode p] ]
   ++ [ (S.CarriedStopSending s e, encodeFrame (F.StopSending s e)) | (s, e) <- M.toAscList (cStopDue c), not (heldBack c s) ]
@@ -1915,6 +2042,7 @@ settle k c = case k of
   S.CarriedDataBlocked -> c { cDataBlockedAt = Just (cSendLimit c) }
   S.CarriedStreamDataBlocked s -> c { cStreamBlockedDue = Set.delete s (cStreamBlockedDue c) }
   S.CarriedStreamsBlocked sk -> c { cStreamsBlockedAt = setKind sk (Just (byKind sk (cOurLimit c))) (cStreamsBlockedAt c) }
+  S.CarriedMaxStreams sk n -> c { cPeerLimit = setKind sk n (cPeerLimit c) }
   _ -> c
 
 -- | STREAM frames for the room left in a 1-RTT packet, from the streams
@@ -2146,8 +2274,12 @@ connHeld c = (cHeld c, sum (map St.sendHeld (M.elems (cSends c))))
 connCredit :: Conn -> (Word64, Word64, Word64)
 connCredit c = (cFlowReceived c, cFlowLimit c, cFlowCredited c)
 
--- | For tests until part 3c frees streams: a stream's parts gone, as
--- freed.
-connForget :: Word64 -> Conn -> Conn
-connForget sid c = c { cSends = M.delete sid (cSends c), cStreams = M.delete sid (cStreams c)
-                     , cSchedule = Sch.delete sid (cSchedule c) }
+-- | For tests: the tables and sets that name a stream (none once it is
+-- freed, 'forgetStream').
+connMentions :: Word64 -> Conn -> [String]
+connMentions sid c =
+  [ name | (name, True) <- [ ("cSends", M.member sid (cSends c)), ("cStreams", M.member sid (cStreams c))
+                           , ("cSchedule", Sch.member sid (cSchedule c)), ("cWaiting", Set.member sid (cWaiting c))
+                           , ("cResetDue", Set.member sid (cResetDue c)), ("cStopDue", M.member sid (cStopDue c))
+                           , ("cStreamBlockedDue", Set.member sid (cStreamBlockedDue c))
+                           , ("cStreamDataDue", Set.member sid (cStreamDataDue c)) ] ]

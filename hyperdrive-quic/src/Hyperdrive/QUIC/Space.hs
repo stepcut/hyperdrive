@@ -233,6 +233,7 @@ data Carried
   | CarriedDataBlocked
   | CarriedStreamDataBlocked !Word64
   | CarriedStreamsBlocked !StreamKind
+  | CarriedMaxStreams !StreamKind !Word64          -- ^ MAX_STREAMS, its kind and the limit it carried (3c)
   | CarriedHandshakeDone
   deriving (Eq, Show)
 

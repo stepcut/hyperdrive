@@ -144,7 +144,7 @@ flowControl = conjoin
 emptyFrame :: Property
 emptyFrame =
   let (g, r) = right (recvData 50 B.empty False (newRecv 100))
-  in conjoin [ gotNothing g === True, gotNew g === 0, recvHighest r === 0
+  in conjoin [ gotData g === B.empty, gotNew g === 0, recvHighest r === 0
              , counterexample "past a known size" (recvData 9 B.empty False (snd (right (recvData 0 (bytes 8) True (newRecv 100)))) === Left FinalSize) ]
 
 -- | Window 100: consuming 49 gives credit and no MAX_STREAM_DATA; 50

@@ -39,7 +39,7 @@ rfc9000	section-4.4	1	MUST	MECHANICAL	per-direction flow state until terminal
 rfc9000	section-4.5	1	MUST	MECHANICAL	final size charged to the connection window (also on RESET_STREAM)
 rfc9000	section-4.5	2	MUST	MECHANICAL	sender never passes final size
 rfc9000	section-4.5	3	SHOULD	COVERED MD3	FINAL_SIZE_ERROR in the stream-state error table
-rfc9000	section-4.5	4	SHOULD	COVERED MD3	as above; "even after closed" is part of that table
+rfc9000	section-4.5	4	SHOULD	COVERED MD3	as above while a stream is kept; once freed no final size is kept (R1, part 3c): an exception for "even after closed"
 rfc9000	section-4.6	1	MUST	COVERED MD1	stream counts > 2^60: TRANSPORT_PARAMETER_ERROR via MD1; FRAME_ENCODING_ERROR for frames is mechanical
 rfc9000	section-4.6	2	MUST	MECHANICAL	we open only HTTP/3's unidirectional streams within the client's limit
 rfc9000	section-4.6	3	MUST	MECHANICAL	STREAM_LIMIT_ERROR; limits per Q9 (100 bidi, 8 uni)

@@ -4,7 +4,8 @@
 -- sending part: the data held until acknowledged, what goes next within
 -- the peer's limit, and the acknowledged prefix (part 3b-i; R12, R13);
 -- the limit raised, our reset, the peer's STOP_SENDING, the blocked
--- state and the priority (part 3b-ii).
+-- state and the priority (part 3b-ii); the release, and when each part
+-- is terminal (part 3c).
 -- The connection keeps the table of streams, the connection's flow
 -- control and the counts across streams. Pure.
 module Hyperdrive.QUIC.Stream
@@ -23,6 +24,7 @@ module Hyperdrive.QUIC.Stream
   , recvReset
   , recvConsumed
   , recvStop
+  , recvRelease
     -- * What the connection and the tests read
   , recvPieces
   , recvHighest
@@ -33,6 +35,8 @@ module Hyperdrive.QUIC.Stream
   , recvStopped
   , recvComplete
   , recvResetByPeer
+  , recvReleased
+  , recvEnded
     -- * Sending
   , Send
   , newSend
@@ -112,11 +116,13 @@ data Recv = Recv
   , rReset     :: !Bool                         -- ^ a RESET_STREAM was received and acted on
   , rArrived   :: !Word64                       -- ^ every octet below received: 'rDelivered' until a stop,
                                                 --   then extended by what arrives in order
+  , rReleased  :: !Bool                         -- ^ the application released the stream (part 3c): apart
+                                                --   from 'rStopped', which our 'StopSending' also sets
   } deriving (Eq, Show)
 
 -- | A receiving part with its window, which is also the first limit.
 newRecv :: Word64 -> Recv
-newRecv window = Recv 0 M.empty 0 Nothing window window 0 0 False False 0
+newRecv window = Recv 0 M.empty 0 Nothing window window 0 0 False False 0 False
 
 data RecvError
   = FlowControl   -- ^ FLOW_CONTROL_ERROR
@@ -129,11 +135,6 @@ data Received = Received
   , gotFin      :: !Bool         -- ^ and with them the end of the stream
   , gotNew      :: !Word64       -- ^ how far the largest received offset moved: the connection counts it
   , gotCredit   :: !Word64       -- ^ connection credit given back at once (a stopped stream's, R2)
-  , gotNothing  :: !Bool         -- ^ an empty frame without fin: it moved nothing, though the
-                                 --   connection may have opened the stream for it, and its offset
-                                 --   may be past the largest received. R7 charges only an empty
-                                 --   frame on a stream open before it, at or below that offset:
-                                 --   part 3c tells those apart
   } deriving (Eq, Show)
 
 -- | A STREAM frame: its offset, data and fin.
@@ -162,8 +163,8 @@ recvData off d fin r
   -- an empty frame without fin: it opens the stream, if anything, and
   -- moves nothing (R7); past the limit it is still FLOW_CONTROL_ERROR
   -- above, as in quiche: its offset claims data the limit forbids
-  | B.null d, not fin = Right (Received B.empty False 0 0 True, r)
-  | rReset r = Right (Received B.empty False new 0 False, r { rHighest = highest })
+  | B.null d, not fin = Right (Received B.empty False 0 0, r)
+  | rReset r = Right (Received B.empty False new 0, r { rHighest = highest })
   | rStopped r =
       -- nothing more is delivered; its credit goes back as it arrives,
       -- up to the final size once that is known. What arrives in order
@@ -171,7 +172,7 @@ recvData off d fin r
       -- are gone), so data past one never completes the stream
       let upTo = max (rCredited r) highest
           arrived = if off <= rArrived r then max (rArrived r) end else rArrived r
-      in Right ( Received B.empty False new (upTo - rCredited r) False
+      in Right ( Received B.empty False new (upTo - rCredited r)
                , r { rHighest = highest, rFinal = final, rCredited = upTo, rArrived = arrived } )
   | otherwise =
       -- copied, so that a piece held does not keep its packet's whole
@@ -181,7 +182,7 @@ recvData off d fin r
           (out, rest, delivered) = drain (rDelivered r) held []
           r' = r { rDelivered = delivered, rPieces = rest, rHighest = highest, rFinal = final, rArrived = delivered }
           finNow = final == Just delivered && not (finDelivered r)
-      in Right (Received (B.concat (reverse out)) finNow new 0 False, r')
+      in Right (Received (B.concat (reverse out)) finNow new 0, r')
   where
     end = off + fromIntegral (B.length d)
     highest = max (rHighest r) end
@@ -254,10 +255,11 @@ recvConsumed n r
                  , rLimit = if raise then limit else rLimit r }
       in (credit, if raise then Just limit else Nothing, r')
 
--- | The application can no longer consume (our STOP_SENDING, or its
--- release; R2): held data dropped, and the connection credit for
--- everything received (up to the final size, if known) and not given
--- back returned now; later data's as it arrives.
+-- | The application can no longer consume (our STOP_SENDING, its
+-- release, or a peer's unidirectional stream's end; R2, R9): held data
+-- dropped, and the connection credit for everything received (up to the
+-- final size, if known) and not given back returned now; later data's
+-- as it arrives.
 recvStop :: Recv -> (Word64, Recv)
 recvStop r
   | rStopped r = (0, r)
@@ -265,6 +267,37 @@ recvStop r
       -- the largest offset received, which is the final size once known
       let credit = rHighest r - rCredited r
       in (credit, r { rStopped = True, rPieces = M.empty, rCredited = rHighest r })
+
+-- | The application released the stream: stopped, as by 'recvStop'
+-- (R2), and marked released, which a stop is not.
+recvRelease :: Recv -> (Word64, Recv)
+recvRelease r = let (credit, r') = recvStop r in (credit, r' { rReleased = True })
+
+recvReleased :: Recv -> Bool
+recvReleased = rReleased
+
+-- | Terminal: the final size known and every octet up to it credited
+-- back to the connection. Consumed after the fin ("Data Read"), reset
+-- by the peer ("Reset Read"), or stopped or released with the final
+-- size since learned. A stopped part whose final size is unknown is not
+-- terminal: what is still to come must be counted against the
+-- connection's limit, and would be ignored once the stream is freed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
+-- # Once stream data has been delivered, the stream
+-- # enters the "Data Read" state, which is a terminal state.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
+-- # Once the application receives the signal indicating that the stream
+-- # was reset, the receiving part of the stream transitions to the "Reset
+-- # Read" state, which is a terminal state.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.5
+-- # The receiver MUST use the final size of the stream to
+-- # account for all bytes sent on the stream in its connection-level flow
+-- # controller.
+recvEnded :: Recv -> Bool
+recvEnded r = rFinal r == Just (rCredited r)
 
 recvPieces :: Recv -> Int
 recvPieces = M.size . rPieces

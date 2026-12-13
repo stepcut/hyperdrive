@@ -502,6 +502,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[implementation,test]:    stream also creates the receiving part.
     TEXT[!MUST,implementation,test]:    Before a stream is created, all streams of the same type with lower-
     TEXT[!MUST,implementation,test]:    numbered stream IDs MUST be created.
+    TEXT[implementation,test]: Once stream data has been delivered, the stream
+    TEXT[implementation,test]:    enters the "Data Read" state, which is a terminal state.
     TEXT[!MAY]: An
     TEXT[!MAY]:    implementation MAY interrupt delivery of stream data, discard any
     TEXT[!MAY]:    data that was not consumed, and signal the receipt of the
@@ -509,6 +511,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[implementation]: A RESET_STREAM signal might be suppressed or withheld
     TEXT[implementation]:    if stream data is completely received and is buffered to be read by
     TEXT[implementation]:    the application.
+    TEXT[implementation,test]:    Once the application receives the signal indicating that the stream
+    TEXT[implementation,test]:    was reset, the receiving part of the stream transitions to the "Reset
+    TEXT[implementation,test]:    Read" state, which is a terminal state.
 
   SECTION: [Permitted Frame Types](#section-3.3)
     TEXT[!MUST,test]:    A sender MUST NOT send any of these frames from a terminal state
@@ -520,6 +525,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    A receiver MAY send a STOP_SENDING frame in any state where it has
     TEXT[!MAY]:    not received a RESET_STREAM frame -- that is, states other than
     TEXT[!MAY]:    "Reset Recvd" or "Reset Read".
+
+  SECTION: [Bidirectional Stream States](#section-3.4)
+    TEXT[implementation,test]: The simplest
+    TEXT[implementation,test]:    model presents the stream as "open" when either sending or receiving
+    TEXT[implementation,test]:    parts are in a non-terminal state and "closed" when both sending and
+    TEXT[implementation,test]:    receiving streams are in terminal states.
 
   SECTION: [Solicited State Transitions](#section-3.5)
     TEXT[!SHOULD,implementation,test]:    If the stream is in the "Recv" or "Size Known" state, the transport
@@ -582,9 +593,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
   SECTION: [Handling Stream Cancellation](#section-4.4)
     TEXT[test]: RESET_STREAM has no effect on data flow in the
     TEXT[test]:    opposite direction.
-    TEXT[!MUST]: Both endpoints MUST maintain flow control state
-    TEXT[!MUST]:    for the stream in the unterminated direction until that direction
-    TEXT[!MUST]:    enters a terminal state.
+    TEXT[!MUST,implementation,test]: Both endpoints MUST maintain flow control state
+    TEXT[!MUST,implementation,test]:    for the stream in the unterminated direction until that direction
+    TEXT[!MUST,implementation,test]:    enters a terminal state.
 
   SECTION: [Stream Final Size](#section-4.5)
     TEXT[!MUST,implementation,test]: The receiver MUST use the final size of the stream to
@@ -598,9 +609,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD,implementation]:    final size for the stream, an endpoint SHOULD respond with an error
     TEXT[!SHOULD,implementation]:    of type FINAL_SIZE_ERROR; see Section 11 for details on error
     TEXT[!SHOULD,implementation]:    handling.
-    TEXT[!SHOULD,implementation]: A receiver SHOULD treat receipt of data at or beyond the
-    TEXT[!SHOULD,implementation]:    final size as an error of type FINAL_SIZE_ERROR, even after a stream
-    TEXT[!SHOULD,implementation]:    is closed.
+    TEXT[!SHOULD,implementation,exception]: A receiver SHOULD treat receipt of data at or beyond the
+    TEXT[!SHOULD,implementation,exception]:    final size as an error of type FINAL_SIZE_ERROR, even after a stream
+    TEXT[!SHOULD,implementation,exception]:    is closed.
 
   SECTION: [Controlling Concurrency](#section-4.6)
     TEXT[!MUST,implementation,test]: If either is received, the connection MUST be closed
@@ -615,13 +626,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]:    STREAM_LIMIT_ERROR; see Section 11 for details on error handling.
     TEXT[!MUST]: MAX_STREAMS frames
     TEXT[!MUST]:    that do not increase the stream limit MUST be ignored.
+    TEXT[implementation]: Implementations might choose
+    TEXT[implementation]:    to increase limits as streams are closed, to keep the number of
+    TEXT[implementation]:    streams available to peers roughly consistent.
     TEXT[!SHOULD]:    An endpoint that is unable to open a new stream due to the peer's
     TEXT[!SHOULD]:    limits SHOULD send a STREAMS_BLOCKED frame (Section 19.14).
-    TEXT[!MUST]: An endpoint MUST NOT wait
-    TEXT[!MUST]:    to receive this signal before advertising additional credit, since
-    TEXT[!MUST]:    doing so will mean that the peer will be blocked for at least an
-    TEXT[!MUST]:    entire round trip, and potentially indefinitely if the peer chooses
-    TEXT[!MUST]:    not to send STREAMS_BLOCKED frames.
+    TEXT[!MUST,implementation,test]: An endpoint MUST NOT wait
+    TEXT[!MUST,implementation,test]:    to receive this signal before advertising additional credit, since
+    TEXT[!MUST,implementation,test]:    doing so will mean that the peer will be blocked for at least an
+    TEXT[!MUST,implementation,test]:    entire round trip, and potentially indefinitely if the peer chooses
+    TEXT[!MUST,implementation,test]:    not to send STREAMS_BLOCKED frames.
 
   SECTION: [Connection ID](#section-5.1)
     TEXT[!MUST]:    Connection IDs MUST NOT contain any information that can be used by
@@ -2078,6 +2092,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    the affected stream.
 
   SECTION: [MAX_STREAMS Frames](#section-19.11)
+    TEXT[implementation]:    Maximum Streams:  A count of the cumulative number of streams of the
+    TEXT[implementation]:       corresponding type that can be opened over the lifetime of the
+    TEXT[implementation]:       connection.  This value cannot exceed 2^60, as it is not possible
+    TEXT[implementation]:       to encode stream IDs larger than 2^62-1.
     TEXT[!MUST,implementation,test]: Receipt of a frame that
     TEXT[!MUST,implementation,test]:       permits opening of a stream larger than this limit MUST be treated
     TEXT[!MUST,implementation,test]:       as a connection error of type FRAME_ENCODING_ERROR.
@@ -2085,9 +2103,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]:    ignored.
     TEXT[!MUST,implementation,test]:    An endpoint MUST NOT open more streams than permitted by the current
     TEXT[!MUST,implementation,test]:    stream limit set by its peer.
-    TEXT[!MUST]: An endpoint MUST terminate a connection
-    TEXT[!MUST]:    with an error of type STREAM_LIMIT_ERROR if a peer opens more streams
-    TEXT[!MUST]:    than was permitted.
+    TEXT[!MUST,implementation,test]: An endpoint MUST terminate a connection
+    TEXT[!MUST,implementation,test]:    with an error of type STREAM_LIMIT_ERROR if a peer opens more streams
+    TEXT[!MUST,implementation,test]:    than was permitted.
+    TEXT[implementation]: The limit includes streams that have been closed as
+    TEXT[implementation]:    well as those that are open.
 
   SECTION: [DATA_BLOCKED Frames](#section-19.12)
     TEXT[!SHOULD,implementation,test]:    A sender SHOULD send a DATA_BLOCKED frame (type=0x14) when it wishes

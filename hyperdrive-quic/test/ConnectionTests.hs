@@ -16,7 +16,7 @@ import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types hiding (StopSending)
 import qualified Hyperdrive.QUIC.Connection.Types as T
 import Hyperdrive.QUIC.Error
-import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames, encodeStreamLast)
+import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames, encodeStreamLast, maxStreamCount)
 import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..), writeKey)
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..))
 import qualified Hyperdrive.QUIC.Space as S
@@ -122,12 +122,23 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "STOP_SENDING received answers a waiting send; a later send or reset is ignored" (once ctlStopWaiting)
     , testProperty "StopSending: the frame unless all arrived or reset; the credit back; nothing delivered after (R2, F4)" (once ctlStopSending)
     , testProperty "StopSending drops the stream's pieces from the connection's count (R17)" (once ctlStopPieces)
-    , testProperty "an input for a stream below the next and gone is ignored, ours or the peer's (F6)" (once ctlGone)
     , testProperty "inputs once closing are ignored; one misuse closes once; codes past 2^62 - 1 are misuse (F12, F13)" (once ctlClosing)
     , testProperty "StreamPriority: reorders the schedule; kept across a send, a raise and an admission (R18)" (once ctlPriority)
     , testProperty "a client's datagram with an Initial ACK and a Length-less STREAM frame: the padding first (3b-i's note)" (once ctlClientPadding)
     , testProperty "the error table (R6), both roles: each stream frame on each kind of stream" (once ctlErrorTable)
-    , testProperty "a model: a conforming peer and application, sends, ACKs, resets, stops and raises at random" (withMaxSuccess 200 (checkCoverage ctlModel))
+    , testProperty "a model: a conforming peer and application, sends, ACKs, resets, stops, raises and releases at random" (withMaxSuccess 200 (checkCoverage ctlModel))
+    ]
+  , testGroup "streams: lifetime (step 3, part 3c)"
+    [ testProperty "a peer's bidirectional stream freed once released and both parts terminal, in any order" (once lifeFreed)
+    , testProperty "a stopped or released part is not terminal until its final size is known (4.5)" (once lifeFinalUnknown)
+    , testProperty "released with the body unread: the connection credited, no MAX_STREAM_DATA, no data; a later StopSending sends nothing (F4)" (once lifeReleaseUnread)
+    , testProperty "a peer's unidirectional stream freed at its end, its credit back; opened by a RESET_STREAM alone (R9)" (once lifeUni)
+    , testProperty "our streams freed with no release: at the ACK of the fin or of the reset, both roles" (once lifeOurs)
+    , testProperty "StreamRelease's misuse, in its order; ignored once closing (F3)" (once lifeReleaseMisuse)
+    , testProperty "StreamReset after a release resets the part; the stream freed at its ACK (F11)" (once lifeResetAfterRelease)
+    , testProperty "an input or frame for a freed stream is ignored, both roles; an ACK of its packets too (R1, F5)" (once lifeGone)
+    , testProperty "MAX_STREAMS: one a kind a packet at the newest limit; the limit checked as sent; the 2^60 cap; the client role (F1)" (once lifeMaxStreams)
+    , testProperty "rapid reset: no slot back without a release and an ACK; unidirectional churn bounded by its limit (F10)" (once lifeRapidReset)
     ]
   ]
 
@@ -1090,7 +1101,11 @@ datagramSizes outs = [ datagramSize d | Transmit _ ds <- outs, d <- ds ]
 
 -- | An ACK of these packet numbers, as the client's packet n.
 ackOf :: Word64 -> [Word64] -> Input
-ackOf n pns = oneRtt n [Ack (maximum pns) 0 (ranges (reverse (sortedUnique pns))) Nothing]
+ackOf n pns = oneRtt n [ackFrameOf pns]
+
+-- | An ACK frame of these packet numbers.
+ackFrameOf :: [Word64] -> Frame
+ackFrameOf pns = Ack (maximum pns) 0 (ranges (reverse (sortedUnique pns))) Nothing
   where
     sortedUnique = foldr insert []
     insert x [] = [x]
@@ -1799,19 +1814,311 @@ ctlStopPieces =
       fifth = [ DatagramArrived path 1200 | _ <- [1 :: Int] ] ++ [ oneRtt n [f] | (n, f) <- zip [5000 ..] (pieces 16 1024) ]
   in closeOf (snd (feed fifth c2)) === Nothing
 
--- | An input for a stream below the next of its type and gone from the
--- tables (connForget, standing in for part 3c) is ignored: it can cross
--- the stream's end.
-ctlGone :: Property
-ctlGone =
-  let g = connForget 0 (serving id)
-      (gc, go) = feed [ StreamSend (StreamId 0) ["x"] False, StreamReset (StreamId 0) 1, T.StopSending (StreamId 0) 1
-                      , StreamPriority (StreamId 0) urgent, oneRtt 2 [MaxStreamData 0 99, StopSending 0 1, Stream 0 3 "x" False] ] g
-      (o1, _) = feed [StreamSend (StreamId 3) ["a"] True] (servingUni 1 id)
-      ourGone = snd (feed [StreamSend (StreamId 3) ["b"] False, StreamReset (StreamId 3) 1, oneRtt 2 [StopSending 3 1, MaxStreamData 3 9]] (connForget 3 o1))
+-- | Freed: nothing names the stream any more.
+isFreed :: Word64 -> Conn -> Bool
+isFreed sid c = null (connMentions sid c)
+
+maxStreamsSent :: [Output] -> [(StreamKind, Word64)]
+maxStreamsSent outs = [ (k, n) | MaxStreams k n <- sentFrames outs ]
+
+resetsTold :: [Output] -> [Word64]
+resetsTold outs = [ s | StreamResetByPeer (StreamId s) _ <- outs ]
+
+-- | The 1-RTT packets that carried a RESET_STREAM for the stream, or
+-- for any stream.
+resetPackets :: Word64 -> [Output] -> [Word64]
+resetPackets sid outs = [ n | (n, _, fs) <- oneRttSent outs, or [ s == sid | ResetStream s _ _ <- fs ] ]
+
+anyResetPackets :: [Output] -> [Word64]
+anyResetPackets outs = [ n | (n, _, fs) <- oneRttSent outs, not (null [ () | ResetStream {} <- fs ]) ]
+
+-- | Connection credit given back so far.
+creditedOf :: Conn -> Word64
+creditedOf c = let (_, _, n) = connCredit c in n
+
+-- | Our limits on the client's streams, by default.
+bidiLimit, uniLimit :: Word64
+bidiLimit = tpInitialMaxStreamsBidi (csParameters defaultConnSettings)
+uniLimit = tpInitialMaxStreamsUni (csParameters defaultConnSettings)
+
+-- | The server's limit for a client: one bidirectional stream.
+oneBidi :: TransportParameters -> TransportParameters
+oneBidi tp = tp { tpInitialMaxStreamsBidi = 1 }
+
+-- | A request on one of 'serving''s streams answered: its 3 octets
+-- consumed, a response with the fin.
+answer :: Word64 -> [Input]
+answer sid = [StreamConsumed (StreamId sid) 3, StreamSend (StreamId sid) ["ok"] True]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.4
+-- # The simplest
+-- # model presents the stream as "open" when either sending or receiving
+-- # parts are in a non-terminal state and "closed" when both sending and
+-- # receiving streams are in terminal states.
+lifeFreed :: Property
+lifeFreed =
+  let s = serving id
+      -- answered and released, then the ACK
+      (a1, oa1) = feed (answer 0 ++ [StreamRelease (StreamId 0)]) s
+      (a2, oa2) = feed [ackOf 2 (packetsOf 0 oa1)] a1
+      -- answered and acknowledged, then released
+      (b1, ob1) = feed (answer 0) s
+      (b2, _) = feed [ackOf 2 (packetsOf 0 ob1)] b1
+      (b3, ob3) = feed [StreamRelease (StreamId 0)] b2
+      -- released unconsumed: the credit back at the release
+      (d1, od1) = feed [StreamSend (StreamId 0) ["ok"] True, StreamRelease (StreamId 0)] s
+      (d2, _) = feed [ackOf 2 (packetsOf 0 od1)] d1
+      (d1', _) = feed [StreamConsumed (StreamId 0) 3] d1
+      -- the peer's STOP_SENDING first: our part reset, then released
+      (e1, oe1) = feed [oneRtt 2 [StopSending 0 7], StreamConsumed (StreamId 0) 3, StreamRelease (StreamId 0)] s
+      (e2, _) = feed [ackOf 3 (resetPackets 0 oe1)] e1
+      -- R15: the fin delivered, then the peer's reset, not told
+      (f1, of1) = feed [oneRtt 2 [ResetStream 0 9 3], StreamSend (StreamId 0) ["ok"] True] s
+      (f2, _) = feed [ackOf 3 (packetsOf 0 of1)] f1
+      (f3, _) = feed [StreamRelease (StreamId 0)] f2
   in conjoin
-       [ counterexample "the peer's" (misuses go === [] .&&. closeOf go === Nothing .&&. naming 0 go === [] .&&. stopsTold go === [] .&&. connState gc === Confirmed)
-       , counterexample "ours" (misuses ourGone === [] .&&. closeOf ourGone === Nothing .&&. naming 3 ourGone === []) ]
+       [ counterexample "released, not yet acknowledged: kept" (connMentions 0 a1 =/= [] .&&. maxStreamsSent oa1 === [])
+       , counterexample "freed at the ACK, the limit one higher" (isFreed 0 a2 .&&. maxStreamsSent oa2 === [(Bidirectional, bidiLimit + 1)])
+       , counterexample "acknowledged, not released: kept" (connMentions 0 b2 =/= [])
+       , counterexample "then released: freed at once" (isFreed 0 b3 .&&. maxStreamsSent ob3 === [(Bidirectional, bidiLimit + 1)])
+       , counterexample "released unconsumed: freed, its 3 octets credited" (isFreed 0 d2 .&&. creditedOf d2 - creditedOf s === 3)
+       , counterexample "consumed after the release, not yet freed: nothing more" (creditedOf d1' === creditedOf d1)
+       , counterexample "the peer's STOP_SENDING, then the release: freed at the RESET_STREAM's ACK" (connMentions 0 e1 =/= [] .&&. isFreed 0 e2)
+       , counterexample "R15: the reset not told; freed once released" (resetsTold of1 === [] .&&. connMentions 0 f2 =/= [] .&&. isFreed 0 f3)
+       , counterexample "the other stream untouched" (connMentions 4 a2 =/= []) ]
+
+-- | Stream 8 stopped (or released) before its final size is known: not
+-- terminal, since octets still to come count against the connection's
+-- limit; freed when its fin or reset brings the size, all of it
+-- credited.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.5
+-- # The receiver MUST use the final size of the stream to
+-- # account for all bytes sent on the stream in its connection-level flow
+-- # controller.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.4
+-- # Both endpoints MUST maintain flow control state
+-- # for the stream in the unterminated direction until that direction
+-- # enters a terminal state.
+lifeFinalUnknown :: Property
+lifeFinalUnknown =
+  let s = serving id
+      (c1, o1) = feed [oneRtt 2 [Stream 8 0 "abc" False], StreamSend (StreamId 8) ["ok"] True] s
+      (c2, _) = feed [ackOf 3 (packetsOf 8 o1), T.StopSending (StreamId 8) 0, StreamRelease (StreamId 8)] c1
+      (c3, _) = feed [oneRtt 4 [Stream 8 3 "de" True]] c2
+      (r3, _) = feed [oneRtt 4 [ResetStream 8 0 9]] c2
+      (u2, _) = feed [ackOf 3 (packetsOf 8 o1), StreamRelease (StreamId 8)] c1
+      (u3, _) = feed [oneRtt 4 [Stream 8 3 "de" True]] u2
+  in conjoin
+       [ counterexample "stopped and released, size unknown: kept" (connMentions 8 c2 =/= [])
+       , counterexample "the fin: freed, 5 credited" (isFreed 8 c3 .&&. creditedOf c3 - creditedOf s === 5)
+       , counterexample "a reset: freed, 9 credited" (isFreed 8 r3 .&&. creditedOf r3 - creditedOf s === 9)
+       , counterexample "released only, size unknown: kept, then freed by the fin" (connMentions 8 u2 =/= [] .&&. isFreed 8 u3) ]
+
+-- | Released with the body unread and its size unknown: what arrives
+-- after is credited to the connection, but the stream's limit never
+-- rises and nothing is delivered; a 'StopSending' after the release
+-- sends nothing, so HTTP/3 sends it first (step 7).
+lifeReleaseUnread :: Property
+lifeReleaseUnread =
+  let (c1, _) = feed [oneRtt 2 [Stream 8 0 (octets 1000) False], StreamSend (StreamId 8) ["ok"] True, StreamRelease (StreamId 8)] (serving id)
+      (c2, o2) = feed [oneRtt 3 [Stream 8 1000 (octets 600000) False]] c1
+      (_, o3) = feed [T.StopSending (StreamId 8) 5] c2
+  in conjoin
+       [ counterexample "nothing delivered" (streamOutputs o2 === [])
+       , counterexample "the connection credited: MAX_DATA" (maxDataSent o2 === [1048576 + 601000])
+       , counterexample "no MAX_STREAM_DATA" (null [ () | MaxStreamData 8 _ <- sentFrames o2 ])
+       , counterexample "a StopSending after it: no frame" (stopsSent o3 === [] .&&. misuses o3 === []) ]
+
+-- | A peer's unidirectional stream: freed at the end of its data, what
+-- was not consumed credited at once (R2, R9); kept while data before
+-- the fin is missing; opened and ended by a RESET_STREAM alone.
+lifeUni :: Property
+lifeUni =
+  let s = serving id
+      (c1, o1) = feed [oneRtt 2 [Stream 2 0 "abc" True]] s
+      (c2, o2) = feed [StreamConsumed (StreamId 2) 3] c1
+      (g1, _) = feed [oneRtt 2 [Stream 2 3 "de" True]] s
+      (g2, _) = feed [oneRtt 3 [Stream 2 0 "abc" False]] g1
+      (q1, oq1) = feed [oneRtt 2 [ResetStream 2 4 0]] s
+      (_, later) = feed [oneRtt 3 [Stream 2 0 "abc" True, ResetStream 2 4 3]] c1
+      (e1, oe1) = feed [oneRtt 2 [Stream 2 0 "" True]] s
+      -- unvalidated: its STOP_SENDING owed and unsent when the fin past
+      -- a gap ends the stream; freed, it is never sent
+      (w1, _) = feed [oneRtt 1 [Stream 2 0 "abc" False], T.StopSending (StreamId 2) 5, oneRtt 2 [Stream 2 4 "e" True]] serverDone
+      (_, ow2) = feed [DatagramArrived path 1200] w1
+  in conjoin
+       [ counterexample "delivered, freed, credited, the limit one higher"
+           (streamOutputs o1 === [(2, "abc", True)] .&&. isFreed 2 c1 .&&. creditedOf c1 - creditedOf s === 3
+            .&&. maxStreamsSent o1 === [(Unidirectional, uniLimit + 1)])
+       , counterexample "a later StreamConsumed ignored" (creditedOf c2 === creditedOf c1 .&&. misuses o2 === [])
+       , counterexample "data missing: kept, then freed" (connMentions 2 g1 =/= [] .&&. isFreed 2 g2)
+       , counterexample "a RESET_STREAM alone: opened, told, freed"
+           (opens oq1 === [2] .&&. resetsTold oq1 === [2] .&&. isFreed 2 q1 .&&. maxStreamsSent oq1 === [(Unidirectional, uniLimit + 1)])
+       , counterexample "frames for it once freed: not freed again" (maxStreamsSent later === [] .&&. closeOf later === Nothing)
+       , counterexample "opened and ended by an empty fin"
+           (streamOutputs oe1 === [(2, "", True)] .&&. isFreed 2 e1 .&&. maxStreamsSent oe1 === [(Unidirectional, uniLimit + 1)])
+       , counterexample "freed with its STOP_SENDING owed: never sent" (isFreed 2 w1 .&&. stopsSent ow2 === []) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
+-- # Once stream data has been delivered, the stream
+-- # enters the "Data Read" state, which is a terminal state.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
+-- # Once the application receives the signal indicating that the stream
+-- # was reset, the receiving part of the stream transitions to the "Reset
+-- # Read" state, which is a terminal state.
+--
+-- | Our streams need no release: our unidirectional stream at the ACK of
+-- its fin or its reset; a client's bidirectional stream once its
+-- request is acknowledged and its response consumed, R15's suppressed
+-- reset changing nothing. No MAX_STREAMS for ours.
+lifeOurs :: Property
+lifeOurs =
+  let s = servingUni 1 id
+      (a1, oa1) = feed [StreamSend (StreamId 3) ["a"] True] s
+      (a2, oa2) = feed [ackOf 2 (packetsOf 3 oa1)] a1
+      (b1, ob1) = feed [StreamSend (StreamId 3) ["a"] False] s
+      (b2, _) = feed [ackOf 2 (packetsOf 3 ob1)] b1
+      (b3, ob3) = feed [StreamReset (StreamId 3) 1] b2
+      (b4, _) = feed [ackOf 3 (resetPackets 3 ob3)] b3
+      (k1, ok1) = feed [StreamSend (StreamId 0) ["GET"] True] (clientWith oneBidi)
+      (k2, _) = feed [ackOf 1 (packetsOf 0 ok1), oneRtt 2 [Stream 0 0 "hi" True]] k1
+      (k3, ok3) = feed [StreamConsumed (StreamId 0) 2] k2
+      (j2, oj2) = feed [ackOf 1 (packetsOf 0 ok1), oneRtt 2 [Stream 0 0 "hi" True, ResetStream 0 9 2]] k1
+      (j3, _) = feed [StreamConsumed (StreamId 0) 2] j2
+      (t3, _) = feed [T.StopSending (StreamId 0) 1] k2
+  in conjoin
+       [ counterexample "the fin acknowledged: freed, no MAX_STREAMS" (isFreed 3 a2 .&&. maxStreamsSent oa2 === [])
+       , counterexample "data acknowledged, no fin: kept" (connMentions 3 b2 =/= [])
+       , counterexample "the reset acknowledged: freed" (connMentions 3 b3 =/= [] .&&. isFreed 3 b4)
+       , counterexample "a client's: the response unconsumed, kept; consumed, freed"
+           (connMentions 0 k2 =/= [] .&&. isFreed 0 k3 .&&. maxStreamsSent ok3 === [])
+       , counterexample "R15: the reset not told, kept until consumed" (resetsTold oj2 === [] .&&. connMentions 0 j2 =/= [] .&&. isFreed 0 j3)
+       , counterexample "or stopped" (isFreed 0 t3) ]
+
+lifeReleaseMisuse :: Property
+lifeReleaseMisuse =
+  let s = serving id
+      m ins c = misuses (snd (feed ins c))
+      (a1, oa1) = feed (answer 0 ++ [StreamRelease (StreamId 0)]) s
+      (a2, _) = feed [ackOf 2 (packetsOf 0 oa1)] a1
+      (closing, _) = feed [Shutdown 0 ""] s
+  in conjoin
+       [ counterexample "ours" (m [StreamSend (StreamId 3) ["a"] True, StreamRelease (StreamId 3)] (servingUni 1 id) === [NotReleasable (StreamId 3)])
+       , counterexample "ours, not opened: NotReleasable first" (m [StreamRelease (StreamId 3)] s === [NotReleasable (StreamId 3)])
+       , counterexample "a server's bidirectional type" (m [StreamRelease (StreamId 1)] s === [NotReleasable (StreamId 1)])
+       , counterexample "the peer's unidirectional stream" (m [oneRtt 2 [Stream 2 0 "x" False], StreamRelease (StreamId 2)] s === [NotReleasable (StreamId 2)])
+       , counterexample "the peer's, not opened" (m [StreamRelease (StreamId 8)] s === [NotOpened (StreamId 8)])
+       , counterexample "before our part ended" (m [StreamRelease (StreamId 0)] s === [ReleasedOpen (StreamId 0)])
+       , counterexample "after our reset: taken" (m [StreamReset (StreamId 0) 1, StreamRelease (StreamId 0)] s === [])
+       , counterexample "after our StopSending: taken" (m [StreamSend (StreamId 0) ["ok"] True, T.StopSending (StreamId 0) 1, StreamRelease (StreamId 0)] s === [])
+       , counterexample "twice, not yet freed" (m [StreamRelease (StreamId 0)] a1 === [ReleasedTwice (StreamId 0)])
+       , counterexample "twice, freed" (m [StreamRelease (StreamId 0)] a2 === [ReleasedTwice (StreamId 0)])
+       , counterexample "closing: ignored" (m [StreamRelease (StreamId 0), StreamRelease (StreamId 3), StreamRelease (StreamId 8)] closing === [])
+       , counterexample "a client's own stream" (m [StreamSend (StreamId 0) ["GET"] True, StreamRelease (StreamId 0)] (clientWith id) === [NotReleasable (StreamId 0)]) ]
+
+-- | A reset after the release, the fin not yet acknowledged: the part
+-- reset, freed at the RESET_STREAM's ACK; a later ACK of the fin's
+-- packet, for the freed stream, is ignored.
+lifeResetAfterRelease :: Property
+lifeResetAfterRelease =
+  let (c1, o1) = feed (answer 0 ++ [StreamRelease (StreamId 0), StreamReset (StreamId 0) 5]) (serving id)
+      (c2, o2) = feed [ackOf 2 (resetPackets 0 o1)] c1
+      (c3, o3) = feed [ackOf 3 (packetsOf 0 o1)] c2
+      -- the ACK that frees it, then a reset and a fin at other sizes, in one packet
+      (p1, op1) = feed [oneRtt 2 [ackFrameOf (resetPackets 0 o1), ResetStream 0 1 9, Stream 0 0 "GETX" True]] c1
+  in conjoin
+       [ counterexample "no misuse; the RESET_STREAM at the octets sent" (misuses o1 === [] .&&. resetsSent o1 === [(0, 5, 2)])
+       , counterexample "freed at its ACK" (connMentions 0 c1 =/= [] .&&. isFreed 0 c2 .&&. maxStreamsSent o2 === [(Bidirectional, bidiLimit + 1)])
+       , counterexample "the fin's ACK after: ignored" (acknowledged o3 === [] .&&. closeOf o3 === Nothing .&&. connState c3 === Confirmed)
+       , counterexample "freed by a frame, the packet's later frames find it gone" (isFreed 0 p1 .&&. closeOf op1 === Nothing .&&. resetsTold op1 === []) ]
+
+-- | Inputs and frames for a stream really freed are ignored, both roles
+-- (R1): they can cross its end, and no final size is kept.
+lifeGone :: Property
+lifeGone =
+  let (g1, og1) = feed (answer 0 ++ [StreamRelease (StreamId 0)]) (serving id)
+      (g, _) = feed [ackOf 2 (packetsOf 0 og1)] g1
+      (gc, go) = feed [ StreamSend (StreamId 0) ["x"] False, StreamReset (StreamId 0) 1, T.StopSending (StreamId 0) 1
+                      , StreamPriority (StreamId 0) urgent, StreamConsumed (StreamId 0) 1
+                      , oneRtt 3 [MaxStreamData 0 99, StopSending 0 1, Stream 0 3 "x" False, ResetStream 0 1 50, StreamDataBlocked 0 9] ] g
+      (o1, oo1) = feed [StreamSend (StreamId 3) ["a"] True] (servingUni 1 id)
+      (o2, _) = feed [ackOf 2 (packetsOf 3 oo1)] o1
+      ourGone = snd (feed [StreamSend (StreamId 3) ["b"] False, StreamReset (StreamId 3) 1, oneRtt 3 [StopSending 3 1, MaxStreamData 3 9]] o2)
+      (k1, ok1) = feed [StreamSend (StreamId 0) ["GET"] True] (clientWith oneBidi)
+      (k2, _) = feed [ackOf 1 (packetsOf 0 ok1), oneRtt 2 [Stream 0 0 "hi" True], StreamConsumed (StreamId 0) 2] k1
+      clientGone = snd (feed [oneRtt 3 [Stream 0 2 "x" True, ResetStream 0 1 9, MaxStreamData 0 9, StopSending 0 1], StreamSend (StreamId 0) ["x"] True] k2)
+      quiet o = misuses o === [] .&&. closeOf o === Nothing .&&. stopsTold o === [] .&&. streamOutputs o === [] .&&. resetsTold o === []
+  in conjoin
+       [ counterexample "the peer's: freed" (isFreed 0 g)
+       , counterexample "the peer's: ignored" (quiet go .&&. naming 0 go === [] .&&. connState gc === Confirmed)
+       , counterexample "ours: freed, then ignored" (isFreed 3 o2 .&&. quiet ourGone .&&. naming 3 ourGone === [])
+       , counterexample "a client's: freed, then ignored" (isFreed 0 k2 .&&. quiet clientGone .&&. naming 0 clientGone === []) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.11
+-- # An endpoint MUST terminate a connection
+-- # with an error of type STREAM_LIMIT_ERROR if a peer opens more streams
+-- # than was permitted.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.6
+-- # An endpoint MUST NOT wait
+-- # to receive this signal before advertising additional credit, since
+-- # doing so will mean that the peer will be blocked for at least an
+-- # entire round trip, and potentially indefinitely if the peer chooses
+-- # not to send STREAMS_BLOCKED frames.
+lifeMaxStreams :: Property
+lifeMaxStreams =
+  let s = serving id
+      (a1, oa1) = feed (answer 0 ++ answer 4 ++ [StreamRelease (StreamId 0), StreamRelease (StreamId 4)]) s
+      acks = packetsOf 0 oa1 ++ packetsOf 4 oa1
+      (a2, oa2) = feed [ackOf 2 acks] a1
+      past = 4 * bidiLimit
+      -- the ACK that frees and the stream past the limit sent, in one packet
+      (_, ob) = feed [oneRtt 2 [ackFrameOf acks, Stream past 0 "x" True]] a1
+      (_, oc) = feed [oneRtt 3 [Stream past 0 "x" True]] a2
+      capped = defaultConnSettings { csParameters = (csParameters defaultConnSettings) { tpInitialMaxStreamsUni = maxStreamCount } }
+      (_, ocap) = feed [oneRtt 1 [Stream 3 0 "x" True]] (fst (clientOf capped id))
+      (_, ocl) = feed [oneRtt 1 [Stream 3 0 "x" True]] (clientWith id)
+      (_, both) = feed [oneRtt 2 [ackFrameOf acks, Stream 2 0 "x" True]] a1
+  in conjoin
+       [ counterexample "none before a stream is freed" (maxStreamsSent oa1 === [])
+       , counterexample "two freed in a step: one frame, the newest" (maxStreamsSent oa2 === [(Bidirectional, bidiLimit + 2)])
+       , counterexample "past the limit sent, a raise owed" (closeOf ob === Just (streamLimitError, 0x08))
+       , counterexample "within it once sent" (closeOf oc === Nothing .&&. past `elem` opens oc)
+       , counterexample "at 2^60: none owed, every frame sent decodes"
+           (maxStreamsSent ocap === [] .&&. closeOf ocap === Nothing
+            .&&. and [ either (const False) (const True) (decodeFrames OneRtt (outPayload p)) | Transmit _ ds <- ocap, OutDatagram ps <- ds, p <- ps, outKey p == KeyId 6 ])
+       , counterexample "a client's, for the server's streams" (maxStreamsSent ocl === [(Unidirectional, uniLimit + 1)])
+       , counterexample "both kinds in one packet"
+           ([ [ (k, n) | MaxStreams k n <- fs ] | (_, _, fs) <- oneRttSent both, not (null [ () | MaxStreams {} <- fs ]) ]
+              === [[(Bidirectional, bidiLimit + 2), (Unidirectional, uniLimit + 1)]]) ]
+
+-- | Rapid reset: the client opens every stream it may and resets them.
+-- No slot comes back until the handler releases each and our
+-- RESET_STREAMs are acknowledged; unidirectional streams, which need no
+-- release, are bounded by their own limit a round trip.
+lifeRapidReset :: Property
+lifeRapidReset =
+  let s = serving id
+      streams = [ 4 * i | i <- [0 .. bidiLimit - 1] ]
+      (r1, or1) = feed [oneRtt 2 [ ResetStream sid 1 0 | sid <- drop 2 streams ]] s
+      (_, over) = feed [oneRtt 3 [ResetStream (4 * bidiLimit) 1 0]] r1
+      (r2, or2) = feed (concat [ [StreamReset (StreamId sid) 2, StreamRelease (StreamId sid)] | sid <- streams ]) r1
+      (r3, or3) = feed [ackOf 3 (anyResetPackets or2)] r2
+      unis = [ 4 * i + 2 | i <- [0 .. uniLimit - 1] ]
+      (_, ou1) = feed [oneRtt 2 ([ ResetStream sid 1 0 | sid <- unis ] ++ [ResetStream (4 * uniLimit + 2) 1 0])] s
+      (u2, ou2) = feed [oneRtt 2 [ ResetStream sid 1 0 | sid <- unis ]] s
+      (_, ou3) = feed [oneRtt 3 [ResetStream (4 * uniLimit + 2) 1 0]] u2
+  in conjoin
+       [ counterexample "every slot taken, none back" (maxStreamsSent or1 === [] .&&. closeOf over === Just (streamLimitError, 0x04))
+       , counterexample "reset and released, not acknowledged: none back"
+           (misuses or2 === [] .&&. maxStreamsSent or2 === [] .&&. not (any (`isFreed` r2) streams))
+       , counterexample "acknowledged: all back, in one frame" (all (`isFreed` r3) streams .&&. maxStreamsSent or3 === [(Bidirectional, 2 * bidiLimit)])
+       , counterexample "unidirectional: past the limit sent in one packet" (closeOf ou1 === Just (streamLimitError, 0x04))
+       , counterexample "freed at once, the limit raised once" (all (`isFreed` u2) unis .&&. maxStreamsSent ou2 === [(Unidirectional, 2 * uniLimit)])
+       , counterexample "the next round" (closeOf ou3 === Nothing) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-20
 -- # QUIC transport error codes and application error codes are 62-bit
@@ -1910,6 +2217,9 @@ data Ev
   | EvPeerData Int        -- ^ the client's octets on stream 8
   | EvRaise               -- ^ MAX_DATA and MAX_STREAM_DATA up by 50000
   | EvAdmit               -- ^ MAX_STREAMS lets stream 7 go
+  | EvRelease Int         -- ^ the handler done with the client's 0, 4 or 8, once its response ended (3c)
+  | EvPeerEnd Bool        -- ^ the client ends stream 8: a fin, or a reset
+  | EvPeerOpen Int        -- ^ the client opens up to this many new streams, within the limit we sent
   deriving Show
 
 data Model = Model
@@ -1925,6 +2235,12 @@ data Model = Model
   , mAdmitted  :: Bool
   , mPeerAt    :: Word64                -- ^ the client's next offset on stream 8
   , mCreated   :: [Word64]              -- ^ the streams that exist: ours once sent on or reset, in order
+  , mReleased  :: [Word64]              -- ^ the client's streams released
+  , mPeerEnded :: Bool                  -- ^ the client ended stream 8
+  , mPeerNext  :: Word64                -- ^ the index of the client's next bidirectional stream
+  , mPeerLimit :: Word64                -- ^ the MAX_STREAMS for them we have sent
+  , mFinSent   :: [Word64]              -- ^ streams whose fin has gone
+  , mAckedEnds :: [Word64]              -- ^ streams whose fin or RESET_STREAM has been acknowledged
   }
 
 ctlModel :: Property
@@ -1932,10 +2248,10 @@ ctlModel =
   forAll (listOf ev) $ \evs ->
   let limits tp = tp { tpInitialMaxData = 100000, tpInitialMaxStreamDataBidiLocal = 60000, tpInitialMaxStreamDataUni = 60000 }
       start = fst (feed [oneRtt 2 [Stream 8 0 "hello" False]] (servingUni 1 limits))
-      m0 = Model start 3 [] [] [] [] M.empty (M.fromList [ (s, 60000) | s <- sending ]) 100000 False 5 [0, 4, 8]
+      m0 = Model start 3 [] [] [] [] M.empty (M.fromList [ (s, 60000) | s <- sending ]) 100000 False 5 [0, 4, 8] [] False 3 bidiLimit [] []
       (mEnd, props, allOuts, late) = foldl' (\(m, ps, os, l) e -> let (m', p, o, l') = event m e in (m', ps ++ [counterexample (show e) p], os ++ o, l || l'))
                                             (m0, [], [], False) evs
-      (cFinal, _) = feed [ T.StopSending (StreamId s) 1 | s <- [0, 4, 8] ] (mConn mEnd)
+      (cFinal, _) = feed [ T.StopSending (StreamId (4 * i)) 1 | i <- [0 .. mPeerNext mEnd - 1] ] (mConn mEnd)
       (received, _, credited) = connCredit cFinal
   in cover 20 (any (\(_, _, n) -> n > 0) (resetsSent allOuts)) "a reset with octets sent"
      $ cover 10 (not (null (stopsTold allOuts))) "a STOP_SENDING told"
@@ -1943,13 +2259,17 @@ ctlModel =
      $ cover 10 (not (null (streamBlockedSent allOuts))) "STREAM_DATA_BLOCKED"
      $ cover 10 (not (null (dataBlockedSent allOuts))) "DATA_BLOCKED"
      $ cover 5 late "a waiting send answered in a later step"
+     $ cover 10 (not (null (maxStreamsSent allOuts))) "a stream freed and MAX_STREAMS sent"
+     $ cover 5 (isFreed 8 (mConn mEnd)) "stream 8 ended by the client and freed"
+     $ cover 5 (mPeerNext mEnd >= bidiLimit) "the client at the limit we sent"
      $ conjoin props .&&. counterexample "every stream stopped: all the credit back (R2)" (credited === received)
   where
     sending = [0, 4, 8, 3, 7] :: [Word64]
     ev = frequency
-      [ (5, EvSend <$> choose (0, 4) <*> frequency [(6, choose (0, 5000)), (1, pure 1200000)] <*> frequency [(1, pure True), (6, pure False)])
+      [ (5, EvSend <$> choose (0, 4) <*> frequency [(6, choose (0, 5000)), (2, pure 1200000)] <*> frequency [(1, pure True), (6, pure False)])
       , (3, pure EvAck), (1, EvReset <$> choose (0, 4)), (1, EvPeerStop <$> choose (0, 4))
-      , (1, EvStop <$> choose (0, 2)), (1, EvPeerData <$> choose (1, 3000)), (1, pure EvRaise), (1, pure EvAdmit) ]
+      , (1, EvStop <$> choose (0, 2)), (1, EvPeerData <$> choose (1, 3000)), (1, pure EvRaise), (1, pure EvAdmit)
+      , (2, EvRelease <$> choose (0, 2)), (1, EvPeerEnd <$> arbitrary), (1, EvPeerOpen <$> choose (10, 60)) ]
     event m e =
       let peerSays fs = (oneRtt (mPn m) fs, m { mPn = mPn m + 1 })
           -- our streams in order: 7 only after 3
@@ -1966,7 +2286,7 @@ ctlModel =
                   ([StreamReset (StreamId s) 9], m { mEnded = s : mEnded m, mWaiting = filter (/= s) (mWaiting m), mCreated = created s })
             EvPeerStop i | sending !! i `elem` mCreated m -> let (inp, m') = peerSays [StopSending (sending !! i) 3] in ([inp], m')
             EvStop i -> ([T.StopSending (StreamId ([0, 4, 8] !! i)) 2], m)
-            EvPeerData n ->
+            EvPeerData n | not (mPeerEnded m) ->
               let (inp, m') = peerSays [Stream 8 (mPeerAt m) (octets n) False]
               in ([inp], m' { mPeerAt = mPeerAt m + fromIntegral n })
             EvRaise ->
@@ -1976,8 +2296,18 @@ ctlModel =
                   (inp, m') = peerSays (MaxData (mConnLimit m + 50000) : [ MaxStreamData s l | (s, l) <- M.toList limits', s `elem` mCreated m ])
               in ([inp], m' { mLimits = limits', mConnLimit = mConnLimit m + 50000 })
             EvAdmit -> let (inp, m') = peerSays [MaxStreams Unidirectional 2] in ([inp], m' { mAdmitted = True })
+            EvRelease i
+              | let s = [0, 4, 8] !! i, s `elem` mEnded m, s `notElem` mReleased m ->
+                  ([StreamRelease (StreamId s)], m { mReleased = s : mReleased m })
+            EvPeerEnd fin | not (mPeerEnded m) ->
+              let (inp, m') = peerSays [ if fin then Stream 8 (mPeerAt m) "" True else ResetStream 8 4 (mPeerAt m) ]
+              in ([inp], m' { mPeerEnded = True })
+            EvPeerOpen n | mPeerNext m < mPeerLimit m ->
+              let top = min (mPeerLimit m - 1) (mPeerNext m + fromIntegral n - 1)
+                  (inp, m') = peerSays [Stream (4 * top) 0 "GET" True]
+              in ([inp], m' { mPeerNext = top + 1 })
             EvAck | not (null (mUnacked m)) ->
-              ([ackOf (mPn m) (mUnacked m)], m { mPn = mPn m + 1, mUnacked = [] })
+              ([ackOf (mPn m) (mUnacked m)], m { mPn = mPn m + 1, mUnacked = [], mAckedEnds = nub (mFinSent m ++ mResets m) })
             _ -> ([], m)
           (c', outs) = feed inputs (mConn m1)
           stopped = map fst (stopsTold outs)
@@ -1985,7 +2315,11 @@ ctlModel =
           ends = foldl' (\mp (s, o, d, _) -> M.insertWith max s (o + fromIntegral (B.length d)) mp) (mEnds m1) (streamsSent outs)
           m2 = m1 { mConn = c', mWaiting = filter (`notElem` answered) (mWaiting m1), mEnded = stopped ++ mEnded m1
                   , mResets = [ s | (s, _, _) <- resetsSent outs ] ++ mResets m1, mEnds = ends
-                  , mUnacked = mUnacked m1 ++ [ n | (n, _, _) <- oneRttSent outs ] }
+                  , mUnacked = mUnacked m1 ++ [ n | (n, _, _) <- oneRttSent outs ]
+                  , mFinSent = [ s | (s, _, _, True) <- streamsSent outs ] ++ mFinSent m1
+                  , mPeerLimit = maximum (mPeerLimit m1 : [ n | (Bidirectional, n) <- maxStreamsSent outs ]) }
+          theirs = [ 4 * i | i <- [0 .. mPeerNext m2 - 1] ]
+          freedNow = [ s | s <- theirs, isFreed s c' ]
           (heldNow, parts) = connHeld c'
           p = conjoin
                 [ counterexample "no misuse, no close" (misuses outs === [] .&&. closeOf outs === Nothing)
@@ -2000,7 +2334,17 @@ ctlModel =
                 , counterexample "nothing on a stream after its RESET_STREAM, in an earlier step or this one"
                     (conjoin [ counterexample (show s) (s `notElem` (mResets m1 ++ [ r | (r, _, _) <- resetsSent outs ])) | (s, _, _, _) <- streamsSent outs ])
                 , counterexample "a RESET_STREAM's final size: what was sent" (conjoin [ n === M.findWithDefault 0 s ends | (s, _, n) <- resetsSent outs ])
-                , counterexample "stream 7 named only once admitted" (mAdmitted m1 || null (naming 7 outs)) ]
+                , counterexample "stream 7 named only once admitted" (mAdmitted m1 || null (naming 7 outs))
+                , counterexample "a stream freed leaves nothing naming it"
+                    (conjoin [ counterexample (show (s, ms)) (any (`elem` ["cSends", "cStreams"]) ms || null ms)
+                             | s <- sending, let ms = connMentions s c' ])
+                , counterexample "the client's streams freed only once released, their end sent"
+                    (conjoin [ counterexample (show s) (s `elem` mReleased m1 && s `elem` (mFinSent m2 ++ mResets m2)) | s <- freedNow ])
+                , counterexample "no released stream left unfreed once its end is acknowledged and the client's ended"
+                    (conjoin [ counterexample (show s) (isFreed s c') | s <- mReleased m2, s `elem` mAckedEnds m2, s /= 8 || mPeerEnded m2 ])
+                , counterexample "MAX_STREAMS: bidirectional only, the initial limit and one a stream freed"
+                    (conjoin [ counterexample (show (k, n)) (k == Bidirectional && n == bidiLimit + fromIntegral (length freedNow))
+                             | (k, n) <- take 1 (reverse (maxStreamsSent outs)) ]) ]
           -- answers to sends made in earlier steps
           late = any (`elem` mWaiting m1) (map fst (writables outs)) && null [ () | StreamSend {} <- inputs ]
       in (m2, p, outs, late)

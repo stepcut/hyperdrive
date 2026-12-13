@@ -303,9 +303,12 @@ data Input
   | StreamSend StreamId [ByteString] Bool        -- fin
   | StreamConsumed StreamId Int                  -- credit given back as the handler reads (D6)
   | StreamRelease StreamId
-      -- exactly once per peer-initiated stream: when its handler
-      -- returns, or when HTTP/3 refuses or abandons it without one
-      -- (Missing 2; third review CONCERN 2)
+      -- exactly once per peer bidirectional stream (R9: unidirectional
+      -- streams get none), when its handler returns or HTTP/3 refuses
+      -- it, after our response ended (a fin or StreamReset); HTTP/3
+      -- sends StopSending first if the body is unread (part 3c). The
+      -- stream is freed once both parts are terminal, and MAX_STREAMS
+      -- rises (Missing 2; third review CONCERN 2)
   | StreamReset StreamId ErrorCode               -- our RESET_STREAM: what is held dropped; may open our next stream (R10)
   | StopSending StreamId ErrorCode               -- the application reads no more: credit back, the frame
                                                  -- unless all arrived or the peer reset (R2, part 3b-ii)
@@ -336,6 +339,9 @@ data Misuse
   | ServerBidirectional StreamId                 -- a server's own bidirectional stream (RFC 9114 §6.1)
   | BeforeHandshake StreamId                     -- our stream before `TlsDone`: the peer's limits unknown
   | CodeTooLarge ErrorCode                       -- past 2^62 - 1: no frame carries it
+  | NotReleasable StreamId                       -- StreamRelease for ours or the peer's unidirectional stream (3c)
+  | ReleasedTwice StreamId                       -- a second StreamRelease
+  | ReleasedOpen StreamId                        -- StreamRelease before our sending part ended
   deriving (Eq, Show)
 
 data StreamKind = Bidirectional | Unidirectional deriving (Eq, Ord, Show)

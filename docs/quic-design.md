@@ -5816,7 +5816,13 @@ gaps, five nits; all taken.
   burst of 1,000, 100 a second) would nearly empty, two would close an
   honest connection. HTTP/2's C10 did not count frames on closed
   streams for the same reason, and all eleven surveyed stacks ignore
-  them. Ignored, not charged, no final size kept.
+  them. Ignored, not charged, no final size kept. (Reworded in part 3c,
+  after its survey: the 870 frames are a worst case, a peer that resends
+  everything on a PTO. RFC 9002 Section 6.2.4 sends one or two probe
+  datagrams, and our ACK of a probe covers the packets before it, so
+  one lost ACK usually costs a packet or two of frames a PTO. Charging
+  them would still close an honest connection on a bad path, and
+  nothing on an open stream is charged either; the decision stands.)
 - **R2. One rule for credit an application can no longer consume.**
   D6 returns connection credit as the application consumes. When it no
   longer can (RESET_STREAM received, `StreamRelease`, our `StopSending`,
@@ -5880,6 +5886,9 @@ gaps, five nits; all taken.
   frames only to open a stream at once when its application asks
   (`QUIC_STREAM_START_FLAG_IMMEDIATE`, `stream.c:352`,
   `stream_send.c:830-843`), which opens and so is not charged.
+  (Amended in part 3c: no empty frame is charged. One costs as much as
+  a duplicate, which is free, and msquic's opening frame, resent after
+  a lost ACK, arrives for an open stream; the rest of R7 stands.)
 - **R8. MAX_STREAM_DATA only in Recv** (901-902): once the final size is
   known none goes out; MAX_DATA still does.
 - **R9. Unidirectional streams get no `StreamRelease`** (amends missing
@@ -6009,9 +6018,8 @@ to earlier decisions:
     when known rather than the largest offset (the same number);
   - an empty frame without fin moves nothing (R7), but is still checked
     against the limit: past it, FLOW_CONTROL_ERROR, as in quiche (its
-    offset claims data the limit forbids). `gotNothing` is true for
-    every such frame; R7 charges only one on a stream open before it,
-    at or below the largest offset, which 3c tells apart;
+    offset claims data the limit forbids). (3a's `gotNothing`, kept
+    for R7's charge, went in 3c with the charge.)
   - credit (R2, R8): `recvConsumed` gives connection credit back and a
     new MAX_STREAM_DATA at half the window, only while the final size
     is unknown; `recvStop` and a reset give back everything up to the
@@ -6926,3 +6934,102 @@ the five open questions as recommended:
 
 **Not in 3c:** retransmission of any frame (step 4); the budget (above);
 3d's cross-checks.
+
+### As built: part 3c, lifetime (2026-12-12)
+
+- **`Hyperdrive.QUIC.Stream`'s receiving part** gains the release
+  (`recvRelease`: stopped as by `recvStop`, and marked released, a flag
+  apart from `rStopped`, F2), `recvReleased`, and `recvEnded`, the
+  terminal test (the final size known and every octet up to it
+  credited back). R7's `gotNothing` goes with the charge it was kept
+  for (decision 5; R7 and 3a's as-built amended).
+- **`StreamRelease`** (now an input in `Connection.Types`; it was only
+  in the interface document): ignored once closing; `NotReleasable` for
+  a stream of ours or the peer's unidirectional stream; then by
+  `place`: not yet opened, `NotOpened`; `Gone`, `ReleasedTwice`; `Here`:
+  released already, `ReleasedTwice`; our sending part not ended (no
+  fin taken, not reset), `ReleasedOpen`; else the receiving part
+  released (R2's credit at once, later octets' on arrival, no
+  `StreamData`, `StreamConsumed` ignored), and the stream freed if both
+  parts are already terminal. No frame. A `StreamReset` after it is
+  taken (F11); a `StopSending` after it is ignored.
+- **Freeing (`freeIfEnded`):** each part the stream has is terminal (a
+  sending part at "Data Recvd" or "Reset Recvd", a receiving part by
+  `recvEnded`), and a peer's bidirectional stream released. Checked
+  after `StreamConsumed`, `StreamRelease` and our `StopSending`, after
+  each STREAM and RESET_STREAM frame (so a later frame in the same
+  packet finds the stream gone), and for each stream an ACK reaches.
+  Not after our `StreamReset` or the peer's STOP_SENDING, a deviation
+  from the plan's list: a reset part is terminal only at its ACK, which
+  the ACK path checks. A peer's unidirectional stream is ended at the
+  delivery of its fin: what was not consumed is credited at once (R9).
+  `forgetStream` deletes the stream from every table and set and
+  subtracts what it held, unconditionally (F12); a peer's stream freed
+  raises `cPeerFreed` for its kind.
+- **MAX_STREAMS:** `cPeerLimit`, the limit sent (our parameters
+  first); the newest is `min (initial + freed) 2^60`, owed while above
+  the sent one (F1); one frame a kind a packet, after MAX_STREAM_DATA;
+  `CarriedMaxStreams` carries the value it sent (a deviation: the plan
+  named only the kind; `settle` sets the sent limit from it).
+  STREAM_LIMIT_ERROR is checked against the limit sent. Both roles.
+- **No nuisance budget** (decision 1); R1's reason reworded to RFC
+  9002's probe bound; R7's empty-frame charge dropped.
+- **Duvet:** citations for 3.2's terminal states, 3.4, 4.4, 4.6 (closing
+  streams raise the limit; the MUST NOT wait), 19.11 (the limit
+  includes closed streams; STREAM_LIMIT_ERROR); and an exception for
+  4.5's "even after a stream is closed" SHOULD: followed while a stream
+  is kept, not once it is freed (R1; 4.5's own licence; none of the
+  surveyed stacks keeps the final size after freeing).
+- **For the tests:** `connMentions sid` (the tables and sets naming a
+  stream) replaces `connForget`, and `ctlGone` became `lifeGone` on
+  streams really freed.
+- **For step 7 (to the lists in 3b-i's and 3b-ii's as-built):**
+  - `StreamRelease` only when the handler has returned; the response
+    ended first; `StopSending` with H3_NO_ERROR before it whenever the
+    body is unread (F4: a released part never raises MAX_STREAM_DATA,
+    so an uploading client would stall). RFC 9000 Section 3.5's SHOULD
+    is met by that `StopSending`: the core relies on step 7 for it.
+  - A released stream can still produce `StreamStopSending` (the
+    peer's STOP_SENDING before our fin is acknowledged),
+    `StreamResetByPeer` (the peer's reset while the body was still
+    arriving) and `StreamAcknowledged`, until it is freed; the driver's
+    branch for a stream it has finished with takes them deliberately
+    (Fable's build review, finding 3).
+- **Tests** (all pass: 288 in the core suite, 39 in the shell's): a
+  new group, "streams: lifetime", of 10: freeing in every order
+  (release before or after the ACK, unconsumed, after the peer's
+  STOP_SENDING, R15's suppressed reset, `StreamConsumed` after a
+  release); a stopped or released part kept until its final size is
+  known, then freed with all its credit; a release with the body
+  unread (connection credit, no MAX_STREAM_DATA, no data, a later
+  `StopSending` silent); the peer's unidirectional streams (at the
+  fin, by an empty fin, by a RESET_STREAM alone, data missing, a
+  STOP_SENDING owed and never sent once freed); ours in both roles;
+  the misuse in its order; a reset after a release; frames and inputs
+  for freed streams in both roles, the frames after a freeing ACK in
+  the same packet included; MAX_STREAMS (several frees in one frame,
+  both kinds in one packet, the limit as sent, the cap with every frame
+  decodable, the client role); rapid reset, both kinds. The model
+  (`ctlModel`) gains releases, the client ending stream 8 (a fin or a
+  reset) and opening new streams up to the limit sent, with: a freed
+  stream named by nothing; the client's streams freed only once
+  released with their end sent; no released stream left unfreed once
+  its end is acknowledged and the client's has arrived; MAX_STREAMS
+  bidirectional only and equal to the initial limit plus the streams
+  freed; and at the end every stream stopped, all credit back.
+  Releases diluted the large sends until DATA_BLOCKED's coverage sat
+  at its threshold and `checkCoverage` ran 25,600 cases (the suite took
+  87 s); the large send's weight was raised, and the suite takes about
+  5 s again.
+- **Mutants:** 42 new, all caught; 5 earlier ones re-anchored and
+  caught again (589 in all), among them the two deferred from 3b-i
+  (`sendAcked`'s fin flag) and 3b-ii (`CarriedReset` to "Reset
+  Recvd"), now reachable. `forgetStream`'s deletions are listed for the
+  two tables and `cStopDue`; the other seven (`cSchedule`, `cWaiting`,
+  `cResetDue`, `cStreamBlockedDue`, `cStreamDataDue`, and the `cHeld`
+  and `cStreamPieces` subtractions) are equivalent: every path leaves
+  them empty or zero for a terminal stream, and are kept against a
+  future caller. Not listed because they hang the send loop: MAX_STREAMS
+  never settled, or owed at the limit sent (`>=`). `streamRelease`'s
+  update is spelt apart from `stopSending`'s like lines (`now`,
+  `misuse $`) to keep the anchors unique.

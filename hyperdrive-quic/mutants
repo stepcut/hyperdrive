@@ -1573,8 +1573,8 @@ why: the stream's data limit one octet loose (RFC 9000 Section 4.1)
 + | end > rLimit r + 1 = Left FlowControl
 
 why: an empty frame without fin moves the largest offset (R7)
-- | B.null d, not fin = Right (Received B.empty False 0 0 True, r)
-+ | False = Right (Received B.empty False 0 0 True, r)
+- | B.null d, not fin = Right (Received B.empty False 0 0, r)
++ | False = Right (Received B.empty False 0 0, r)
 
 why: data held and delivered as slices of the packet's plaintext, not copies (Q3, space-leak review L-4)
 - M.insert o (B.copy b)
@@ -2295,5 +2295,179 @@ why: a second STOP_SENDING resets again
 + Just s | not (St.sendDone s) ->
 
 why: our STOP_SENDING gives no credit back
-- modify $ \c' -> creditBack credit c'
-+ modify $ \c' -> id c'
+- modify $ \c' -> freeIfEnded sid $ creditBack credit c'
++ modify $ \c' -> freeIfEnded sid $ id c'
+
+# Part 3c: lifetime
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: a receiving part terminal once its size is known, before it is all credited
+- recvEnded r = rFinal r == Just (rCredited r)
++ recvEnded r = isJust (rFinal r)
+
+why: terminal by what was delivered, so never after a stop
+- recvEnded r = rFinal r == Just (rCredited r)
++ recvEnded r = rFinal r == Just (rDelivered r)
+
+why: the release not marked
+- recvRelease r = let (credit, r') = recvStop r in (credit, r' { rReleased = True })
++ recvRelease r = recvStop r
+
+why: a stop taken for a release
+- recvReleased = rReleased
++ recvReleased = rStopped
+
+why: the fin's acknowledgement not kept, so a stream is never done (3b-i's deferred mutant)
+- s = if fin then s0 { sFinAcked = True } else s0
++ s = s0
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: the peer's unidirectional stream released
+- if ourStream c sid || St.isUnidirectional sid then misuse (NotReleasable (StreamId sid))
++ if ourStream c sid then misuse (NotReleasable (StreamId sid))
+
+why: a stream of ours released
+- if ourStream c sid || St.isUnidirectional sid then misuse (NotReleasable (StreamId sid))
++ if St.isUnidirectional sid then misuse (NotReleasable (StreamId sid))
+
+why: a second release, not yet freed, taken
+- | St.recvReleased r -> misuse (ReleasedTwice (StreamId sid))
++ | False -> misuse (ReleasedTwice (StreamId sid))
+
+why: a release after our reset refused
+- | not (St.sendFin s || isJust (St.sendResetCode s)) -> misuse (ReleasedOpen (StreamId sid))
++ | not (St.sendFin s) -> misuse (ReleasedOpen (StreamId sid))
+
+why: a release before our sending part ended taken
+- | not (St.sendFin s || isJust (St.sendResetCode s)) -> misuse (ReleasedOpen (StreamId sid))
++ | False -> misuse (ReleasedOpen (StreamId sid))
+
+why: a release of a stream not opened ignored
+- _ -> misuse $ NotOpened (StreamId sid)
++ _ -> pure ()
+
+why: a release of a freed stream ignored
+- Gone -> misuse (ReleasedTwice (StreamId sid))
++ Gone -> pure ()
+
+why: the release gives no credit back
+- modify $ \now -> freeIfEnded sid $ creditBack credit now
++ modify $ \now -> freeIfEnded sid $ id now
+
+why: a stream already ended not freed at its release
+- modify $ \now -> freeIfEnded sid $ creditBack credit now
++ modify $ \now -> creditBack credit now
+
+why: a stream ended by our StopSending not freed
+- modify $ \c' -> freeIfEnded sid $ creditBack credit c'
++ modify $ \c' -> creditBack credit c'
+
+why: a stream ended by the application's consumption not freed
+- modify (\c' -> freeIfEnded sid (creditBack credit c'
++ modify (\c' -> id (creditBack credit c'
+
+why: a peer's bidirectional stream freed without its release
+- released = ourStream c sid || St.isUnidirectional sid || maybe False St.recvReleased receiving
++ released = True
+
+why: a peer's unidirectional stream waits for a release it never gets
+- released = ourStream c sid || St.isUnidirectional sid || maybe False St.recvReleased receiving
++ released = ourStream c sid || maybe False St.recvReleased receiving
+
+why: our bidirectional stream waits for a release it never gets
+- released = ourStream c sid || St.isUnidirectional sid || maybe False St.recvReleased receiving
++ released = St.isUnidirectional sid || maybe False St.recvReleased receiving
+
+why: freed with its receiving part not terminal
+- && all St.recvEnded receiving && all (\s -> St.sendDone s || St.sendResetRecvd s) sending
++ && all (\s -> St.sendDone s || St.sendResetRecvd s) sending
+
+why: freed before our fin or reset is acknowledged
+- && all St.recvEnded receiving && all (\s -> St.sendDone s || St.sendResetRecvd s) sending
++ && all St.recvEnded receiving
+
+why: a reset part never terminal
+- && all St.recvEnded receiving && all (\s -> St.sendDone s || St.sendResetRecvd s) sending
++ && all St.recvEnded receiving && all St.sendDone sending
+
+why: a finished part never terminal
+- && all St.recvEnded receiving && all (\s -> St.sendDone s || St.sendResetRecvd s) sending
++ && all St.recvEnded receiving && all St.sendResetRecvd sending
+
+why: a stream already freed counted again
+- ended = (isJust receiving || isJust sending) && released
++ ended = released
+
+why: our streams counted as the peer's freed
+- { cPeerFreed = if ourStream c sid then cPeerFreed c else setKind k (byKind k (cPeerFreed c) + 1) (cPeerFreed c) }
++ { cPeerFreed = setKind k (byKind k (cPeerFreed c) + 1) (cPeerFreed c) }
+
+why: the kinds swapped in setKind
+- setKind k x (b, u) = if k == Bidirectional then (x, u) else (b, x)
++ setKind k x (b, u) = if k == Bidirectional then (b, x) else (x, u)
+
+why: forgetStream leaves the sending part
+- { cSends = M.delete sid (cSends c), cStreams = M.delete sid (cStreams c)
++ { cSends = cSends c, cStreams = M.delete sid (cStreams c)
+
+why: forgetStream leaves the receiving part
+- { cSends = M.delete sid (cSends c), cStreams = M.delete sid (cStreams c)
++ { cSends = M.delete sid (cSends c), cStreams = cStreams c
+
+why: forgetStream leaves an owed STOP_SENDING
+- , cResetDue = Set.delete sid (cResetDue c), cStopDue = M.delete sid (cStopDue c)
++ , cResetDue = Set.delete sid (cResetDue c), cStopDue = cStopDue c
+
+why: the limit past 2^60
+- peerLimitNewest c k = min F.maxStreamCount (initial + byKind k (cPeerFreed c))
++ peerLimitNewest c k = initial + byKind k (cPeerFreed c)
+
+why: the newest limit never rises
+- peerLimitNewest c k = min F.maxStreamCount (initial + byKind k (cPeerFreed c))
++ peerLimitNewest c k = min F.maxStreamCount initial
+
+why: STREAM_LIMIT_ERROR against the initial limit, not the one sent
+- limit = byKind (kindOf sid) (cPeerLimit c)
++ limit = byKind (kindOf sid) (tpInitialMaxStreamsBidi params, tpInitialMaxStreamsUni params)
+
+why: STREAM_LIMIT_ERROR against the limit owed, not yet sent
+- limit = byKind (kindOf sid) (cPeerLimit c)
++ limit = peerLimitNewest c (kindOf sid)
+
+why: a peer's unidirectional stream not ended at its fin
+- (ended, r'') = if St.isUnidirectional sid && St.gotFin got then St.recvStop r' else (0, r')
++ (ended, r'') = (0, r')
+
+why: a peer's unidirectional stream stopped at its first data
+- (ended, r'') = if St.isUnidirectional sid && St.gotFin got then St.recvStop r' else (0, r')
++ (ended, r'') = if St.isUnidirectional sid then St.recvStop r' else (0, r')
+
+why: the unidirectional stream's credit not given at its end
+- Right (creditBack (St.gotCredit got + ended) (sizeKnown sid r'' pieces), outs ++ delivered)
++ Right (creditBack (St.gotCredit got) (sizeKnown sid r'' pieces), outs ++ delivered)
+
+why: a STREAM frame never frees
+- F.Stream sid off d fin -> streamFrame 0x08 sid c >>= \(c', outs) -> freeing sid (streamData sid off d fin c' outs)
++ F.Stream sid off d fin -> streamFrame 0x08 sid c >>= \(c', outs) -> streamData sid off d fin c' outs
+
+why: a RESET_STREAM frame never frees
+- F.ResetStream sid e size -> streamFrame 0x04 sid c >>= \(c', outs) -> freeing sid (streamReset sid e size c' outs)
++ F.ResetStream sid e size -> streamFrame 0x04 sid c >>= \(c', outs) -> streamReset sid e size c' outs
+
+why: an ACK never frees
+- (c2, writable) = answerWaiting (foldr freeIfEnded c1 (Set.toAscList touched))
++ (c2, writable) = answerWaiting c1
+
+why: the ACK of a RESET_STREAM alone never frees
+- touched = Set.fromList ([ sid | S.CarriedStream sid _ _ _ <- ranges ] ++ [ sid | S.CarriedReset sid <- ranges ])
++ touched = Set.fromList [ sid | S.CarriedStream sid _ _ _ <- ranges ]
+
+why: a RESET_STREAM's ACK does not reach "Reset Recvd" (3b-ii's deferred mutant)
+- (c { cSends = M.insert sid (St.sendResetAcked s) (cSends c) }, fr)
++ (c { cSends = M.insert sid s (cSends c) }, fr)
+
+why: MAX_STREAMS never sent
+- | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, n > byKind k (cPeerLimit c) ]
++ | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, False ]
