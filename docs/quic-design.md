@@ -6687,3 +6687,242 @@ detected from state, not from the stream pass (F3).**
   ACK arrives it has gone (`ctlBlocked` asserts "not again"). It goes
   alone in a step only when nothing could be sent in the data's step
   (finding 8).
+
+### Plan: part 3c, lifetime (2026-12-12; revised after Fable's review)
+
+What 3c adds: `StreamRelease`, streams freed, and MAX_STREAMS sent as
+they are. What the step 3 plan also put here, the nuisance budget for
+stream frames, is left out (decision 1 below), after a survey of
+fourteen stacks (`~/src/quic-survey/notes/step3c-survey.md`, S1-S5).
+Fable reviewed the first draft (`~/src/quic-survey/fable-step3c-plan-review.md`,
+findings 1-13); each is taken below, marked F1-F13.
+
+**Decided already, and built on:**
+- **When a stream is freed** (missing decision 2, R9): a peer's
+  bidirectional stream once `StreamRelease` has come and both parts are
+  terminal; a peer's unidirectional stream once its receiving part is
+  terminal, with R2's credit, and no `StreamRelease`.
+- **MAX_STREAMS** (open question 2): for each freed peer stream, the
+  limit of its kind rises by one; one frame a kind a packet, carrying
+  the newest limit.
+- **Frames for a freed stream** (R1): ignored, not charged, no final
+  size kept. Built in 3b-ii as `place`'s `Gone`.
+
+**The survey (S1-S5), in short:**
+- No stack charges a frame on an open stream that changes nothing
+  (duplicate data, repeated BLOCKED, MAX_* that do not raise, repeated
+  STOP_SENDING or RESET_STREAM, empty frames); no advisory concerns
+  floods of them. Only ngtcp2 has a transport budget (10,000, then 330
+  a second; INTERNAL_ERROR), and it charges frames for closed streams
+  and useless CRYPTO, nothing on a live stream.
+- Rapid reset: credit waits for the application in quinn with h3,
+  kazu, haproxy, lsquic and s2n; quiche, neqo, ngtcp2 and msquic free a
+  reset stream on transport state alone (this corrects step3-survey's
+  Q2 for quiche and neqo); quic-go's http3 releases when a handler
+  starts. Only s2n rate-limits the refill. No HTTP/3 stack charges
+  resets, and no HTTP/3 rapid-reset advisory was found.
+- With our rule, an attacker gets at most 100 live handlers and about
+  100 new bidirectional streams a round trip, and none while it
+  withholds ACKs: a release needs our sending part ended, and both ways
+  of ending it (a fin, a reset) reach a terminal state only at an ACK
+  (F10). The peer's unidirectional streams churn without a release (a
+  RESET_STREAM as the first frame frees the stream at once and owes a
+  MAX_STREAMS): 8 a round trip, each a map insert and delete and one
+  frame, bounded by the same round trip.
+- R1's figure (about 870 frames after one lost ACK) is a worst case: a
+  PTO sends one or two probe datagrams, and our ACK of a probe also
+  covers the packets before it, so one lost ACK costs a packet or two of
+  frames a PTO.
+
+  = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.4
+  # An endpoint
+  # MAY send up to two full-sized datagrams containing ack-eliciting
+  # packets to avoid an expensive consecutive PTO expiration due to a
+  # single lost datagram or to transmit data from multiple packet number
+  # spaces.
+
+**What 3c builds:**
+
+1. **`StreamRelease sid`** (already in the interface; its comment
+   amended for R9: a peer's bidirectional stream only). The handler is
+   done with the stream.
+   - **Checks, in order (F3):** ignored once closing (`unlessClosing`,
+     so the as-built's "four stream inputs" become five); a stream of
+     ours or a peer's unidirectional stream, `NotReleasable`; then
+     `place`: not yet opened (`Next`, `Beyond`), `NotOpened`; `Gone`
+     (a freed peer bidirectional stream is always one released),
+     `ReleasedTwice`; `Here`: released already, `ReleasedTwice`; its
+     sending part not ended (no fin taken, not reset), `ReleasedOpen`;
+     else released. `oursMisuse` does not apply: the stream is the
+     peer's.
+   - **Released (F2):** a new flag in the receiving part (`rReleased`,
+     `recvRelease`), separate from `rStopped`, since a release after
+     our `StopSending` is legal and must still be told from a second
+     release. The receiving part is then stopped as our `StopSending`
+     leaves it (R2): no more `StreamData`, `StreamConsumed` ignored,
+     the credit for everything received and not consumed back at once,
+     and each later octet's on arrival until the final size is known.
+   - **No frame from the release (decision 3):** HTTP/3 sends
+     `StopSending` with H3_NO_ERROR before it, whenever the body is
+     unread (step 7, F4). A `StopSending` after the release is ignored
+     (the part is stopped already), so the order matters; a test pins
+     it. RFC 9000 Section 3.5's SHOULD is met by that `StopSending`,
+     cited where it is sent.
+   - **Our sending part after a release (F11):** a `StreamSend` is
+     `SentAfterEnd` as before (the part has ended); a `StreamReset` in
+     "Data Sent" is allowed and resets the part, as before a release:
+     HTTP/3's abort path may run after its done path on a cancelled
+     handler. It only hastens the free.
+   - The stream is freed once both parts are terminal (item 2), at
+     once if they already are.
+2. **Terminal parts, and freeing:**
+   - A sending part is terminal at "Data Recvd" (`sendDone`) or "Reset
+     Recvd" (`sendResetRecvd`), both built in 3b.
+   - A receiving part is terminal when its final size is known and
+     every octet up to it is credited back to the connection
+     (`recvFinal r == Just (recvCredited r)`): consumed after the fin
+     ("Data Read"), reset by the peer ("Reset Read"), or released or
+     stopped with the final size since learned. A reset the peer sends
+     after everything was delivered (R15, not told) changes nothing:
+     the part is terminal once the delivered data is consumed or the
+     stream released (F7). A stopped part whose final size is unknown
+     is not terminal: octets still to come must be counted against
+     MAX_DATA (4.5's MUST), and once freed they would be ignored.
+   - A peer's unidirectional stream: at the end of its data or its
+     reset, R2's credit for what was not consumed at once (R9; not
+     built in 3a), and so terminal.
+   - Freed: a peer's bidirectional stream released with both parts
+     terminal; a peer's unidirectional stream with its receiving part
+     terminal; our bidirectional stream with both parts terminal; our
+     unidirectional stream with its sending part terminal. Our streams
+     need no release: the application ends their receiving part by
+     consuming or by `StopSending`.
+   - **When (F7):** checked for the stream concerned after each input
+     and after each frame that can make a part terminal
+     (`StreamConsumed`, `StreamRelease`, `StopSending`, `StreamReset`;
+     STREAM, RESET_STREAM and STOP_SENDING frames; each stream an ACK
+     reaches in `streamsAcked`), not once at the packet's end: a later
+     frame in the same packet then finds the stream `Gone`, as it
+     would in the next packet.
+   - **`forgetStream sid`** (3b-ii's finding 3): out of `cSends`,
+     `cStreams`, `cSchedule`, `cWaiting`, `cResetDue`, `cStopDue`,
+     `cStreamBlockedDue` and `cStreamDataDue`; its `sendHeld` out of
+     `cHeld` and its `recvPieces` out of `cStreamPieces`,
+     unconditionally (both 0 at terminal, so a mutant or a later caller
+     that frees early cannot leak them) (F12). The tests' `connForget`
+     goes; `ctlGone` is rebuilt on streams really freed.
+   - A packet's records naming a freed stream are ignored at its ACK,
+     and by step 4 at its loss.
+3. **MAX_STREAMS:**
+   - `cPeerLimit` by kind, the limit we have *sent*: the
+     `initial_max_streams_*` first. `cPeerFreed` by kind, the peer's
+     streams freed (ours never counted). The newest limit is
+     `min (initial + freed) 2^60`; a frame is owed while the newest
+     limit is above the sent one (F1: the cap in the comparison too,
+     or at the cap a frame would be owed in every packet).
+   - STREAM_LIMIT_ERROR is checked against the limit sent, not the
+     newest: 19.11's MUST is about what was permitted.
+   - Sent as a control frame (after MAX_STREAM_DATA, before
+     RESET_STREAM), recorded as `CarriedMaxStreams kind`, settled by
+     `settle` (the sent limit becomes the value the frame carried).
+   - No output: the peer's limit concerns only the core. Both roles.
+4. **No nuisance budget in 3c** (decision 1). R7's charge for an empty
+   STREAM frame without a fin is dropped (decision 5), and with it
+   `gotNothing` and R7's comments about the charge (F8). The bucket is
+   built with its first charge, which at a server is HTTP/3's (step 7:
+   nghttp3's list in S1 is a model, unknown unidirectional types, a
+   repeated GOAWAY or MAX_PUSH_ID, unknown frame types, and C10's reset
+   before our response ended, for parity). Q9's CRYPTO charge reaches
+   only a client (a retransmitted NewSessionTicket): a server discards
+   its Handshake keys at confirmation and refuses 1-RTT CRYPTO once TLS
+   is freed (F9).
+5. **R1's reason reworded** to the RFC 9002 bound above; the decision
+   is unchanged.
+
+**Interface (decision 4):** no new inputs or outputs. `Misuse` gains
+`NotReleasable StreamId` (ours, or a peer's unidirectional stream),
+`ReleasedTwice StreamId` and `ReleasedOpen StreamId` (its sending part
+not ended). `quic-interface.hs`'s `StreamRelease` comment amended.
+
+**For step 7 (to the lists in 3b-i's and 3b-ii's as-built):**
+- `StreamRelease` only when the handler has returned, never when it
+  starts (quic-go's http3 does the latter, so a handler that carries on
+  after a reset holds no slot); the response ended first, by a fin or
+  `StreamReset`.
+- Whenever the handler returns with the request body unread (its final
+  size unknown, or known and not all consumed), HTTP/3 MUST send
+  `StopSending` with H3_NO_ERROR (RFC 9114 Section 4.1) before
+  `StreamRelease` (F4). A released part never raises MAX_STREAM_DATA
+  again, so without it a client still uploading stalls at its stream
+  window until the idle timeout; a `StopSending` after the release is
+  ignored.
+- Optional there: charge a client's RESET_STREAM or STOP_SENDING
+  (H3_REQUEST_CANCELLED) before our response ended, once a stream, as
+  HTTP/2's C10, closing with H3_EXCESSIVE_LOAD (RFC 9114 Section 10.5).
+  No surveyed stack does it; it is for parity, not safety.
+
+**For step 4 (F13):** MAX_STREAMS lost is re-emitted at the newest
+limit (`cPeerLimit`'s rule); a lost RESET_STREAM delays the stream's
+free to its retransmission's ACK; a lost fin likewise.
+
+**Decided by the user (2026-12-12):** Fable's findings 1-13 taken, and
+the five open questions as recommended:
+1. **No budget for stream frames in 3c;** the bucket with its first
+   charge (above).
+2. **A release with the sending part not ended is misuse**
+   (`ReleasedOpen`): the driver's bug is found at once, where waiting
+   would leak the slot silently.
+3. **No frame from the core at a release;** HTTP/3 sends `StopSending`
+   first (step 7's MUST, F4).
+4. **The misuse names** `NotReleasable`, `ReleasedTwice`,
+   `ReleasedOpen`.
+5. **R7's empty-frame charge dropped:** it costs as much as a
+   duplicate, which is free, and msquic's empty opening frame, resent
+   after a lost ACK, would be charged.
+
+**Tests:**
+- Unit: each way a part becomes terminal and each way a stream is
+  freed, both roles; a stopped part with its final size unknown not
+  freed, then freed when the fin or reset brings it; release with the
+  final size unknown, then data: credited to the connection, no
+  MAX_STREAM_DATA, no `StreamData` (F4); `StopSending` after a release
+  sends nothing (F4); a release on an ended stream freeing at once;
+  release before the fin's ACK, and after the peer's STOP_SENDING
+  (F5); R15's suppressed reset, then release (F5); `StreamConsumed`
+  after a release or a unidirectional stream's end ignored (F5);
+  `StreamReset` after a release (F11); `StreamRelease`'s misuse cases
+  in their order, closing included (F3).
+- Freed streams (F5): frames of each kind on a stream really freed,
+  both roles (`ctlGone` rebuilt); the ACK of a freed stream's ranges
+  and RESET_STREAM ignored; a peer's unidirectional stream opened by a
+  RESET_STREAM alone, freed at once, with MAX_STREAMS owed.
+- MAX_STREAMS: one a kind a packet with the newest limit after several
+  frees in a step; not sent before a free; a stream above the sent
+  limit with a raise owed is STREAM_LIMIT_ERROR; at the 2^60 cap no
+  frame owed (F1); the client role (F5).
+- Rapid reset: a peer opening 100 streams and resetting them with no
+  release: the 101st is STREAM_LIMIT_ERROR, no MAX_STREAMS; then each
+  ended by our fin or reset and released: freed only at the ACK, and
+  MAX_STREAMS then (F10); unidirectional churn bounded by 8 (F10).
+- `forgetStream` leaves no set naming the stream (a property over the
+  model's end state).
+- The model (ctlModel's, extended): releases, frees, MAX_STREAMS, new
+  peer streams; invariants each step: the sent MAX_STREAMS at most
+  initial + freed, and equal once the owed frame has gone; credit
+  returned equals the final sizes of the ended streams, credits given
+  back at once included (F5); no stream freed that is not terminal; no
+  terminal, released stream left unfreed; the peer's open streams never
+  above the sent limit.
+- **Mutants (F6):** each check, and by name: the two deferred from
+  earlier parts (`sendAcked`'s fin flag, 3b-i; `CarriedReset` taking
+  the part to "Reset Recvd", 3b-ii), now reachable; the limit check
+  left on the initial parameter; `cPeerFreed` counting our streams;
+  the kinds swapped in `setKind`; the cap dropped from the owed test;
+  each set `forgetStream` clears; the credit back at a release and at a
+  unidirectional stream's end; the released flag; `ReleasedOpen`'s
+  condition; each terminal condition.
+- Duvet citations for 3.2-3.3's terminal states, 4.4, 4.5, 4.6 and
+  19.11.
+
+**Not in 3c:** retransmission of any frame (step 4); the budget (above);
+3d's cross-checks.
