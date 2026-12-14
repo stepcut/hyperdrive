@@ -7101,3 +7101,315 @@ the tests don't take. It made five findings:
    application's receipt of the signal; the code ends the part at the
    frame, and the application is told in the same step. The comment
    says so; Section 3's states don't constrain implementations.
+
+## Plan: part 3d, the cross-checks (2026-12-13; revised after Fable's review)
+
+What 3d adds: steps 3a-3c checked against something other than our own
+model, three ways, with no change to the core expected (a disagreement
+found is a finding, fixed in its own commit, or named):
+- **two shells** over the test link, a test application above each, with
+  real packet protection and the shell's reused receive buffer;
+- **ngtcp2's server** reading the same 1-RTT packets with stream frames
+  as ours (the part 6 differential, extended);
+- **aioquic** over loopback UDP, both roles: echo with uploads past the
+  window, a reset and a STOP_SENDING each way, more streams than the
+  limit.
+
+What the step 3 plan said (3d paragraph and "Parts and tests,
+revised"): the link reorders and duplicates but loses nothing, since
+nothing is resent before step 4; aioquic's windows set so uploads
+exercise MAX_STREAM_DATA both ways; `conn.c` gains the stream callbacks,
+extends credit after each delivery and streams at close; verdicts
+compared, not timing; ngtcp2's known differences named. Nothing else in
+the 3a-3c as-builts or reviews was deferred to 3d.
+
+Fable's review (`~/src/quic-survey/fable-step3d-plan-review.md`, 3 high,
+7 medium, 11 low) found the infrastructure described rightly and the
+split proportionate, but 3d-ii's comparison open to false differences
+(H1-H3, M6, M7) and two checks able to pass vacuously (M1, M2). All are
+taken below; the open questions are as Fable amended them.
+
+**What the infrastructure has, and what blocks each part:**
+- **The shell passes streams through already:** `input` takes any
+  `Input`, and every stream output reaches the caller
+  (`Shell.hs:272-279`). `StreamData` is "a copy (Q3)"
+  (`Types.hs:286`, `Stream.hs:134`), and the shell reuses one receive
+  buffer per connection, so a delivery that aliased the datagram would
+  be overwritten by the next one: the two-shell echo is the first test
+  that can see that.
+- **The link has no application** (`Harness.hs`): `flush` delivers
+  until quiet with no hook between deliveries, and stops at 300
+  deliveries (`Harness.hs:457`); a 256 KiB echo is about 450 datagrams.
+  `Setup` has no field for the windows (`Harness.hs:116-129`).
+- **ngtcp2's server allows no streams:** `hdqc_new` leaves
+  `ngtcp2_transport_params_default`'s zeros for every `initial_max_*`
+  (ngtcp2 1.23.0 `lib/ngtcp2_transport_params.c:35-60`). It must take
+  ours. The client's parameters stay zero: the servers only receive,
+  answer and end their side.
+- **ngtcp2's application is absent:** no `recv_stream_data`,
+  `stream_close` or `stream_reset` callbacks (`conn.c:175-187`). Its
+  MAX_STREAMS is the application's (`ngtcp2_conn_extend_max_streams_*`,
+  `ngtcp2.h:5473`; the header's "automatic increase" for streams never
+  opened has no code in 1.23.0, so +1 per `stream_close` is not
+  doubled: the first run confirms), its credit too
+  (`ngtcp2_conn_extend_max_stream_offset`, `_max_offset`,
+  `ngtcp2.h:5447-5458`).
+- **aioquic's peer has no streams:** `scripts/aioquic-peer` handshakes,
+  closes, idles and updates keys. The driver (`interop/Driver.hs`)
+  records outputs but has no application hook (`entryPoint`, 425-472),
+  and sets no socket options (287-288). Runs end at 12 (and 7b), so
+  streams start at run 13.
+- **Loss over loopback, with nothing resent (a real risk):** aioquic
+  doubles a limit once more than half is used, on receipt, not on its
+  application's reads (`aioquic/quic/connection.py` 3296-3297, 3585-3589,
+  2142, 2277; aioquic 1.3.0). Its MAX_DATA raises come 64, 128, 256 KiB
+  apart, and our echo sends all the credit lets go in one step, so a
+  burst of ours can reach 128-256 KiB, past the 208 KiB default receive
+  buffer (M4). A lost packet of ours, stream data or credit alike, is
+  never resent and stalls the run.
+
+**3d-i: two shells.** `hyperdrive-quic-shell/test/StreamShellTests.hs`,
+`App.hs` (both new) and `Harness.hs`.
+- **`Harness`:** `flushWith app bound`, `flush = flushWith noApp 300`;
+  the application sees each side's new outputs after every entry point
+  and returns inputs, fed at once (each recorded as an entry point, so
+  the link's invariants cover them). `Setup` gains the transport
+  parameters of each side (windows and stream limits).
+- **`App`** (open question 2): a pure application, `App -> Event ->
+  (App, [Input])` where an event is a batch of outputs, a tick, or a
+  command from the test (open a stream, send, consume, reset, stop).
+  Per stream it keeps what arrived, what it sent, and the room
+  `StreamWritable` gave it; it never sends past the room (R12). A peer's
+  bidirectional stream is answered as an **echo** (what arrives, sent
+  back as room allows; the fin echoed; then `StreamRelease`), a **sink**
+  (consumes, sends an empty fin, releases), or a **slow sink** (consumes
+  only on command). The harness in 3d-i and the driver in 3d-iii feed it
+  the same way.
+- **A wire invariant** (`streamLimitProblems :: Params -> Params ->
+  [Rec] -> [String]`, pure, called from `linkProblems`, so every shell
+  test checks it from now on): no STREAM frame read back reaches past the
+  receiver's limit for that stream, nor the connection's, as last sent
+  before it, and no RESET_STREAM's final size either (RFC 9000 4.5). The
+  receiver's limit for a stream: `bidi_remote` on a stream the sender
+  opened, `bidi_local` on one the receiver opened, `uni` on a
+  unidirectional one, raised by each MAX_STREAM_DATA read back from the
+  receiver's packets; the connection's `initial_max_data`, raised by
+  MAX_DATA (M2).
+  - **Its own unit test** on made-up records: one octet past the limit
+    flagged, at it not; past the initial limit but within a raise read
+    back earlier, not; a unidirectional stream at 4 KiB + 1 flagged; a
+    RESET_STREAM past the window flagged; each of the three stream
+    limits mapped (a swapped mapping fails).
+- **Tests** (each ends with `linkOk`, so the invariant holds):
+  1. the client echoes 40 streams of random sizes (0 to 200 KiB) and
+     random chunking: every octet back once and in order, every stream
+     freed at both ends (`connMentions` empty), the connection's credit
+     all back;
+  2. the same with both roles opening: the server echoing the client's
+     streams and the client echoing the server's;
+  3. **asymmetric windows** (`bidi_local`, `bidi_remote`, `uni` all
+     different on each side, and below Q9's 1 MiB room) with a slow
+     sink: on the wire, no frame past the limit, STREAM_DATA_BLOCKED
+     once per limit, and each MAX_STREAM_DATA's value consumed plus the
+     window, sent at half (D6). Not `StreamWritable`'s silence: the room
+     is ours, not the peer's (R12, F15; L8);
+  4. 250 streams opened in turn against 100: `PeerStreamLimit`, then
+     MAX_STREAMS as streams are freed, all 250 complete;
+  5. reorder and duplicate: what is queued delivered reversed, and with
+     every third datagram twice (`flushDuplicating`); the echoes exact;
+  6. a reset each way mid-transfer and a STOP_SENDING each way: the
+     codes arrive (`StreamResetByPeer`, `StreamStopSending`), the
+     STOP_SENDING answered with a reset (R4), the streams freed;
+  7. the peer's unidirectional streams: 8 at once, each with data and a
+     fin, a ninth after MAX_STREAMS.
+  Loss is excluded: nothing is dropped unless a test drops it, and none
+  does (step 4's lossy simulator).
+- **Mutants** (`hyperdrive-quic-shell/mutants`): the shell's
+  pass-throughs for `StreamData`, `StreamWritable`,
+  `StreamAcknowledged`, `StreamOpened`, `PeerStreamLimit`,
+  `StreamResetByPeer` and `StreamStopSending` dropped (L7;
+  `ProtocolMisuse` has no test that provokes it); the invariant's
+  comparison weakened by one and its two bidirectional limits swapped;
+  and a **core** mutant that sends past the peer's limit (`sendTake`
+  ignoring the stream's limit), listed with `file:
+  ../hyperdrive-quic/src/...`: `scripts/mutation-test` resolves the file
+  under the copy (line 224), but its text says only the package the
+  mutant is in is built, so the first run confirms the shell suite runs
+  against it, or the script learns to (M2).
+
+**3d-ii: against ngtcp2.** `test-ngtcp2/conn.c`, `StreamDiff.hs` beside
+`ConnDiff.hs` (sharing its runner), its `Known` entries, `Main.hs`.
+- **`conn.c`:** `hdqc_new` takes our stream parameters; callbacks
+  `recv_stream_data` (credit at once by the length, with
+  `ngtcp2_conn_extend_max_stream_offset` and `_max_offset`, as our
+  `StreamConsumed` of each `StreamData`), `stream_close`
+  (`ngtcp2_conn_extend_max_streams_bidi`/`_uni` by one for a peer's
+  stream, as our freeing), `stream_reset` and `stream_stop_sending`
+  (noted). Getters for the limits each server has sent: MAX_STREAMS
+  (`conn->remote.bidi.max_streams`, `.uni`), and the stream and
+  connection windows (`strm->rx.max_offset`, `conn->rx.max_offset`),
+  read through the internal headers as `conn.c` already does.
+- **The application's policy, the same on both (open question 3):**
+  when a peer's bidirectional stream's receiving side ends (fin
+  delivered, or reset), the server ends its sending side, by a **fin**
+  (the default: `ngtcp2_conn_writev_stream` with
+  `NGTCP2_WRITE_STREAM_FLAG_FIN` and no data in `hdqc_write`'s loop;
+  ours `StreamSend sid "" True`) or by a **reset** with code 0 (a
+  scenario flag: `ngtcp2_conn_shutdown_stream_write`; ours `StreamReset
+  sid 0`); ours then `StreamRelease`. The fin path compares "Data
+  Recvd", MAX_STREAMS after a fin's ACK, and ngtcp2's "no RESET_STREAM
+  if the fin was acknowledged" answer to STOP_SENDING (7933-7941, as R4
+  and R10) (M3). The application's inputs are fed in the step after the
+  delivery that prompts them, and each such step's packets join
+  `oursSent`, or our fin or RESET_STREAM is never acknowledged
+  (`ConnDiff.hs:132, 160` collect only packet and timeout steps; M7,
+  L11).
+- **Windows known on both sides (H1):** both servers judge flow control
+  against the limit they have sent, and raise it at different points
+  (ngtcp2 once the unsent credit passes a quarter of the window,
+  `ngtcp2_conn.c:3198-3204`, 3210-3214; ours at half). The runner reads
+  both sent limits after every step (ours from the MAX_STREAM_DATA and
+  MAX_DATA frames we sent, ngtcp2's from the getters) and the generator
+  aims offsets and final sizes relative to both: inside both, at the
+  lower, between, past both. Two scenario classes: **no consumption**
+  (the runner's callback and our application credit nothing, so both
+  windows are the initial parameters), then **consumption**, with
+  "between the two" a named known difference.
+- **The peer's events:** STREAM (to the next peer stream of a kind, to
+  **one two past the next**, which opens the lower ones (R14), an open
+  one, a freed one, one past the limit sent, one of the server's not
+  opened, the server's unidirectional; offsets as above; with and
+  without a fin; a fin that changes the final size), RESET_STREAM (final
+  size equal, smaller, larger than what arrived, past the window),
+  STOP_SENDING, MAX_STREAM_DATA, MAX_DATA and MAX_STREAMS (**raising and
+  not raising**: 4.1, 19.11), DATA_BLOCKED, STREAM_DATA_BLOCKED,
+  STREAMS_BLOCKED (below and above the limit sent), each in its own
+  packet or several in one (at most 8 frames a packet, L2); a packet
+  with an ACK of all each server sent; time passing. A frame our decoder
+  refuses (a STREAM past 2^62 - 1, a MAX_STREAMS past 2^60) goes in a
+  packet of its own (H2). The existing `Send`/`Wait` events carry over;
+  no key updates.
+- **Compared, per packet:** taken, dropped, or the close's code (as
+  part 6); after each step, the MAX_STREAMS limit each has sent. Not
+  compared: when MAX_DATA or MAX_STREAM_DATA go, frame order, timing.
+- **Known differences, each confirmed by a run and narrowed to what it
+  names (as part 6's `knownConn`):**
+  1. RESET_STREAM for the server's own unidirectional stream: ngtcp2
+     PROTOCOL_VIOLATION (`ngtcp2_conn.c:7723-7725`); we
+     STREAM_STATE_ERROR, as RFC 9000 Section 19.4 requires (quoted from
+     `.duvet/specifications` at build).
+  2. A frame our decoder refuses (H2): we decode the whole packet first
+     (`Connection.hs:1189`) and close FRAME_ENCODING_ERROR; ngtcp2 acts
+     frame by frame and checks 2^62 - 1 after the stream's state and
+     limit (7407-7431), so its verdict is STREAM_STATE_ERROR on the
+     server's unidirectional stream, STREAM_LIMIT_ERROR past the limit,
+     else FLOW_CONTROL_ERROR. 19.8 allows FRAME_ENCODING_ERROR or
+     FLOW_CONTROL_ERROR.
+  3. STREAMS_BLOCKED above the limit we sent: ngtcp2
+     FRAME_ENCODING_ERROR (8368-8392); we ignore it (R5).
+  4. STREAM_DATA_BLOCKED's offset: ngtcp2 opens the stream and charges
+     the offset to flow control (8475-8508: FLOW_CONTROL_ERROR past a
+     window, FINAL_SIZE_ERROR past a final size); we ignore the offset
+     (R5). An in-window one is taken by both but raises ngtcp2's count,
+     so a later frame can differ with nothing differing before it (M6):
+     the matcher looks back for an earlier STREAM_DATA_BLOCKED whose
+     offset passed what had arrived on its stream.
+  5. A STREAM frame past both a final size and the window (H3): we
+     FINAL_SIZE_ERROR (`Stream.hs:160-162`, before the window, and the
+     connection's limit after), ngtcp2 FLOW_CONTROL_ERROR (7478-7491
+     before 7497-7540); likewise a fin below the highest offset ending
+     past the window. RESET_STREAM's order agrees.
+  6. A frame between the two sent windows (H1, consumption class only):
+     the server with the lower sent limit closes FLOW_CONTROL_ERROR, the
+     other takes it.
+  Cannot occur in these scenarios, and listed so: ngtcp2's glitch
+  budget (10,000 tokens, `ngtcp2_settings.h:36-40`; at most 40 events of
+  at most 8 frames), its 4,000-gap fragmentation limit
+  (`ngtcp2_strm.c:119-121`), its per-stream send queue
+  (`ngtcp2_strm.c:202`) and 256-octet minimum fragment
+  (`ngtcp2_pkt.h:141`): ngtcp2 sends no stream data here.
+- **Proof it exercises something (M5):** expected-verdict scenarios as
+  `plainUpdate`: one that must end known with difference 1; one where
+  both close STREAM_LIMIT_ERROR; one where a stream is freed and both
+  limits read 101 (and the fin path's twin); and `cover` /
+  `checkCoverage` over outcome classes of the 2,000 (taken, each close
+  code, a stream freed, MAX_STREAMS raised, a RESET_STREAM acknowledged,
+  a fin acknowledged). The survey prints the tally.
+- **Size:** 2,000 scenarios in the suite; a survey of 5,000 once while
+  building, to find the known differences (open question 4).
+- **Also:** `SendScenario` gains a stream event (the application sends
+  on a stream the client opened; the client's MAX_STREAM_DATA), so the
+  existing "ngtcp2 reads every header and frame as we meant" test
+  covers the STREAM, RESET_STREAM, MAX_* and *_BLOCKED frames we build.
+  It feeds `SendTests` too; its invariants must still hold.
+- **Not compared, and named so:** our sending judged by ngtcp2's
+  receiver (frame sizing, the Length-less last frame, our BLOCKED
+  values): only the codec check above and aioquic's run 14 see it; a
+  client-role differential is step 4 material at the earliest.
+- **Mutants:** none in `conn.c` or the runner (test code); the
+  expected-verdict scenarios and coverage stand in. A fault found in the
+  core gets its own fix and mutants.
+
+**3d-iii: against aioquic.** `scripts/aioquic-peer`, `interop/Driver.hs`
+(an application hook in `entryPoint`, and a config helper taking the
+windows), `interop/Main.hs`.
+- **`aioquic-peer`:** `server --echo`: each stream's data sent back,
+  its fin echoed, a reset answered with a reset, a STOP_SENDING
+  recorded; `client --streams N --size S [--reset K] [--stop K]`: N
+  bidirectional streams of S octets, each read back and compared;
+  `--max-stream-data B --max-data B`. Its socket's `SO_RCVBUF` set to
+  `/proc/sys/net/core/rmem_max` after `connect`/`serve`, through
+  `transport.get_extra_info("socket")` (`asyncio/client.py:75-87`). The
+  report gains `streams-ok`, `streams-bad`, `resets-seen`, `stops-seen`,
+  and the MAX_STREAM_DATA, MAX_DATA and MAX_STREAMS frames it received
+  (from its qlog).
+- **The driver:** `App` from 3d-i, fed each entry point's outputs and a
+  tick; our socket's `SO_RCVBUF` raised the same way (M4).
+- **Every ack-eliciting packet of ours acknowledged (M1),** computed from
+  the driver's own records: the 1-RTT packet numbers of every
+  ack-eliciting packet sent against the ACK ranges of every packet
+  received, checked when the application reports its streams done and
+  before `finish`, as the run's first conjunct. A failure reads "packet
+  N (MAX_STREAM_DATA for stream 4) never acknowledged", not the 10 s
+  limit. Credit packets count: a lost MAX_DATA stalls a run as surely
+  as lost data.
+- **Runs:**
+  - 13: aioquic's client, 4 streams of 128 KiB, to our echo; our
+    windows 16 KiB (stream) and 64 KiB (connection), aioquic's the same:
+    each side's uploads need the other's MAX_STREAM_DATA and MAX_DATA;
+  - 14: our client, the same, to aioquic's echo server;
+  - 15: aioquic resets a stream mid-upload and sends STOP_SENDING on
+    another: our `StreamResetByPeer` and `StreamStopSending` with its
+    codes, our reset in answer (R4);
+  - 16: ours do the same to aioquic: its `StreamReset` and
+    `StopSendingReceived` events with our codes; its answer to our
+    STOP_SENDING is a RESET_STREAM with code 0, not ours
+    (`connection.py:2207-2210`), so we expect `StreamResetByPeer sid 0`,
+    or nothing if its fin had been delivered (R15) (L5);
+  - 17: 150 streams of 1 KiB from aioquic's client against our 100: it
+    queues the rest and sends STREAMS_BLOCKED (`connection.py:1422-1426`,
+    1853-1855); all complete, our MAX_STREAMS seen in its qlog. Our echo
+    releases promptly: aioquic forgets a stream only once both its
+    parts are done (3119-3123) (L6).
+- **Mutants** (`mutants-interop`): the echo's fin not echoed; our
+  MAX_STREAM_DATA withheld, a core line, listed with `file:
+  ../hyperdrive-quic/src/...` as in 3d-i, confirmed by one run; each
+  must fail a run.
+
+**Not in 3d:** loss and its recovery (step 4: the lossy simulator);
+HTTP/3 (step 7); timings; the nuisance budget (dropped in 3c).
+
+**Open questions, as Fable amended them:**
+1. **Split:** three commits, in the order 3d-i, 3d-ii, 3d-iii, each with
+   its own review; H1-H3 and M6 are planned into 3d-ii above.
+2. **The application:** one pure `App` module with a tick and command
+   input, shared by the harness and the driver.
+3. **How ngtcp2's application ends its side:** both a fin and a reset,
+   by a scenario flag, the fin the default.
+4. **Scenarios:** 2,000 in the suite, a survey of 5,000 while building,
+   with the coverage classes of M5.
+5. **aioquic's windows:** 16 KiB a stream, 64 KiB the connection, on
+   both sides, 128 KiB a stream; the receive buffers raised on both
+   sockets.
+6. **The wire invariant in every shell test:** yes, with its own unit
+   test and the asymmetric-window test, so it can fail.
