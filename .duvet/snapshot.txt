@@ -598,6 +598,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,implementation,test]:    enters a terminal state.
 
   SECTION: [Stream Final Size](#section-4.5)
+    TEXT[test]: Assuming that every contiguous byte on the stream was
+    TEXT[test]:    sent once, the final size is the number of bytes sent.
     TEXT[!MUST,implementation,test]: The receiver MUST use the final size of the stream to
     TEXT[!MUST,implementation,test]:    account for all bytes sent on the stream in its connection-level flow
     TEXT[!MUST,implementation,test]:    controller.
