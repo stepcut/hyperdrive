@@ -4,8 +4,10 @@
 Each mutant in a package's `mutants` file replaces one exact piece of
 source code with a buggy version. For each mutant, this script builds
 and tests a temporary copy of the project with that one change applied.
-Only the package the mutant is in is built and tested: a mutant cannot
-change what another package's tests check.
+Only the package whose `mutants` file lists the mutant is built and
+tested. A mutant may name a file in another package (`file:
+../other-package/src/...`): the copy holds it, the build rebuilds that
+package as a dependency, and this package's suite runs against it.
 A mutant is
 
   CAUGHT    if the test suite fails, or if the build fails because a

@@ -45,11 +45,13 @@ test-suite hyperdrive-quic-shell-tests
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    ClosingShellTests
+  other-modules:    App
+                    ClosingShellTests
                     Harness
                     HandshakeTests
                     KeyUpdateShellTests
                     ShellTests
+                    StreamShellTests
   default-language: GHC2021
   ghc-options:      -threaded
   build-depends:    base

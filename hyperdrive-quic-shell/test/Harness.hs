@@ -14,7 +14,9 @@
 -- at a level after the entry point that discarded its keys; and once a
 -- side has sealed its CONNECTION_CLOSE, nothing but that close, whose
 -- repeats are the one exception to new packet numbers (RFC 9000
--- Section 10.2.1; part 4 review C8).
+-- Section 10.2.1; part 4 review C8); and no STREAM or RESET_STREAM
+-- frame past the receiver's limits as last sent ('streamLimitProblems',
+-- part 3d).
 module Harness
   ( -- * Fixtures
     t0
@@ -35,9 +37,11 @@ module Harness
   , levelOfHeader
     -- * The link
   , End(..)
+  , otherEnd
   , Link
   , lServer
   , lClient
+  , lRecs
   , linkNow
   , advance
   , Pkt(..)
@@ -52,11 +56,17 @@ module Harness
   , inputAt
   , flush
   , flushDuplicating
+  , Flush(..)
+  , defaultFlush
+  , flushWith
+  , deliverNext
+  , feedInputs
   , records
   , recordOf
   , outputsOf
   , connOf
   , linkProblems
+  , streamLimitProblems
   , shutdown
   , linkOk
     -- * Reading and sealing as a peer
@@ -67,20 +77,23 @@ module Harness
   , openCopy
   ) where
 
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.Bits (shiftR, testBit)
+import Data.Foldable (toList)
+import qualified Data.Sequence as Seq
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.IORef
-import Data.List (sortOn)
+import Data.List (partition, sortOn)
 import qualified Data.Map.Strict as M
+import qualified Data.Set as Set
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Word (Word64, Word8)
 import qualified Data.ByteString.Unsafe as BU
 import Foreign.ForeignPtr (mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (castPtr, plusPtr)
-import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connPeerId, connReceived, connValidated)
+import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connPeerId, connPeerParameters, connReceived, connValidated)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error (TransportError)
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
@@ -126,6 +139,9 @@ data Setup = Setup
   , suIdle         :: (Word64, Word64)     -- ^ the server's and the client's max_idle_timeout, ms; 0 is none
   , suHandshake    :: Maybe Duration       -- ^ the server's handshake deadline; none by default
   , suLimit        :: Maybe Word64         -- ^ both sides' confidentiality limit; the default's 2^23 if none
+  , suParams       :: (Maybe TransportParameters, Maybe TransportParameters)
+                                           -- ^ the server's and the client's, in place of the default (the
+                                           --   max_idle_timeout still 'suIdle''s)
   } deriving (Show)
 
 defaultSetup :: Setup
@@ -133,7 +149,7 @@ defaultSetup = Setup
   { suCert = "ec", suServerGroups = "X25519", suClientGroups = "X25519", suSuites = Nothing
   , suCap = Nothing, suClientAlpn = Nothing
   , suServerId = B.replicate 8 0x11, suClientScid = B.replicate 8 0x33, suClientDcid = B.replicate 8 0x22
-  , suIdle = (0, 0), suHandshake = Nothing, suLimit = Nothing }
+  , suIdle = (0, 0), suHandshake = Nothing, suLimit = Nothing, suParams = (Nothing, Nothing) }
 
 serverConfigFor :: Setup -> IO ShellConfig
 serverConfigFor su = do
@@ -142,12 +158,12 @@ serverConfigFor su = do
   either (fail . show) pure =<< newShellConfig
     (defaultConfigSettings T.Server)
       { csCertificate = Just (cert, key), csGroups = Just (suServerGroups su), csCiphersuites = suSuites su }
-    (limited su (idleOf (fst (suIdle su)))) { csFlightCap = suCap su, csHandshakeTimeout = suHandshake su }
+    (limited su (idleOf (fst (suParams su)) (fst (suIdle su)))) { csFlightCap = suCap su, csHandshakeTimeout = suHandshake su }
 
 clientConfigFor :: Setup -> IO ShellConfig
 clientConfigFor su = either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just (suClientGroups su) }
-  (limited su (idleOf (snd (suIdle su)))) { csAlpn = fromMaybe (csAlpn defaultConnSettings) (suClientAlpn su) }
+  (limited su (idleOf (snd (suParams su)) (snd (suIdle su)))) { csAlpn = fromMaybe (csAlpn defaultConnSettings) (suClientAlpn su) }
 
 limited :: Setup -> ConnSettings -> ConnSettings
 limited su st = maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)
@@ -159,10 +175,11 @@ limited su st = maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)
 testSettings :: ConnSettings
 testSettings = defaultConnSettings { csInitialRtt = milliseconds 10, csHandshakeTimeout = Nothing }
 
--- | The test settings with a max_idle_timeout. With none (the default),
--- 'flush' never meets an idle timer.
-idleOf :: Word64 -> ConnSettings
-idleOf ms = testSettings { csParameters = (csParameters testSettings) { tpMaxIdleTimeout = ms } }
+-- | The test settings with the parameters given, if any, and a
+-- max_idle_timeout. With none (the default), 'flush' never meets an
+-- idle timer.
+idleOf :: Maybe TransportParameters -> Word64 -> ConnSettings
+idleOf params ms = testSettings { csParameters = (fromMaybe (csParameters testSettings) params) { tpMaxIdleTimeout = ms } }
 
 clientStartFor :: Setup -> ClientStart
 clientStartFor su = ClientStart clientPath (ConnectionId (suClientDcid su)) (ConnectionId (suClientScid su)) "localhost" False
@@ -213,6 +230,10 @@ data End = TheServer | TheClient
 other :: End -> End
 other e = if e == TheServer then TheClient else TheServer
 
+-- | The other end, for the tests.
+otherEnd :: End -> End
+otherEnd = other
+
 -- | A packet read back: its level, and (if the sender's key was still
 -- in its table) its number and frames.
 data Pkt = Pkt
@@ -234,13 +255,13 @@ data Link = Link
   { lServer    :: Shell
   , lClient    :: Shell
   , lNow       :: IORef Time
-  , lQueue     :: IORef [(End, ByteString)]          -- ^ in flight, oldest first, by destination
+  , lQueue     :: IORef (Seq.Seq (End, ByteString))  -- ^ in flight, oldest first, by destination
   , lDeadlines :: IORef (M.Map End Time)
   , lRecs      :: IORef [Rec]                         -- ^ newest first
-  , lOuts      :: IORef (M.Map End [Output])
+  , lOuts      :: IORef [(End, [Output])]               -- ^ newest first
   , lEntry     :: IORef Int
   , lLargest   :: IORef (M.Map (End, Level) Word64)   -- ^ the largest packet number each side sent
-  , lDiscards  :: IORef [(Int, End, [Level])]          -- ^ after each entry point
+  , lDiscards  :: IORef [(Int, End, [Level])]          -- ^ newest first: a side's discarded levels, at each entry that changed them
   , lProblems  :: IORef [String]
   , lInitial   :: (PacketKeys, PacketKeys)            -- ^ the client's and the server's Initial keys
   , lCloses    :: IORef (M.Map End (OutDatagram, Bool)) -- ^ each side's close as built, and whether it has gone
@@ -269,8 +290,8 @@ newLink now initialId server client firstSent = do
   (cs, ss) <- initialSecrets initialId
   ck <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM cs
   sk <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM ss
-  l <- Link server client <$> newIORef now <*> newIORef [] <*> newIORef M.empty <*> newIORef []
-         <*> newIORef M.empty <*> newIORef 0 <*> newIORef M.empty <*> newIORef [] <*> newIORef []
+  l <- Link server client <$> newIORef now <*> newIORef Seq.empty <*> newIORef M.empty <*> newIORef []
+         <*> newIORef [] <*> newIORef 0 <*> newIORef M.empty <*> newIORef [] <*> newIORef []
          <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty
   record l TheClient firstSent
   pure l
@@ -299,7 +320,7 @@ record l e (dgrams, outs) = do
   n <- atomicModifyIORef' (lEntry l) (\k -> (k + 1, k))
   now <- readIORef (lNow l)
   c <- connOf l e
-  modifyIORef (lOuts l) (M.insertWith (flip (++)) e outs)
+  modifyIORef' (lOuts l) ((e, outs) :)
   -- an entry's last Deadline is the side's timer; none, no timer
   modifyIORef (lDeadlines l) $ case [ t | Deadline t <- outs ] of
     [] -> M.delete e
@@ -319,8 +340,13 @@ record l e (dgrams, outs) = do
               when closedBefore $ problem l (show e ++ " sent something other than its close after closing")
               readBack l e c d (gen /= before) seenCurrent
     modifyIORef (lRecs l) (Rec e now n d pkts :)
-    modifyIORef (lQueue l) (++ [(other e, d)])
-  modifyIORef (lDiscards l) ((n, e, connDiscarded c) :)
+    modifyIORef' (lQueue l) (Seq.|> (other e, d))
+  -- only a change is kept, forced, so no entry holds its 'Conn' (Fable's
+  -- review of the 3d-i fixes, M3 and L1)
+  let ds = connDiscarded c
+  modifyIORef' (lDiscards l) $ \xs -> case [ ls | (_, e', ls) <- xs, e' == e ] of
+    prev : _ | prev == ds -> xs
+    _ -> foldr seq () ds `seq` ((n, e, ds) : xs)
   when (e == TheServer && not (connValidated c)) $ do
     sent <- sum . map (B.length . rBytes) . filter ((== TheServer) . rFrom) <$> readIORef (lRecs l)
     when (sent > 3 * connReceived c) $
@@ -419,18 +445,23 @@ openCopy keys largest d i p = do
 
 -- | Everything queued for a side, taken out of the link.
 held :: Link -> End -> IO [ByteString]
-held l e = atomicModifyIORef' (lQueue l) $ \q -> ([ x | x@(to, _) <- q, to /= e ], [ d | (to, d) <- q, to == e ])
+held l e = atomicModifyIORef' (lQueue l) $ \q -> (Seq.filter ((/= e) . fst) q, [ d | (to, d) <- toList q, to == e ])
 
 -- | Everything queued for a side, left in the link.
 queued :: Link -> End -> IO [ByteString]
-queued l e = (\q -> [ d | (to, d) <- q, to == e ]) <$> readIORef (lQueue l)
+queued l e = (\q -> [ d | (to, d) <- toList q, to == e ]) <$> readIORef (lQueue l)
 
 -- | A datagram delivered to a side now.
 deliver :: Link -> End -> ByteString -> IO ()
-deliver l e d = do
+deliver l e d = () <$ deliverOuts l e d
+
+-- | 'deliver', with the side's outputs.
+deliverOuts :: Link -> End -> ByteString -> IO [Output]
+deliverOuts l e d = do
   now <- readIORef (lNow l)
   sent <- receive (shellOf l e) now (if e == TheServer then path else clientPath) d
   record l e sent
+  pure (snd sent)
 
 -- | What was queued for a side, delivered in order (what that sends is
 -- queued, not delivered).
@@ -438,31 +469,57 @@ deliverAll :: Link -> End -> IO ()
 deliverAll l e = held l e >>= mapM_ (deliver l e)
 
 inputAt :: Link -> End -> Input -> IO ()
-inputAt l e i = do
+inputAt l e i = () <$ inputOuts l e i
+
+-- | 'inputAt', with the side's outputs.
+inputOuts :: Link -> End -> Input -> IO [Output]
+inputOuts l e i = do
   now <- readIORef (lNow l)
   sent <- input (shellOf l e) now i
   record l e sent
+  pure (snd sent)
 
 -- | Delivers everything in order; when nothing is in flight, moves the
 -- clock to the earlier timer and fires it (part 3.3 review G6); until
 -- neither side has anything to send or a timer set.
 flush :: Link -> IO ()
-flush = flushDuplicating (const False)
+flush = flushWith defaultFlush
 
 -- | As 'flush', delivering the nth datagram twice when asked.
 flushDuplicating :: (Int -> Bool) -> Link -> IO ()
-flushDuplicating dup l = go 0
+flushDuplicating dup = flushWith defaultFlush { fDup = dup }
+
+-- | How 'flushWith' runs the link (part 3d).
+data Flush = Flush
+  { fApp   :: End -> [Output] -> IO [Input]   -- ^ each side's application: an entry's outputs, answered
+  , fBound :: Int                             -- ^ the most deliveries and timers before "never quiet"
+  , fOrder :: [(End, ByteString)] -> [(End, ByteString)]  -- ^ what is in flight, in the order delivered
+  , fDup   :: Int -> Bool                     -- ^ the nth delivery made twice
+  , fLate  :: Int                             -- ^ how many deliveries later the copy comes
+  }
+
+-- | No application, 300 deliveries, in order, none twice.
+defaultFlush :: Flush
+defaultFlush = Flush (\_ _ -> pure []) 300 id (const False) 0
+
+-- | Delivers what is in flight, in the order asked, each side's
+-- application answering every entry's outputs; when nothing is in
+-- flight, fires the earlier timer; until neither side has anything to
+-- send or a timer set. A copy made late waits for that many more
+-- deliveries, or until nothing else is in flight. The order and the
+-- deliveries counted are of both directions together.
+flushWith :: Flush -> Link -> IO ()
+flushWith f l = go 0 []
   where
-    go :: Int -> IO ()
-    go n | n > 300 = problem l "the link never went quiet"
-    go n = do
-      q <- readIORef (lQueue l)
+    go :: Int -> [(Int, End, ByteString)] -> IO ()
+    go n _ | n > fBound f = problem l "the link never went quiet"
+    go n late = do
+      q <- toList <$> atomicModifyIORef' (lQueue l) (\x -> (Seq.empty, x))
       case q of
-        (e, d) : rest -> do
-          writeIORef (lQueue l) rest
-          deliver l e d
-          when (dup n) (deliver l e d)
-          go (n + 1)
+        _ : _ -> foldM one (n, late) (fOrder f q) >>= uncurry go
+        [] | not (null late) -> do
+          mapM_ (\(_, e, d) -> deliverOuts l e d >>= answer e) late
+          go (n + length late) []
         [] -> do
           ds <- readIORef (lDeadlines l)
           case sortOn snd (M.toList ds) of
@@ -470,8 +527,28 @@ flushDuplicating dup l = go 0
             (e, t) : _ -> do
               modifyIORef (lNow l) (max t)
               modifyIORef (lDeadlines l) (M.delete e)
-              inputAt l e Timeout
-              go (n + 1)
+              inputOuts l e Timeout >>= answer e
+              go (n + 1) []
+    one (k, late) (e, d) = do
+      deliverOuts l e d >>= answer e
+      let (due, waiting) = partition (\(t, _, _) -> t <= k) (late ++ [ (k + fLate f, e, d) | fDup f k ])
+      mapM_ (\(_, e', d') -> deliverOuts l e' d' >>= answer e') due
+      pure (k + 1, waiting)
+    answer e outs = fApp f e outs >>= feedInputs f l e
+
+-- | The oldest datagram in flight delivered, its side's application
+-- answering; False if nothing was in flight.
+deliverNext :: Flush -> Link -> IO Bool
+deliverNext f l = do
+  q <- toList <$> atomicModifyIORef' (lQueue l) (\x -> (Seq.drop 1 x, Seq.take 1 x))
+  case q of
+    [(e, d)] -> True <$ (deliverOuts l e d >>= fApp f e >>= feedInputs f l e)
+    _ -> pure False
+
+-- | Inputs at a side, and its application's answers to what they give,
+-- until it has none.
+feedInputs :: Flush -> Link -> End -> [Input] -> IO ()
+feedInputs f l e = mapM_ (\i -> inputOuts l e i >>= fApp f e >>= feedInputs f l e)
 
 records :: Link -> IO [Rec]
 records l = reverse <$> readIORef (lRecs l)
@@ -484,7 +561,7 @@ recordOf l d = (\rs -> case [ r | r <- rs, rBytes r == d ] of
 
 -- | Everything a side gave the caller, in order.
 outputsOf :: Link -> End -> IO [Output]
-outputsOf l e = M.findWithDefault [] e <$> readIORef (lOuts l)
+outputsOf l e = (\os -> concat (reverse [ o | (e', o) <- os, e' == e ])) <$> readIORef (lOuts l)
 
 -- | The invariants, on everything sent so far.
 linkProblems :: Link -> IO [String]
@@ -492,9 +569,8 @@ linkProblems l = do
   recs <- records l
   found <- reverse <$> readIORef (lProblems l)
   discards <- readIORef (lDiscards l)
-  let firstDiscard e lvl = case [ n | (n, e', ls) <- discards, e' == e, lvl `elem` ls ] of
-        [] -> Nothing
-        ns -> Just (minimum ns)
+  let firsts = M.fromListWith min [ ((e, lvl), n) | (n, e, ls) <- discards, lvl <- ls ]
+      firstDiscard e lvl = M.lookup (e, lvl) firsts
       skipped = [ "a packet not read back: " ++ show (rFrom r, pkLevel p) | r <- recs, p <- rPkts r, isNothing (pkFrames p) ]
       short = [ show (rFrom r) ++ " sent an Initial in " ++ show (B.length (rBytes r)) ++ " octets"
               | r <- recs, B.length (rBytes r) < 1200
@@ -503,9 +579,149 @@ linkProblems l = do
               , rFrom r == TheClient || any eliciting initials ]
       afterDiscard = [ show (rFrom r) ++ " sent at " ++ show (pkLevel p) ++ " after discarding its keys"
                      | r <- recs, p <- rPkts r, Just n <- [firstDiscard (rFrom r) (pkLevel p)], rEntry r > n ]
-  pure (found ++ skipped ++ short ++ afterDiscard)
+  -- each side's own parameters, as its peer received them
+  sp <- connPeerParameters <$> connOf l TheClient
+  cp <- connPeerParameters <$> connOf l TheServer
+  let limits = case (sp, cp) of
+        (Just s, Just c) -> streamLimitProblems s c recs
+        _ -> []
+  pure (found ++ skipped ++ short ++ afterDiscard ++ limits)
   where
     eliciting p = any S.isAckEliciting (fromMaybe [] (pkFrames p))
+
+-- | Flow control and stream limits seen from the wire (part 3d), each
+-- against what the receiver had sent before the frame:
+--
+-- * no STREAM frame past the receiver's limit for its stream, nor the sum of the streams' largest offsets
+--   past its connection limit. A stream's limit is the receiver's
+--   initial_max_stream_data_bidi_remote on a stream the sender opened,
+--   _bidi_local on one the receiver opened, _uni on a unidirectional
+--   one; then each MAX_STREAM_DATA the receiver sent;
+-- * no STREAM, RESET_STREAM or STREAM_DATA_BLOCKED on a stream of the
+--   sender's at or past the receiver's initial_max_streams for its
+--   kind, raised by each MAX_STREAMS;
+-- * no STREAM or STREAM_DATA_BLOCKED after the sender's RESET_STREAM on
+--   the stream, and a RESET_STREAM's final size the largest offset the
+--   sender's STREAM frames reached (so within the limits as well): 4.5's
+--   definition, stricter than a receiver's FINAL_SIZE_ERROR, which
+--   rejects only a final size below what it received;
+-- * no STREAM on a unidirectional stream from the side that did not
+--   open it;
+-- * each BLOCKED frame's value a limit the receiver sent.
+--
+-- A raise counts from the record it was sent in, not from its
+-- delivery, so a sender using credit still in flight to it is not
+-- flagged; the receiver judges by what it has sent as well (R20), so
+-- the check is lenient only where the receiver is (Fable's review of
+-- 3d-i, L11). Given the server's parameters and the client's.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # Senders MUST NOT send data in excess of either limit.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.5
+-- # An endpoint MUST NOT send data on a stream at or beyond the final
+-- # size.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.5
+-- # Assuming that every contiguous byte on the stream was
+-- # sent once, the final size is the number of bytes sent.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.6
+-- # Endpoints MUST NOT exceed the limit set by their peer.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.3
+-- # A sender MUST NOT send a STREAM or
+-- # STREAM_DATA_BLOCKED frame for a stream in the "Reset Sent" state or
+-- # any terminal state -- that is, after sending a RESET_STREAM frame.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.12
+-- # Maximum Data:  A variable-length integer indicating the connection-
+-- # level limit at which blocking occurred.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-19.13
+-- # Maximum Stream Data:  A variable-length integer indicating the offset
+-- # of the stream at which the blocking occurred.
+streamLimitProblems :: TransportParameters -> TransportParameters -> [Rec] -> [String]
+streamLimitProblems serverParams clientParams recs =
+  reverse (wProblems (foldl' frame start' [ (rFrom r, f) | r <- recs, p <- rPkts r, f <- fromMaybe [] (pkFrames p) ]))
+  where
+    start' = W M.empty Set.empty M.empty Set.empty M.empty Set.empty M.empty M.empty Set.empty []
+    params e = if e == TheServer then serverParams else clientParams
+    opener sid = if even sid then TheClient else TheServer
+    kindOf sid = if sid `mod` 4 >= 2 then Unidirectional else Bidirectional
+    initialLimit receiver sender sid
+      | sid `mod` 4 >= 2 = tpInitialMaxStreamDataUni (params receiver)
+      | opener sid == sender = tpInitialMaxStreamDataBidiRemote (params receiver)
+      | otherwise = tpInitialMaxStreamDataBidiLocal (params receiver)
+    initialCount receiver k = (if k == Bidirectional then tpInitialMaxStreamsBidi else tpInitialMaxStreamsUni) (params receiver)
+    frame w (e, f) = case f of
+      Stream sid off d _ ->
+        let w' = note w [ show e ++ "'s STREAM on " ++ show (other e) ++ "'s unidirectional stream " ++ show sid
+                        | kindOf sid == Unidirectional, opener sid /= e ]
+        in reach (counted (afterReset w' e sid "STREAM") e sid "STREAM") e sid (off + fromIntegral (B.length d)) "STREAM"
+      ResetStream sid _ final ->
+        let w' = counted w e sid "RESET_STREAM"
+            sent = M.findWithDefault 0 (e, sid) (wHighest w)
+        in w' { wReset = Set.insert (e, sid) (wReset w')
+              , wProblems = [ show e ++ "'s RESET_STREAM on stream " ++ show sid ++ " has final size " ++ show final
+                                ++ ", its STREAM frames reached " ++ show sent | final /= sent ] ++ wProblems w' }
+      StreamDataBlocked sid v ->
+        let w' = counted (afterReset w e sid "STREAM_DATA_BLOCKED") e sid "STREAM_DATA_BLOCKED"
+            r = other e
+        in note w' [ show e ++ "'s STREAM_DATA_BLOCKED on stream " ++ show sid ++ " at " ++ show v ++ ", not a limit " ++ show r ++ " sent"
+                   | v /= initialLimit r e sid, not (Set.member (r, sid, v) (wLimits w')) ]
+      DataBlocked v ->
+        let r = other e
+        in note w [ show e ++ "'s DATA_BLOCKED at " ++ show v ++ ", not a limit " ++ show r ++ " sent"
+                  | v /= tpInitialMaxData (params r), not (Set.member (r, v) (wConns w)) ]
+      StreamsBlocked k v ->
+        let r = other e
+        in note w [ show e ++ "'s STREAMS_BLOCKED " ++ show k ++ " at " ++ show v ++ ", not a limit " ++ show r ++ " sent"
+                  | v /= initialCount r k, not (Set.member (r, k, v) (wCounts w)) ]
+      MaxStreamData sid v -> w { wLimit = M.insertWith max (e, sid) v (wLimit w), wLimits = Set.insert (e, sid, v) (wLimits w) }
+      MaxData v -> w { wConn = M.insertWith max e v (wConn w), wConns = Set.insert (e, v) (wConns w) }
+      MaxStreams k v -> w { wStreams = M.insertWith max (e, k) v (wStreams w), wCounts = Set.insert (e, k, v) (wCounts w) }
+      _ -> w
+    note w ps = w { wProblems = reverse ps ++ wProblems w }
+    -- the sender e names a stream of its own: within the receiver's count
+    counted w e sid what =
+      let r = other e
+          k = kindOf sid
+          limit = M.findWithDefault (initialCount r k) (r, k) (wStreams w)
+      in note w [ show e ++ "'s " ++ what ++ " on stream " ++ show sid ++ ", past " ++ show r ++ "'s " ++ show limit
+                    ++ " " ++ show k ++ " streams" | opener sid == e, sid `div` 4 >= limit ]
+    afterReset w e sid what =
+      note w [ show e ++ "'s " ++ what ++ " on stream " ++ show sid ++ " after its RESET_STREAM" | Set.member (e, sid) (wReset w) ]
+    -- the sender e reaches this far on a stream; the receiver's limits
+    reach w e sid end what =
+      let r = other e
+          limit = M.findWithDefault (initialLimit r e sid) (r, sid) (wLimit w)
+          before = M.findWithDefault 0 (e, sid) (wHighest w)
+          highest = max before end
+          used = M.findWithDefault 0 e (wUsed w) + (highest - before)
+          connLimit = M.findWithDefault (tpInitialMaxData (params r)) r (wConn w)
+          ps = [ show e ++ "'s " ++ what ++ " on stream " ++ show sid ++ " to " ++ show end
+                   ++ ", past " ++ show r ++ "'s limit " ++ show limit | end > limit ]
+            ++ [ show e ++ "'s " ++ what ++ " on stream " ++ show sid ++ " brings the connection to " ++ show used
+                   ++ ", past " ++ show r ++ "'s limit " ++ show connLimit | used > connLimit ]
+      in note (w { wHighest = M.insert (e, sid) highest (wHighest w), wUsed = M.insert e used (wUsed w) }) ps
+
+-- | 'streamLimitProblems'' state: the receivers' limits, by side and
+-- stream, by side, and by side and kind, each the largest sent and
+-- every one sent; the senders' largest offsets, by side and stream,
+-- and their sum, by side; the streams each side has reset.
+data W = W
+  { wLimit    :: !(M.Map (End, Word64) Word64)
+  , wLimits   :: !(Set.Set (End, Word64, Word64))
+  , wConn     :: !(M.Map End Word64)
+  , wConns    :: !(Set.Set (End, Word64))
+  , wStreams  :: !(M.Map (End, StreamKind) Word64)
+  , wCounts   :: !(Set.Set (End, StreamKind, Word64))
+  , wHighest  :: !(M.Map (End, Word64) Word64)
+  , wUsed     :: !(M.Map End Word64)
+  , wReset    :: !(Set.Set (End, Word64))
+  , wProblems :: ![String]
+  }
 
 -- | Both sides shut down, and the link run until both have ended
 -- (part 4 review C6): whether the server's TLS was wiped when freed

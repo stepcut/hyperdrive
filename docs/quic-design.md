@@ -7413,3 +7413,205 @@ HTTP/3 (step 7); timings; the nuisance budget (dropped in 3c).
    sockets.
 6. **The wire invariant in every shell test:** yes, with its own unit
    test and the asymmetric-window test, so it can fail.
+
+### As built: part 3d-i, two shells (2026-12-13)
+
+- **`App`** (`hyperdrive-quic-shell/test/App.hs`): pure, `step :: Event
+  -> App -> (App, [Input])`, events the outputs of an entry, a tick or
+  the test's command (`Put`, `Consume`, `Reset`, `Stop`; `Put`, not
+  `Write`, which the core's types already name). Echo, sink and slow
+  sink as planned; releases come from one place (`pump`, after every
+  event), which marks them, so none is sent twice.
+- **`Harness`:** `Setup`'s `suParams` (each side's transport parameters,
+  the idle timeout still `suIdle`'s); `Flush` (`fApp`, `fBound`,
+  `fOrder`, `fDup`) and `flushWith`, which takes what is in flight as a
+  batch, delivers it in the order asked and feeds each entry's outputs to
+  the side's application; `flush` and `flushDuplicating` are now
+  `flushWith` with no application, in the same order as before (the 39
+  earlier tests pass unchanged). `deliverNext` delivers one datagram,
+  for transfers stopped part way. `otherEnd` exported (`other` would
+  shadow names in the existing tests).
+- **The wire check** (`streamLimitProblems`, pure, in `linkProblems`):
+  each side's own parameters read from its peer's
+  `connPeerParameters`, so no `Link` field. It cites 4.1's "Senders
+  MUST NOT send data in excess of either limit" and 4.5's final-size
+  MUST. Its unit test (`wireCheck`) covers each mapping with windows
+  that differ (a swap is caught), raises before and after, another
+  stream's raise and the sender's own, the connection's sum, and a
+  reset's final size.
+- **Deviations from the plan:**
+  - *Test 2* cannot have the client echo streams the server opens: a
+    server opens no bidirectional stream (RFC 9114 Section 6.1,
+    `ServerBidirectional`). It is the client's streams echoed and each
+    side's unidirectional streams read by the other.
+  - *Test 5* reverses what is in flight 64 datagrams at a time (eight
+    as first built; Fable's review, M5), not whole bursts. Reversing a burst of 470 made 337 packets
+    undecryptable at the server: a packet hundreds behind the largest
+    received cannot be recovered from a one-octet packet number, which
+    Section 17.1's MUST allows a sender that close to its largest
+    acknowledged, and before step 4 nothing lost is resent. Not a fault
+    of the core: the encoding follows 17.1 (and Appendix A.2).
+  - *Test 6* first opens the four streams at both ends (1 KiB each,
+    echoed), since a server's `StreamReset` on a stream it has not yet
+    seen is `NotOpened`; and uses 32 KiB windows, since with 1 MiB the
+    client's whole 200 KiB left in its first burst and nothing was
+    part way.
+- **What the tests found:** no fault in the core or the shell. The
+  echoes check reassembly, order, the fin and the shell's pass-through
+  end to end under real protection. They do not check `StreamData`'s
+  copies, as first written here: the shell copies the plaintext out of
+  its receive buffer before the core sees it (`B.packCStringLen`), so no
+  alias of that buffer can reach the application; the core's own copy
+  (`Stream.hs`'s `B.copy`, against pinning a packet under a held piece)
+  is the core suite's mutant (Fable's review, M2).
+- **Cost:** the echo test (three cases of 40 streams, up to 200 KiB
+  each) takes about 25 s; the shell suite went from under a second to
+  about 27 s.
+- **Tests:** 8 new, all 47 of the shell suite pass.
+- **Mutants:** 12 new in `hyperdrive-quic-shell/mutants`: the seven
+  pass-throughs, four in the wire check (the comparison by one, the
+  bidirectional mapping swapped, the connection's check off, a raise
+  credited to the wrong side), and one in the core (`sendAvailable`
+  ignoring the stream's limit), listed with `file:
+  ../hyperdrive-quic/src/...`: the script mutates the copy's core,
+  rebuilds it as a dependency and runs the shell suite, as Fable
+  expected (M2); its description now says so. `StreamOpened`'s and
+  `StreamAcknowledged`'s pass-throughs survived the first run, since no
+  test looked at either; the echo test now checks each stream opened at
+  the server once, in order, and every octet the client sent
+  acknowledged to it. All 12 caught. `ProtocolMisuse`'s pass-through is
+  not listed: no shell test provokes a misuse (L7).
+
+### Fable's review of part 3d-i as built (2026-12-14)
+
+Review: `~/src/quic-survey/fable-step3d-i-impl-review.md`. No fault in
+the core or the shell, no High findings. No thunk reachable from either
+connection or application after 400 KiB of echoes; every stream out of
+every table. The deviations hold, and the packet-number explanation
+was measured: reversal up to 120 datagrams loses nothing, 128 loses one
+packet each way, 200 loses 73. Taken:
+
+- **M1, the connection window:** the asymmetric test's server now has
+  `max_data` 32 KiB under its stream windows (16 + 16 + 8), so the
+  connection binds first. It asserts the 32 KiB held before the server
+  consumes, DATA_BLOCKED sent and never repeated at a limit, and
+  MAX_DATA raised at least half the window apart. The core mutant
+  `cMaxDataDue = False` is listed and caught.
+- **M2:** the as-built's claim about `StreamData`'s copies is
+  corrected above.
+- **M3, the wire check:** it now also checks
+  - stream counts: a STREAM, RESET_STREAM or STREAM_DATA_BLOCKED on a
+    stream of the sender's within the receiver's initial_max_streams,
+    raised by MAX_STREAMS (4.6);
+  - no STREAM or STREAM_DATA_BLOCKED after the sender's RESET_STREAM
+    (3.3);
+  - a RESET_STREAM's final size equal to where the sender's STREAM
+    frames reached (4.5), which keeps it within the limits too. The
+    earlier separate limit check on it became redundant and was
+    removed; its mutant was an equivalent one.
+  - DATA_BLOCKED's, STREAM_DATA_BLOCKED's and STREAMS_BLOCKED's values
+    each a limit the receiver sent (19.12, 19.13).
+
+  The core mutant `heldBack _ _ = False` is listed and caught.
+- **M4, the check inside `linkOk`:** the asymmetric test appends a
+  made-up record (a STREAM frame at 1 GiB) after the run and asserts
+  `linkProblems` flags it, so dropping the wire check from
+  `linkProblems` is a mutant that is caught. Each window is shown filled
+  exactly as described in the next section (as first built, the
+  one-lower check passed through the BLOCKED-value check alone in (b)).
+- **M5, reordering:** 64 at a time; every third delivery made again 40
+  deliveries later (`Flush`'s new `fLate`), so a duplicate arrives
+  after the packets that followed it.
+- **Low:**
+  - L1: the harness's outputs are consed strictly.
+  - L2: App keeps each stream's delivered data as a list of chunks,
+    joined when read.
+  - L3: `fBound` is 50,000.
+  - L4: the raise checks need at least one raise. The echo's first
+    MAX_STREAM_DATA and MAX_DATA must come once half the window is
+    consumed, plus one packet.
+  - L6: test 6 checks that streams 4 and 8 reach the server whole, and
+    that the client's reset of 0 came after more than its first 1 KiB.
+  - L7: `echoes` does not shrink.
+  - L8: the mixed queue is named in `flushWith`'s comment.
+  - L11: the ordering's leniency is in the check's Haddock.
+- **L5, noted:** a server opens no bidirectional stream, so the wire
+  check's branch for a server-opened bidirectional stream (the
+  client's bidi_remote, the server's bidi_local) runs only on the unit
+  test's made-up records. That is unreachable under HTTP/3.
+- **L10, the sender's buffering:** `StreamWritable`'s room is ours (Q9:
+  1 MiB a stream, 2 MiB a connection), never the peer's. A receiver
+  that acknowledges but never raises credit therefore holds up to 2 MiB
+  of queued data per connection until the idle timeout. That is the
+  design's commitment (21.7's adversarial receiver, seen from the
+  sender). Step 4's congestion window does not change it.
+- **Cost:** L1 and L2 did not shorten the echo test; the cause was
+  elsewhere (next section, M3).
+- **Mutants:** 27 for 3d-i in all (59 in the shell's file), all caught.
+  The 15 new ones are:
+  - in the wire check: the uni mapping, MAX_DATA and MAX_STREAMS
+    dropped, records read in reverse, the stream-count comparison by
+    one, after-reset keyed on the wrong side, the final size checked
+    only as "no less", both BLOCKED values checked only against the
+    largest limit, and the check dropped from `linkProblems`;
+  - in the core: `heldBack`, `cMaxDataDue`, the two `PeerStreamLimit`
+    emits at the handshake's end, and `recvConsumed`'s raise.
+
+### Fable's review of the fixes (2026-12-14)
+
+Review: `~/src/quic-survey/fable-step3d-i-fixes-review.md`. Every
+finding above was fixed as claimed, and the new assertions are real.
+Fable read the values: DATA_BLOCKED at ten limits, MAX_DATA eleven
+times, the echo's first raises at 31012 and 73728. The new wire-check
+cases are RFC 9000's own: 4.5's definition of the final size, and a
+BLOCKED value is a limit the receiver sent in an earlier record.
+Neither can reject a sender with a raise in flight or after
+STOP_SENDING. No High findings. Taken:
+
+- **M1, the edge assertions:** as first built, (b)'s one-lower check
+  passed through the BLOCKED-value check alone, since the client's first
+  raise is sent before the server reaches 20 KiB. Now two separate
+  facts:
+  - each stream's STREAM frames reach its window exactly before its
+    first STREAM_DATA_BLOCKED, read from the frames (streams 0, 4 and 2
+    in (a), stream 0 in (b));
+  - in (a), with each of the server's limits one lower, the wire check
+    flags a STREAM frame, so its comparisons are exact on real traffic.
+- **M2, the duplicates seen:** the reorder test counts the copies made,
+  the copies rejected as duplicates (at least all but four) and those
+  undecryptable (one to four). At least one shows the copies were late:
+  none is lost with copies made at once. The core mutant that ignores
+  `spRanges` and the harness mutant that ignores `fLate` are caught.
+- **M3, the echo test's time:** `linkProblems` scanned every
+  key-discard entry for every packet, about 250 million steps per echo
+  case. Discards are now recorded only when they change, forced, and
+  looked up in a map. The echo test went from about 27 s to about
+  1.4 s; the shell suite runs in about 1.5 s.
+- **Low:**
+  - L1: no entry keeps its `Conn`.
+  - L2: the queue in flight is a `Seq`.
+  - L3: the echo's first-raise bound stands alone.
+  - L4: `payload` builds with `unfoldrN`.
+  - L5: the cost figures are corrected above.
+  - L6: test 6's comment says the ten deliveries are the client's.
+  - L7: the wire check flags a STREAM on a unidirectional stream from
+    the side that did not open it.
+  - L8: the check's Haddock says the final-size equality is stricter
+    than a receiver's FINAL_SIZE_ERROR.
+- **Mutants:** 9 new, 36 for 3d-i in all (68 in the shell's file), all
+  caught.
+  - In the core: a reset's final size one more than sent (only the wire
+    check sees it), STREAMS_BLOCKED carrying the next stream rather than
+    the limit, and `spRanges`.
+  - In the wire check: the count not applied to RESET_STREAM or
+    STREAM_DATA_BLOCKED, the kinds' counts swapped, the STREAMS_BLOCKED
+    value, the unidirectional direction, and `fLate`.
+  - Fable's two plausible core mutants in `resetPart` survived the shell
+    suite and are not listed.
+    - The owed STREAM_DATA_BLOCKED kept (F5) is the core suite's
+      mutant (`hyperdrive-quic/mutants`, "a reset keeps the owed
+      STREAM_DATA_BLOCKED").
+    - The schedule entry kept is equivalent on the wire: a reset stream
+      has nothing to send, so `streamFrames` passes over it, and its
+      free removes it. Only the core's tables show it, between the reset
+      and the free.

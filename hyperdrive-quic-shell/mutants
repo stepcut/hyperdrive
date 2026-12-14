@@ -139,3 +139,171 @@ why: QUIC is TLS 1.3 only (RFC 9001 Section 4.2)
 why: the ALPN offered or accepted is the core's list
 - T.newConfig tcs { csQuic = True, csVersions = (TLS13, TLS13), csALPN = csAlpn cs }
 + T.newConfig tcs { csQuic = True, csVersions = (TLS13, TLS13) }
+
+# Part 3d-i: streams between two shells
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: the peer's stream data reaches the application
+- StreamData {} -> pure (out o st)
++ StreamData {} -> pure st
+
+why: a stream the peer opened is told
+- StreamOpened _ -> pure (out o st)
++ StreamOpened _ -> pure st
+
+why: the peer's reset is told, with its code
+- StreamResetByPeer _ _ -> pure (out o st)
++ StreamResetByPeer _ _ -> pure st
+
+why: the answer to a StreamSend reaches the application, which sends no more until it comes (R12)
+- StreamWritable _ _ -> pure (out o st)
++ StreamWritable _ _ -> pure st
+
+why: acknowledgements of stream data are told
+- StreamAcknowledged _ _ -> pure (out o st)
++ StreamAcknowledged _ _ -> pure st
+
+why: the peer's STOP_SENDING is told, with its code
+- StreamStopSending _ _ -> pure (out o st)
++ StreamStopSending _ _ -> pure st
+
+why: the peer's stream limit reaches the application
+- PeerStreamLimit _ _ -> pure (out o st)
++ PeerStreamLimit _ _ -> pure st
+
+file: test/Harness.hs
+
+why: the wire check flags a frame one octet past the stream's limit
+- ++ ", past " ++ show r ++ "'s limit " ++ show limit | end > limit ]
++ ++ ", past " ++ show r ++ "'s limit " ++ show limit | end > limit + 1 ]
+
+why: a stream the sender opened is held to the receiver's bidi_remote, not its bidi_local
+- | opener sid == sender = tpInitialMaxStreamDataBidiRemote (params receiver)
++ | opener sid == sender = tpInitialMaxStreamDataBidiLocal (params receiver)
+
+why: the wire check holds the connection to MAX_DATA
+- ++ ", past " ++ show r ++ "'s limit " ++ show connLimit | used > connLimit ]
++ ++ ", past " ++ show r ++ "'s limit " ++ show connLimit | False ]
+
+why: a MAX_STREAM_DATA raises the limit of the side that sent it, for the data it receives
+- MaxStreamData sid v -> w { wLimit = M.insertWith max (e, sid) v (wLimit w), wLimits = Set.insert (e, sid, v) (wLimits w) }
++ MaxStreamData sid v -> w { wLimit = M.insertWith max (other e, sid) v (wLimit w), wLimits = Set.insert (e, sid, v) (wLimits w) }
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Stream.hs
+
+why: the core never sends past the peer's limit on a stream: seen on the wire, between two shells (Fable's 3d plan review, M2)
+- sendAvailable s = min (sQueued s) (fromIntegral (sLimit s - min (sLimit s) (sNext s)))
++ sendAvailable s = sQueued s
+
+# Part 3d-i, after Fable's review of the build
+
+file: test/Harness.hs
+
+why: a unidirectional stream is held to the receiver's uni, not its bidi_remote (review L9)
+- | sid `mod` 4 >= 2 = tpInitialMaxStreamDataUni (params receiver)
++ | sid `mod` 4 >= 2 = tpInitialMaxStreamDataBidiRemote (params receiver)
+
+why: MAX_DATA raises the connection limit (review L9)
+- MaxData v -> w { wConn = M.insertWith max e v (wConn w), wConns = Set.insert (e, v) (wConns w) }
++ MaxData v -> w { wConns = Set.insert (e, v) (wConns w) }
+
+why: the records are read in the order sent: a raise counts only for the frames after it (review L9)
+- reverse (wProblems (foldl' frame start' [ (rFrom r, f) | r <- recs, p <- rPkts r, f <- fromMaybe [] (pkFrames p) ]))
++ reverse (wProblems (foldl' frame start' (reverse [ (rFrom r, f) | r <- recs, p <- rPkts r, f <- fromMaybe [] (pkFrames p) ])))
+
+why: no frame on a stream of the sender's past the receiver's stream count (review M3)
+- ++ " " ++ show k ++ " streams" | opener sid == e, sid `div` 4 >= limit ]
++ ++ " " ++ show k ++ " streams" | opener sid == e, sid `div` 4 > limit ]
+
+why: MAX_STREAMS raises the stream count (review M3)
+- MaxStreams k v -> w { wStreams = M.insertWith max (e, k) v (wStreams w), wCounts = Set.insert (e, k, v) (wCounts w) }
++ MaxStreams k v -> w { wCounts = Set.insert (e, k, v) (wCounts w) }
+
+why: no STREAM or STREAM_DATA_BLOCKED after the sender's RESET_STREAM (review M3)
+- note w [ show e ++ "'s " ++ what ++ " on stream " ++ show sid ++ " after its RESET_STREAM" | Set.member (e, sid) (wReset w) ]
++ note w [ show e ++ "'s " ++ what ++ " on stream " ++ show sid ++ " after its RESET_STREAM" | Set.member (other e, sid) (wReset w) ]
+
+why: a RESET_STREAM's final size is where the STREAM frames reached, not only no less (review L6)
+- ++ ", its STREAM frames reached " ++ show sent | final /= sent ] ++ wProblems w' }
++ ++ ", its STREAM frames reached " ++ show sent | final < sent ] ++ wProblems w' }
+
+why: a STREAM_DATA_BLOCKED's value is a limit the receiver sent (review M3)
+- | v /= initialLimit r e sid, not (Set.member (r, sid, v) (wLimits w')) ]
++ | v > M.findWithDefault (initialLimit r e sid) (r, sid) (wLimit w') ]
+
+why: a DATA_BLOCKED's value is a limit the receiver sent (review M3)
+- | v /= tpInitialMaxData (params r), not (Set.member (r, v) (wConns w)) ]
++ | v > M.findWithDefault (tpInitialMaxData (params r)) r (wConn w) ]
+
+why: the invariants include the wire check: a made-up frame past every limit is flagged by linkOk's check (review M4)
+- pure (found ++ skipped ++ short ++ afterDiscard ++ limits)
++ pure (found ++ skipped ++ short ++ afterDiscard)
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: the core holds back a stream of ours past the peer's limit: seen on the wire, between two shells (review M3)
+- heldBack c sid = ourStream c sid && St.streamIndex sid >= byKind (kindOf sid) (cOurLimit c)
++ heldBack _ _ = False
+
+why: the core sends MAX_DATA as the connection's credit comes back: the connection window binds between two shells (review M1)
+- c { cFlowCredited = credited, cFlowLimit = credited + window, cMaxDataDue = True }
++ c { cFlowCredited = credited, cFlowLimit = credited + window, cMaxDataDue = False }
+
+why: the application is told the peer's bidirectional stream limit when the handshake is done (review L9)
+- emit (PeerStreamLimit Bidirectional (tpInitialMaxStreamsBidi tp))
++ pure ()
+
+why: the application is told the peer's unidirectional stream limit when the handshake is done (review L9)
+- emit (PeerStreamLimit Unidirectional (tpInitialMaxStreamsUni tp))
++ pure ()
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Stream.hs
+
+why: the core raises a stream's limit as the application consumes: seen between two shells (review L9)
+- raise = rFinal r == Nothing && limit - rLimit r >= rWindow r `div` 2
++ raise = False
+
+# Part 3d-i, after Fable's review of the fixes
+
+file: test/Harness.hs
+
+why: the stream count applies to a RESET_STREAM (fixes review, mutants)
+- let w' = counted w e sid "RESET_STREAM"
++ let w' = w
+
+why: the stream count applies to a STREAM_DATA_BLOCKED (fixes review, mutants)
+- let w' = counted (afterReset w e sid "STREAM_DATA_BLOCKED") e sid "STREAM_DATA_BLOCKED"
++ let w' = afterReset w e sid "STREAM_DATA_BLOCKED"
+
+why: each kind of stream is counted against its own initial_max_streams (fixes review, mutants)
+- initialCount receiver k = (if k == Bidirectional then tpInitialMaxStreamsBidi else tpInitialMaxStreamsUni) (params receiver)
++ initialCount receiver k = (if k == Bidirectional then tpInitialMaxStreamsUni else tpInitialMaxStreamsBidi) (params receiver)
+
+why: a STREAMS_BLOCKED's value is a count the receiver sent (fixes review, mutants)
+- | v /= initialCount r k, not (Set.member (r, k, v) (wCounts w)) ]
++ | False ]
+
+why: no STREAM on a unidirectional stream from the side that did not open it (fixes review, L7)
+- | kindOf sid == Unidirectional, opener sid /= e ]
++ | False ]
+
+why: a copy made late arrives after the packets that followed it (fixes review, M2)
+- let (due, waiting) = partition (\(t, _, _) -> t <= k) (late ++ [ (k + fLate f, e, d) | fDup f k ])
++ let (due, waiting) = partition (\(t, _, _) -> t <= k) (late ++ [ (k, e, d) | fDup f k ])
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: a RESET_STREAM's final size is where our STREAM frames reached: only the wire check sees it (fixes review, mutants)
+- ++ [ (S.CarriedReset s, encodeFrame (F.ResetStream s code (St.sendNext p)))
++ ++ [ (S.CarriedReset s, encodeFrame (F.ResetStream s code (St.sendNext p + 1)))
+
+why: a STREAMS_BLOCKED carries the limit we are blocked at (fixes review, mutants)
+- ++ [ (S.CarriedStreamsBlocked k, encodeFrame (F.StreamsBlocked k limit))
++ ++ [ (S.CarriedStreamsBlocked k, encodeFrame (F.StreamsBlocked k (byKind k (cOurNext c))))
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Space.hs
+
+why: a packet received before is discarded, though later ones came between (fixes review, M2; RFC 9000 Section 12.3)
+- | any (\(lo, hi) -> lo <= pn && pn <= hi) (spRanges sp) = Duplicate
++ | False = Duplicate
