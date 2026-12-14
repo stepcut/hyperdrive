@@ -138,7 +138,7 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "StreamReset after a release resets the part; the stream freed at its ACK (F11)" (once lifeResetAfterRelease)
     , testProperty "an input or frame for a freed stream is ignored, both roles; an ACK of its packets too (R1, F5)" (once lifeGone)
     , testProperty "MAX_STREAMS: one a kind a packet at the newest limit; the limit checked as sent; the 2^60 cap; the client role (F1)" (once lifeMaxStreams)
-    , testProperty "rapid reset: no slot back without a release and an ACK; unidirectional churn bounded by its limit (F10)" (once lifeRapidReset)
+    , testProperty "rapid reset: no slot back without a release and an ACK; unidirectional churn bounded by its limit (F10), and its packets by Q9's 1000" (once lifeRapidReset)
     ]
   ]
 
@@ -2111,6 +2111,13 @@ lifeRapidReset =
       (_, ou1) = feed [oneRtt 2 ([ ResetStream sid 1 0 | sid <- unis ] ++ [ResetStream (4 * uniLimit + 2) 1 0])] s
       (u2, ou2) = feed [oneRtt 2 [ ResetStream sid 1 0 | sid <- unis ]] s
       (_, ou3) = feed [oneRtt 3 [ResetStream (4 * uniLimit + 2) 1 0]] u2
+      -- 1100 rounds of the client's unidirectional streams reset at
+      -- once, each drawing a MAX_STREAMS it never acknowledges (the 3c
+      -- audit, finding 1)
+      churn n c = fst (feed [oneRtt (2 + n) [ ResetStream (4 * (uniLimit * n + j) + 2) 1 0 | j <- [0 .. uniLimit - 1] ]] c)
+      churned = foldl (flip churn) s [0 .. 1099]
+      app = connSpace ApplicationSpace churned
+      tracked = fmap (length . fst) (S.ackReceived [(0, S.nextPacketNumber app - 1)] app)
   in conjoin
        [ counterexample "every slot taken, none back" (maxStreamsSent or1 === [] .&&. closeOf over === Just (streamLimitError, 0x04))
        , counterexample "reset and released, not acknowledged: none back"
@@ -2118,7 +2125,9 @@ lifeRapidReset =
        , counterexample "acknowledged: all back, in one frame" (all (`isFreed` r3) streams .&&. maxStreamsSent or3 === [(Bidirectional, 2 * bidiLimit)])
        , counterexample "unidirectional: past the limit sent in one packet" (closeOf ou1 === Just (streamLimitError, 0x04))
        , counterexample "freed at once, the limit raised once" (all (`isFreed` u2) unis .&&. maxStreamsSent ou2 === [(Unidirectional, 2 * uniLimit)])
-       , counterexample "the next round" (closeOf ou3 === Nothing) ]
+       , counterexample "the next round" (closeOf ou3 === Nothing)
+       , counterexample "churn without ACKs: open, and the newest 1000 of its packets tracked"
+           (connState churned === Confirmed .&&. S.nextPacketNumber app > 1100 .&&. tracked === Right S.maxForgettable) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-20
 -- # QUIC transport error codes and application error codes are 62-bit

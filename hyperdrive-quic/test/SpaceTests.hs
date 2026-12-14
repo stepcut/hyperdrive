@@ -11,7 +11,7 @@ import Foreign.Ptr (minusPtr)
 import Data.List (nub, sort, sortOn)
 import qualified Data.Set as S
 import Data.Word (Word64)
-import Hyperdrive.QUIC.Frame (Frame(..))
+import Hyperdrive.QUIC.Frame (Frame(..), StreamKind(..))
 import Hyperdrive.QUIC.Space
 import Hyperdrive.QUIC.Time
 import Test.QuickCheck
@@ -41,7 +41,7 @@ spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
     , testProperty "packet numbers are sent in order from 0" (once sentInOrder)
     , testProperty "the largest acknowledged only grows" (once largestAckedGrows)
     , testProperty "packets received past the range cap, sent and acknowledged, leave no thunk (L-9)" (once spaceNoThunks)
-    , testProperty "the newest 1000 ACK-only packets are tracked; ack-eliciting ones all" (once ackOnlyKept)
+    , testProperty "the newest 1000 packets whose ACK nothing acts on are tracked; ones carrying stream data or a reset all" (once forgettableKept)
     ]
   , testGroup "CRYPTO"
     [ testProperty "pieces in any order are delivered in order, once" prop_cryptoReassembled
@@ -288,19 +288,25 @@ cryptoCap =
        , fmap fst (cryptoReceived 100 (B.replicate 16384 2) sp) === Right (B.replicate 16384 2)
        , fmap fst (cryptoReceived 0 (B.replicate 100 1) sp) === Right B.empty ]
 
--- | Q9: 1500 packets, every 100th ack-eliciting, the rest ACK-only,
--- then an ACK of all of them: the ack-eliciting ones are all there, of
--- the ACK-only only the newest 1000, and the forgotten ones are not
--- taken for packets never sent.
-ackOnlyKept :: Property
-ackOnlyKept =
-  let eliciting n = n `mod` 100 == 0
-      sent = foldl (\sp n -> packetSent t0 (eliciting n) Nothing sp) (newSpace ApplicationSpace) [0 .. 1499 :: Word64]
+-- | Q9: 1500 packets, every 100th carrying stream data and every 100th
+-- after it a reset, the rest ACK-only, PING-only or of control frames
+-- (the 3c audit, finding 1), then an ACK of all of them: those with
+-- stream data or a reset are all there, of the rest only the newest
+-- 1000, and the forgotten ones are not taken for packets never sent.
+forgettableKept :: Property
+forgettableKept =
+  let carrying n = case n `mod` 100 of
+        0  -> [CarriedStream 0 n 1 False]
+        50 -> [CarriedMaxData, CarriedReset 4]
+        1  -> [CarriedMaxStreams Unidirectional n]
+        _  -> []
+      heeded n = n `mod` 100 `elem` [0, 50]
+      sent = foldl (\sp n -> packetSentCarrying t0 (n `mod` 3 == 0) Nothing (carrying n) sp) (newSpace ApplicationSpace) [0 .. 1499 :: Word64]
       acked = fmap (map sentNumber . fst) (ackReceived [(0, 1499)] sent)
-      ackOnly = [ n | n <- [0 .. 1499], not (eliciting n) ]
-      kept = drop (length ackOnly - 1000) ackOnly
-      expected = reverse (sort ([ n | n <- [0 .. 1499], eliciting n ] ++ kept))
-  in counterexample "the oldest ACK-only kept is 490" (take 1 kept === [490])
+      rest = [ n | n <- [0 .. 1499], not (heeded n) ]
+      kept = drop (length rest - 1000) rest
+      expected = reverse (sort ([ n | n <- [0 .. 1499], heeded n ] ++ kept))
+  in counterexample "the oldest of the rest kept is 480" (take 1 kept === [480])
      .&&. acked === Right expected
 
 -- | 16,284 pieces of 100 octets, each one octet past the last, over a

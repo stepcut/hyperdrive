@@ -1174,21 +1174,33 @@ why: below the bound is strictly below
 
 file: src/Hyperdrive/QUIC/Space.hs
 
-why: only the newest 1000 ACK-only packets are tracked (Q9)
-- oldest :< rest | Seq.length queued > maxAckOnly -> (rest, M.delete oldest sent)
-+ oldest :< rest | False -> (rest, M.delete oldest sent)
+why: only the newest 1000 packets whose ACK nothing acts on are tracked (Q9)
+- Just (oldest, rest) | Set.size queued > maxForgettable -> (rest, M.delete oldest sent)
++ Just (oldest, rest) | False -> (rest, M.delete oldest sent)
 
 why: exactly 1000 are kept
-- oldest :< rest | Seq.length queued > maxAckOnly -> (rest, M.delete oldest sent)
-+ oldest :< rest | Seq.length queued >= maxAckOnly -> (rest, M.delete oldest sent)
+- Just (oldest, rest) | Set.size queued > maxForgettable -> (rest, M.delete oldest sent)
++ Just (oldest, rest) | Set.size queued >= maxForgettable -> (rest, M.delete oldest sent)
 
 why: the limit is 1000 (Q9)
-- maxAckOnly = 1000
-+ maxAckOnly = 2000
+- maxForgettable = 1000
++ maxForgettable = 2000
 
-why: ack-eliciting packets are never forgotten
-- queued = if eliciting then spAckOnly sp else spAckOnly sp |> pn
-+ queued = spAckOnly sp |> pn
+why: packets with stream data or a reset are never forgotten
+- queued = if any actedOnAtAck carried then spForgettable sp else Set.insert pn (spForgettable sp)
++ queued = Set.insert pn (spForgettable sp)
+
+why: packets of control frames or PINGs are forgotten too (the 3c audit, finding 1)
+- queued = if any actedOnAtAck carried then spForgettable sp else Set.insert pn (spForgettable sp)
++ queued = if eliciting then spForgettable sp else Set.insert pn (spForgettable sp)
+
+why: a packet with stream data is kept, or the stream's end is lost
+- CarriedStream {} -> True
++ CarriedStream {} -> False
+
+why: a packet with a RESET_STREAM is kept, or the reset's ACK is lost
+- CarriedReset {}  -> True
++ CarriedReset {}  -> False
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -2405,8 +2417,8 @@ why: our streams counted as the peer's freed
 + { cPeerFreed = setKind k (byKind k (cPeerFreed c) + 1) (cPeerFreed c) }
 
 why: the kinds swapped in setKind
-- setKind k x (b, u) = if k == Bidirectional then (x, u) else (b, x)
-+ setKind k x (b, u) = if k == Bidirectional then (b, x) else (x, u)
+- setKind k x (b, u) = x `seq` if k == Bidirectional then (x, u) else (b, x)
++ setKind k x (b, u) = x `seq` if k == Bidirectional then (b, x) else (x, u)
 
 why: forgetStream leaves the sending part
 - { cSends = M.delete sid (cSends c), cStreams = M.delete sid (cStreams c)

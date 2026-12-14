@@ -278,7 +278,8 @@ recvReleased = rReleased
 
 -- | Terminal: the final size known and every octet up to it credited
 -- back to the connection. Consumed after the fin ("Data Read"), reset
--- by the peer ("Reset Read"), or stopped or released with the final
+-- by the peer ("Reset Read": at the frame, the application told in the
+-- same step), or stopped or released with the final
 -- size since learned. A stopped part whose final size is unknown is not
 -- terminal: what is still to come must be counted against the
 -- connection's limit, and would be ignored once the stream is freed.

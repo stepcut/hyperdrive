@@ -7033,3 +7033,71 @@ the five open questions as recommended:
   never settled, or owed at the limit sent (`>=`). `streamRelease`'s
   update is spelt apart from `stopSending`'s like lines (`now`,
   `misuse $`) to keep the anchors unique.
+
+## Fable's audit of part 3c (2026-12-13)
+
+Fable audited the committed 3c (`46c00f5`) for space leaks, security
+holes and failures to follow the RFCs
+(`~/src/quic-survey/fable-step3c-audit.md`). It found no error against
+RFC 9000, R1-R20 or the plan: no way to reopen a freed stream ID, to
+raise the limit before a stream is freed, to credit the window twice,
+to crash the core, or to provoke a misuse close. It traced every
+terminal path, every `Conn` field against `forgetStream`, and the
+credit on every receiving path, and ran six repl experiments on paths
+the tests don't take. It made five findings:
+
+1. **Medium: unidirectional churn without ACKs grew the sent packets
+   without end.** Each round of 8 RESET_STREAMs frees 8 streams and
+   draws a MAX_STREAMS, so our packet is ack-eliciting and was kept
+   until acknowledged; a peer that never acknowledges grew `spSent` by
+   one record a round (51, 101, 201 after 50, 100, 200 rounds). The
+   plan's "a map insert and delete and one frame" left this out, and
+   R13's 10,000 control frames don't bound it: MAX_STREAMS is owed
+   afresh each round.
+   - **The fix:** Q9's limit of 1000 now covers every packet whose
+     acknowledgement nothing acts on yet, not only ACK-only ones: all
+     but those carrying stream data or a RESET_STREAM
+     (`actedOnAtAck`), since `streamsAcked` acts on nothing else and
+     nothing is resent before step 4. Renamed `maxForgettable` and
+     `spForgettable`. A packet with stream data or a reset is still
+     kept until acknowledged: forgetting it would lose a stream's end
+     and keep the stream forever.
+   - **For step 4:** a packet of control frames is kept until it is
+     acknowledged or declared lost, and the congestion window bounds
+     those (Q9's table); this interim limit goes when loss detection
+     comes.
+   - **The queue is a `Set`, not a `Seq`:** with PING-only packets now
+     queued, L-9's no-thunk test found the `Seq`'s lazy middle holding
+     a thunk (ACK-only packets had always done so, untested). The
+     numbers only grow, so the oldest is the minimum.
+   - **Tests:** the Space test now mixes stream data, resets,
+     MAX_STREAMS and PINGs; `lifeRapidReset` adds 1100 rounds of churn
+     without ACKs, the connection open and exactly 1000 packets kept.
+     All 288 core tests pass.
+   - **Mutants:** Q9's four re-anchored, three new (`actedOnAtAck`'s
+     two cases, and queueing by ack-eliciting instead), and the
+     `setKind` swap re-anchored: 8 of 8 caught, 592 in all. Removing
+     the `seq` in `setKind` is not listed: no test sees a thunk there.
+2. **Low: a chain of additions in `cPeerFreed`.** The strict pair
+   fields force the pair, not its halves, so each free left a `+ 1`
+   unevaluated until the next packet was built (at most the limit's
+   worth). `setKind` now forces the new half, which covers the earlier
+   pair counters too.
+3. **Low, for step 7 (deliberate under R2 and R9):** crediting a peer's
+   unidirectional stream at its fin takes MAX_DATA's back-pressure off
+   data delivered but not consumed on such streams (at most 8 times the
+   unidirectional window a round trip). HTTP/3 must treat that data as
+   its own buffer: consume it promptly, or `StopSending` an unwanted
+   stream type before its end. `StreamConsumed` after the end does
+   nothing. At a server the only client unidirectional streams that end
+   are erroneous ones (RFC 9114 6.2), answered with a connection error,
+   so the exposure is small.
+4. **Low, for step 4:** a stream freed with its STOP_SENDING owed (the
+   fin arriving past a gap after our stop) drops the frame, which is
+   harmless. Step 4's re-emission rule must read "no receiving part"
+   as "not owed", or a lost STOP_SENDING for a freed stream would be
+   resent; the `Carried` comment now says so.
+5. **Nit:** `recvEnded`'s "Reset Read" citation names the
+   application's receipt of the signal; the code ends the part at the
+   frame, and the application is told in the same step. The comment
+   says so; Section 3's states don't constrain implementations.

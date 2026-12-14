@@ -472,8 +472,10 @@ kindOf sid = if St.isUnidirectional sid then Unidirectional else Bidirectional
 byKind :: StreamKind -> (a, a) -> a
 byKind k (b, u) = if k == Bidirectional then b else u
 
+-- | The new half forced: a counter raised one at a time ('cPeerFreed')
+-- is not left a chain of additions (the 3c audit, finding 2).
 setKind :: StreamKind -> a -> (a, a) -> (a, a)
-setKind k x (b, u) = if k == Bidirectional then (x, u) else (b, x)
+setKind k x (b, u) = x `seq` if k == Bidirectional then (x, u) else (b, x)
 
 -- | Our stream of a kind with this index.
 ourId :: Conn -> StreamKind -> Word64 -> Word64

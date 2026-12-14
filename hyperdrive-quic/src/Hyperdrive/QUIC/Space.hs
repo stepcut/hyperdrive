@@ -28,7 +28,7 @@ module Hyperdrive.QUIC.Space
   , ackReceived
   , AckError(..)
     -- * CRYPTO
-  , maxAckOnly
+  , maxForgettable
   , maxCryptoBuffer
   , maxCryptoPieces
   , CryptoError(..)
@@ -46,8 +46,7 @@ module Hyperdrive.QUIC.Space
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.Map.Strict as M
-import Data.Sequence (Seq, ViewL(..), (|>))
-import qualified Data.Sequence as Seq
+import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Frame (AckRange, Frame(..), StreamKind)
 import Hyperdrive.QUIC.Time
@@ -67,7 +66,7 @@ data Space = Space
     -- sent
   , spNext            :: !Word64
   , spSent            :: !(M.Map Word64 SentPacket)
-  , spAckOnly         :: !(Seq Word64)                     -- ^ ACK-only packets sent, oldest first, at most 'maxAckOnly'
+  , spForgettable     :: !(Set.Set Word64)                 -- ^ packets sent whose ACK nothing acts on, at most 'maxForgettable'; a Set, not a Seq, whose lazy middle held thunks
   , spLargestAcked    :: !(Maybe Word64)                   -- ^ for the packet number's length (RFC 9000 Section 17.1)
     -- CRYPTO
   , spCryptoIn        :: !Word64                     -- ^ delivered to TLS up to here
@@ -78,7 +77,7 @@ data Space = Space
   } deriving (Eq, Show)
 
 newSpace :: SpaceKind -> Space
-newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Seq.empty Nothing 0 M.empty B.empty 0 False
+newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Set.empty Nothing 0 M.empty B.empty 0 False
 
 ------------------------------------------------------------------------
 -- Received packets
@@ -218,7 +217,8 @@ data SentPacket = SentPacket
 -- from the state it names: a range while its part is not reset and the
 -- range not acknowledged; a RESET_STREAM until acknowledged, from the
 -- code and final size its part keeps; a STOP_SENDING while the receiving
--- part is not reset by the peer and not complete (recvResetByPeer,
+-- part is kept (a freed stream owes none: the 3c audit, finding 4) and
+-- is not reset by the peer and not complete (recvResetByPeer,
 -- recvComplete: the same rule that removes it from the owed set; a
 -- stream whose data arrived past a gap after our stop is never seen
 -- complete, so at worst one more is sent); MAX_DATA and
@@ -244,15 +244,31 @@ nextPacketNumber = spNext
 largestAcked :: Space -> Maybe Word64
 largestAcked = spLargestAcked
 
--- | Q9: the newest 1000 ACK-only packets sent are tracked; older ones
--- are forgotten, since they are never resent. Without the limit, a peer
+-- | Q9: the newest 1000 packets sent whose acknowledgement nothing acts
+-- on are tracked; older ones are forgotten. Without the limit, a peer
 -- that sends PINGs and acknowledges nothing grows the sent packets
--- without end (coverage audit Q-2, space-leak review L-2).
-maxAckOnly :: Int
-maxAckOnly = 1000
+-- without end (coverage audit Q-2, space-leak review L-2). Until step
+-- 4's loss detection, that is every packet but one carrying stream data
+-- or a RESET_STREAM ('actedOnAtAck'): ACK-only packets, which are never
+-- resent, and packets of only PING, CRYPTO or control frames, which
+-- nothing resends yet. A peer that frees unidirectional streams and
+-- acknowledges nothing draws a MAX_STREAMS each round, so the second
+-- kind needs the limit too (the 3c audit, finding 1). Step 4 keeps a
+-- packet of control frames until it is acknowledged or declared lost,
+-- and the congestion window bounds those instead.
+maxForgettable :: Int
+maxForgettable = 1000
 
--- | A packet was sent with the next packet number. An ACK-only packet
--- past the newest 'maxAckOnly' pushes the oldest one out.
+-- | What the peer's acknowledgement of a packet acts on before step 4:
+-- the stream data and resets it carried ('streamsAcked').
+actedOnAtAck :: Carried -> Bool
+actedOnAtAck carried = case carried of
+  CarriedStream {} -> True
+  CarriedReset {}  -> True
+  _                -> False
+
+-- | A packet was sent with the next packet number. One whose ACK nothing
+-- acts on, past the newest 'maxForgettable', pushes the oldest out.
 packetSent :: Time -> Bool -> Maybe Word64 -> Space -> Space
 packetSent now eliciting gen = packetSentCarrying now eliciting gen []
 
@@ -261,11 +277,11 @@ packetSentCarrying :: Time -> Bool -> Maybe Word64 -> [Carried] -> Space -> Spac
 packetSentCarrying now eliciting gen carried sp =
   let pn = spNext sp
       sent = M.insert pn (SentPacket pn now eliciting gen carried) (spSent sp)
-      queued = if eliciting then spAckOnly sp else spAckOnly sp |> pn
-      (ackOnly, sent') = case Seq.viewl queued of
-        oldest :< rest | Seq.length queued > maxAckOnly -> (rest, M.delete oldest sent)
+      queued = if any actedOnAtAck carried then spForgettable sp else Set.insert pn (spForgettable sp)
+      (forgettable, sent') = case Set.minView queued of
+        Just (oldest, rest) | Set.size queued > maxForgettable -> (rest, M.delete oldest sent)
         _ -> (queued, sent)
-  in pn `seq` sp { spNext = pn + 1, spSent = sent', spAckOnly = ackOnly }
+  in pn `seq` sp { spNext = pn + 1, spSent = sent', spForgettable = forgettable }
 
 data AckError = AcknowledgedUnsent !Word64
   deriving (Eq, Show)
