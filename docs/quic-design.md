@@ -7615,3 +7615,334 @@ STOP_SENDING. No High findings. Taken:
       has nothing to send, so `streamFrames` passes over it, and its
       free removes it. Only the core's tables show it, between the reset
       and the free.
+
+## Plan: part 3d-ii, streams against ngtcp2 (2026-12-14; revised after Fable's review)
+
+The 3d plan (above) settled what 3d-ii compares and the known
+differences to expect. This is the plan for building it, checked
+against the code after 3d-i and against ngtcp2 1.23.0, the version the
+suite links. The survey's checkout is 1.26.0, so every ngtcp2 line cited
+here is from 1.23.0's tarball. Fable's review
+(`~/src/quic-survey/fable-step3d-ii-plan-review.md`: 3 high, 5 medium,
+10 low) confirmed the facts below and the mirrored application. It
+found that the first draft's comparison of held streams, its
+"no consumption" class and its by-hand confirmation would each report
+false differences or pass vacuously. All of its findings are taken
+here.
+
+**Facts checked:**
+- **No automatic MAX_STREAMS in 1.23.0.** The header says a stream
+  closed without `stream_open` being called raises the limit by itself
+  (`ngtcp2.h:5466-5471`). But `ngtcp2_conn_close_stream`
+  (`ngtcp2_conn.c:12873-12895`) only calls `stream_close` and frees, and
+  `unsent_max_streams` moves only in `ngtcp2_conn_extend_max_streams_*`
+  (13102-13108). So the callback's raise by 1 for a peer's stream
+  matches ours: `peerLimitNewest` is the initial count plus the streams
+  freed (`Connection.hs:772-776`). Both send it in the next packet
+  (ngtcp2: 4091-4113).
+- **When each frees a stream.** ngtcp2 frees once both sides are shut,
+  everything is received (or a reset), and its fin or reset is
+  acknowledged (12897-12911). Case by case (review L5), both free on the
+  same packet:
+  - the fin's ACK;
+  - the ACK of the RESET_STREAM;
+  - for STOP_SENDING, the ACK of the answering reset;
+  - for a peer's unidirectional stream, the frame that completes it,
+    or its RESET_STREAM;
+  - for a fin received with a gap, neither.
+- **STOP_SENDING:** ngtcp2 resets the sending side with the peer's
+  code unless its fin was sent and everything acknowledged (7935-7945).
+  That is our R4 and R10.
+- **Credit:** ngtcp2 sends MAX_STREAM_DATA and MAX_DATA once the unsent
+  credit passes a quarter of the window (3198-3214); ours at half.
+  Auto-tuning is off (`ngtcp2.h:1939-1966`).
+- **What gives credit back without the application** (review H2):
+  - ours, the connection's credit at a release (`recvStop`), at the
+    peer's RESET_STREAM, and at a peer's unidirectional fin;
+  - ngtcp2, the connection's at the peer's RESET_STREAM only
+    (7812-7820).
+- **Lower streams** (review H1): ngtcp2 creates a stream object only
+  for the ID a frame names (`ngtcp2_idtr.c:45-56`, `conn_recv_stream`
+  7447-7470). Ours opens every lower stream of the kind (RFC 9000
+  Section 2.1).
+- **Callbacks:**
+  - `stream_open` and the other stream callbacks are optional (178-229);
+  - `shutdown_stream_write` and `extend_max_*` may be called inside
+    callbacks (the header bars only `read_pkt`, `writev_stream` and
+    `write_connection_close`).
+- **`writev_stream` with the fin and no data** writes a fin-only frame,
+  and zero credit doesn't block it (3540-3541). But it is written only
+  while ngtcp2's stream queue is empty (4193-4198), which an owed
+  RESET_STREAM, MAX_STREAM_DATA or STREAM_DATA_BLOCKED prevents
+  (review M2).
+- **The getters** `remote.{bidi,uni}.max_streams`, `strm->rx.max_offset`
+  and `conn->rx.max_offset` read the limits as sent (4113, 4147, 4014,
+  3640).
+- **ConnDiff drives our core directly** (`feed`), and neither server
+  allows a stream today: `ourServer` uses `defaultConnSettings`, and
+  `hdqc_new` uses `ngtcp2_transport_params_default`, whose limits are 0.
+
+### Files
+
+- **`test-ngtcp2/conn.c`:** stream parameters, callbacks, the fin
+  queue, and getters.
+- **`test-ngtcp2/Peer.hs` (new):** what `ConnDiff` and `StreamDiff`
+  share: the packet layout, `writeTheirs`, `ackOf`, `feed` and
+  `outcome`, moved out of `ConnDiff` unchanged in behaviour.
+- **`test-ngtcp2/StreamDiff.hs` (new):** the scenarios, the runner,
+  our application, the comparison and the known differences.
+- **`test-ngtcp2/Main.hs`:** the new tests and the survey.
+- **`test/SendScenario.hs`:** the stream events (below).
+- **`hyperdrive-quic/mutants-ngtcp2` (new),** and
+  `scripts/differential-ngtcp2 --mutants`, as `scripts/interop-aioquic
+  --mutants` runs `mutants-interop`.
+- **`docs/quic-design.md`:** the as-built.
+
+### `conn.c`
+
+- **Parameters:** `hdqc_new` takes the scenario's stream parameters:
+  max_data, the three stream windows and the two stream counts.
+  `ourServer` takes the same through `csParameters`; `ConnDiff` passes
+  0s, as today.
+- **Callbacks,** each one row of the table in `StreamDiff`'s header:
+  - `recv_stream_data`:
+    - in the consumption class, `extend_max_stream_offset` and
+      `extend_max_offset` by the length;
+    - at the fin of a peer's stream, `extend_max_offset` by the octets
+      delivered on it and not yet given back. This mirrors our core's
+      credit at the release, and at a unidirectional fin, in both
+      classes (H2).
+    - With the fin on a peer's bidirectional stream, the stream joins
+      the fin queue, or, with the reset flag,
+      `shutdown_stream_write(sid, 0)`.
+  - `stream_reset`: on a peer's bidirectional stream,
+    `shutdown_stream_write(sid, 0)`, unless the stream's fin was
+    already queued or written. That mirrors our R15, under which a reset
+    after a delivered fin is not told (review L3).
+  - `stream_stop_sending`: noted only. ngtcp2 resets by itself.
+  - `stream_close`: for a peer's stream, `extend_max_streams_bidi` or
+    `_uni` by 1, and the stream is noted freed.
+- **`hdqc_write`** (M2): each queued stream is written with
+  `writev_stream(..., NGTCP2_WRITE_STREAM_FLAG_FIN, sid, NULL, 0, ts)`
+  until the fin is accepted (`*pdatalen >= 0`), the call writes nothing,
+  or it fails. `NGTCP2_ERR_STREAM_SHUT_WR` and
+  `NGTCP2_ERR_STREAM_NOT_FOUND` drop the stream from the queue, as the
+  header says (`ngtcp2.h:5175-5183`); they are not a close. Then the
+  existing `write_pkt` loop runs.
+- **Getters:** the MAX_STREAMS sent for each kind, the stream and
+  connection limits sent, and whether a stream is held
+  (`ngtcp2_conn_find_stream`).
+
+### Our application
+
+A dozen lines in `StreamDiff`. The module's header is one table: the
+event, `conn.c`'s line, our input, and the step each sends in. It is
+not 3d-i's `App`, which echoes and keeps data; the point is to be
+provably the same as four callbacks.
+- **Each `StreamData`:** `StreamConsumed` by its length, in the
+  consumption class.
+- **A peer's bidirectional stream whose fin is delivered:**
+  `StreamSend sid [] True`, or `StreamReset sid 0` with the flag; then
+  `StreamRelease`.
+- **`StreamResetByPeer` on a peer's bidirectional stream:**
+  `StreamReset sid 0` unless our part ended; then `StreamRelease`.
+- **`StreamStopSending`:** nothing; the core resets (R4). The release
+  comes when receiving ends, as above.
+
+The inputs are fed in the same step, at the same time, right after the
+packet's outputs, and their packets join `oursSent`. ngtcp2 acts inside
+`read_pkt`'s callbacks and sends in the `hdqc_write` of the same step,
+so both reach the wire before the peer's next event (L6).
+
+### Scenarios
+
+**Parameters,** the same on both servers:
+- By default, 4 KiB a stream (all three kinds), 16 KiB the connection,
+  4 bidirectional and 2 unidirectional streams.
+- One scenario in five draws them at random: 1-8 KiB, 4-32 KiB and 1-6
+  streams.
+- One in five sets the connection window below the sum of the stream
+  windows (8-12 KiB against four 4 KiB streams), so the connection
+  binds first, as 3d-i's asymmetric test taught. Otherwise the
+  connection's verdicts go unexercised.
+
+**The two classes** differ in what the application consumes, not in
+whether the windows move. In the no-consumption class, the connection
+windows still move at releases, at resets and at unidirectional fins,
+on both sides (H2).
+
+**Events** are abstract and resolved at run time:
+- against each server's sent limits;
+- against what the peer has sent on each stream (offsets, fin, reset);
+- against which streams it has named.
+
+A target with nothing to resolve to (such as "a freed one" before any
+is freed) falls back to the next stream of its kind, so a scenario's
+meaning doesn't depend on the generator's luck.
+
+- `Data target offset len fin`, with `len >= 1` (review M1; the empty
+  frame is the core suite's):
+  - **target:** the next stream of a kind, the one two past it (R14),
+    an open one, a freed one, one past the count sent, one of the
+    server's not opened, the server's unidirectional;
+  - **offset:** contiguous from what the peer sent (most of them, so
+    streams complete), inside both windows, at the lower, between the
+    two, or past both;
+  - **fin:** none, at the end, or at a final size that changes one
+    already sent.
+- `Reset target finalPick code`: final size equal to, below or above
+  what was sent, or past the window.
+- `StopSending target code`.
+- Flow-control frames:
+  - `MaxStreamData`, `MaxData`, `MaxStreams`, each raising or not
+    (4.1, 19.11);
+  - `DataBlocked`, `StreamDataBlocked`, `StreamsBlocked`, at, below
+    and above the limit sent.
+- Several of the above in one packet, at most 8 frames, with the ACK
+  first, since both servers process frames in wire order (L2). A frame
+  our decoder refuses (a STREAM past 2^62 - 1, a MAX_STREAMS past 2^60)
+  goes in a packet of its own (H2 of the 3d review).
+- `Send withAck`, `Wait ms`, as in ConnDiff. No key updates.
+
+**Shrinking:** `forAllShrink`, removing events and shrinking each within
+its kind (a smaller offset or count), never across kinds (review L1;
+ConnDiff's `forAll` doesn't shrink at all).
+
+### Compared
+
+- **Per packet:** taken, dropped, or the close's code, as in part 6.
+- **After every step:**
+  - the MAX_STREAMS each has sent, by kind;
+  - the set of streams each still holds, **of those the peer has named
+    in a frame** (H1). A lower stream opened by a higher ID is held by
+    us and not by ngtcp2 until a frame names it. The as-built says so
+    with Section 2.1's text: "A stream ID that is used out of order
+    results in all streams of that type with lower-numbered stream IDs
+    also being opened."
+- **Our side's own credit rule, after every step** (M3): while a
+  stream's final size is unknown, the stream limit we sent exceeds what
+  was consumed plus half the window, and the MAX_DATA we sent exceeds
+  what was credited plus half the connection's window. The "between the
+  two windows" difference may explain a disagreement only while this
+  holds.
+- **Not compared:** when MAX_DATA or MAX_STREAM_DATA go, frame order,
+  timing. Each scenario is compared up to its first difference.
+
+### Known differences
+
+Each is confirmed by a run and narrowed to what it names, as part 6's
+`knownConn`:
+1. RESET_STREAM on the server's own unidirectional stream: ngtcp2
+   closes with PROTOCOL_VIOLATION, we close with STREAM_STATE_ERROR as
+   Section 19.4 requires.
+2. A frame our decoder refuses: we close with FRAME_ENCODING_ERROR,
+   ngtcp2 with what its per-frame checks find first.
+3. STREAMS_BLOCKED above the limit sent: ngtcp2 closes with
+   FRAME_ENCODING_ERROR; we ignore it (R5).
+4. STREAM_DATA_BLOCKED's offset. ngtcp2 charges it to flow control; we
+   ignore it. The matcher looks back for an earlier STREAM_DATA_BLOCKED
+   whose offset passed what had arrived.
+5. A STREAM frame past a final size and **either window**, the stream's
+   or the connection's (M5): we close with FINAL_SIZE_ERROR, ngtcp2 with
+   FLOW_CONTROL_ERROR.
+6. A frame between the two sent windows: the server with the lower one
+   closes with FLOW_CONTROL_ERROR. This applies to both classes at the
+   connection, and to the consumption class at a stream (H2). Only
+   while our credit self-check holds (M3).
+7. **DATA_BLOCKED above ngtcp2's sent connection limit** (H3): ngtcp2
+   closes with FLOW_CONTROL_ERROR (`conn_recv_data_blocked`,
+   8521-8527); we ignore it (R5). Section 19.12 asks nothing of the
+   receiver.
+
+**Cannot occur, and named so:**
+- the gap limit, the send queue and the minimum fragment of the 3d
+  plan;
+- the glitch budget: at most 320 frames a scenario against 10,000
+  tokens;
+- pacing, which `hdqc_write` never engages;
+- the congestion window: the initial one is 14,520 octets, against
+  under 5 KiB sent;
+- STREAM_DATA_BLOCKED from a fin-only write;
+- a packet ngtcp2 declares lost, since the peer's ACKs cover everything
+  sent (review L7).
+
+### Proof the comparison bites
+
+- **Expected-verdict scenarios**, as `plainUpdate` (the arithmetic is
+  in review L10):
+  - a stream opened and filled with a fin, our fin acknowledged: both
+    free it and send MAX_STREAMS 5, in the fin path and the reset path;
+  - the fifth bidirectional stream before any MAX_STREAMS: both close
+    with STREAM_LIMIT_ERROR;
+  - RESET_STREAM on the server's unidirectional stream: known
+    difference 1;
+  - a STREAM frame one octet past the window: both close with
+    FLOW_CONTROL_ERROR;
+  - **credit** (M3), in the consumption class: 4 KiB delivered and
+    consumed, then a STREAM frame from 4 to 6 KiB, which both take.
+    Its twin for MAX_DATA: 16 KiB consumed across four streams, then a
+    frame past 16 KiB.
+- **Coverage** (`cover` and `checkCoverage` over the 2,000), per side
+  where a side can differ:
+  - taken, and each close code;
+  - a stream freed, MAX_STREAMS raised;
+  - a RESET_STREAM acknowledged, a fin acknowledged, a STOP_SENDING
+    answered;
+  - MAX_STREAM_DATA sent by each, MAX_DATA sent by each;
+  - a frame taken by both past an initial window;
+  - a "between" difference. The survey shows what share of the
+    consumption class it takes up.
+- **Mutants** (M4): `hyperdrive-quic/mutants-ngtcp2`, with
+  `constraint: hyperdrive-quic +ngtcp2` and `suites:
+  hyperdrive-quic-ngtcp2`. It is run by `scripts/differential-ngtcp2
+  --mutants`, which runs `nix develop .#ngtcp2 -c scripts/mutation-test
+  --mutants mutants-ngtcp2 hyperdrive-quic`. Seven core mutants, each
+  caught by name:
+  - `peerLimitNewest` not counting freed streams;
+  - `recvConsumed`'s raise off;
+  - a reset never acknowledged (`sendResetAcked`);
+  - STOP_SENDING unanswered (R4 off);
+  - the stream count compared with `>` rather than `>=`;
+  - flow control compared with `>=` rather than `>`;
+  - `recvReset`'s smaller-final-size guard dropped.
+
+  No by-hand confirmation.
+
+### `SendScenario`
+
+Two stream events, so the existing "ngtcp2 reads every header and frame
+as we meant" test sees all our stream frames (review L8):
+- **With the client's parameters giving credit:** the client opens a
+  bidirectional stream with data, and our application sends on it,
+  ends it, resets it or stops it.
+- **Without credit:** our data is blocked, so STREAM_DATA_BLOCKED and
+  DATA_BLOCKED are sent.
+
+Together they cover STREAM with data, the fin-only STREAM,
+RESET_STREAM, MAX_STREAM_DATA, MAX_DATA, MAX_STREAMS and the three
+BLOCKED frames. `SendTests`' invariants must still hold.
+
+### Size and cost
+
+- 2,000 scenarios in the suite, and a survey of 5,000 while building.
+- `StreamDiff` keeps what each server sent as sets, so the runner stays
+  linear (ConnDiff's appends and sorts are quadratic, but harmless at
+  40 events).
+- I expect the suite to take under a minute; measured only with the
+  user's go-ahead.
+
+### Not in 3d-ii
+
+- Our sending judged by ngtcp2's receiver, beyond the codec check
+  (aioquic's run 14 sees that).
+- Loss, key updates, the client role.
+
+### Open questions, as decided
+
+1. **Our application:** a dozen lines in `StreamDiff`, written as one
+   table with `conn.c`, including the credit row and R15's row.
+2. **The held set:** compared after every step, restricted to the
+   streams the peer has named.
+3. **Small windows and counts, the same on both:** yes, with the
+   connection window sometimes below the sum of the stream windows.
+4. **Mutants:** `mutants-ngtcp2`, not a confirmation by hand.
