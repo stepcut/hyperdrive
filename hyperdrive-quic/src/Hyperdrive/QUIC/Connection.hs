@@ -111,7 +111,9 @@ data Conn = Conn
   , cStreams       :: !(M.Map Word64 St.Recv) -- ^ the peer's streams' receiving parts (step 3, part 3a)
   , cPeerNext      :: !(Word64, Word64)      -- ^ the index of the peer's next bidirectional and unidirectional stream
   , cFlowReceived  :: !Word64                -- ^ the sum of the streams' largest received offsets (Section 4.1)
-  , cFlowLimit     :: !Word64                -- ^ the MAX_DATA we have sent: the initial one first
+  , cFlowLimit     :: !Word64                -- ^ our MAX_DATA, raised as credit comes back: the initial one first
+  , cFlowAdvertised :: !Word64               -- ^ the MAX_DATA we have sent, which the peer's data is judged
+                                             --   against (R20): raised as the frame goes into a packet
   , cFlowCredited  :: !Word64                -- ^ connection credit given back
   , cMaxDataDue    :: !Bool                  -- ^ a raised MAX_DATA to send
   , cStreamDataDue :: !(Set.Set Word64)      -- ^ streams with a raised MAX_STREAM_DATA to send
@@ -182,7 +184,8 @@ blank role settings now path ours peer original spin = Conn
   , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0
   , cPreviousUntil = Nothing, cPhaseAcked = Nothing, cLimitClose = False
   , cStreams = M.empty, cPeerNext = (0, 0), cFlowReceived = 0
-  , cFlowLimit = tpInitialMaxData (csParameters settings), cFlowCredited = 0
+  , cFlowLimit = tpInitialMaxData (csParameters settings), cFlowAdvertised = tpInitialMaxData (csParameters settings)
+  , cFlowCredited = 0
   , cMaxDataDue = False, cStreamDataDue = Set.empty, cStreamPieces = 0
   , cSends = M.empty, cSchedule = Sch.empty, cWaiting = Set.empty, cHeld = 0, cSentData = 0, cSendLimit = 0
   , cOurNext = (0, 0), cOurLimit = (0, 0), cResetDue = Set.empty, cStopDue = M.empty, cStreamBlockedDue = Set.empty
@@ -1598,9 +1601,19 @@ recvFail ft e = case e of
 -- # An endpoint MUST terminate a connection with an error of type
 -- # FLOW_CONTROL_ERROR if it receives more data than the maximum data
 -- # value that it has sent.
+--
+-- Against the MAX_DATA sent, not one raised since and still to go: the
+-- peer's RESET_STREAM, or a unidirectional stream's end, gives credit
+-- back in the middle of a packet, and the frames after it in the packet
+-- were sent under the old limit (part 3d-ii, against ngtcp2).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # A receiver MUST close the connection with an error of type
+-- # FLOW_CONTROL_ERROR if the sender violates the advertised connection
+-- # or stream data limits; see Section 11 for details on error handling.
 flowReceived :: Word64 -> Word64 -> Conn -> Either Stop Conn
 flowReceived ft new c
-  | total > cFlowLimit c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
+  | total > cFlowAdvertised c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
   | otherwise = Right c { cFlowReceived = total }
   where total = cFlowReceived c + new
 
@@ -2037,7 +2050,7 @@ dataBlocked c =
 -- at this limit.
 settle :: S.Carried -> Conn -> Conn
 settle k c = case k of
-  S.CarriedMaxData -> c { cMaxDataDue = False }
+  S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
   S.CarriedMaxStreamData s -> c { cStreamDataDue = Set.delete s (cStreamDataDue c) }
   S.CarriedReset s -> c { cResetDue = Set.delete s (cResetDue c) }
   S.CarriedStopSending s _ -> c { cStopDue = M.delete s (cStopDue c) }
@@ -2274,7 +2287,7 @@ connHeld c = (cHeld c, sum (map St.sendHeld (M.elems (cSends c))))
 -- sum of the largest offsets), our limit (the MAX_DATA sent), and the
 -- credit given back.
 connCredit :: Conn -> (Word64, Word64, Word64)
-connCredit c = (cFlowReceived c, cFlowLimit c, cFlowCredited c)
+connCredit c = (cFlowReceived c, cFlowAdvertised c, cFlowCredited c)
 
 -- | For tests: the tables and sets that name a stream (none once it is
 -- freed, 'forgetStream').

@@ -937,7 +937,16 @@ connFlow = conjoin
   , counterexample "a reset's final size within"
       (closeOf (snd (feed (packets [[Stream 0 600000 "" True], [ResetStream 4 0 448576]]) serverDone)) === Nothing)
   , counterexample "a repeated frame counts once (R20)"
-      (closeOf (snd (feed (packets [[Stream 0 600000 "" True], [Stream 0 600000 "" True], [Stream 4 448576 "" True]]) serverDone)) === Nothing) ]
+      (closeOf (snd (feed (packets [[Stream 0 600000 "" True], [Stream 0 600000 "" True], [Stream 4 448576 "" True]]) serverDone)) === Nothing)
+  -- credit given back in the middle of a packet raises MAX_DATA, but the
+  -- frames after it in the packet were sent under the limit advertised
+  -- (R20; found against ngtcp2, part 3d-ii)
+  , counterexample "a reset's credit is not yet advertised to the rest of its packet"
+      (closeOf (snd (feed (packets [[ResetStream 0 0 600000, Stream 4 448577 "" True]]) serverDone)) === Just (flowControlError, 0x08))
+  , counterexample "a unidirectional stream's credit at its end, likewise"
+      (closeOf (snd (feed (packets [[Stream 2 0 (B.replicate 600000 2) True, Stream 4 448577 "" True]]) serverDone)) === Just (flowControlError, 0x08))
+  , counterexample "the next packet is judged against the MAX_DATA sent"
+      (closeOf (snd (feed (packets [[ResetStream 0 0 600000], [Stream 4 448577 "" True]]) serverDone)) === Nothing) ]
 
 -- | 524,288 octets on stream 0, half of each window: consuming 524,287
 -- sends nothing; one more, both limits raised, in the next packet.

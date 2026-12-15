@@ -2483,3 +2483,15 @@ why: a RESET_STREAM's ACK does not reach "Reset Recvd" (3b-ii's deferred mutant)
 why: MAX_STREAMS never sent
 - | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, n > byKind k (cPeerLimit c) ]
 + | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, False ]
+
+# Part 3d-ii: the connection's data judged against the MAX_DATA sent
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: the peer's data is judged against the MAX_DATA sent, not one raised in the middle of its packet (R20; found against ngtcp2)
+- | total > cFlowAdvertised c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
++ | total > cFlowLimit c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
+
+why: a MAX_DATA sent raises the limit the peer's data is judged against
+- S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
++ S.CarriedMaxData -> c { cMaxDataDue = False }
