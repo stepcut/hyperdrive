@@ -5,10 +5,13 @@
 -- must be one of the known differences, each explained in 'Known'.
 --
 --   scripts/differential-ngtcp2                         the tests
+--   NGTCP2_STREAM_SCENARIO='Scenario {...}' scripts/differential-ngtcp2
+--       one stream scenario (a survey's example), its steps and verdict
 --   NGTCP2_SURVEY=100000 scripts/differential-ngtcp2    every kind of
 --       disagreement in that many inputs of each codec, with how often
 --       and an example, known or not; and in a tenth as many key update
---       scenarios at the connection ('ConnDiff')
+--       scenarios at the connection ('ConnDiff') and stream scenarios
+--       ('StreamDiff'), with what the stream scenarios exercised
 module Main (main) where
 
 import Control.Monad (forM_, replicateM)
@@ -18,12 +21,18 @@ import Data.List (sortOn)
 import qualified Data.Map.Strict as M
 import Data.Ord (Down(..))
 import ConnDiff
+import qualified Data.Set as Set
+import StreamDiff hiding (Event(..), scenario)
+import qualified StreamDiff
 import Gen
 import Hyperdrive.QUIC.Connection.Types (OutDatagram(..), OutPacket(..))
+import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
+import Hyperdrive.QUIC.Packet (PacketType(OneRtt))
 import Known
 import SendScenario (serverDatagrams)
 import Numeric (showHex)
 import System.Environment (lookupEnv)
+import System.Exit (exitSuccess)
 import Test.QuickCheck
 import Test.Tasty
 import Test.Tasty.QuickCheck (testProperty)
@@ -31,26 +40,148 @@ import Test.Tasty.QuickCheck (testProperty)
 main :: IO ()
 main = do
   survey <- lookupEnv "NGTCP2_SURVEY"
+  one <- lookupEnv "NGTCP2_STREAM_SCENARIO"
+  case one of
+    Just sc -> showStreams (read sc) >> exitSuccess
+    Nothing -> pure ()
   case survey of
     Just n -> do
       surveyOf "frames" (read n) payload compareFrames
       surveyOf "transport parameters" (read n) transportParameters compareTransportParameters
       surveyOf "headers" (read n) header compareHeaders
       surveyConn (read n `div` 10)
+      surveyStreams (read n `div` 10)
     Nothing -> defaultMain $ testGroup "hyperdrive-quic against ngtcp2"
       [ testProperty "frame payloads: agreed, or a known difference" (withMaxSuccess 20000 (agrees payload compareFrames))
       , testProperty "transport parameters: agreed, or a known difference"
           (withMaxSuccess 20000 (agrees transportParameters compareTransportParameters))
       , testProperty "packet headers: agreed, or a known difference" (withMaxSuccess 20000 (agrees header compareHeaders))
       , testProperty "what our connection core sends: ngtcp2 reads every header and frame as we meant"
-          (withMaxSuccess 500 (forAll serverDatagrams sentAgrees))
+          (withMaxSuccess 500 (checkCoverage (forAll serverDatagrams sentAgrees)))
       , testProperty "the comparison sees a difference: a frame ngtcp2 knows and we refuse (DATAGRAM)"
           (once (compareFrames (B.pack [0x30, 0x01]) =/= Agree))
       , testProperty "key update at the connection (part 6): the peer's update taken by both under generation 1"
           (once (ioProperty (plainUpdate <$> runScenario [Send True, Wait 30, Update, Send True, Wait 30, Send True])))
       , testProperty "key update at the connection (part 6): agreed, or a known difference"
-          (withMaxSuccess 2000 (forAll scenario (\es -> ioProperty (connAgrees es <$> runScenario es))))
+          (withMaxSuccess 2000 (forAll ConnDiff.scenario (\es -> ioProperty (connAgrees es <$> runScenario es))))
+      , testGroup "streams at the connection (part 3d-ii)" streamTests
       ]
+
+-- | The stream differential: scenarios whose verdict is known, then
+-- random ones, which must agree or differ in a known way.
+streamTests :: [TestTree]
+streamTests =
+  [ testProperty "a stream ended with a fin, our fin acknowledged: both free it and send MAX_STREAMS 5" (once (freed False))
+  , testProperty "the same ended with a reset: both free it and send MAX_STREAMS 5" (once (freed True))
+  , testProperty "the fifth bidirectional stream against 4: both close with STREAM_LIMIT_ERROR"
+      (once (lastOutcomes (plain [StreamDiff.Send False [Data (PastCount Bidi) Contig 10 NoFin]]) (Closes 0x04 Nothing, Closes 0x04 Nothing)))
+  , testProperty "a STREAM frame one octet past the window: both close with FLOW_CONTROL_ERROR"
+      (once (lastOutcomes (plain [StreamDiff.Send False [Data (Next Bidi) PastBoth 1 NoFin]]) (Closes 0x03 Nothing, Closes 0x03 Nothing)))
+  , testProperty "RESET_STREAM on the server's unidirectional stream: known difference 1"
+      (once (verdictIs (plain [StreamDiff.Send False [Reset ServerUni FinalEqual 1]]) (\v -> case v of { StreamKnown ('1' : _) -> True; _ -> False })))
+  , testProperty "credit given back: 4 KiB consumed, then 4 to 6 KiB taken by both" (once (agreesTaken creditStream))
+  , testProperty "the connection's credit: 16 KiB consumed over four streams, then past 16 KiB taken by both" (once (agreesTaken creditConn))
+  , testProperty "the connection's window filled exactly (four streams of 4 KiB): both take the last frame"
+      (once (lastOutcomes (plain (fill [0, 1, 2, 3])) (Taken, Taken)))
+  , testProperty "credit given back by resets mid-packet is not yet sent: one octet past the old limit, both FLOW_CONTROL_ERROR"
+      (once (lastOutcomes resetsThenPast (Closes 0x03 Nothing, Closes 0x03 Nothing)))
+  , testProperty "random scenarios: agreed, or a known difference"
+      (withMaxSuccess 2000 (checkCoverage (forAllShrink StreamDiff.scenario shrinkScenario streamAgrees)))
+  ]
+  where
+    plain es = Scenario NoConsumption False defaultParams es
+    freed rst = ioProperty $ do
+      let sc = (plain [StreamDiff.Send False [Data (Next Bidi) Contig 100 FinEnd], StreamDiff.Send True []]) { scReset = rst }
+      steps <- runStreams sc
+      pure $ counterexample (unlines (map show steps)) $
+        compareStreams sc steps === StreamAgree
+        .&&. map ssHeld (drop 1 steps) === [(Set.empty, Set.empty)]
+        .&&. map ssCounts (drop 1 steps) === [((5, 2), (5, 2))]
+    lastOutcomes sc expected = ioProperty $ do
+      steps <- runStreams sc
+      pure $ counterexample (unlines (map show steps)) $
+        map (\s -> (codeOf (ssOurs s), codeOf (ssTheirs s))) (lastOf steps) === [expected]
+    verdictIs sc ok = ioProperty $ do
+      steps <- runStreams sc
+      let v = compareStreams sc steps
+      pure (counterexample (show v ++ "\n" ++ unlines (map show steps)) (ok v))
+    agreesTaken sc = ioProperty $ do
+      steps <- runStreams sc
+      pure $ counterexample (unlines (map show steps)) $
+        compareStreams sc steps === StreamAgree .&&. map (\s -> (ssOurs s, ssTheirs s)) (lastOf steps) === [(Taken, Taken)]
+    lastOf xs = drop (length xs - 1) xs
+    -- streams 0, 4, 8, ... each filled to 4096 in packets of 1024: the
+    -- kth open stream is the kth stream, as none has ended
+    fill ks = concat [ StreamDiff.Send True [Data (Next Bidi) Contig 1024 NoFin]
+                       : replicate 3 (StreamDiff.Send True [Data (Open k) Contig 1024 NoFin]) | k <- ks ]
+    -- streams 0, 4 and 8 full (12 KiB of the connection's 16); then in
+    -- one packet, the resets of 0 and 4 give 8 KiB back (our MAX_DATA
+    -- raised, not yet sent), stream 12 is filled to 16 KiB, and one
+    -- octet on a unidirectional stream goes past the limit sent (the
+    -- finding of part 3d-ii)
+    resetsThenPast = plain (fill [0, 1, 2] ++
+      [ StreamDiff.Send True [ Reset (Open 0) FinalEqual 1, Reset (Open 0) FinalEqual 2, Data (Next Bidi) Contig 1000 NoFin
+                             , Data (Open 1) Contig 1000 NoFin, Data (Open 1) Contig 1000 NoFin, Data (Open 1) Contig 1000 NoFin
+                             , Data (Open 1) Contig 96 NoFin, Data (Next Uni) Contig 1 NoFin ] ])
+    -- 4096 octets on stream 0 consumed, then 2048 more: past the initial
+    -- window, within both raised limits
+    creditStream = Scenario Consumption False defaultParams
+      ([StreamDiff.Send True [Data (Next Bidi) Contig 1024 NoFin]] ++ replicate 3 (StreamDiff.Send True [Data (Open 0) Contig 1024 NoFin])
+       ++ [StreamDiff.Send True [Data (Open 0) Contig 1000 NoFin], StreamDiff.Send True [Data (Open 0) Contig 1000 NoFin]])
+    -- each of the four streams filled to its window (16 KiB, the
+    -- connection's), all consumed, then 1000 more on the first
+    creditConn = Scenario Consumption False defaultParams
+      ([ StreamDiff.Send True [Data (Next Bidi) Contig 1024 NoFin] | _ <- [1 :: Int, 2, 3, 4] ]
+       ++ concat [ replicate 3 (StreamDiff.Send True [Data (Open i) Contig 1024 NoFin]) | i <- [0, 1, 2, 3] ]
+       ++ [StreamDiff.Send True [Data (Open 0) Contig 1000 NoFin]])
+
+-- | Agreed, or a known difference; and over the scenarios, each side's
+-- credit and the streams' lives exercised, at about half the rates a
+-- survey of 5,000 showed (Fable's review of the plan, M3: a core that
+-- never raises credit would pass the comparison, not these).
+streamAgrees :: Scenario -> Property
+streamAgrees sc = ioProperty $ do
+  steps <- runStreams sc
+  let v = compareStreams sc steps
+      ex = StreamDiff.exercised sc steps
+      saw c = c `elem` ex
+  pure $ tabulate "exercised" ex
+    $ cover 20 (saw "a stream freed by both") "a stream freed by both"
+    $ cover 20 (saw "MAX_STREAMS raised") "MAX_STREAMS raised"
+    $ cover 8 (saw "MAX_STREAM_DATA sent by ours") "MAX_STREAM_DATA sent by ours"
+    $ cover 10 (saw "MAX_STREAM_DATA sent by ngtcp2") "MAX_STREAM_DATA sent by ngtcp2"
+    $ cover 6 (saw "MAX_DATA sent by ours") "MAX_DATA sent by ours"
+    $ cover 10 (saw "MAX_DATA sent by ngtcp2") "MAX_DATA sent by ngtcp2"
+    $ cover 3 (saw "a frame past an initial window taken by both") "a frame past an initial window taken by both"
+    $ cover 20 (saw "a RESET_STREAM") "a RESET_STREAM"
+    $ cover 20 (saw "a STOP_SENDING") "a STOP_SENDING"
+    $ case v of
+        StreamUnexplained k -> counterexample (k ++ "\n" ++ unlines (map show steps)) False
+        _ -> property True
+
+-- | One stream scenario's steps and verdict, for a survey's example.
+showStreams :: Scenario -> IO ()
+showStreams sc = do
+  steps <- runStreams sc
+  mapM_ print steps
+  print (compareStreams sc steps)
+
+surveyStreams :: Int -> IO ()
+surveyStreams n = do
+  scs <- generate (replicateM n StreamDiff.scenario)
+  results <- mapM (\sc -> (\st -> (sc, compareStreams sc st, StreamDiff.exercised sc st)) <$> runStreams sc) scs
+  let tally = M.fromListWith (\(a, _) (b, e) -> (a + b, e))
+        [ (k, (1 :: Int, sc)) | (sc, v, _) <- results, Just k <- [key v] ]
+      key v = case v of
+        StreamAgree -> Nothing
+        StreamKnown k -> Just ("known: " ++ k)
+        StreamUnexplained k -> Just ("UNEXPLAINED: " ++ map (\c -> if c `elem` ['0' .. '9'] then '#' else c) (take 160 k))
+      tallied = M.fromListWith (+) [ (c, 1 :: Int) | (_, _, cs) <- results, c <- cs ]
+  putStrLn ("streams at the connection: " ++ show n ++ " scenarios, " ++ show (sum (map fst (M.elems tally))) ++ " disagreements")
+  forM_ (sortOn (Down . fst . snd) (M.toList tally)) $ \(k, (count, example)) ->
+    putStrLn ("  " ++ show count ++ "  " ++ k ++ "\n      e.g. " ++ show example)
+  putStrLn "  exercised (scenarios):"
+  forM_ (M.toList tallied) $ \(c, count) -> putStrLn ("    " ++ show count ++ "  " ++ c)
 
 -- | Both take every packet, the last two under generation 1.
 plainUpdate :: [Step] -> Property
@@ -80,11 +211,34 @@ surveyConn n = do
 -- | Every packet of the datagrams, as sealing would lay it out (a
 -- stand-in tag after the payload): its header and its frames must read
 -- the same in ngtcp2 as in our decoders, with no known difference.
+-- Every stream and flow-control frame we build among them (part 3d-ii).
 sentAgrees :: [OutDatagram] -> Property
-sentAgrees ds = conjoin
+sentAgrees ds =
+  let kinds = streamKinds ds
+      covered = foldr (.) id [ cover 1 (k `elem` kinds) k | k <- allKinds ]
+      allKinds = [ "STREAM", "STREAM, a fin alone", "RESET_STREAM", "STOP_SENDING", "MAX_STREAM_DATA", "MAX_DATA"
+                 , "MAX_STREAMS", "DATA_BLOCKED", "STREAM_DATA_BLOCKED", "STREAMS_BLOCKED" ]
+  in tabulate "stream frames sent" kinds $ covered $ conjoin
   [ counterexample (hex bytes) (compareHeaders bytes === Agree .&&. compareFrames (outPayload p) === Agree)
   | OutDatagram ps <- ds, p <- ps
   , let bytes = outHeader p <> outPayload p <> B.replicate 16 0 ]
+
+-- | The stream and flow-control frames among what our core sent.
+streamKinds :: [OutDatagram] -> [String]
+streamKinds ds = Set.toList $ Set.fromList
+  [ k | OutDatagram ps <- ds, p <- ps, Right fs <- [decodeFrames OneRtt (outPayload p)], f <- fs, Just k <- [kindOf f] ]
+  where
+    kindOf f = case f of
+      Stream _ _ d fin -> Just (if B.null d && fin then "STREAM, a fin alone" else "STREAM")
+      ResetStream {} -> Just "RESET_STREAM"
+      StopSending {} -> Just "STOP_SENDING"
+      MaxStreamData {} -> Just "MAX_STREAM_DATA"
+      MaxData _ -> Just "MAX_DATA"
+      MaxStreams {} -> Just "MAX_STREAMS"
+      DataBlocked _ -> Just "DATA_BLOCKED"
+      StreamDataBlocked {} -> Just "STREAM_DATA_BLOCKED"
+      StreamsBlocked {} -> Just "STREAMS_BLOCKED"
+      _ -> Nothing
 
 agrees :: Gen ByteString -> (ByteString -> Verdict) -> Property
 agrees gen cmp = forAllShow gen hex $ \bs -> case cmp bs of

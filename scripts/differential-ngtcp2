@@ -7,6 +7,9 @@
 # flags and have a shell of their own:
 #
 #   scripts/differential-ngtcp2                       the tests
+#   scripts/differential-ngtcp2 --mutants             the mutants of hyperdrive-quic/mutants-ngtcp2
+#   NGTCP2_STREAM_SCENARIO='Scenario {...}' scripts/differential-ngtcp2
+#                                                     one stream scenario, its steps and verdict
 #   NGTCP2_SURVEY=100000 scripts/differential-ngtcp2  every kind of disagreement in
 #                                                     that many inputs of each codec,
 #                                                     known or not, with an example
@@ -15,6 +18,10 @@
 # Arguments are passed to the tests (tasty's).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [ "${1:-}" = "--mutants" ]; then
+  shift
+  exec nix develop .#ngtcp2 -c scripts/mutation-test -j 4 --mutants mutants-ngtcp2 "$@" hyperdrive-quic
+fi
 args=()
 for a in "$@"; do args+=("--test-option=$a"); done
 suites=(hyperdrive-quic:hyperdrive-quic-ngtcp2)

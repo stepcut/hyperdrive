@@ -1,0 +1,44 @@
+# Deliberate bugs in the core that the stream differential against
+# ngtcp2 must catch (docs/quic-design.md, part 3d-ii; Fable's review of
+# the plan, M4): each changes what one server does to the same packets,
+# so the comparison, the expected verdicts or the coverage must fail.
+# Run by scripts/differential-ngtcp2 --mutants (see scripts/mutation-test).
+
+constraint: hyperdrive-quic +ngtcp2
+suites: hyperdrive-quic-ngtcp2
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: MAX_STREAMS counts the peer's streams freed; ngtcp2's application raises it by one a close
+- peerLimitNewest c k = min F.maxStreamCount (initial + byKind k (cPeerFreed c))
++ peerLimitNewest c k = min F.maxStreamCount initial
+
+why: the peer's STOP_SENDING is answered with a reset (R4), as ngtcp2 answers it
+- let (c', outs) = resetPart (St.sendStop e) sid s c
++ let (c', outs) = (c, [])
+
+why: a stream whose index is the limit is past it
+- | idx >= limit = Left (Fail streamLimitError (Just ft) "a stream past the limit")
++ | idx > limit = Left (Fail streamLimitError (Just ft) "a stream past the limit")
+
+why: data up to the connection's limit is allowed, one octet more is not
+- | total > cFlowAdvertised c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
++ | total >= cFlowAdvertised c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
+
+why: the peer's data is judged against the MAX_DATA sent, not one raised in the middle of its packet (the finding of part 3d-ii)
+- | total > cFlowAdvertised c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
++ | total > cFlowLimit c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: a stream's credit comes back at half its window as the application consumes (D6)
+- raise = rFinal r == Nothing && limit - rLimit r >= rWindow r `div` 2
++ raise = False
+
+why: our reset, acknowledged, ends the sending part ("Reset Recvd"), so the stream is freed
+- sendResetAcked s = s { sResetAcked = isJust (sReset s) }
++ sendResetAcked s = s { sResetAcked = False }
+
+why: a RESET_STREAM's final size below what arrived is FINAL_SIZE_ERROR, in both
+- | size < rHighest r = Left FinalSize
++ | False = Left FinalSize

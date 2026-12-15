@@ -13,7 +13,12 @@
  *     one more.
  *
  * Each read reports the generation ngtcp2 tried (-1 if it tried none)
- * and whether the packet opened. ngtcp2 calls decrypt with the current
+ * and whether the packet opened.
+ *
+ * For the stream differential (docs/quic-design.md, part 3d-ii), the
+ * server takes stream parameters and has an application: the stream
+ * callbacks below, each a row of the table in StreamDiff.hs, which our
+ * side's application follows line for line. ngtcp2 calls decrypt with the current
  * key even when it has decided to fail the packet unopened (a "forced"
  * failure, conn_recv_pkt), so which key it chose is read from its log:
  * "unexpected KEY_PHASE" then "decrypting with old key" or "decrypting
@@ -34,20 +39,111 @@
 
 #define TAG 16
 #define GENS 256
+#define STREAMS 512
 
 static int gens[GENS];
 static int tried, opened, unexpected, chose_other;
 static uint8_t iv[16];
 static const ngtcp2_crypto_cipher_ctx hp_ctx;
 
+/* What the application knows of a peer's stream. */
+typedef struct {
+  int64_t id;
+  uint64_t delivered;   /* octets delivered */
+  uint64_t credited;    /* of those, given back to the connection */
+  int fin_seen;         /* the fin delivered (everything up to it) */
+  int fin_queued;       /* our fin owed, not yet accepted by writev_stream */
+} hdqc_strm;
+
 typedef struct {
   ngtcp2_conn *conn;
+  int consume;          /* the application consumes what arrives */
+  int reset_mode;       /* it ends its side with a reset, not a fin */
+  hdqc_strm strms[STREAMS];
+  int nstrms;
   ngtcp2_path_storage path;
   ngtcp2_crypto_ctx ctx;
   ngtcp2_crypto_ctx initial_ctx;
   ngtcp2_crypto_aead_ctx aead0;
   uint8_t secret0[32];
 } hdqc;
+
+static hdqc_strm *strm_of(hdqc *h, int64_t id) {
+  for (int i = 0; i < h->nstrms; i++)
+    if (h->strms[i].id == id) return &h->strms[i];
+  if (h->nstrms == STREAMS) return NULL;
+  hdqc_strm *s = &h->strms[h->nstrms++];
+  memset(s, 0, sizeof(*s));
+  s->id = id;
+  return s;
+}
+
+/* A stream the client opened (we are the server). */
+static int peers(int64_t id) { return (id & 1) == 0; }
+static int bidi(int64_t id) { return (id & 2) == 0; }
+
+/* Data delivered in order: credit given back as it is consumed (the
+ * consumption class); at the fin, the connection's credit for what was
+ * delivered and not yet given back, as our core gives it back at the
+ * application's release or a unidirectional stream's end (Fable's
+ * review of the plan, H2); and a peer's bidirectional stream's sending
+ * side ended, by a fin or, with the reset flag, a reset. */
+static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_t offset,
+                               const uint8_t *data, size_t len, void *user_data, void *stream_user_data) {
+  (void)offset; (void)data; (void)stream_user_data;
+  hdqc *h = user_data;
+  hdqc_strm *s = strm_of(h, id);
+  if (!s) return NGTCP2_ERR_CALLBACK_FAILURE;
+  s->delivered += len;
+  if (h->consume && len > 0) {
+    int rv = ngtcp2_conn_extend_max_stream_offset(conn, id, len);
+    if (rv != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+    ngtcp2_conn_extend_max_offset(conn, len);
+    s->credited += len;
+  }
+  if ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) && peers(id)) {
+    s->fin_seen = 1;
+    if (s->delivered > s->credited) {
+      ngtcp2_conn_extend_max_offset(conn, s->delivered - s->credited);
+      s->credited = s->delivered;
+    }
+    if (bidi(id)) {
+      if (h->reset_mode) {
+        if (ngtcp2_conn_shutdown_stream_write(conn, 0, id, 0) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+      } else {
+        s->fin_queued = 1;
+      }
+    }
+  }
+  return 0;
+}
+
+/* The peer's reset: our side ended with a reset, unless the fin was
+ * delivered first, when our core does not tell the application (R15;
+ * the review's L3). ngtcp2 gives the connection's credit back itself. */
+static int stream_reset_cb(ngtcp2_conn *conn, int64_t id, uint64_t final_size, uint64_t code, void *user_data,
+                           void *stream_user_data) {
+  (void)final_size; (void)code; (void)stream_user_data;
+  hdqc *h = user_data;
+  hdqc_strm *s = strm_of(h, id);
+  if (!s) return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (peers(id) && bidi(id) && !s->fin_seen) {
+    if (ngtcp2_conn_shutdown_stream_write(conn, 0, id, 0) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
+  }
+  return 0;
+}
+
+/* A peer's stream freed: one more of its kind allowed, as our core
+ * counts the streams it frees. */
+static int stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t id, uint64_t code, void *user_data,
+                           void *stream_user_data) {
+  (void)flags; (void)code; (void)user_data; (void)stream_user_data;
+  if (peers(id)) {
+    if (bidi(id)) ngtcp2_conn_extend_max_streams_bidi(conn, 1);
+    else ngtcp2_conn_extend_max_streams_uni(conn, 1);
+  }
+  return 0;
+}
 
 static int gen_of(const ngtcp2_crypto_aead_ctx *c) {
   return c->native_handle ? *(const int *)c->native_handle : 0;
@@ -156,7 +252,8 @@ static void addr(struct sockaddr_in *a, uint16_t port) {
 /* A confirmed server at ts, its 1-RTT keys generation 0, the client's
  * Source Connection ID 0x33 x 8, ours 0x11 x 8. The integrity limit is
  * the crypto context's max_decryption_failure. */
-hdqc *hdqc_new(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms) {
+hdqc *hdqc_new_streams(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms, const uint64_t *limits, int consume,
+                       int reset_mode) {
   hdqc *h = calloc(1, sizeof(hdqc));
   if (!h) return NULL;
   for (int i = 0; i < GENS; i++) gens[i] = i;
@@ -185,6 +282,11 @@ hdqc *hdqc_new(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms) {
   cb.delete_crypto_aead_ctx = delete_aead_cb;
   cb.delete_crypto_cipher_ctx = delete_cipher_cb;
   cb.get_path_challenge_data = challenge_cb;
+  cb.recv_stream_data = recv_stream_data_cb;
+  cb.stream_reset = stream_reset_cb;
+  cb.stream_close = stream_close_cb;
+  h->consume = consume;
+  h->reset_mode = reset_mode;
 
   ngtcp2_settings settings;
   ngtcp2_settings_default(&settings);
@@ -200,6 +302,13 @@ hdqc *hdqc_new(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms) {
   params.max_idle_timeout = idle_ms * NGTCP2_MILLISECONDS;
   params.stateless_reset_token_present = 1;
   params.active_connection_id_limit = 8;
+  /* max_data, the three stream windows, the two stream counts */
+  params.initial_max_data = limits[0];
+  params.initial_max_stream_data_bidi_local = limits[1];
+  params.initial_max_stream_data_bidi_remote = limits[2];
+  params.initial_max_stream_data_uni = limits[3];
+  params.initial_max_streams_bidi = limits[4];
+  params.initial_max_streams_uni = limits[5];
 
   if (ngtcp2_conn_server_new(&h->conn, &dcid, &scid, &h->path.path, NGTCP2_PROTO_VER_V1, &cb, &settings, &params,
                              NULL, h) != 0) {
@@ -249,6 +358,12 @@ hdqc *hdqc_new(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms) {
   return h;
 }
 
+/* As part 6 had it: no streams. */
+hdqc *hdqc_new(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms) {
+  static const uint64_t none[6];
+  return hdqc_new_streams(ts, integrity_limit, idle_ms, none, 0, 0);
+}
+
 void hdqc_free(hdqc *h) {
   if (!h) return;
   ngtcp2_conn_del(h->conn);
@@ -272,29 +387,78 @@ int hdqc_read(hdqc *h, const uint8_t *pkt, size_t len, uint64_t ts, int *tried_o
 /* Everything ngtcp2 sends at ts, after its timers: the packet numbers
  * and the generation that sealed each, written to pns and gens (at most
  * max); the count, or a negative library error. */
+static void noted(const uint8_t *buf, ngtcp2_ssize w, int64_t *pns, int *gens_out, int max, int *n) {
+  /* a short header: 1 + 8 (DCID) octets, then the packet number */
+  if (*n < max && w >= 1 + 8 + 1) {
+    int pnlen = (buf[0] & 0x03) + 1;
+    int64_t pn = 0;
+    for (int i = 0; i < pnlen; i++) pn = (pn << 8) | buf[9 + i];
+    pns[*n] = pn;
+    gens_out[*n] = buf[w - TAG];
+    (*n)++;
+  }
+}
+
+/* Each owed fin, alone (no data). ngtcp2 writes it only once nothing
+ * else of its streams is queued, so each is tried until it is accepted
+ * or nothing more is written; a stream already shut (the peer's
+ * STOP_SENDING) or gone is dropped from the queue, as the header says
+ * (Fable's review of the plan, M2). */
+static int write_fins(hdqc *h, uint64_t ts, int64_t *pns, int *gens_out, int max, int *n) {
+  for (int i = 0; i < h->nstrms; i++) {
+    hdqc_strm *s = &h->strms[i];
+    while (s->fin_queued) {
+      uint8_t buf[1500];
+      ngtcp2_ssize accepted = -1;
+      ngtcp2_ssize w = ngtcp2_conn_writev_stream(h->conn, &h->path.path, NULL, buf, sizeof(buf), &accepted,
+                                                 NGTCP2_WRITE_STREAM_FLAG_FIN, s->id, NULL, 0, ts);
+      if (w == NGTCP2_ERR_STREAM_SHUT_WR || w == NGTCP2_ERR_STREAM_NOT_FOUND) {
+        s->fin_queued = 0;
+        break;
+      }
+      if (w < 0) return (int)w;
+      if (w == 0) break;
+      noted(buf, w, pns, gens_out, max, n);
+      if (accepted >= 0) s->fin_queued = 0;
+    }
+  }
+  return 0;
+}
+
 int hdqc_write(hdqc *h, uint64_t ts, int64_t *pns, int *gens_out, int max) {
   int n = 0;
   if (ngtcp2_conn_get_expiry(h->conn) <= ts) {
     int rv = ngtcp2_conn_handle_expiry(h->conn, ts);
     if (rv != 0) return rv;
   }
+  int rv = write_fins(h, ts, pns, gens_out, max, &n);
+  if (rv != 0) return rv;
   for (;;) {
     uint8_t buf[1500];
     ngtcp2_ssize w = ngtcp2_conn_write_pkt(h->conn, &h->path.path, NULL, buf, sizeof(buf), ts);
     if (w < 0) return (int)w;
     if (w == 0) break;
-    /* a short header: 1 + 8 (DCID) octets, then the packet number */
-    if (n < max && w >= 1 + 8 + 1) {
-      int pnlen = (buf[0] & 0x03) + 1;
-      int64_t pn = 0;
-      for (int i = 0; i < pnlen; i++) pn = (pn << 8) | buf[9 + i];
-      pns[n] = pn;
-      gens_out[n] = buf[w - TAG];
-      n++;
-    }
+    noted(buf, w, pns, gens_out, max, &n);
   }
   return n;
 }
+
+/* The limits ngtcp2 has sent: MAX_STREAMS of a kind (uni nonzero for
+ * unidirectional), a stream's MAX_STREAM_DATA (UINT64_MAX for a stream
+ * it does not hold), MAX_DATA. */
+uint64_t hdqc_max_streams(hdqc *h, int uni) {
+  return uni ? h->conn->remote.uni.max_streams : h->conn->remote.bidi.max_streams;
+}
+
+uint64_t hdqc_stream_limit(hdqc *h, int64_t id) {
+  ngtcp2_strm *strm = ngtcp2_conn_find_stream(h->conn, id);
+  return strm ? strm->rx.max_offset : UINT64_MAX;
+}
+
+uint64_t hdqc_conn_limit(hdqc *h) { return h->conn->rx.max_offset; }
+
+/* Whether ngtcp2 still holds a stream. */
+int hdqc_held(hdqc *h, int64_t id) { return ngtcp2_conn_find_stream(h->conn, id) != NULL; }
 
 /* The transport error code a library error closes with. */
 uint64_t hdqc_error_code(int liberr) {

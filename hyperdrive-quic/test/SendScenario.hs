@@ -2,7 +2,11 @@
 -- | Random scenarios for a server connection's sending: TLS output of
 -- random sizes at each level, client datagrams of random sizes carrying
 -- ACKs of what was sent or PINGs, the client's Handshake packet (which
--- validates its address), timeouts. Each step's input and outputs are
+-- validates its address), timeouts; once the handshake is done, the
+-- client's streams and our application's sending on them, with the
+-- client's parameters giving stream credit or none, so every stream and
+-- flow-control frame we build is sent (part 3d-ii; Fable's review of
+-- the plan, L8). Each step's input and outputs are
 -- recorded, for invariants (SendTests) and for ngtcp2 to decode what
 -- was sent (the differential suite).
 module SendScenario
@@ -17,6 +21,7 @@ import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Data.List (foldl')
 import qualified Data.Map.Strict as M
+import qualified Data.Set as Set
 import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
@@ -34,8 +39,17 @@ data Event
   | ClientDatagram !Int !Level  -- ^ a client datagram of this size, with a packet at a level: an ACK of all we sent there, and a PING
   | ClientPing !Level           -- ^ a client packet holding only a PING, in a datagram of 50
   | Wait !Int                   -- ^ milliseconds pass, then a Timeout
-  | Finish                      -- ^ the client's Finished, and TLS completes
+  | Finish !Bool                -- ^ the client's Finished, and TLS completes; whether the client's
+                                --   parameters give us stream credit
   | OurProbe                    -- ^ the application's 'Probe'
+  | ClientBidi !Int             -- ^ the client opens a bidirectional stream with this many octets
+  | ClientUni !Int              -- ^ the client sends a unidirectional stream of this many octets, ended
+  | AppSend !Bool !Int !Bool    -- ^ our application sends on the client's newest stream (or our own
+                                --   unidirectional stream): octets, and whether they end it
+  | AppOpenUni !Int             -- ^ our application opens a unidirectional stream with this many octets
+  | AppReset !Bool              -- ^ our application resets the client's newest stream (or our own)
+  | AppStop                     -- ^ our application stops reading the client's newest stream
+  | AppConsume                  -- ^ our application consumes everything delivered
   deriving (Eq, Show)
 
 -- | One step: its input, the connection before and after, the outputs.
@@ -55,8 +69,15 @@ scenario = do
     , (3, ClientDatagram <$> elements [1200, 1200, 1250, 100, 40] <*> elements [InitialSpace, InitialSpace, HandshakeSpace])
     , (2, ClientPing <$> elements [InitialSpace, HandshakeSpace, ApplicationSpace])
     , (2, Wait <$> elements [1, 10, 25])
-    , (1, pure Finish)
-    , (1, pure OurProbe) ]
+    , (1, Finish <$> arbitrary)
+    , (1, pure OurProbe)
+    , (1, ClientBidi <$> elements [10, 1000, 600000])
+    , (1, ClientUni <$> elements [10, 1000])
+    , (2, AppSend <$> arbitrary <*> elements [0, 10, 3000] <*> arbitrary)
+    , (1, AppOpenUni <$> elements [0, 10, 3000])
+    , (1, AppReset <$> arbitrary)
+    , (1, pure AppStop)
+    , (1, pure AppConsume) ]
 
 cid :: Word8 -> ConnectionId
 cid n = ConnectionId (B.replicate 8 n)
@@ -83,6 +104,20 @@ data Run = Run
   , runKeys   :: ![Level]
   , runTls    :: !(M.Map Level ByteString)
   , runRecord :: ![Recorded]
+  , runApp    :: !AppState
+  }
+
+-- | Our application's view: the client's newest stream, our newest
+-- unidirectional stream, the streams waiting on 'StreamWritable' (R12),
+-- the sending parts ended, the receiving parts stopped, and what was
+-- delivered and not consumed.
+data AppState = AppState
+  { aClientNext :: !Word64
+  , aOursNext   :: !Word64
+  , aWaiting    :: !(Set.Set Word64)
+  , aEnded      :: !(Set.Set Word64)
+  , aStopped    :: !(Set.Set Word64)
+  , aUnconsumed :: !(M.Map Word64 Int)
   }
 
 -- | Runs a scenario from a server that has the client's first Initial:
@@ -90,7 +125,7 @@ data Run = Run
 runScenario :: [Event] -> ([Recorded], M.Map Level ByteString)
 runScenario events =
   let (c0, _) = newConn defaultConnSettings t0 (NewConn path (ours, ResetToken (B.replicate 16 5)) original Nothing clientScid False False)
-      r0 = Run c0 t0 M.empty M.empty [] M.empty []
+      r0 = Run c0 t0 M.empty M.empty [] M.empty [] (AppState 0 0 Set.empty Set.empty Set.empty M.empty)
       r1 = foldl' feed r0
              [ Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]
              , DatagramArrived path 1200
@@ -111,9 +146,15 @@ feed :: Run -> Input -> Run
 feed r i =
   let (c', outs) = step (runTime r) i (runConn r)
   in r { runConn = c', runRecord = Recorded i (runConn r) c' outs : runRecord r
-       , runSent = foldl' noteSent (runSent r) [ s | Transmit _ ds <- outs, d <- ds, s <- packetsOf d ] }
+       , runSent = foldl' noteSent (runSent r) [ s | Transmit _ ds <- outs, d <- ds, s <- packetsOf d ]
+       , runApp = foldl' told (runApp r) outs }
   where
     noteSent m (lvl, pn) = M.insertWith max lvl pn m
+    told a o = case o of
+      StreamWritable (StreamId s) _ -> a { aWaiting = Set.delete s (aWaiting a) }
+      StreamStopSending (StreamId s) _ -> a { aEnded = Set.insert s (aEnded a), aWaiting = Set.delete s (aWaiting a) }
+      StreamData (StreamId s) d _ | s `mod` 4 == 0, not (Set.member s (aStopped a)) -> a { aUnconsumed = M.insertWith (+) s (B.length d) (aUnconsumed a) }
+      _ -> a
 
 -- | Each packet's level and number, read from its header.
 packetsOf :: OutDatagram -> [(Level, Word64)]
@@ -155,13 +196,64 @@ event r ev = case ev of
   Wait ms ->
     let r' = r { runTime = addDuration (runTime r) (milliseconds (fromIntegral ms)) }
     in feed r' Timeout
-  Finish
+  Finish credit
     | HandshakeSpace `elem` runKeys r, connState (runConn r) == Handshaking ->
         let r1 = clientPacket HandshakeSpace [Crypto 0 "finished"] (feed r (DatagramArrived path 100))
-            params = encodeTransportParameters defaultTransportParameters { tpInitialSourceConnectionId = Just "33333333" } []
+            tp = defaultTransportParameters { tpInitialSourceConnectionId = Just "33333333" }
+            -- with credit: 4000 octets a stream we send on, 2000 the
+            -- connection (so DATA_BLOCKED comes before a stream's),
+            -- one unidirectional stream; without: none
+            tp' = if credit then tp { tpInitialMaxData = 2000, tpInitialMaxStreamDataBidiLocal = 4000
+                                    , tpInitialMaxStreamDataUni = 4000, tpInitialMaxStreamsUni = 1 } else tp
+            params = encodeTransportParameters tp' []
         in feed (withKeys ApplicationSpace r1) (Tls [TlsKeys ApplicationSpace Read (KeyId 5), TlsDone "hq-interop" params])
     | otherwise -> r
   OurProbe -> feed r Probe
+  _ | connState (runConn r) < Complete -> r
+  ClientBidi n ->
+    let a = runApp r
+        sid = 4 * aClientNext a
+    in withApp (\x -> x { aClientNext = aClientNext a + 1 })
+         (clientPacket ApplicationSpace [Stream sid 0 (B.replicate n 1) False] (feed r (DatagramArrived path 1200)))
+  ClientUni n ->
+    let sid = 4 * aClientNext (runApp r) + 2
+    in clientPacket ApplicationSpace [Stream sid 0 (B.replicate n 2) True] (feed r (DatagramArrived path 1200))
+  AppSend own n fin -> maybe r (\sid -> send sid n fin r) (target own)
+  AppOpenUni n ->
+    let a = runApp r
+        sid = 4 * aOursNext a + 3
+    -- an empty one opens and ends at once, so the next is the next
+    in send sid n (n == 0) r { runApp = a { aOursNext = aOursNext a + 1 } }
+  AppReset own -> case target own of
+    Just sid | not (Set.member sid (aEnded (runApp r))) ->
+      withApp (\x -> x { aEnded = Set.insert sid (aEnded x), aWaiting = Set.delete sid (aWaiting x) }) (feed r (StreamReset (StreamId sid) 3))
+    _ -> r
+  AppStop -> case target False of
+    Just sid | not (Set.member sid (aStopped (runApp r))) ->
+      withApp (\x -> x { aStopped = Set.insert sid (aStopped x), aUnconsumed = M.delete sid (aUnconsumed x) })
+        (feed r (Hyperdrive.QUIC.Connection.Types.StopSending (StreamId sid) 4))
+    _ -> r
+  AppConsume ->
+    let r' = foldl' (\x (sid, n) -> feed x (StreamConsumed (StreamId sid) n)) r (M.toList (aUnconsumed (runApp r)))
+    in r' { runApp = (runApp r') { aUnconsumed = M.empty } }
+  where
+    -- the application's state changed after what a step told it
+    withApp f x = x { runApp = f (runApp x) }
+    -- the client's newest bidirectional stream, or our newest
+    -- unidirectional one
+    target own
+      | own = if aOursNext (runApp r) == 0 then Nothing else Just (4 * (aOursNext (runApp r) - 1) + 3)
+      | otherwise = if aClientNext (runApp r) == 0 then Nothing else Just (4 * (aClientNext (runApp r) - 1))
+    -- nothing more after the end, and nothing but the fin while a send
+    -- waits for its answer (R12)
+    send sid n fin x
+      | n == 0 && not fin = x
+      | Set.member sid (aEnded (runApp x)) = x
+      | Set.member sid (aWaiting (runApp x)) && (n > 0 || not fin) = x
+      | otherwise =
+          let x' = feed x (StreamSend (StreamId sid) [B.replicate n 3 | n > 0] fin)
+              a = runApp x'
+          in x' { runApp = if fin then a { aEnded = Set.insert sid (aEnded a) } else a { aWaiting = Set.insert sid (aWaiting a) } }
 
 -- | A client packet at the next number for its level.
 clientPacket :: Level -> [Frame] -> Run -> Run

@@ -82,6 +82,8 @@ test-suite hyperdrive-quic-ngtcp2
   hs-source-dirs:   test-ngtcp2 test
   main-is:          Main.hs
   other-modules:    ConnDiff
+                    Peer
+                    StreamDiff
                     FrameTests
                     Gen
                     Known

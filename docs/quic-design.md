@@ -7946,3 +7946,124 @@ BLOCKED frames. `SendTests`' invariants must still hold.
 3. **Small windows and counts, the same on both:** yes, with the
    connection window sometimes below the sum of the stream windows.
 4. **Mutants:** `mutants-ngtcp2`, not a confirmation by hand.
+
+### As built: part 3d-ii, streams against ngtcp2 (2026-12-14)
+
+- **The finding: the connection's limit was judged before it was
+  sent.** Credit given back in the middle of a packet raised our MAX_DATA
+  limit at once:
+  - the peer's RESET_STREAM gives back what it did not deliver;
+  - a unidirectional stream's end gives back all of it.
+
+  The frames after it in the same packet were then judged against the
+  raised limit, which the peer had not yet been sent. ngtcp2 closed with
+  FLOW_CONTROL_ERROR; we took the frame. RFC 9000 Section 4.1 says "the
+  advertised connection or stream data limits", and R20 already said
+  "the ones sent". Fixed in the core:
+  - `cFlowAdvertised`, the MAX_DATA sent, is raised as the frame goes
+    into a packet (`settle`), as `cPeerLimit` is for MAX_STREAMS;
+  - `flowReceived` judges against it;
+  - `cFlowLimit` is now only the limit to send;
+  - `connCredit` reports the one sent.
+
+  Stream limits had no such gap: `rLimit` is raised only by the
+  application's `StreamConsumed`, in a step of its own, and sent in
+  that step. Three cases in `connFlow` cover it (a reset's credit, a
+  unidirectional end's, and the next packet), with two mutants in the
+  core's file.
+- **`Peer.hs`:** ngtcp2's FFI, the packet layout, `ackOf`, `feed`,
+  `outcome` and `ourServerWith`, moved out of `ConnDiff`. The key-update
+  differential is unchanged and passes.
+- **`conn.c`:**
+  - `hdqc_new_streams` takes the six stream parameters, a consumption
+    flag and a reset flag (`hdqc_new` passes zeros, as part 6 had it);
+  - the callbacks `recv_stream_data`, `stream_reset` and
+    `stream_close`, each a row of `StreamDiff`'s table;
+  - the fin queue in `hdqc_write`, each fin tried until accepted, and
+    `STREAM_SHUT_WR`/`STREAM_NOT_FOUND` dropping it (review M2);
+  - getters for the limits sent and the streams held.
+- **`StreamDiff.hs`:**
+  - scenarios of abstract events, resolved as they run;
+  - our application (the table in its header);
+  - the comparison: per packet, then after every step MAX_STREAMS, the
+    named streams held, and our own credit rule; after a close only the
+    close is compared;
+  - the seven known differences;
+  - `exercised`, for coverage and the survey.
+- **What the first runs changed:**
+  - **Most scenarios are well-behaved.** As first written, 4,706 of
+    5,000 scenarios ended with both closing, and our MAX_DATA was never
+    sent. Three in four scenarios now keep the rules: data in order on
+    streams the peer may open, fins, resets at the size sent, STOP_SENDING.
+    The rest are anything.
+  - **Each step records our outcome on the packet cut after each frame**
+    (`ssPrefixes`). ngtcp2 stops at the first frame it rejects; we may
+    take that frame and close at a later frame of the same packet for
+    another reason. Known differences 3, 4 and 7 match on ngtcp2's
+    culprit frame with ours having taken the packet up to it, and 6
+    matches frame by frame.
+  - Known difference 4 also covers the STREAM_DATA_BLOCKED itself
+    (its offset past the window), and a FINAL_SIZE_ERROR at ngtcp2 from
+    the offset it charged.
+  - Known difference 5 sees a fin earlier in the same packet.
+  - Nothing is compared after a close; what each holds then means
+    nothing.
+- **The survey** (5,000 scenarios, after the fix): no unexplained
+  difference. The known ones, out of 386 disagreements:
+
+  | Known difference | Count |
+  |---|---|
+  | 6, between the windows | 153 |
+  | 2, a refused frame | 120 |
+  | 3, STREAMS_BLOCKED above | 36 |
+  | 7, DATA_BLOCKED above | 29 |
+  | 4, STREAM_DATA_BLOCKED's offset | 26 |
+  | 1, RESET_STREAM on the server's unidirectional stream | 21 |
+  | 5, final size and a window | 1 |
+
+  Before the fix, the same survey found the finding above; the other
+  unexplained cases it found were matcher gaps, closed as listed.
+- **Coverage, in the suite** (`checkCoverage` over the 2,000, at about
+  half the survey's rates):
+  - a stream freed by both (42% seen);
+  - MAX_STREAMS raised (45%);
+  - MAX_STREAM_DATA sent by ours (17%) and by ngtcp2 (28%);
+  - MAX_DATA sent by ours (14%) and by ngtcp2 (33%);
+  - a frame past an initial window taken by both (8%);
+  - RESET_STREAM (42%) and STOP_SENDING (43%).
+- **`SendScenario`** gained the client's streams and our application's
+  sends, opens, resets, stops and consumption, with the client's
+  parameters giving credit or none (review L8). "ngtcp2 reads every
+  header and frame as we meant" now covers all ten kinds of stream and
+  flow-control frame we build, by `checkCoverage`. Its first runs found
+  two faults in the scenario, none in the core:
+  - its application state was rebuilt from before each feed;
+  - an empty stream open skipped a stream ID.
+
+  `SendTests` gained "no misuse" as an invariant, and counts our kept
+  close when `SendClose` sends it. No scenario had closed before.
+- **Tools:**
+  - `NGTCP2_STREAM_SCENARIO='Scenario {...}' scripts/differential-ngtcp2`
+    replays one survey example, step by step;
+  - `scripts/differential-ngtcp2 --mutants` runs
+    `hyperdrive-quic/mutants-ngtcp2`.
+- **Cost:** the stream group runs in under a second, and the whole
+  ngtcp2 suite in a few seconds. Neither was measured as a timing.
+- **Expected-verdict scenarios:** nine.
+  - Seven as planned: the fin path, the reset path, the fifth stream,
+    one octet past the window, RESET_STREAM on the server's
+    unidirectional stream, and credit at a stream and at the connection.
+  - Two added when their mutants survived the first run, since random
+    scenarios rarely reach either:
+    - the connection's window filled exactly, which both take;
+    - the finding built deliberately: two resets give 8 KiB back in
+      the middle of a packet, and a frame later in the packet goes one
+      octet past the limit sent; both close with FLOW_CONTROL_ERROR.
+- **Mutants:**
+  - `hyperdrive-quic/mutants-ngtcp2`, 8 in all, all caught: Fable's
+    seven, and the finding's (judging against the limit to send).
+  - Two in `hyperdrive-quic/mutants` for the fix (594 in all), both
+    caught by `connFlow`.
+- **Tests:** 17 in the ngtcp2 suite's quic part (10 new), 288 in the
+  core suite (three new cases in `connFlow`), and 47 in the shell suite,
+  all pass.

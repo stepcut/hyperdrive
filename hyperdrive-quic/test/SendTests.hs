@@ -415,7 +415,13 @@ doneEliciting =
 prop_invariants :: Property
 prop_invariants = forAllShrink scenario shrinkList' $ \evs ->
   let (recs, tls) = runScenario evs
-      perStep = [ counterexample (show (rInput rec)) (stepOk rec) | rec <- recs ]
+      perStep = [ counterexample (show (rInput rec)) (stepOk closeSize rec) | rec <- recs ]
+      -- our close, sealed once and sent by 'SendClose' (now that the
+      -- application's streams can close the connection, part 3d-ii)
+      closeSize = sum [ datagramSize d | rec <- take 1 [ r | r <- recs, any isSeal (rOuts r) ], SealClose d <- rOuts rec ]
+      isSeal o = case o of
+        SealClose _ -> True
+        _ -> False
       sentAll = [ s | rec <- recs, d <- transmitted (rOuts rec), s <- readDatagram d ]
       levelOf s = case sType s of
         Initial -> InitialSpace
@@ -445,7 +451,7 @@ prop_invariants = forAllShrink scenario shrinkList' $ \evs ->
    $ conjoin (perStep ++ map cryptoOk [InitialSpace, HandshakeSpace] ++ map numbersOk [InitialSpace, HandshakeSpace, ApplicationSpace])
   where
     shrinkList' = shrinkList (const [])
-    stepOk rec =
+    stepOk closeSize rec =
       let ds = transmitted (rOuts rec)
           after = rAfter rec
           eliciting s = any (\f -> case f of { Ack {} -> False; Padding _ -> False; _ -> True }) (sFrames s)
@@ -462,4 +468,6 @@ prop_invariants = forAllShrink scenario shrinkList' $ \evs ->
                     , let lvl = case sType s of { Initial -> InitialSpace; Handshake -> HandshakeSpace; _ -> ApplicationSpace } ])
            , counterexample "under four octets from the packet number"
                (and [ sPnLen s + B.length (sPayload s) >= 4 | d <- ds, s <- readDatagram d ])
-           , counterexample "octets sent counted" (connSent after - connSent (rBefore rec) === sum (map datagramSize ds)) ]
+           , counterexample "octets sent counted"
+               (connSent after - connSent (rBefore rec) === sum (map datagramSize ds) + closeSize * length [ () | SendClose _ <- rOuts rec ])
+           , counterexample "the scenario's application misused the connection" ([ m | ProtocolMisuse m <- rOuts rec ] === []) ]
