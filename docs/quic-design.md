@@ -7952,7 +7952,9 @@ BLOCKED frames. `SendTests`' invariants must still hold.
 - **The finding: the connection's limit was judged before it was
   sent.** Credit given back in the middle of a packet raised our MAX_DATA
   limit at once:
-  - the peer's RESET_STREAM gives back what it did not deliver;
+  - the peer's RESET_STREAM gives back everything not yet credited,
+    delivered or not (first written here as "what it did not deliver",
+    as in the commit's message: Fable's review of the build, L2);
   - a unidirectional stream's end gives back all of it.
 
   The frames after it in the same packet were then judged against the
@@ -7991,11 +7993,12 @@ BLOCKED frames. `SendTests`' invariants must still hold.
   - the seven known differences;
   - `exercised`, for coverage and the survey.
 - **What the first runs changed:**
-  - **Most scenarios are well-behaved.** As first written, 4,706 of
-    5,000 scenarios ended with both closing, and our MAX_DATA was never
-    sent. Three in four scenarios now keep the rules: data in order on
-    streams the peer may open, fins, resets at the size sent, STOP_SENDING.
-    The rest are anything.
+  - **Three in four scenarios are generated well-behaved.** As first
+    written, 4,706 of 5,000 scenarios ended with both closing, and our
+    MAX_DATA was never sent. Three in four are now generated to keep
+    the rules: data in order on streams the peer may open, fins, resets
+    at the size sent, STOP_SENDING. The rest are anything. As built,
+    86% still ended in a close; the next section has why, and the fix.
   - **Each step records our outcome on the packet cut after each frame**
     (`ssPrefixes`). ngtcp2 stops at the first frame it rejects; we may
     take that frame and close at a later frame of the same packet for
@@ -8009,7 +8012,8 @@ BLOCKED frames. `SendTests`' invariants must still hold.
   - Nothing is compared after a close; what each holds then means
     nothing.
 - **The survey** (5,000 scenarios, after the fix): no unexplained
-  difference. The known ones, out of 386 disagreements:
+  difference in that survey. Fable's two surveys and seven runs found
+  one more (next section): it held for that seed only. The known ones, out of 386 disagreements:
 
   | Known difference | Count |
   |---|---|
@@ -8030,7 +8034,7 @@ BLOCKED frames. `SendTests`' invariants must still hold.
   - MAX_STREAM_DATA sent by ours (17%) and by ngtcp2 (28%);
   - MAX_DATA sent by ours (14%) and by ngtcp2 (33%);
   - a frame past an initial window taken by both (8%);
-  - RESET_STREAM (42%) and STOP_SENDING (43%).
+  - a RESET_STREAM (42%) and a STOP_SENDING (43%), sent by the peer.
 - **`SendScenario`** gained the client's streams and our application's
   sends, opens, resets, stops and consumption, with the client's
   parameters giving credit or none (review L8). "ngtcp2 reads every
@@ -8067,3 +8071,121 @@ BLOCKED frames. `SendTests`' invariants must still hold.
 - **Tests:** 17 in the ngtcp2 suite's quic part (10 new), 288 in the
   core suite (three new cases in `connFlow`), and 47 in the shell suite,
   all pass.
+
+### Fable's review of part 3d-ii as built (2026-12-14)
+
+Review: `~/src/quic-survey/fable-step3d-ii-impl-review.md`. The core
+fix is right: `cFlowAdvertised` is raised only as a MAX_DATA goes into
+a packet, from the value encoded, so it never leads what was sent. It
+lags only after a loss, which is the lenient side and step 4's business
+(L4). Nothing else is judged against a limit not yet sent, and no test
+reads the value `connCredit` changed. The held-set and MAX_STREAMS
+comparisons, the credit rule, the expected verdicts and the coverage
+floors are sound. Taken:
+
+- **H1, the suite was flaky** (2 of 7 runs). A RESET_STREAM fixed the
+  final size, and a STREAM frame later in the same packet went past the
+  window. That is known difference 5, but its matcher knew a final size
+  only from a fin. Now a reset sets the peer's final size too, the
+  first one standing, and the matcher sees resets earlier in the packet.
+  A tenth expected-verdict scenario covers it.
+- **M1, the reset's credit wasn't mirrored.** Our core gives back
+  everything not yet credited at the peer's reset; ngtcp2 gives back
+  only what was not delivered. `stream_reset_cb` now gives back the
+  rest, delivered and not yet credited, and the table has the row.
+  Before, the two connection windows drifted apart after a reset, and
+  the "between the two windows" difference absorbed every later
+  disagreement at the connection.
+- **M2, 86% of scenarios ended in a close.** Three causes, all in the
+  well-behaved generator:
+  - its next stream ignored the counts;
+  - its data ignored the windows;
+  - its STOP_SENDING could name one of the client's own
+    unidirectional streams.
+
+  Now:
+  - `NextWithin` and `Living` targets name only a stream both counts
+    allow, and a frame that changes nothing when none is left;
+  - `Within` data stops at both servers' limits, sending the BLOCKED
+    frame a sender would instead;
+  - STOP_SENDING names only bidirectional streams.
+
+  33% now end in a close, about the hostile quarter. The coverage
+  floors went up to about half the new rates:
+  - a stream freed by both, 35% (68% seen);
+  - MAX_STREAMS raised, 35% (70%);
+  - MAX_STREAM_DATA by ours 15% (31%), by ngtcp2 17% (34%);
+  - MAX_DATA by ours 23% (45%), by ngtcp2 30% (60%);
+  - a frame past an initial window, 12% (24%);
+  - a RESET_STREAM and a STOP_SENDING from the peer, 30% each (61-62%).
+- **M3, the culprit rule could hide a rejection earlier in the
+  packet.**
+  - It now also requires that nothing before the culprit was past
+    ngtcp2's limits.
+  - Known difference 4 models ngtcp2's charge: a STREAM_DATA_BLOCKED's
+    offset counts as its stream's largest. It matches only where the
+    charge, its own included, takes ngtcp2's connection total past its
+    limit, or the frame is past the stream's window or a final size
+    known.
+  - Frames on a stream both had freed count toward nothing, as both
+    ignore them.
+- **L6, an independent check on the credit given back.** After every
+  step, our core's total must equal what the application's model
+  implies. A stream whose fin was delivered, or whose reset was told,
+  gives back its final size, frozen when it ended; any other gives back
+  what was consumed. Three mutants that change the amount are now
+  listed and caught:
+  - a reset's credit;
+  - a unidirectional stream's end;
+  - MAX_DATA never advertised again.
+- **Low:**
+  - L1: `Freed`'s meaning is documented: named, and not held by ours
+    before the packet.
+  - L2: the as-built's wording is corrected above.
+  - L3: the survey forces each scenario's verdict as it goes.
+  - L5: `SendScenario`'s client unidirectional streams each get their
+    own ID.
+  - L7: known difference 5 looks at the connection only up to the frame
+    in question.
+- **The survey after these changes** (5,000 scenarios): no unexplained
+  difference, and 239 known ones:
+
+  | Known difference | Count |
+  |---|---|
+  | 2, a refused frame | 114 |
+  | 4, STREAM_DATA_BLOCKED's charge | 46 |
+  | 3, STREAMS_BLOCKED above | 33 |
+  | 7, DATA_BLOCKED above | 28 |
+  | 1, RESET_STREAM on the server's unidirectional stream | 15 |
+  | 5, final size and a window | 3 |
+
+  The "between the two windows" difference no longer appears. With the
+  reset's credit mirrored and well-behaved data kept within both
+  windows, the two thresholds (a quarter against half) never decide a
+  frame in these scenarios.
+- **Stability:** the stream group ran 30 times in a row with no
+  failure. Before the last two matcher fixes, it failed 3 times in 20,
+  each time on a matcher gap, never a core fault:
+  - a reset on a freed stream counted against the limits;
+  - a fin after a reset in the same packet replaced the final size.
+- **The targeted scenario for the finding** was rebuilt. After the
+  generator's changes, its last frames resolved onto a stream already
+  at its window, so both closed at the stream's limit and the finding's
+  mutant survived. Now each frame names a stream held before the
+  packet, and only the connection's limit is crossed.
+- **Mutants:** `mutants-ngtcp2` has 11, all caught.
+- **Tests:** 18 in the ngtcp2 suite's quic part, 288 in the core suite
+  and 47 in the shell suite, all pass.
+
+**For step 4 (M4):** stream limits are still judged against `rLimit`,
+the limit to send. That's safe today: `StreamConsumed` raises it and its
+MAX_STREAM_DATA goes out in the same step, since nothing can hold that
+packet back. Once step 4's congestion window can refuse a packet, the
+stream limit needs what the connection got here:
+- an `rAdvertised`, raised when the frame is settled;
+- `recvData` and `recvReset` judged against it;
+- a core case: credit due, no packet built, then a frame past the old
+  limit must be FLOW_CONTROL_ERROR.
+
+The same step must resend a lost MAX_DATA, MAX_STREAM_DATA or
+MAX_STREAMS (L4), and `settle` will raise `cFlowAdvertised` then.

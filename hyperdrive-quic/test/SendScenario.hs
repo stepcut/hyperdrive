@@ -107,12 +107,14 @@ data Run = Run
   , runApp    :: !AppState
   }
 
--- | Our application's view: the client's newest stream, our newest
+-- | Our application's view: the client's newest bidirectional stream,
+-- its next unidirectional one, our newest
 -- unidirectional stream, the streams waiting on 'StreamWritable' (R12),
 -- the sending parts ended, the receiving parts stopped, and what was
 -- delivered and not consumed.
 data AppState = AppState
   { aClientNext :: !Word64
+  , aClientUniNext :: !Word64
   , aOursNext   :: !Word64
   , aWaiting    :: !(Set.Set Word64)
   , aEnded      :: !(Set.Set Word64)
@@ -125,7 +127,7 @@ data AppState = AppState
 runScenario :: [Event] -> ([Recorded], M.Map Level ByteString)
 runScenario events =
   let (c0, _) = newConn defaultConnSettings t0 (NewConn path (ours, ResetToken (B.replicate 16 5)) original Nothing clientScid False False)
-      r0 = Run c0 t0 M.empty M.empty [] M.empty [] (AppState 0 0 Set.empty Set.empty Set.empty M.empty)
+      r0 = Run c0 t0 M.empty M.empty [] M.empty [] (AppState 0 0 0 Set.empty Set.empty Set.empty M.empty)
       r1 = foldl' feed r0
              [ Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]
              , DatagramArrived path 1200
@@ -216,8 +218,11 @@ event r ev = case ev of
     in withApp (\x -> x { aClientNext = aClientNext a + 1 })
          (clientPacket ApplicationSpace [Stream sid 0 (B.replicate n 1) False] (feed r (DatagramArrived path 1200)))
   ClientUni n ->
-    let sid = 4 * aClientNext (runApp r) + 2
-    in clientPacket ApplicationSpace [Stream sid 0 (B.replicate n 2) True] (feed r (DatagramArrived path 1200))
+    -- each its own stream (Fable's review of 3d-ii, L5)
+    let a = runApp r
+        sid = 4 * aClientUniNext a + 2
+    in withApp (\x -> x { aClientUniNext = aClientUniNext a + 1 })
+         (clientPacket ApplicationSpace [Stream sid 0 (B.replicate n 2) True] (feed r (DatagramArrived path 1200)))
   AppSend own n fin -> maybe r (\sid -> send sid n fin r) (target own)
   AppOpenUni n ->
     let a = runApp r

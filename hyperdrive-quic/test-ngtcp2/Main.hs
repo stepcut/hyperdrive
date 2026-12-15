@@ -14,7 +14,8 @@
 --       ('StreamDiff'), with what the stream scenarios exercised
 module Main (main) where
 
-import Control.Monad (forM_, replicateM)
+import Control.Exception (evaluate)
+import Control.Monad (forM, forM_, replicateM)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Data.List (sortOn)
@@ -85,6 +86,9 @@ streamTests =
       (once (lastOutcomes (plain (fill [0, 1, 2, 3])) (Taken, Taken)))
   , testProperty "credit given back by resets mid-packet is not yet sent: one octet past the old limit, both FLOW_CONTROL_ERROR"
       (once (lastOutcomes resetsThenPast (Closes 0x03 Nothing, Closes 0x03 Nothing)))
+  , testProperty "a reset, then data past the window on the same stream in the packet: known difference 5"
+      (once (verdictIs (plain [StreamDiff.Send False [Reset (Next Bidi) FinalEqual 1, Data (Freed 0) PastBoth 1 NoFin]])
+                       (\v -> case v of { StreamKnown ('5' : _) -> True; _ -> False })))
   , testProperty "random scenarios: agreed, or a known difference"
       (withMaxSuccess 2000 (checkCoverage (forAllShrink StreamDiff.scenario shrinkScenario streamAgrees)))
   ]
@@ -114,15 +118,19 @@ streamTests =
     -- kth open stream is the kth stream, as none has ended
     fill ks = concat [ StreamDiff.Send True [Data (Next Bidi) Contig 1024 NoFin]
                        : replicate 3 (StreamDiff.Send True [Data (Open k) Contig 1024 NoFin]) | k <- ks ]
-    -- streams 0, 4 and 8 full (12 KiB of the connection's 16); then in
-    -- one packet, the resets of 0 and 4 give 8 KiB back (our MAX_DATA
-    -- raised, not yet sent), stream 12 is filled to 16 KiB, and one
-    -- octet on a unidirectional stream goes past the limit sent (the
-    -- finding of part 3d-ii)
-    resetsThenPast = plain (fill [0, 1, 2] ++
-      [ StreamDiff.Send True [ Reset (Open 0) FinalEqual 1, Reset (Open 0) FinalEqual 2, Data (Next Bidi) Contig 1000 NoFin
-                             , Data (Open 1) Contig 1000 NoFin, Data (Open 1) Contig 1000 NoFin, Data (Open 1) Contig 1000 NoFin
-                             , Data (Open 1) Contig 96 NoFin, Data (Next Uni) Contig 1 NoFin ] ])
+    -- streams 0, 4 and 8 full and stream 12 at 3096 (15,384 of the
+    -- connection's 16,384); then in one packet, the resets of 0 and 4
+    -- give 8 KiB back (our MAX_DATA raised, not yet sent), stream 12
+    -- goes to 4096 (16,384), and one octet on a unidirectional stream
+    -- goes past the limit sent, and no stream's (the finding of part
+    -- 3d-ii). Each frame names a stream held before the packet, as
+    -- 'Open' resolves.
+    resetsThenPast = plain (fill [0, 1, 2]
+      ++ [ StreamDiff.Send True [Data (Next Bidi) Contig 1024 NoFin] ]
+      ++ replicate 2 (StreamDiff.Send True [Data (Open 3) Contig 1024 NoFin])
+      ++ [ StreamDiff.Send True [Data (Open 3) Contig 24 NoFin]
+         , StreamDiff.Send True [ Reset (Open 0) FinalEqual 1, Reset (Open 0) FinalEqual 2, Data (Open 3) Contig 1000 NoFin
+                                , Data (Next Uni) Contig 1 NoFin ] ])
     -- 4096 octets on stream 0 consumed, then 2048 more: past the initial
     -- window, within both raised limits
     creditStream = Scenario Consumption False defaultParams
@@ -136,8 +144,8 @@ streamTests =
        ++ [StreamDiff.Send True [Data (Open 0) Contig 1000 NoFin]])
 
 -- | Agreed, or a known difference; and over the scenarios, each side's
--- credit and the streams' lives exercised, at about half the rates a
--- survey of 5,000 showed (Fable's review of the plan, M3: a core that
+-- credit and the streams' lives exercised, at about half the rates the
+-- suite shows (after Fable's review of the build, M2) (Fable's review of the plan, M3: a core that
 -- never raises credit would pass the comparison, not these).
 streamAgrees :: Scenario -> Property
 streamAgrees sc = ioProperty $ do
@@ -146,15 +154,15 @@ streamAgrees sc = ioProperty $ do
       ex = StreamDiff.exercised sc steps
       saw c = c `elem` ex
   pure $ tabulate "exercised" ex
-    $ cover 20 (saw "a stream freed by both") "a stream freed by both"
-    $ cover 20 (saw "MAX_STREAMS raised") "MAX_STREAMS raised"
-    $ cover 8 (saw "MAX_STREAM_DATA sent by ours") "MAX_STREAM_DATA sent by ours"
-    $ cover 10 (saw "MAX_STREAM_DATA sent by ngtcp2") "MAX_STREAM_DATA sent by ngtcp2"
-    $ cover 6 (saw "MAX_DATA sent by ours") "MAX_DATA sent by ours"
-    $ cover 10 (saw "MAX_DATA sent by ngtcp2") "MAX_DATA sent by ngtcp2"
-    $ cover 3 (saw "a frame past an initial window taken by both") "a frame past an initial window taken by both"
-    $ cover 20 (saw "a RESET_STREAM") "a RESET_STREAM"
-    $ cover 20 (saw "a STOP_SENDING") "a STOP_SENDING"
+    $ cover 35 (saw "a stream freed by both") "a stream freed by both"
+    $ cover 35 (saw "MAX_STREAMS raised") "MAX_STREAMS raised"
+    $ cover 15 (saw "MAX_STREAM_DATA sent by ours") "MAX_STREAM_DATA sent by ours"
+    $ cover 17 (saw "MAX_STREAM_DATA sent by ngtcp2") "MAX_STREAM_DATA sent by ngtcp2"
+    $ cover 23 (saw "MAX_DATA sent by ours") "MAX_DATA sent by ours"
+    $ cover 30 (saw "MAX_DATA sent by ngtcp2") "MAX_DATA sent by ngtcp2"
+    $ cover 12 (saw "a frame past an initial window taken by both") "a frame past an initial window taken by both"
+    $ cover 30 (saw "a RESET_STREAM from the peer") "a RESET_STREAM from the peer"
+    $ cover 30 (saw "a STOP_SENDING from the peer") "a STOP_SENDING from the peer"
     $ case v of
         StreamUnexplained k -> counterexample (k ++ "\n" ++ unlines (map show steps)) False
         _ -> property True
@@ -169,7 +177,14 @@ showStreams sc = do
 surveyStreams :: Int -> IO ()
 surveyStreams n = do
   scs <- generate (replicateM n StreamDiff.scenario)
-  results <- mapM (\sc -> (\st -> (sc, compareStreams sc st, StreamDiff.exercised sc st)) <$> runStreams sc) scs
+  -- each scenario's verdict and classes forced as it runs, so its steps
+  -- are not kept (Fable's review of the build, L3)
+  results <- forM scs $ \sc -> do
+    st <- runStreams sc
+    let v = compareStreams sc st
+        ex = StreamDiff.exercised sc st
+    _ <- evaluate (length (show v) + length (concat ex))
+    pure (sc, v, ex)
   let tally = M.fromListWith (\(a, _) (b, e) -> (a + b, e))
         [ (k, (1 :: Int, sc)) | (sc, v, _) <- results, Just k <- [key v] ]
       key v = case v of

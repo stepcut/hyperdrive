@@ -29,7 +29,19 @@ why: the peer's data is judged against the MAX_DATA sent, not one raised in the 
 - | total > cFlowAdvertised c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
 + | total > cFlowLimit c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
 
+why: a peer's unidirectional stream gives back all its credit at its end (Fable's review of the build, L6: the credit model)
+- Right (creditBack (St.gotCredit got + ended) (sizeKnown sid r'' pieces), outs ++ delivered)
++ Right (creditBack (St.gotCredit got) (sizeKnown sid r'' pieces), outs ++ delivered)
+
+why: a MAX_DATA sent raises the limit the peer's data is judged against
+- S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
++ S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowAdvertised c }
+
 file: src/Hyperdrive/QUIC/Stream.hs
+
+why: the peer's reset gives back everything not yet credited, delivered or not (the credit model)
+- let credit = size - rCredited r
++ let credit = size - rHighest r
 
 why: a stream's credit comes back at half its window as the application consumes (D6)
 - raise = rFinal r == Nothing && limit - rLimit r >= rWindow r `div` 2

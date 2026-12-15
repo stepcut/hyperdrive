@@ -118,15 +118,22 @@ static int recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags, int64_t id, ui
   return 0;
 }
 
-/* The peer's reset: our side ended with a reset, unless the fin was
- * delivered first, when our core does not tell the application (R15;
- * the review's L3). ngtcp2 gives the connection's credit back itself. */
+/* The peer's reset: the connection's credit for what was delivered and
+ * not yet given back (ngtcp2 gives back what was not delivered itself;
+ * our core, everything not yet credited: Fable's review of the build,
+ * M1); and our side ended with a reset, unless the fin was delivered
+ * first, when our core does not tell the application (R15; the plan
+ * review's L3). */
 static int stream_reset_cb(ngtcp2_conn *conn, int64_t id, uint64_t final_size, uint64_t code, void *user_data,
                            void *stream_user_data) {
   (void)final_size; (void)code; (void)stream_user_data;
   hdqc *h = user_data;
   hdqc_strm *s = strm_of(h, id);
   if (!s) return NGTCP2_ERR_CALLBACK_FAILURE;
+  if (peers(id) && s->delivered > s->credited) {
+    ngtcp2_conn_extend_max_offset(conn, s->delivered - s->credited);
+    s->credited = s->delivered;
+  }
   if (peers(id) && bidi(id) && !s->fin_seen) {
     if (ngtcp2_conn_shutdown_stream_write(conn, 0, id, 0) != 0) return NGTCP2_ERR_CALLBACK_FAILURE;
   }
