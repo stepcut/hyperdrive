@@ -115,7 +115,7 @@ data Kind = Bidi | Uni
 -- | Which stream a frame names, resolved as the scenario runs.
 data Target
   = Next !Kind          -- ^ the next of a kind
-  | NextWithin !Kind    -- ^ the next of a kind if both servers' counts allow it, else an open one
+  | NextWithin !Kind    -- ^ the next of a kind if both servers' counts allow it, else as 'Living'
   | Living !Bool !Int   -- ^ an open stream (bidirectional only, if asked), else the next within both
                         --   counts, else none: the frame becomes a MAX_DATA that raises nothing
   | Skip !Kind          -- ^ two past it, which opens the lower ones (R14)
@@ -137,6 +137,8 @@ data OffsetPick
   | AtLower             -- ^ ending at the lower limit
   | Between             -- ^ past the lower, within the higher
   | PastBoth            -- ^ one past the higher
+  | ConnBetween         -- ^ data taking the connection one past the lower connection limit, within the
+                        --   stream's (Fable's review of the fixes, L2); else as 'Contig'
   deriving (Eq, Show, Read)
 
 data FinPick = NoFin | FinEnd | FinChange
@@ -196,7 +198,7 @@ event fe = frequency
 benignFrame :: Gen FrameEv
 benignFrame = frequency
   [ (16, Data <$> target <*> pure Within <*> elements [100, 400, 1000, 1000, 1000] <*> frequency [(5, pure NoFin), (1, pure FinEnd)])
-  , (1, Reset <$> target <*> pure FinalEqual <*> choose (0, 9))
+  , (1, Reset <$> (Living False <$> choose (0, 7)) <*> pure FinalEqual <*> choose (0, 9))
   -- STOP_SENDING only where the client receives: not its own
   -- unidirectional streams
   , (1, Stop <$> (Living True <$> choose (0, 7)) <*> choose (0, 9))
@@ -221,7 +223,8 @@ frameEv = frequency
   where
     kind = frequency [(3, pure Bidi), (1, pure Uni)]
     blocked = elements [AtOurs, AtTheirs, Below, Above]
-    offsetPick = frequency [(8, pure Contig), (1, Inside <$> arbitrary), (1, pure AtLower), (1, pure Between), (1, pure PastBoth)]
+    offsetPick = frequency [ (8, pure Contig), (1, Inside <$> arbitrary), (1, pure AtLower), (1, pure Between), (1, pure PastBoth)
+                           , (1, pure ConnBetween) ]
     finPick = frequency [(4, pure NoFin), (2, pure FinEnd), (1, pure FinChange)]
     target = frequency
       [ (4, Next <$> kind), (1, Skip <$> kind), (6, Open <$> choose (0, 7)), (1, Freed <$> choose (0, 7))
@@ -450,6 +453,8 @@ resolve ps r0 theirs fevs = go r0 fevs []
       [] -> 0
       is -> maximum is + 1
     oursHolds sid = not (null (connMentions sid (rConn r0)))
+    -- named before the packet and freed by ours: both ignore its frames
+    ignored sid = M.member sid (rStreams r0) && not (oursHolds sid)
     openStreams r = [ sid | (sid, s) <- M.toList (named r), peerStream sid, psFinal s == Nothing, not (psReset s), oursHolds sid ]
     within r k = nextIndex r k < min (byKind k (lStreams ours)) (byKind k (lStreams theirs))
     living r bidiOnly i = case [ sid | sid <- openStreams r, not bidiOnly || bidiStream sid ] of
@@ -462,7 +467,7 @@ resolve ps r0 theirs fevs = go r0 fevs []
       Next k -> kindOf k (nextIndex r k)
       NextWithin k
         | nextIndex r k < min (byKind k (lStreams ours)) (byKind k (lStreams theirs)) -> kindOf k (nextIndex r k)
-        | otherwise -> pick r (Open 0)
+        | otherwise -> fromMaybe (clientBidi (nextIndex r Bidi)) (living r False 0)
       Skip k -> kindOf k (nextIndex r k + 2)
       Open i -> case openStreams r of
         [] -> clientBidi (nextIndex r Bidi)
@@ -477,7 +482,7 @@ resolve ps r0 theirs fevs = go r0 fevs []
     stream r sid = M.findWithDefault ps0 sid (named r)
     touch r sid g = r { rStreams = M.insert sid (g (stream r sid)) (named r) }
     -- a 'Living' target with no stream to name: a frame that changes nothing
-    one r f | Just (Living b i) <- targetOf f, Nothing <- living r b i =
+    one r f | Just t <- targetOf f, nothingToName r t =
       let (_, md, _) = rPeerRaised r in (MaxData md, r)
     one r f = case f of
       Data t Within n fin ->
@@ -505,14 +510,23 @@ resolve ps r0 theirs fevs = go r0 fevs []
               Between | lo < hi -> let e' = lo + 1 in (e' - min len e', e')
                       | otherwise -> (hi + 1 - min len (hi + 1), hi + 1)
               PastBoth -> (hi + 1 - min len (hi + 1), hi + 1)
+              ConnBetween ->
+                let used = sum (map psHighest (M.elems (named r)))
+                    target = min (lConn ours) (lConn theirs) + 1
+                    extra = target - min target used
+                in if extra >= 1 && psHighest s + extra <= lo then (psHighest s, psHighest s + extra)
+                   else (psHighest s, psHighest s + len)
             end' = case (fin, psFinal s) of
               (FinChange, Just f') | f' == end -> end + 1
               _ -> end
             withFin = fin /= NoFin
         in ( Stream sid off (B.replicate (fromIntegral (end' - off)) 0x61) withFin
            -- the first final size stands: a later one is an error, or
-           -- (on a freed stream) ignored
-           , touch r sid (\x -> x { psHighest = max (psHighest x) end', psFinal = if withFin then Just (fromMaybe end' (psFinal x)) else psFinal x }) )
+           -- (on a freed stream) ignored; and on a stream ours had freed
+           -- before the packet, both ignore the frame, so it moves
+           -- nothing (Fable's review of the fixes, H1)
+           , if ignored sid then r
+             else touch r sid (\x -> x { psHighest = max (psHighest x) end', psFinal = if withFin then Just (fromMaybe end' (psFinal x)) else psFinal x }) )
       Reset t p code ->
         let sid = pick r t
             s = stream r sid
@@ -522,7 +536,11 @@ resolve ps r0 theirs fevs = go r0 fevs []
               FinalBelow -> if sent > 0 then sent - 1 else 0
               FinalAbove -> sent + 7
               FinalPastWindow -> higher sid + 1
-        in (ResetStream sid code final, touch r sid (\x -> x { psReset = True, psFinal = Just (fromMaybe final (psFinal x)) }))
+        -- the final size counts toward the connection (Section 4.5), so
+        -- the stream's largest is at least it
+        in ( ResetStream sid code final
+           , if ignored sid then r
+             else touch r sid (\x -> x { psReset = True, psFinal = Just (fromMaybe final (psFinal x)), psHighest = max (psHighest x) final }) )
       Stop t code -> let sid = pick r t in (StopSending sid code, touch r sid id)
       RaiseStreamData t up ->
         let sid = pick r t
@@ -549,6 +567,10 @@ resolve ps r0 theirs fevs = go r0 fevs []
         let sid = clientBidi (nextIndex r Bidi)
         in (Stream sid (2 ^ (62 :: Int) - 1) "a" False, touch r sid id)
       RefusedEv MaxStreamsPastMax -> (MaxStreams Bidirectional (2 ^ (60 :: Int) + 1), r)
+    nothingToName r t = case t of
+      Living b i -> living r b i == Nothing
+      NextWithin k -> not (within r k) && living r False 0 == Nothing
+      _ -> False
     targetOf f = case f of
       Data t _ _ _ -> Just t
       Reset t _ _ -> Just t
@@ -670,7 +692,13 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
     | culprit (\_ f -> case f of { DataBlocked v -> v > lConn theirs; _ -> False }) ->
         Just "7: DATA_BLOCKED above ngtcp2's sent limit: ngtcp2 FLOW_CONTROL_ERROR, we ignore it (R5; Section 19.12 asks nothing of the receiver)"
   (_, Closes 0x06 _)
-    | culprit (\i f -> maybe False (\sid -> charged i sid > psHighest (peerOf sid)) (streamOf f))
+    -- a fin or reset below ngtcp2's charge but not below what arrived,
+    -- which ours must reject itself (Fable's review of the fixes, M1)
+    | culprit (\i f -> case f of
+                         Stream sid off d True -> let e = off + fromIntegral (B.length d)
+                                                  in live sid && e < charged i sid && e >= arrived i sid
+                         ResetStream sid _ final -> live sid && final < charged i sid && final >= arrived i sid
+                         _ -> False)
       || culprit (\i f -> case f of { StreamDataBlocked sid v -> maybe False (v >) (finalAt i sid); _ -> False }) ->
         Just "4: STREAM_DATA_BLOCKED's offset: ngtcp2 holds it to the stream's final size (an earlier one charged, or this one past it); we ignore it (R5)"
   (_, Closes 0x03 _)
@@ -679,6 +707,7 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
         Just "4: STREAM_DATA_BLOCKED's offset: ngtcp2 charged it to flow control, past its limit; we ignore it (R5)"
   (Closes 0x06 _, Closes 0x03 _)
     | or [ finalBefore i sid && (off + fromIntegral (B.length d) > streamLimit ps theirs sid || connPastIn theirs (upTo i))
+           && prefix i == [Closes 0x06 Nothing] && (i == 0 || prefix (i - 1) == [Taken])
          | (i, Stream sid off d _) <- zip [0 :: Int ..] frames ] ->
         Just "5: a STREAM frame past a final size and either window: we FINAL_SIZE_ERROR, ngtcp2 FLOW_CONTROL_ERROR (it checks the windows first)"
   (o, t)
@@ -699,7 +728,15 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
     -- packet). Fable's review of the build, M3.
     culprit p = case [ i | (i, f) <- zip [0 :: Int ..] frames, p i f ] of
       i : _ -> prefix i == [Taken] && (i == 0 || not (pastAt theirs (i - 1)))
+               && (codeOf (ssOurs s) /= Taken || not (any mustReject [i + 1 .. length frames - 1]))
       [] -> False
+    -- a frame ours must reject: past our limits, or at odds with a final
+    -- size known (Fable's review of the fixes, M2)
+    mustReject k = pastAt ours k || case frames !! k of
+      Stream sid off d fin | live sid, Just fv <- finalAt k sid ->
+        let e = off + fromIntegral (B.length d) in e > fv || (fin && e /= fv)
+      ResetStream sid _ final | live sid, Just fv <- finalAt k sid -> final /= fv
+      _ -> False
     refused f = case f of
       Stream _ off d _ -> off + fromIntegral (B.length d) > 2 ^ (62 :: Int) - 1
       MaxStreams _ v -> v > 2 ^ (60 :: Int)
@@ -716,6 +753,8 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
     charged i sid = maximum (psHighest (peerOf sid)
                              : [ v | st <- before, StreamDataBlocked sid' v <- ssFrames st, sid' == sid ]
                             ++ [ v | StreamDataBlocked sid' v <- take i frames, sid' == sid ])
+    -- the largest offset that arrived on the stream before the ith frame
+    arrived i sid = maximum (psHighest (peerOf sid) : [ e | (sid', e) <- endsOf (take i frames), sid' == sid ])
     -- the connection's total at ngtcp2 with the frames up to the ith,
     -- the charges counted, the ith's own among them
     chargedTotal i =

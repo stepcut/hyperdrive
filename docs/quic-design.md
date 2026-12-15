@@ -8013,7 +8013,8 @@ BLOCKED frames. `SendTests`' invariants must still hold.
     nothing.
 - **The survey** (5,000 scenarios, after the fix): no unexplained
   difference in that survey. Fable's two surveys and seven runs found
-  one more (next section): it held for that seed only. The known ones, out of 386 disagreements:
+  one more shape, on three seeds (next section): the claim held only
+  for the seeds run. The known ones, out of 386 disagreements:
 
   | Known difference | Count |
   |---|---|
@@ -8110,14 +8111,17 @@ floors are sound. Taken:
     frame a sender would instead;
   - STOP_SENDING names only bidirectional streams.
 
-  33% now end in a close, about the hostile quarter. The coverage
-  floors went up to about half the new rates:
+  33% now end in a close. About the hostile quarter, it was first
+  written here, but a third of those closes were well-behaved scenarios
+  at the stream count, through `NextWithin`'s fallback (fixed in the
+  next section). The coverage floors went up to about half the new
+  rates:
   - a stream freed by both, 35% (68% seen);
   - MAX_STREAMS raised, 35% (70%);
   - MAX_STREAM_DATA by ours 15% (31%), by ngtcp2 17% (34%);
   - MAX_DATA by ours 23% (45%), by ngtcp2 30% (60%);
   - a frame past an initial window, 12% (24%);
-  - a RESET_STREAM and a STOP_SENDING from the peer, 30% each (61-62%).
+  - a RESET_STREAM and a STOP_SENDING from the peer, 30% each (59-62%).
 - **M3, the culprit rule could hide a rejection earlier in the
   packet.**
   - It now also requires that nothing before the culprit was past
@@ -8127,8 +8131,9 @@ floors are sound. Taken:
     charge, its own included, takes ngtcp2's connection total past its
     limit, or the frame is past the stream's window or a final size
     known.
-  - Frames on a stream both had freed count toward nothing, as both
-    ignore them.
+  - Frames on a stream both had freed count toward nothing in the
+    packet, as both ignore them (but they still moved the peer's view
+    for later packets; fixed in the next section).
 - **L6, an independent check on the credit given back.** After every
   step, our core's total must equal what the application's model
   implies. A stream whose fin was delivered, or whose reset was told,
@@ -8189,3 +8194,50 @@ stream limit needs what the connection got here:
 
 The same step must resend a lost MAX_DATA, MAX_STREAM_DATA or
 MAX_STREAMS (L4), and `settle` will raise `cFlowAdvertised` then.
+
+### Fable's review of the fixes (2026-12-14)
+
+Review: `~/src/quic-survey/fable-step3d-ii-fixes-review.md`. Every
+finding of the review before was fixed as claimed, and the new checks
+are not vacuous. The credit model is exact for this application (each
+row walked through), and it is what catches a wrong reset credit. The
+rebuilt "resets mid-packet" scenario reaches the finding. Taken:
+
+- **H1, the model's connection total could be wrong.** Since the last
+  fix, every culprit match depends on it. Two errors:
+  - a frame on a stream both servers had freed still raised the peer's
+    view of that stream for later packets;
+  - a reset's final size above the data sent did not count toward it,
+    though Section 4.5 counts it.
+
+  Fable's ten-event replay turned a real known difference 7 into an
+  unexplained one. Now a frame on a stream ours freed before the packet
+  moves nothing, and a live reset raises the stream's largest to its
+  final size. The replay is the eleventh expected-verdict scenario.
+- **M1, known difference 4's final-size clause matched any charge.** It
+  now matches only a fin or reset below ngtcp2's charge but not below
+  what arrived, on a live stream: the one case where the charge alone
+  makes ngtcp2 close. The first version of this fix left out "not below
+  what arrived". Then a reset below the data received, which ours must
+  reject itself, was explained away, and the mutant dropping that check
+  survived. It is caught now.
+- **M2, the culprit rule was one-sided.** When ours took the whole
+  packet, no frame after the culprit may now be one ours must reject:
+  past our limits, or at odds with a final size known. Known difference
+  5 is pinned to the frame where ours closed.
+- **L1:** `NextWithin` past the counts falls back as `Living` does, and
+  the well-behaved resets take `Living` targets. 23-25% of scenarios now
+  end in a close, about the hostile quarter.
+- **L2, known difference 6 is exercised again.** Fable's replay is the
+  twelfth expected-verdict scenario: two resets give back 5,096 octets,
+  past a quarter of the window at ngtcp2 and under half at ours, and a
+  frame then lands between the two windows. A `ConnBetween` choice lets
+  the hostile scenarios reach the same spot; the survey found it once.
+- **L3:** the earlier wording is corrected in place: the flake's three
+  seeds, the closes that were well-behaved, and the STOP_SENDING rate.
+- **After these:**
+  - the survey of 5,000 found 246 known differences and no unexplained
+    one;
+  - the stream group ran 20 and 30 times in a row with no failure;
+  - `mutants-ngtcp2`'s 11 are all caught;
+  - 20 tests in the ngtcp2 suite's quic part, 288 in the core suite.

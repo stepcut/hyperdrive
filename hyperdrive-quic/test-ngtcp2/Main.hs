@@ -89,6 +89,10 @@ streamTests =
   , testProperty "a reset, then data past the window on the same stream in the packet: known difference 5"
       (once (verdictIs (plain [StreamDiff.Send False [Reset (Next Bidi) FinalEqual 1, Data (Freed 0) PastBoth 1 NoFin]])
                        (\v -> case v of { StreamKnown ('5' : _) -> True; _ -> False })))
+  , testProperty "DATA_BLOCKED above, after data on a freed stream both ignored: known difference 7"
+      (once (verdictIs ignoredThenBlocked (\v -> case v of { StreamKnown ('7' : _) -> True; _ -> False })))
+  , testProperty "two resets give ngtcp2 a quarter's credit, not ours a half's: a frame between the windows, known difference 6"
+      (once (verdictIs quarterNotHalf (\v -> case v of { StreamKnown ('6' : _) -> True; _ -> False })))
   , testProperty "random scenarios: agreed, or a known difference"
       (withMaxSuccess 2000 (checkCoverage (forAllShrink StreamDiff.scenario shrinkScenario streamAgrees)))
   ]
@@ -125,6 +129,30 @@ streamTests =
     -- goes past the limit sent, and no stream's (the finding of part
     -- 3d-ii). Each frame names a stream held before the packet, as
     -- 'Open' resolves.
+    -- (Fable's review of the fixes, H1: replay E) stream 0 ended and
+    -- freed, 1000 octets on it that both ignore, streams 4, 8, 12 full
+    -- and 16 at 3000 (15,388 of 16,384); then a frame within the limit
+    -- and a DATA_BLOCKED one above ngtcp2's: known 7, not a model that
+    -- counted the ignored octets
+    ignoredThenBlocked = plain
+      ([ StreamDiff.Send True [Data (Next Bidi) Contig 100 FinEnd], StreamDiff.Send True []
+       , StreamDiff.Send True [Data (Freed 0) Contig 1000 NoFin] ]
+       ++ fill [0, 1, 2]
+       ++ [ StreamDiff.Send True [Data (Next Bidi) Contig 1000 NoFin] ]
+       ++ replicate 2 (StreamDiff.Send True [Data (Open 3) Contig 1000 NoFin])
+       ++ [ StreamDiff.Send True [Data (Open 3) Contig 1 NoFin, DataBlockedEv Above] ])
+    -- (L2: replay B) stream 0 filled and reset at 4096, stream 4 reset
+    -- at 1000: 5,096 given back, past a quarter of 16,384 (ngtcp2 sends
+    -- MAX_DATA 21,480) and under half (ours stays at 16,384); streams 8,
+    -- 12, 16 fill the connection to 16,384 and one octet more
+    quarterNotHalf = plain
+      (fill [0]
+       ++ [ StreamDiff.Send True [Reset (Open 0) FinalEqual 1], StreamDiff.Send True [Data (Next Bidi) Contig 1000 NoFin]
+          , StreamDiff.Send True [Reset (Open 0) FinalEqual 2] ]
+       ++ fill [0, 1]
+       ++ [ StreamDiff.Send True [Data (Next Bidi) Contig 1024 NoFin] ]
+       ++ replicate 2 (StreamDiff.Send True [Data (Open 2) Contig 1024 NoFin])
+       ++ [ StreamDiff.Send True [Data (Open 2) Contig 24 NoFin], StreamDiff.Send True [Data (Open 2) Contig 1 NoFin] ])
     resetsThenPast = plain (fill [0, 1, 2]
       ++ [ StreamDiff.Send True [Data (Next Bidi) Contig 1024 NoFin] ]
       ++ replicate 2 (StreamDiff.Send True [Data (Open 3) Contig 1024 NoFin])
