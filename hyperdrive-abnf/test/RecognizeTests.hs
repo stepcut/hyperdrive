@@ -293,15 +293,19 @@ naive form rules input = \n p -> nub (ruleEnds n p)
 
 -- | Like 'naive', but each end comes with the alternatives (rule and
 -- position among its top-level alternatives) its derivation used.
+-- Ends are kept by position, each with the sets of alternatives that
+-- reach it, so what follows a position is enumerated once however
+-- many derivations reach it; otherwise the enumeration is exponential
+-- in the derivations, even for short inputs.
 naiveCoverage :: ListForm -> Map.Map RuleName Alternation -> ByteString -> RuleName -> Int
               -> [(Int, Set.Set (RuleName, Int))]
-naiveCoverage form rules input = ruleEnds
+naiveCoverage form rules input n0 p0 = [ (q, u) | (q, us) <- Map.toList (ruleEnds n0 p0), u <- Set.toList us ]
   where
     ruleEnds n p = case rules Map.! n of
-      Alternation cs -> nub [ (q, Set.insert (n, k) used)
-                            | (k, c) <- zip [0 ..] (NE.toList cs), (q, used) <- conc c p ]
-    alt (Alternation cs) p = nub (concatMap (\c -> conc c p) (NE.toList cs))
-    conc (Concatenation rs) p = foldl (\ps r -> nub [ (q', u <> u') | (q, u) <- ps, (q', u') <- rep r q ]) [(p, Set.empty)] (NE.toList rs)
+      Alternation cs -> Map.unionsWith Set.union
+        [ Map.map (Set.map (Set.insert (n, k))) (conc c p) | (k, c) <- zip [0 ..] (NE.toList cs) ]
+    alt (Alternation cs) p = Map.unionsWith Set.union (map (\c -> conc c p) (NE.toList cs))
+    conc (Concatenation rs) p = foldl (\m r -> m `andThen` rep r) (at p) (NE.toList rs)
     rep (Repetition Nothing e) p = el e p
     rep (Repetition (Just (Repeat Star lo hi)) e) p = star lo hi (el e) p
     rep (Repetition (Just (Repeat Hash lo hi)) e) p = case form of
@@ -310,28 +314,40 @@ naiveCoverage form rules input = ruleEnds
     el e p = case e of
       RuleRef n -> ruleEnds n p
       Group a   -> alt a p
-      Option a  -> nub ((p, Set.empty) : alt a p)
-      CharVal CaseSensitive str -> [ (p + B.length str, Set.empty) | str `B.isPrefixOf` B.drop p input ]
+      Option a  -> at p `plus` alt a p
+      CharVal CaseSensitive str -> ends [ p + B.length str | str `B.isPrefixOf` B.drop p input ]
       CharVal CaseInsensitive str ->
-        [ (p + B.length str, Set.empty) | C.map lower str `B.isPrefixOf` C.map lower (B.drop p input) ]
+        ends [ p + B.length str | C.map lower str `B.isPrefixOf` C.map lower (B.drop p input) ]
       NumVal _ (Values vs) ->
-        [ (p + length vs, Set.empty)
-        | map fromIntegral (B.unpack (B.take (length vs) (B.drop p input))) == NE.toList vs ]
+        ends [ p + length vs | map fromIntegral (B.unpack (B.take (length vs) (B.drop p input))) == NE.toList vs ]
       NumVal _ (Range lo hi) ->
-        [ (p + 1, Set.empty) | Just w <- [B.indexMaybe input p], fromIntegral w >= lo, fromIntegral w <= hi ]
+        ends [ p + 1 | Just w <- [B.indexMaybe input p], fromIntegral w >= lo, fromIntegral w <= hi ]
       ProseVal _ -> error "naiveCoverage: prose"
     lower c = if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else c
+    -- an end reached using no alternatives
+    at p = Map.singleton p (Set.singleton Set.empty)
+    ends = Map.unions . map at
+    plus = Map.unionWith Set.union
+    -- what follows each end of m, with the alternatives of both
+    andThen m f = Map.unionsWith Set.union
+      [ Map.map (\us' -> Set.fromList [ u <> u' | u <- Set.toList us, u' <- Set.toList us' ]) (f q)
+      | (q, us) <- Map.toList m ]
+    -- k counts matches so far; a match that consumes nothing is only
+    -- worth taking to reach the minimum
     star lo hi f = go 0
       where
-        go k p = nub $ [ (p, Set.empty) | k >= lo ] ++
-          if Just k == hi then []
-          else [ (r, u <> u') | (q, u) <- nub (f p), q /= p || k < lo, (r, u') <- go (k + 1) q ]
+        go k p = (if k >= lo then at p else Map.empty) `plus`
+          (if Just k == hi then Map.empty
+           else Map.filterWithKey (\q _ -> q /= p || k < lo) (f p) `andThen` go (k + 1))
+    -- each count of elements with its ends; every step past a
+    -- separator moves forward, so this ends
     recipient lo hi f p =
-      nub [ (q, u) | (q, n, u) <- concatMap more ((p, 0, Set.empty) : [ (q, 1, u) | (q, u) <- f p ])
-                   , n >= lo, maybe True (n <=) hi ]
+      Map.unionsWith Set.union [ m | (n, m) <- more 0 (at p) ++ more 1 (f p), n >= lo, maybe True (n <=) hi ]
       where
-        more (q, n, u) = (q, n, u) : concat
-          [ more (r, n, u) ++ concatMap (\(x, u') -> more (x, n + 1, u <> u')) (f r) | r <- separator q ]
+        more n m
+          | Map.null m = []
+          | otherwise  = (n, m) : more n s ++ more (n + 1) (s `andThen` f)
+          where s = m `andThen` (ends . separator)
     separator q =
       [ c + 1 + j
       | i <- [0 .. B.length (B.takeWhile ows (B.drop q input))]
