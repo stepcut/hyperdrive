@@ -124,6 +124,29 @@
             '';
           });
 
+        # the differential tests against ngtcp2 (docs/quic-design.md, "The
+        # codecs against ngtcp2", part 3d-ii's streams, and "Key
+        # derivation against ngtcp2"): the flagged suites alone, against
+        # ngtcp2's static library and internal headers (Fable's audit of
+        # part 3d, M1)
+        differential-ngtcp2 = let n = self.packages.${pkgs.stdenv.hostPlatform.system}.ngtcp2-internal; in
+          pkgs.haskell.lib.overrideCabal
+            self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-quic (old: {
+              pname = "hyperdrive-quic-ngtcp2";
+              configureFlags = (old.configureFlags or [ ]) ++ [ "-fngtcp2" ];
+              testSystemDepends = (old.testSystemDepends or [ ]) ++ [ n.dev n ];
+              testTarget = "hyperdrive-quic-ngtcp2";
+            });
+        differential-ngtcp2-tls = let p = self.packages.${pkgs.stdenv.hostPlatform.system}; in
+          pkgs.haskell.lib.overrideCabal p.hyperdrive-tls (old: {
+            pname = "hyperdrive-tls-ngtcp2";
+            configureFlags = (old.configureFlags or [ ]) ++ [ "-fngtcp2" ];
+            testTarget = "hyperdrive-tls-ngtcp2";
+            preCheck = (old.preCheck or "") + ''
+              export NGTCP2_DERIVE=${p.ngtcp2-derive}/bin/ngtcp2-derive
+            '';
+          });
+
         # hyperdrive-abnf's, -hpack-codec's, -http2's, -quic's, -quic-shell's and -tls's tests read RFCs from
         # their own copies, which must be the text duvet checks citations
         # against.

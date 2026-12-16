@@ -58,9 +58,12 @@ module Driver
     -- * What a run's records show
   , unacknowledged
   , unacknowledgedTheirs
+  , ackAllowance
+  , runLongestTurn
   , theirMissing
   , theirProbes
   , wireProblems
+  , raisesAfterFinal
     -- * Settings
   , q13
   , serverConfig
@@ -81,6 +84,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.Map.Strict as M
+import qualified Data.Set as Set
 import Data.List (sortOn)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Word (Word64)
@@ -99,7 +103,7 @@ import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
 import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
 import qualified Hyperdrive.TLS as T
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), freePacketKeys, initialSecrets, newPacketKeys, nextPacketKeys, packetKeysSecret)
-import Network.Socket
+import Network.Socket hiding (Stream)
 import qualified Network.Socket.ByteString as NB
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.Environment (lookupEnv)
@@ -278,6 +282,7 @@ data Run = Run
   , rApp       :: IORef (Maybe App)                        -- ^ the application above our connection (part 3d-iii)
   , rLimit     :: Word64                                   -- ^ the run's time limit, in milliseconds
   , rRcvBuf    :: Int                                      -- ^ our socket's receive buffer, as granted
+  , rTurn      :: IORef Word64                             -- ^ the longest gap between the loop's turns, in nanoseconds
   }
 
 -- | A run's application, if any, and its time limit in milliseconds
@@ -300,6 +305,11 @@ runRcvBuf = rRcvBuf
 
 runApp :: Run -> IO (Maybe App)
 runApp = readIORef . rApp
+
+-- | The longest gap between two turns of the run's loop, in
+-- nanoseconds: how late an entry point could have been.
+runLongestTurn :: Run -> IO Word64
+runLongestTurn = readIORef . rTurn
 
 -- | A command to the application, from a stop predicate; what it
 -- answers is fed.
@@ -378,7 +388,7 @@ newRun opts role name = do
   Run role sock (Address (IPv4 0x7f000001) (fromIntegral port)) <$> newIORef Nothing <*> newIORef Nothing
     <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
     <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef Nothing <*> newIORef [] <*> pure dir
-    <*> newIORef (roApp opts) <*> pure (roLimitMs opts) <*> pure rcvbuf
+    <*> newIORef (roApp opts) <*> pure (roLimitMs opts) <*> pure rcvbuf <*> newIORef 0
 
 addressOf :: SockAddr -> IO Address
 addressOf a = case a of
@@ -459,10 +469,15 @@ runClientWith opts name cc startIt stop = do
 loop :: Run -> (Run -> IO Bool) -> (Time -> SockAddr -> ByteString -> IO ()) -> IO Run
 loop r stop first = do
   t0 <- now'
+  lastTurn <- newIORef t0
   let limit = addDuration t0 (milliseconds (rLimit r))
       go = do
         done <- stop r
         now <- now'
+        Time before <- readIORef lastTurn
+        let Time n0 = now
+        writeIORef lastTurn now
+        modifyIORef' (rTurn r) (max (n0 - min n0 before))
         if done then pure () else if now >= limit then problem r ("the " ++ show (rLimit r `div` 1000) ++ " s limit") else do
           dl <- readIORef (rDeadline r)
           let Time n = now
@@ -777,22 +792,28 @@ unacknowledged ds =
                 , any S.isAckEliciting fs, not (covers acked pn) ]
 
 -- | aioquic's ack-eliciting 1-RTT packets no packet of ours
--- acknowledges, of those received at least 40 ms before @until@. Our
--- core owes an ACK for a lone ack-eliciting packet 20 ms after receipt
--- (csAckDelay), at once for two, and our close carries none; 40 ms is
--- twice the timer, room for the loop's lateness, so that a slow turn
--- does not read as an ACK fault of the core's (Fable's review of the
--- build, L6).
+-- acknowledges, of those received at least @allowance@ nanoseconds
+-- before @until@. Our core owes an ACK for a lone ack-eliciting packet
+-- 20 ms after receipt (csAckDelay), at once for two, and our close
+-- carries none; the allowance is that timer and the loop's longest
+-- turn, at least 40 ms ('ackAllowance'), so that a slow turn does not
+-- read as an ACK fault of the core's (Fable's review of the build, L6;
+-- its audit of part 3d, M5).
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.1
 -- # An endpoint MUST acknowledge all ack-eliciting Initial and Handshake
 -- # packets immediately and all ack-eliciting 0-RTT and 1-RTT packets
 -- # within its advertised max_ack_delay, with the following exception.
-unacknowledgedTheirs :: Time -> [Dgram] -> [Word64]
-unacknowledgedTheirs (Time until') ds =
+unacknowledgedTheirs :: Word64 -> Time -> [Dgram] -> [Word64]
+unacknowledgedTheirs allowance (Time until') ds =
   let acked = ackedBy Out ds
-  in [ pn | d <- ds, dWay d == In, let Time t = dTime d, t + 40000000 <= until'
+  in [ pn | d <- ds, dWay d == In, let Time t = dTime d, t + allowance <= until'
           , Pkt ApplicationSpace (Just pn) (Just fs) <- dPkts d, any S.isAckEliciting fs, not (covers acked pn) ]
+
+-- | The ACK timer (20 ms) and the loop's longest turn, at least 40 ms,
+-- in nanoseconds.
+ackAllowance :: Word64 -> Word64
+ackAllowance longestTurn = max 40000000 (20000000 + longestTurn)
 
 -- | The witness that every packet of aioquic's arrived: its one packet
 -- number counter runs across all spaces (aioquic 1.3.0,
@@ -820,6 +841,23 @@ theirProbes :: [Dgram] -> Int
 theirProbes ds = length
   [ () | d <- ds, dWay d == In, Pkt ApplicationSpace _ (Just fs) <- dPkts d
        , Ping `elem` fs, all (\f -> f == Ping || not (S.isAckEliciting f)) fs ]
+
+-- | Our MAX_STREAM_DATA on a stream after aioquic's fin or RESET_STREAM
+-- on it reached us: once the final size is known, none goes out (R8;
+-- Fable's audit of part 3d, L5).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-3.3
+-- # The receiver only sends MAX_STREAM_DATA frames in the "Recv" state.
+raisesAfterFinal :: [Dgram] -> [String]
+raisesAfterFinal = go Set.empty
+  where
+    go _ [] = []
+    go known (d : ds) =
+      let fs = [ f | p <- dPkts d, Just xs <- [pkFrames p], f <- xs ]
+      in case dWay d of
+           In -> go (foldr Set.insert known ([ sid | Stream sid _ _ True <- fs ] ++ [ sid | ResetStream sid _ _ <- fs ])) ds
+           Out -> [ "our MAX_STREAM_DATA on stream " ++ show sid ++ " after its final size reached us" | MaxStreamData sid _ <- fs, Set.member sid known ]
+                  ++ go known ds
 
 -- | Both directions of a run held to the limits each side sent
 -- (Harness's 'streamLimitProblems'): ours to aioquic's parameters, its

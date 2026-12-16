@@ -2495,3 +2495,30 @@ why: the peer's data is judged against the MAX_DATA sent, not one raised in the 
 why: a MAX_DATA sent raises the limit the peer's data is judged against
 - S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
 + S.CarriedMaxData -> c { cMaxDataDue = False }
+
+# Fable's audit of part 3d, L1: a frame past a final size and a window
+# is the window's FLOW_CONTROL_ERROR (R6)
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: a STREAM frame's stream window is checked before a known final size
+- | end > rLimit r = Left FlowControl
++ | end > rLimit r, rFinal r == Nothing = Left FlowControl
+
+why: a RESET_STREAM's size is checked against the stream window before a known final size
+- | size > rLimit r = Left FlowControl
++ | size > rLimit r, rFinal r == Nothing = Left FlowControl
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a STREAM frame past a final size and the connection's window is the window's error
+- Left St.FinalSize | not (B.null d && not fin), Left stop <- flowReceived 0x08 (beyond (off + fromIntegral (B.length d)) r) c -> Left stop
++ Left St.FinalSize | False, Left stop <- flowReceived 0x08 (beyond (off + fromIntegral (B.length d)) r) c -> Left stop
+
+why: an empty STREAM frame without a fin moves nothing, past a final size as anywhere (R7)
+- Left St.FinalSize | not (B.null d && not fin), Left stop <- flowReceived 0x08 (beyond (off + fromIntegral (B.length d)) r) c -> Left stop
++ Left St.FinalSize | True, Left stop <- flowReceived 0x08 (beyond (off + fromIntegral (B.length d)) r) c -> Left stop
+
+why: a RESET_STREAM past a final size and the connection's window is the window's error
+- Left St.FinalSize | Left stop <- flowReceived 0x04 (beyond size r) c -> Left stop
++ Left St.FinalSize | False, Left stop <- flowReceived 0x04 (beyond size r) c -> Left stop

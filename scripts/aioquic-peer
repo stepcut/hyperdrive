@@ -4,7 +4,8 @@
 interop suite, which reads its report from standard output:
 
   aioquic-peer client PORT CAFILE [--suite NAME] [--alpn A] [--idle S] [--wait-close S] [--key-update N]
-               [--streams N --size S [--reset K:C] [--stop K:C]] [--max-data B] [--max-stream-data B] [--log-dir DIR]
+               [--streams N --size S [--reset K:C] [--stop K:C] [--reset-after-fin K:C]]
+               [--max-data B] [--max-stream-data B] [--log-dir DIR]
   aioquic-peer server CERT KEY [--suite NAME] [--retry] [--alpn A] [--idle S] [--wait-close S] [--echo]
                [--max-data B] [--max-stream-data B] [--log-dir DIR]
 
@@ -28,7 +29,10 @@ streams, each S octets with the fin, all at once, and waits until each
 has come back whole or been reset. With --reset K:C, stream K is sent
 without the fin and reset with C once half of it is in STREAM frames,
 the rest perhaps still queued or in flight. --stop K:C sends STOP_SENDING with C on stream K right after the
-data that opens it. It then waits 100 ms before closing, so that its
+data that opens it. --reset-after-fin K:C sends stream K whole with
+its fin, then, in a later datagram, resets it with C at its final size
+(S must fit the windows, so that all of K goes at once). It then waits
+100 ms before closing, so that its
 last ACKs go first (aioquic acknowledges after 1 ms, and its close
 carries none). Stream data is collected from the events, not read
 through StreamReader, which never ends on a reset.
@@ -233,7 +237,8 @@ class Counting(QuicConnectionProtocol):
 
 
 def payload(sid, n):
-    """A stream's data: the same pattern as the interop suite's."""
+    """A stream's data: the same pattern as the interop suite's
+    (hyperdrive-quic-shell/test/StreamCheck.hs, payload)."""
     return bytes((i * 7 + sid * 13) % 251 for i in range(n))
 
 
@@ -309,6 +314,14 @@ async def stream_run(proto, args):
     q = proto._quic
     sent = {4 * i: payload(4 * i, args.size) for i in range(args.streams)}
     for sid, d in sent.items():
+        if args.reset_after_fin is not None and args.reset_after_fin[0] == sid:
+            # all of it with the fin, then the reset, at the final size,
+            # in a later datagram: our side has had everything by then
+            q.send_stream_data(sid, d, end_stream=True)
+            proto.transmit()
+            q.reset_stream(sid, args.reset_after_fin[1])
+            proto.transmit()
+            continue
         if args.reset is not None and args.reset[0] == sid:
             # without the fin, reset once half is in STREAM frames, the
             # rest perhaps queued or in flight
@@ -396,7 +409,7 @@ async def as_client(args):
                 extra.append(f"key-updates={await key_updates(proto, args.key_update)}")
             if args.streams:
                 sent = await stream_run(proto, args)
-                ours = [x[0] for x in (args.reset, args.stop) if x is not None]
+                ours = [x[0] for x in (args.reset, args.stop, args.reset_after_fin) if x is not None]
                 extra.extend(stream_report(proto, rcvbuf, sent, ours))
             if args.wait_close is not None:
                 await wait_closed(proto, args.wait_close)
@@ -451,6 +464,7 @@ def main():
     c.add_argument("--size", type=int)
     c.add_argument("--reset", type=stream_and_code)
     c.add_argument("--stop", type=stream_and_code)
+    c.add_argument("--reset-after-fin", type=stream_and_code)
     s = sub.add_parser("server")
     s.add_argument("cert")
     s.add_argument("key")

@@ -127,7 +127,10 @@ finalSize = conjoin
   , counterexample "a fin below what arrived" (recvData 0 (bytes 3) True (snd (right (recvData 0 (bytes 5) False fresh))) === Left FinalSize)
   , counterexample "data past the size" (recvData 4 (bytes 1) False (snd (right (recvData 0 (bytes 4) True fresh))) === Left FinalSize)
   , counterexample "data up to the size" (fmap (gotNew . fst) (recvData 2 (bytes 2) False (snd (right (recvData 0 (bytes 4) True fresh)))) === Right 0)
-  , counterexample "the same fin again" (fmap (gotFin . fst) (recvData 0 (bytes 4) True (snd (right (recvData 0 (bytes 4) True fresh)))) === Right False) ]
+  , counterexample "the same fin again" (fmap (gotFin . fst) (recvData 0 (bytes 4) True (snd (right (recvData 0 (bytes 4) True fresh)))) === Right False)
+    -- the window first (R6; Fable's audit of part 3d, L1)
+  , counterexample "past the size and the window" (recvData 100 (bytes 1) False (snd (right (recvData 0 (bytes 4) True fresh))) === Left FlowControl)
+  , counterexample "a fin past the size and the window" (recvData 0 (bytes 101) True (snd (right (recvData 0 (bytes 4) True fresh))) === Left FlowControl) ]
   where fresh = newRecv 100
 
 bytes :: Int -> ByteString
@@ -176,6 +179,7 @@ reset =
        , counterexample "another size" (recvReset 81 r === Left FinalSize)
        , counterexample "below the highest" (recvReset 59 held === Left FinalSize)
        , counterexample "past the limit" (recvReset 101 held === Left FlowControl)
+       , counterexample "another size, past the limit: the window first (R6)" (recvReset 101 r === Left FlowControl)
        , counterexample "all delivered: ignored (R15)" (fmap fst (recvReset 20 allIn) === Right ResetIgnored)
        , counterexample "all delivered: still checked" (recvReset 21 allIn === Left FinalSize) ]
 

@@ -187,8 +187,8 @@ why: the wire check holds the connection to MAX_DATA
 + ++ ", past " ++ show r ++ "'s limit " ++ show connLimit | False ]
 
 why: a MAX_STREAM_DATA raises the limit of the side that sent it, for the data it receives
-- MaxStreamData sid v -> w { wLimit = M.insertWith max (e, sid) v (wLimit w), wLimits = Set.insert (e, sid, v) (wLimits w) }
-+ MaxStreamData sid v -> w { wLimit = M.insertWith max (other e, sid) v (wLimit w), wLimits = Set.insert (e, sid, v) (wLimits w) }
+- w { wLimit = M.insertWith max (e, sid) v (wLimit w), wLimits = Set.insert (e, sid, v) (wLimits w) }
++ w { wLimit = M.insertWith max (other e, sid) v (wLimit w), wLimits = Set.insert (e, sid, v) (wLimits w) }
 
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Stream.hs
 
@@ -205,8 +205,8 @@ why: a unidirectional stream is held to the receiver's uni, not its bidi_remote 
 + | sid `mod` 4 >= 2 = tpInitialMaxStreamDataBidiRemote (params receiver)
 
 why: MAX_DATA raises the connection limit (review L9)
-- MaxData v -> w { wConn = M.insertWith max e v (wConn w), wConns = Set.insert (e, v) (wConns w) }
-+ MaxData v -> w { wConns = Set.insert (e, v) (wConns w) }
+- w { wConn = M.insertWith max e v (wConn w), wConns = Set.insert (e, v) (wConns w) }
++ w { wConns = Set.insert (e, v) (wConns w) }
 
 why: the records are read in the order sent: a raise counts only for the frames after it (review L9)
 - reverse (wProblems (foldl' frame start' [ (rFrom r, f) | r <- recs, p <- rPkts r, f <- fromMaybe [] (pkFrames p) ]))
@@ -217,8 +217,8 @@ why: no frame on a stream of the sender's past the receiver's stream count (revi
 + ++ " " ++ show k ++ " streams" | opener sid == e, sid `div` 4 > limit ]
 
 why: MAX_STREAMS raises the stream count (review M3)
-- MaxStreams k v -> w { wStreams = M.insertWith max (e, k) v (wStreams w), wCounts = Set.insert (e, k, v) (wCounts w) }
-+ MaxStreams k v -> w { wCounts = Set.insert (e, k, v) (wCounts w) }
+- w { wStreams = M.insertWith max (e, k) v (wStreams w), wCounts = Set.insert (e, k, v) (wCounts w) }
++ w { wCounts = Set.insert (e, k, v) (wCounts w) }
 
 why: no STREAM or STREAM_DATA_BLOCKED after the sender's RESET_STREAM (review M3)
 - note w [ show e ++ "'s " ++ what ++ " on stream " ++ show sid ++ " after its RESET_STREAM" | Set.member (e, sid) (wReset w) ]
@@ -307,3 +307,11 @@ file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Space.hs
 why: a packet received before is discarded, though later ones came between (fixes review, M2; RFC 9000 Section 12.3)
 - | any (\(lo, hi) -> lo <= pn && pn <= hi) (spRanges sp) = Duplicate
 + | False = Duplicate
+
+# Fable's audit of part 3d
+
+file: test/Harness.hs
+
+why: a raise below the sender's last for the same limit is flagged (L4)
+- lowered before v what w = note w [ what ++ " at " ++ show v ++ ", below the " ++ show b ++ " sent before" | Just b <- [before], v < b ]
++ lowered before v what w = note w [ what ++ " at " ++ show v ++ ", below the " ++ show b ++ " sent before" | Just b <- [before], False ]

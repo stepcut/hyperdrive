@@ -28,7 +28,22 @@ jobs:
              ps -eo pid,etime,rss,pcpu,args --sort=-pcpu | head -15 | cut -c1-200
              echo "::endgroup::"
            done) &
-          nix flake check -L
+          nix flake check -L --keep-failed
+      # a failed interop run's logs (aioquic's qlog, keylog and datagram
+      # transcript, under the kept build directory), so that a CI flake
+      # leaves more than its counterexample (Fable's audit of part 3d, M5)
+      - if: failure()
+        run: |
+          mkdir -p interop-logs
+          sudo find /tmp -maxdepth 4 -type d -name hyperdrive-interop -path '/tmp/nix-build-*' \
+            -exec cp -r --parents {} interop-logs \; || true
+          sudo chown -R "$(id -u)" interop-logs
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-logs
+          path: interop-logs
+          if-no-files-found: ignore
 
   mutation:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -37,3 +52,10 @@ jobs:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
       - run: nix develop -c scripts/mutation-test
+      # the mutant files of the differential against ngtcp2 and of the
+      # runs against aioquic, each run whatever the others did (Fable's
+      # audit of part 3d, M1)
+      - if: success() || failure()
+        run: scripts/differential-ngtcp2 --mutants
+      - if: success() || failure()
+        run: scripts/interop-aioquic --mutants

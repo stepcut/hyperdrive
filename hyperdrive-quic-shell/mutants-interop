@@ -59,3 +59,7 @@ why: a packet of ours is acknowledged only by an ACK of aioquic's: with all take
 why: a packet of aioquic's is acknowledged only by an ACK of ours
 - let acked = ackedBy Out ds
 + let acked = covering [(0, maxBound)]
+
+why: no MAX_STREAM_DATA of ours once a stream's final size reached us: run 13's made-up record is named (Fable's audit of part 3d, L5)
+- Out -> [ "our MAX_STREAM_DATA on stream " ++ show sid ++ " after its final size reached us" | MaxStreamData sid _ <- fs, Set.member sid known ]
++ Out -> [ "our MAX_STREAM_DATA on stream " ++ show sid ++ " after its final size reached us" | MaxStreamData sid _ <- fs, False ]

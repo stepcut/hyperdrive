@@ -152,14 +152,23 @@ data Received = Received
 -- # When counting data toward this limit, an endpoint accounts for the
 -- # largest received offset of data that is sent or received on the
 -- # stream.
+--
+-- The window is checked first: a frame past both a final size and the
+-- window is FLOW_CONTROL_ERROR, 4.1's MUST before 4.5's SHOULD (R6;
+-- Fable's audit of part 3d, L1). ngtcp2 checks in the same order.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
+-- # A receiver MUST close the connection with an error of type
+-- # FLOW_CONTROL_ERROR if the sender violates the advertised connection
+-- # or stream data limits; see Section 11 for details on error handling.
 recvData :: Word64 -> ByteString -> Bool -> Recv -> Either RecvError (Received, Recv)
 recvData off d fin r
+  | end > rLimit r = Left FlowControl
   -- a known final size is also the largest offset received (a fin or a
   -- reset sets both), so a fin at another size is either below what
   -- arrived or past the final size
   | fin, end < rHighest r = Left FinalSize
   | Just f <- rFinal r, end > f = Left FinalSize
-  | end > rLimit r = Left FlowControl
   -- an empty frame without fin: it opens the stream, if anything, and
   -- moves nothing (R7); past the limit it is still FLOW_CONTROL_ERROR
   -- above, as in quiche: its offset claims data the limit forbids
@@ -216,7 +225,7 @@ data ResetOutcome
   | ResetIgnored                 -- ^ a repeat, or everything already delivered (R15)
   deriving (Eq, Show)
 
--- | A RESET_STREAM's final size.
+-- | A RESET_STREAM's final size: the window first, as for 'recvData'.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
 -- # A RESET_STREAM signal might be suppressed or withheld
@@ -224,9 +233,9 @@ data ResetOutcome
 -- # the application.
 recvReset :: Word64 -> Recv -> Either RecvError (ResetOutcome, Recv)
 recvReset size r
+  | size > rLimit r = Left FlowControl
   | Just f <- rFinal r, f /= size = Left FinalSize
   | size < rHighest r = Left FinalSize
-  | size > rLimit r = Left FlowControl
   | rReset r = Right (ResetIgnored, r)
   | finDelivered r = Right (ResetIgnored, r)
   | otherwise =

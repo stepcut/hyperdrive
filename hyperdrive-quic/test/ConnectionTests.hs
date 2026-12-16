@@ -946,7 +946,17 @@ connFlow = conjoin
   , counterexample "a unidirectional stream's credit at its end, likewise"
       (closeOf (snd (feed (packets [[Stream 2 0 (B.replicate 600000 2) True, Stream 4 448577 "" True]]) serverDone)) === Just (flowControlError, 0x08))
   , counterexample "the next packet is judged against the MAX_DATA sent"
-      (closeOf (snd (feed (packets [[ResetStream 0 0 600000], [Stream 4 448577 "" True]]) serverDone)) === Nothing) ]
+      (closeOf (snd (feed (packets [[ResetStream 0 0 600000], [Stream 4 448577 "" True]]) serverDone)) === Nothing)
+  -- past a final size and the connection's window, within the stream's:
+  -- the window's error (R6; Fable's audit of part 3d, L1)
+  , counterexample "past a final size and the connection's window: FLOW_CONTROL_ERROR"
+      (closeOf (snd (feed (packets [[Stream 0 600000 "" True], [Stream 4 448576 "" True], [Stream 0 600000 "x" False]]) serverDone)) === Just (flowControlError, 0x08))
+  , counterexample "past a final size alone: FINAL_SIZE_ERROR"
+      (closeOf (snd (feed (packets [[Stream 0 600000 "" True], [Stream 0 600000 "x" False]]) serverDone)) === Just (finalSizeError, 0x08))
+  , counterexample "a reset past a final size and the connection's window: FLOW_CONTROL_ERROR"
+      (closeOf (snd (feed (packets [[Stream 0 600000 "" True], [Stream 4 448576 "" True], [ResetStream 0 0 600001]]) serverDone)) === Just (flowControlError, 0x04))
+  , counterexample "an empty frame past a final size moves nothing: FINAL_SIZE_ERROR"
+      (closeOf (snd (feed (packets [[Stream 0 600000 "" True], [Stream 4 448576 "" True], [Stream 0 600001 "" False]]) serverDone)) === Just (finalSizeError, 0x08)) ]
 
 -- | 524,288 octets on stream 0, half of each window: consuming 524,287
 -- sends nothing; one more, both limits raised, in the next packet.

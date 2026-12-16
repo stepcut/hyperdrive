@@ -5875,6 +5875,12 @@ gaps, five nits; all taken.
     size, a RESET_STREAM's size other than the known one or below the
     highest received: FINAL_SIZE_ERROR. A repeated RESET_STREAM with the
     same size is ignored.
+  - Both at once (amended after Fable's audit of part 3d, L1): a STREAM
+    frame past a final size and a window, or a RESET_STREAM at another
+    final size and past a window, the stream's or the connection's, is
+    FLOW_CONTROL_ERROR. 4.1's MUST goes before 4.5's SHOULD. ngtcp2
+    1.23.0 checks the windows first for STREAM but the final size first
+    for RESET_STREAM; ours is one rule for both.
   - MAX_STREAMS and STREAMS_BLOCKED above 2^60: FRAME_ENCODING_ERROR (the
     codec). A MAX_STREAMS, MAX_DATA or MAX_STREAM_DATA that does not
     raise the limit is ignored.
@@ -7287,7 +7293,8 @@ taken below; the open questions are as Fable amended them.
   packet or several in one (at most 8 frames a packet, L2); a packet
   with an ACK of all each server sent; time passing. A frame our decoder
   refuses (a STREAM past 2^62 - 1, a MAX_STREAMS past 2^60) goes in a
-  packet of its own (H2). The existing `Send`/`Wait` events carry over;
+  packet of its own (H2; first built among other frames, and alone after
+  Fable's audit of part 3d, M3). The existing `Send`/`Wait` events carry over;
   no key updates.
 - **Compared, per packet:** taken, dropped, or the close's code (as
   part 6); after each step, the MAX_STREAMS limit each has sent. Not
@@ -7358,7 +7365,8 @@ windows), `interop/Main.hs`.
   recorded; `client --streams N --size S [--reset K] [--stop K]`: N
   bidirectional streams of S octets, each read back and compared;
   `--max-stream-data B --max-data B`. Its socket's `SO_RCVBUF` set to
-  `/proc/sys/net/core/rmem_max` after `connect`/`serve`, through
+  `/proc/sys/net/core/rmem_max` (as planned here; built as 3d-iii's M3:
+  4 MiB asked, what was granted read back) after `connect`/`serve`, through
   `transport.get_extra_info("socket")` (`asyncio/client.py:75-87`). The
   report gains `streams-ok`, `streams-bad`, `resets-seen`, `stops-seen`,
   and the MAX_STREAM_DATA, MAX_DATA and MAX_STREAMS frames it received
@@ -7801,7 +7809,8 @@ meaning doesn't depend on the generator's luck.
 - Several of the above in one packet, at most 8 frames, with the ACK
   first, since both servers process frames in wire order (L2). A frame
   our decoder refuses (a STREAM past 2^62 - 1, a MAX_STREAMS past 2^60)
-  goes in a packet of its own (H2 of the 3d review).
+  goes in a packet of its own (H2 of the 3d review; first built among
+  other frames, and alone after Fable's audit of part 3d, M3).
 - `Send withAck`, `Wait ms`, as in ConnDiff. No key updates.
 
 **Shrinking:** `forAllShrink`, removing events and shrinking each within
@@ -7853,6 +7862,10 @@ Each is confirmed by a run and narrowed to what it names, as part 6's
    closes with FLOW_CONTROL_ERROR (`conn_recv_data_blocked`,
    8521-8527); we ignore it (R5). Section 19.12 asks nothing of the
    receiver.
+
+(After Fable's audit of part 3d: 5 is retired, since ours now checks
+the windows first too; 2 is narrowed to a refused frame alone in its
+packet; 8 and 9 are added. See "Fable's audit of part 3d" below.)
 
 **Cannot occur, and named so:**
 - the gap limit, the send queue and the minimum fragment of the 3d
@@ -8829,3 +8842,145 @@ run's 10 s, Python's start included; aioquic's 5 s wait_connected;
 order meeting aioquic's close. Every run's failure now carries aioquic's
 report (its handshake outcome, error and the rest, less the parameters),
 so a recurrence names its cause.
+
+## Fable's audit of part 3d (2026-12-16)
+
+Fable audited part 3d as a whole, from its plan (`332c0a2`) to
+`23389bb` (`~/src/quic-survey/fable-step3d-audit.md`). It re-ran the
+shell and core suites and a fresh 2,000-scenario survey of the ngtcp2
+differential.
+
+**What 3d establishes.** Fable's verdict is that 3d established what it
+set out to:
+- **Receiving:** the receive side of streams and flow control agrees
+  with ngtcp2 packet by packet, on 2,000 random scenarios a run. This
+  covers R1-R9, R14, R15, R20 and the error table of RFC 9000 Sections
+  4 and 19, and every disagreement is a named one.
+- **Real traffic:** traffic between two shells, and against aioquic in
+  both roles, stays within the limits each side sent. Final sizes are
+  exact, nothing is sent after a reset, and each BLOCKED value is a
+  limit the receiver sent.
+- **Our sending:** two independent receivers read it exactly.
+- **Faults found:** one in the core (`6a74321`) and one in the driver
+  (the datagram lost under `timeout`).
+- **Hidden defects:** none of the known differences or the 3d-iii
+  departures hides one of ours.
+- **The core change** is strictly tighter than before, with no
+  departure from the RFC.
+
+Its findings were 5 Medium and 7 Low, with no High. All are taken
+except M4, which is left for step 7.
+
+**The core: both rules at once (L1).** A frame past a final size and a
+window is now FLOW_CONTROL_ERROR: 4.1's MUST before 4.5's SHOULD (R6,
+amended).
+- **The stream's window:** `recvData` and `recvReset` check it first.
+- **The connection's window:** a frame the stream refuses for its final
+  size is still judged against it (`streamData`, `streamReset`), except
+  an empty frame without a fin, which moves nothing (R7).
+- **Tests and mutants:** new unit and connection tests pin the order,
+  and five mutants guard it, all caught.
+- **What the differential then showed:**
+  - known difference 5 is gone;
+  - ngtcp2 checks the final size first for RESET_STREAM, though the
+    windows first for STREAM, so a RESET_STREAM at another final size
+    and past a window is a new known difference, 8. It is one rule for
+    both frames in ours, by decision.
+
+**The differential (M2, M3).**
+- **M2, final sizes:** a final-size breach is now compared.
+  - A target names a stream with its final size known (`EndedStream`).
+  - A scenario class is well-behaved until one last packet breaks a
+    final size.
+  - Scenarios closing FINAL_SIZE_ERROR rose from 5 in 2,000 to about 3%,
+    and a floor of 1.5% holds them there.
+  - This found known difference 9: ngtcp2 frees a stream mid-packet once
+    both its parts are done and ignores later frames on it, while ours
+    holds the stream until the application releases it and keeps 4.5's
+    "even after a stream is closed".
+  - It also found a fault in the matcher: "held before the packet" was
+    read before the packet's ACK, which can free a stream. It is now
+    read after the ACK (`ssAckHeld`).
+  - One more difference (ours freeing a unidirectional stream at its end
+    and ignoring a later frame) was seen once before that fix. It was
+    not seen again in 24,000 scenarios with its matcher off, so no
+    matcher was kept for it.
+- **M3, refused frames:** a refused frame now goes alone in its packet,
+  and known 2 accepts only ngtcp2's three codes for it. A MAX_STREAMS
+  past 2^60 alone is agreement, with a test.
+- **Expected-verdict tests:** known 8 and known 9 each have one. The old
+  known-5 scenario now expects both sides to close FLOW_CONTROL_ERROR.
+
+**CI (M1, M5).**
+- **Flake checks:** `differential-ngtcp2` (the QUIC suite) and
+  `differential-ngtcp2-tls` (key derivation) now run in every
+  `nix flake check`. Both were built and passed in the sandbox.
+- **The weekly job** also runs `scripts/differential-ngtcp2 --mutants`
+  and `scripts/interop-aioquic --mutants`.
+- **The acknowledgement allowance** in `unacknowledgedTheirs` is now the
+  ACK timer plus the loop's longest turn, at least 40 ms. The run is
+  labelled with that turn.
+- **Logs on failure:** `nix flake check` keeps failed build directories
+  (`--keep-failed`). A failing CI run uploads any interop logs under
+  them as an artifact. That part runs only on GitHub and is untried
+  until a run fails.
+
+**The rest (L2-L7).**
+- **L2:** `payload`, `kib`, `wrongEchoes` and `halfSteps` are one copy,
+  in `test/StreamCheck.hs`, shared by the shell and interop suites. The
+  peer script's `payload` names its twin.
+- **L3:** `reordered` reads its bound from the deliveries; the harness
+  now logs them (`delivered`). Every undecryptable copy must be one that
+  arrived 127 or more behind the largest its receiver had been given,
+  which a one-octet packet number cannot reach. Equality would need the
+  sender's packet-number length, which the records do not hold: 8
+  arrived out of reach and 2 were lost.
+- **L4:** the wire check flags a MAX_STREAM_DATA, MAX_DATA or MAX_STREAMS
+  below the sender's last for the same limit, with made-up records and
+  a mutant.
+- **L5:**
+  - The driver flags a MAX_STREAM_DATA of ours on a stream once its fin
+    or RESET_STREAM has reached us (R8), with a made-up record in run 13
+    and a mutant.
+  - A new run 18 has aioquic's client reset a stream after its fin was
+    delivered. Our application is not told (R15), and the stream still
+    comes back whole.
+- **L6:** the 3d and 3d-ii plans' sentences about the refused frame and
+  the receive buffer now say what was built.
+- **L7:** `theirMissing`'s blind spot was already in its comment.
+
+**For step 4's list** (added to the doc's two, `rAdvertised` and
+resending a lost MAX_*):
+- **Resends:** a resent MAX_DATA raises `cFlowAdvertised` in `settle`
+  too, and a freed stream owes no STOP_SENDING.
+- **The lossy link:** run 3d-i's eight tests on it, so that the wire
+  check's two rules a retransmission can break stay honest: no STREAM
+  after RESET_STREAM, and a RESET_STREAM's final size unchanged.
+- **3d-iii's loss witnesses** change from "fails as loss" to "loss
+  recovered, nothing stalled". `theirMissing` becomes a count of
+  aioquic's retransmissions.
+- **Packetisation:** `reordered`'s bound and Q9's interim limit of 1000
+  packets move when it changes.
+- **The "done" predicate** must not count a probe's packet number as
+  unacknowledged once its payload is acknowledged under another number.
+
+**For step 7's list:**
+- M4: unidirectional streams, and our streams held back by a peer's
+  count, against a real peer. HTTP/3's first three streams exercise
+  both at once.
+- The 3c audit's note on unread unidirectional data.
+- R15 for an HTTP/3 request.
+
+**After the fixes:**
+- **Suites:** the core suite passes (288 tests), as do the shell suite
+  (47), the whole ngtcp2 differential (24 QUIC tests and 2 TLS) and the
+  interop suite (23, with run 18).
+- **Repeated runs:** the random stream differential passed 8 runs in a
+  row once its last matcher was in place. The whole interop suite
+  passed 30 runs in a row.
+- **Mutants**, all caught:
+  - 5 new core ones;
+  - `mutants-ngtcp2`'s 11;
+  - the shell's `test/Harness.hs` mutants, 21, three of them updated
+    for the reshaped lines;
+  - `mutants-interop`'s 10.

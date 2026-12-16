@@ -86,9 +86,20 @@ streamTests =
       (once (lastOutcomes (plain (fill [0, 1, 2, 3])) (Taken, Taken)))
   , testProperty "credit given back by resets mid-packet is not yet sent: one octet past the old limit, both FLOW_CONTROL_ERROR"
       (once (lastOutcomes resetsThenPast (Closes 0x03 Nothing, Closes 0x03 Nothing)))
-  , testProperty "a reset, then data past the window on the same stream in the packet: known difference 5"
-      (once (verdictIs (plain [StreamDiff.Send False [Reset (Next Bidi) FinalEqual 1, Data (Freed 0) PastBoth 1 NoFin]])
-                       (\v -> case v of { StreamKnown ('5' : _) -> True; _ -> False })))
+  , testProperty "a reset, then data past the window on the same stream in the packet: both FLOW_CONTROL_ERROR (the window first, R6; once known difference 5)"
+      (once (lastOutcomes (plain [StreamDiff.Send False [Reset (Next Bidi) FinalEqual 1, Data (Freed 0) PastBoth 1 NoFin]])
+                          (Closes 0x03 Nothing, Closes 0x03 Nothing)))
+  , testProperty "a fin, then a RESET_STREAM at another size past the window: known difference 8"
+      (once (verdictIs (plain [StreamDiff.Send False [Data (Next Bidi) Contig 1 FinEnd, Reset (Freed 7) FinalPastWindow 1]])
+                       (\v -> case v of { StreamKnown ('8' : _) -> True; _ -> False })))
+  , testProperty "STOP_SENDING, then a fin and data past it in one packet: known difference 9"
+      (once (verdictIs ((plain [StreamDiff.Send False [Stop (Next Bidi) 9], StreamDiff.Send True [Data (Open 6) Contig 1 FinEnd, Data (EndedStream 1) Contig 1 NoFin]])
+                          { scReset = True, scParams = Params 16384 4096 4 2 })
+                       (\v -> case v of { StreamKnown ('9' : _) -> True; _ -> False })))
+  , testProperty "a STREAM frame past 2^62 - 1 alone in its packet: known difference 2"
+      (once (verdictIs (plain [StreamDiff.Send False [RefusedEv StreamPastMax]]) (\v -> case v of { StreamKnown ('2' : _) -> True; _ -> False })))
+  , testProperty "a MAX_STREAMS past 2^60 alone in its packet: both FRAME_ENCODING_ERROR"
+      (once (lastOutcomes (plain [StreamDiff.Send False [RefusedEv MaxStreamsPastMax]]) (Closes 0x07 Nothing, Closes 0x07 Nothing)))
   , testProperty "DATA_BLOCKED above, after data on a freed stream both ignored: known difference 7"
       (once (verdictIs ignoredThenBlocked (\v -> case v of { StreamKnown ('7' : _) -> True; _ -> False })))
   , testProperty "two resets give ngtcp2 a quarter's credit, not ours a half's: a frame between the windows, known difference 6"
@@ -191,6 +202,8 @@ streamAgrees sc = ioProperty $ do
     $ cover 12 (saw "a frame past an initial window taken by both") "a frame past an initial window taken by both"
     $ cover 30 (saw "a RESET_STREAM from the peer") "a RESET_STREAM from the peer"
     $ cover 30 (saw "a STOP_SENDING from the peer") "a STOP_SENDING from the peer"
+    -- the final-size rules, compared (Fable's audit of part 3d, M2)
+    $ cover 1.5 (saw "closed 6") "closed FINAL_SIZE_ERROR"
     $ case v of
         StreamUnexplained k -> counterexample (k ++ "\n" ++ unlines (map show steps)) False
         _ -> property True

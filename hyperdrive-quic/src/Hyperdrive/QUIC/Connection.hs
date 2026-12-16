@@ -1432,6 +1432,10 @@ streamData :: Word64 -> Word64 -> ByteString -> Bool -> Conn -> [Output] -> Eith
 streamData sid off d fin c outs = case M.lookup sid (cStreams c) of
   Nothing -> Right (c, outs)
   Just r -> case St.recvData off d fin r of
+    -- past a final size and the connection's window: the window's
+    -- error, as the stream's is checked first (R6); an empty frame
+    -- without a fin moves nothing (R7)
+    Left St.FinalSize | not (B.null d && not fin), Left stop <- flowReceived 0x08 (beyond (off + fromIntegral (B.length d)) r) c -> Left stop
     Left e -> Left (recvFail 0x08 e)
     Right (got, r') -> do
       c' <- flowReceived 0x08 (St.gotNew got) c
@@ -1479,6 +1483,9 @@ streamReset :: Word64 -> Word64 -> Word64 -> Conn -> [Output] -> Either Stop (Co
 streamReset sid e size c outs = case M.lookup sid (cStreams c) of
   Nothing -> Right (c, outs)
   Just r -> case St.recvReset size r of
+    -- past a final size and the connection's window: the window's
+    -- error (R6)
+    Left St.FinalSize | Left stop <- flowReceived 0x04 (beyond size r) c -> Left stop
     Left err -> Left (recvFail 0x04 err)
     Right (St.ResetIgnored, r') -> Right (c { cStreams = M.insert sid r' (cStreams c) }, outs)
     Right (St.ResetTaken new credit, r') -> do
@@ -1607,6 +1614,10 @@ recvFail ft e = case e of
 -- back in the middle of a packet, and the frames after it in the packet
 -- were sent under the old limit (part 3d-ii, against ngtcp2).
 --
+-- | How far an end moves the stream's largest offset received.
+beyond :: Word64 -> St.Recv -> Word64
+beyond end r = end - min end (St.recvHighest r)
+
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
 -- # A receiver MUST close the connection with an error of type
 -- # FLOW_CONTROL_ERROR if the sender violates the advertised connection

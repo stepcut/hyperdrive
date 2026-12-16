@@ -62,6 +62,7 @@ module Harness
   , deliverNext
   , feedInputs
   , records
+  , delivered
   , recordOf
   , outputsOf
   , connOf
@@ -266,6 +267,7 @@ data Link = Link
   , lInitial   :: (PacketKeys, PacketKeys)            -- ^ the client's and the server's Initial keys
   , lCloses    :: IORef (M.Map End (OutDatagram, Bool)) -- ^ each side's close as built, and whether it has gone
   , lWriteGen  :: IORef (M.Map End Word64)              -- ^ each side's 1-RTT write generation after its last entry (part 6)
+  , lDelivered :: IORef [(End, ByteString)]             -- ^ newest first: each datagram delivered, and to whom
   }
 
 shellOf :: Link -> End -> Shell
@@ -292,7 +294,7 @@ newLink now initialId server client firstSent = do
   sk <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM ss
   l <- Link server client <$> newIORef now <*> newIORef Seq.empty <*> newIORef M.empty <*> newIORef []
          <*> newIORef [] <*> newIORef 0 <*> newIORef M.empty <*> newIORef [] <*> newIORef []
-         <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty
+         <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty <*> newIORef []
   record l TheClient firstSent
   pure l
 
@@ -458,6 +460,7 @@ deliver l e d = () <$ deliverOuts l e d
 -- | 'deliver', with the side's outputs.
 deliverOuts :: Link -> End -> ByteString -> IO [Output]
 deliverOuts l e d = do
+  modifyIORef (lDelivered l) ((e, d) :)
   now <- readIORef (lNow l)
   sent <- receive (shellOf l e) now (if e == TheServer then path else clientPath) d
   record l e sent
@@ -552,6 +555,10 @@ feedInputs f l e = mapM_ (\i -> inputOuts l e i >>= fApp f e >>= feedInputs f l 
 
 records :: Link -> IO [Rec]
 records l = reverse <$> readIORef (lRecs l)
+
+-- | Every datagram delivered, in order, and to whom.
+delivered :: Link -> IO [(End, ByteString)]
+delivered l = reverse <$> readIORef (lDelivered l)
 
 -- | The record of a datagram sent, by its octets.
 recordOf :: Link -> ByteString -> IO (Maybe Rec)
@@ -678,11 +685,19 @@ streamLimitProblems serverParams clientParams recs =
         let r = other e
         in note w [ show e ++ "'s STREAMS_BLOCKED " ++ show k ++ " at " ++ show v ++ ", not a limit " ++ show r ++ " sent"
                   | v /= initialCount r k, not (Set.member (r, k, v) (wCounts w)) ]
-      MaxStreamData sid v -> w { wLimit = M.insertWith max (e, sid) v (wLimit w), wLimits = Set.insert (e, sid, v) (wLimits w) }
-      MaxData v -> w { wConn = M.insertWith max e v (wConn w), wConns = Set.insert (e, v) (wConns w) }
-      MaxStreams k v -> w { wStreams = M.insertWith max (e, k) v (wStreams w), wCounts = Set.insert (e, k, v) (wCounts w) }
+      MaxStreamData sid v -> lowered (M.lookup (e, sid) (wLimit w)) v ("MAX_STREAM_DATA on stream " ++ show sid)
+        w { wLimit = M.insertWith max (e, sid) v (wLimit w), wLimits = Set.insert (e, sid, v) (wLimits w) }
+      MaxData v -> lowered (M.lookup e (wConn w)) v "MAX_DATA"
+        w { wConn = M.insertWith max e v (wConn w), wConns = Set.insert (e, v) (wConns w) }
+      MaxStreams k v -> lowered (M.lookup (e, k) (wStreams w)) v ("MAX_STREAMS " ++ show k)
+        w { wStreams = M.insertWith max (e, k) v (wStreams w), wCounts = Set.insert (e, k, v) (wCounts w) }
       _ -> w
     note w ps = w { wProblems = reverse ps ++ wProblems w }
+    -- a raise below the sender's last for the same limit: a receiver
+    -- ignores it (4.1), but a sender of ours should never send one, and
+    -- one computed from stale state would look like this (Fable's audit
+    -- of part 3d, L4)
+    lowered before v what w = note w [ what ++ " at " ++ show v ++ ", below the " ++ show b ++ " sent before" | Just b <- [before], v < b ]
     -- the sender e names a stream of its own: within the receiver's count
     counted w e sid what =
       let r = other e

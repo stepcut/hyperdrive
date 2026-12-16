@@ -16,6 +16,7 @@ import qualified Data.Map.Strict as M
 import Data.Word (Word64)
 import App
 import Harness
+import StreamCheck
 import Hyperdrive.QUIC.Connection (Conn, connCredit, connMentions, connRole)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..))
@@ -68,9 +69,6 @@ settle r = flushWith (runFlush r) (runLink r)
 appOf :: Run -> End -> IO App
 appOf r e = readIORef (runApps r M.! e)
 
--- | Stream data: a pattern of its own for each stream.
-payload :: Word64 -> Int -> ByteString
-payload sid n = fst (B.unfoldrN n (\i -> Just (fromIntegral ((i * 7 + fromIntegral sid * 13) `mod` 251), i + 1)) (0 :: Int))
 
 clientBidi, clientUni, serverUni :: Int -> Word64
 clientBidi i = 4 * fromIntegral i
@@ -100,12 +98,7 @@ allEnded r sids = do
 received :: App -> Word64 -> ByteString
 received a sid = maybe B.empty slReceived (streamLog (StreamId sid) a)
 
-finSeen :: App -> Word64 -> Bool
-finSeen a sid = maybe False slFin (streamLog (StreamId sid) a)
 
--- | The streams whose echo is not the payload, with its fin.
-wrongEchoes :: App -> [(Word64, Int)] -> [(Word64, Int)]
-wrongEchoes a sent = [ (sid, B.length (received a sid)) | (sid, n) <- sent, received a sid /= payload sid n || not (finSeen a sid) ]
 
 -- | The frames a side sent, in order.
 framesFrom :: Link -> End -> IO [Frame]
@@ -117,8 +110,6 @@ params md bl br u = (csParameters defaultConnSettings)
   { tpInitialMaxData = md, tpInitialMaxStreamDataBidiLocal = bl
   , tpInitialMaxStreamDataBidiRemote = br, tpInitialMaxStreamDataUni = u }
 
-kib :: Num a => a -> a
-kib = (* 1024)
 
 ------------------------------------------------------------------------
 -- The wire check
@@ -188,6 +179,12 @@ wireCheck =
            .&&. clean [rec' TheServer [MaxStreamData 0 (kib 40), MaxData (kib 90), MaxStreams Bidirectional 200]
                       , rec' TheClient [StreamDataBlocked 0 (kib 40), DataBlocked (kib 90), StreamsBlocked Bidirectional 200]]
            .&&. flagged [rec' TheServer [MaxStreamData 4 (kib 40)], rec' TheClient [StreamDataBlocked 0 (kib 40)]]
+       , counterexample "no raise below the sender's last for the same limit (Fable's audit of part 3d, L4)" $
+           clean [rec' TheServer [MaxStreamData 0 (kib 40), MaxStreamData 0 (kib 40), MaxData (kib 90), MaxStreams Bidirectional 200]]
+           .&&. flagged [rec' TheServer [MaxStreamData 0 (kib 40), MaxStreamData 0 (kib 30)]]
+           .&&. flagged [rec' TheServer [MaxData (kib 90), MaxData (kib 80)]]
+           .&&. flagged [rec' TheServer [MaxStreams Bidirectional 200, MaxStreams Bidirectional 150]]
+           .&&. clean [rec' TheServer [MaxStreamData 0 (kib 40)], rec' TheClient [MaxStreamData 0 (kib 30)]]
        ]
 
 ------------------------------------------------------------------------
@@ -293,7 +290,6 @@ asymmetric = ioProperty $ do
       dataBlocks fs = [ v | DataBlocked v <- fs ]
       -- the raises, at least one, each at least half the window past
       -- the one before
-      halfSteps window vs = counterexample (show vs) (not (null vs) .&&. [ (a, b) | (a, b) <- zip (window : vs) vs, b - a < window `div` 2 ] === [])
       streamRaises sid fs = [ v | MaxStreamData s v <- fs, s == sid ]
       connRaises fs = [ v | MaxData v <- fs ]
       -- a limit one lower than sent, and the wire check flags a STREAM
@@ -366,7 +362,13 @@ manyStreams = ioProperty $ do
 -- (Section 12.3), or, if more than 128 behind, undecryptable: one each
 -- way here, 24 with copies 100 later, none with copies made at once
 -- (Fable's review of the fixes, M2), so at least one shows the copies
--- were late.
+-- were late. The bound is read from the deliveries rather than fixed:
+-- every undecryptable copy is a 1-RTT packet that reached its receiver
+-- 127 or more behind the largest it had been given, which a one-octet
+-- packet number cannot reach (RFC 9000 Appendix A.3); one sent with a
+-- two-octet number is recovered, so not every such packet is lost
+-- (Fable's audit of part 3d, L3; the count moves when step 4 changes
+-- packetisation).
 reordered :: Property
 reordered = ioProperty $ do
   r <- running defaultSetup Echo Echo 16384
@@ -379,15 +381,27 @@ reordered = ioProperty $ do
   after <- length <$> records (runLink r)
   ca <- appOf r TheClient
   drops <- concat <$> mapM (\e -> (\os -> [ d | Dropped d <- os ]) <$> outputsOf (runLink r) e) [TheServer, TheClient]
-  let copies = length [ k | k <- [0 .. after - before - 1], k `mod` 3 == 0 ]
+  recs <- records (runLink r)
+  deliveries <- delivered (runLink r)
+  let numberOf = M.fromList [ (rBytes x, n) | x <- recs, Pkt ApplicationSpace (Just n) _ <- rPkts x ]
+      tooLate = go M.empty deliveries
+        where
+          go _ [] = 0 :: Int
+          go seen ((e, d) : rest) = case M.lookup d numberOf of
+            Nothing -> go seen rest
+            Just n -> let top = M.lookup e seen
+                          late = maybe False (\t -> n + 127 <= t) top
+                      in (if late then 1 else 0) + go (M.insertWith max e n seen) rest
+      copies = length [ k | k <- [0 .. after - before - 1], k `mod` 3 == 0 ]
       rejected = length (filter (== DuplicatePacket) drops)
       undecryptable = length (filter (== Undecryptable) drops)
   ended <- allEnded r (map fst sent)
   linked <- linkOk (runLink r)
   pure $ conjoin
     [ counterexample "echoes" (wrongEchoes ca sent === [])
-    , counterexample ("copies " ++ show copies ++ ", rejected as duplicates " ++ show rejected ++ ", undecryptable " ++ show undecryptable)
-        (property (copies > 100 && rejected >= copies - 4 && undecryptable >= 1 && undecryptable <= 4))
+    , counterexample ("copies " ++ show copies ++ ", rejected as duplicates " ++ show rejected ++ ", undecryptable " ++ show undecryptable
+                      ++ ", delivered out of a one-octet number's reach " ++ show tooLate)
+        (property (copies > 100 && rejected + undecryptable >= copies && undecryptable >= 1 && undecryptable <= tooLate))
     , ended, linked ]
 
 ------------------------------------------------------------------------
