@@ -25,7 +25,7 @@ why: the echo's fin not echoed: run 13's streams never complete at aioquic (3d-i
 
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Stream.hs
 
-why: the core raises a stream's limit as the application consumes: aioquic stops at 16 KiB a stream and sends no STREAM_DATA_BLOCKED; its client gives up at 15 s and run 13 fails as never done, with streams-ok 0, and runs 14 and 16 end on the time limit (in mutants too)
+why: the core raises a stream's limit as the application consumes: aioquic stops at 16 KiB a stream and sends no STREAM_DATA_BLOCKED; its client gives up at 15 s and run 13 fails as never done, with streams-ok 0; runs 14 and 16 fail as never done at about 15.5 s, when aioquic's server stops waiting (--wait-close 15) (in mutants too)
 - raise = rFinal r == Nothing && limit - rLimit r >= rWindow r `div` 2
 + raise = False
 
@@ -52,7 +52,7 @@ why: aioquic's missing packet numbers are counted
 - _ -> max 0 (fromIntegral (maximum known - minimum known + 1) - distinct - unread)
 + _ -> 0
 
-why: a packet of ours is acknowledged only by an ACK of aioquic's
+why: a packet of ours is acknowledged only by an ACK of aioquic's: with all taken as acknowledged, runs 13, 15 and 17 snapshot too early and fail on the streams our connection still names, before run 13's made-up record (which would catch it alone) is looked at
 - let acked = ackedBy In ds
 + let acked = covering [(0, maxBound)]
 

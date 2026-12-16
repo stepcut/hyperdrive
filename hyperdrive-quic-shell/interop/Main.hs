@@ -190,8 +190,12 @@ quietAfterOurClose r ds = do
                            | otherwise -> dropUntilRecv (n - 1) rest
       _ : rest -> dropUntilRecv n rest
 
-withLogs :: Run -> [String] -> Property -> Property
-withLogs r problems p = counterexample ("logs: " ++ runLogDir r) $
+-- | The run's log directory and aioquic's report with any failure (so
+-- that a rare one carries its cause in the test output: Fable's review
+-- of the 3d-iii fixes), and the driver's problems.
+withLogs :: Run -> M.Map String String -> [String] -> Property -> Property
+withLogs r rep problems p = counterexample ("logs: " ++ runLogDir r) $
+  counterexample ("aioquic's report: " ++ show (M.toList (M.filterWithKey (\k _ -> take 6 k /= "param.") rep))) $
   counterexample (unlines problems) (null problems) .&&. p
 
 ------------------------------------------------------------------------
@@ -237,7 +241,7 @@ ourServer r peer suite = do
       coalesced = [ (n, any (\(a, b) -> a <= n && n <= b) (dOneRtt d)) | d <- ds, dWay d == In
                   , HandshakeSpace `elem` map pkLevel (dPkts d)
                   , Pkt ApplicationSpace (Just n) (Just _) <- dPkts d ]
-  pure $ withLogs r problems $ conjoin
+  pure $ withLogs r rep problems $ conjoin
     [ says rep "handshake" "completed"
     , says rep "alpn" "hq-interop"
     , says rep "suite" (drop 4 suite)
@@ -302,7 +306,7 @@ toTheirServer suite retry = do
   rep <- peerReport peer
   let ConnectionId ours = connOurId c
       retries = [ () | d <- ds, dWay d == In, (_, Parsed p) <- parseDatagram 8 (dBytes d), packetType p == Retry ]
-  pure $ withLogs r problems $ conjoin
+  pure $ withLogs r rep problems $ conjoin
     [ says rep "handshake" "completed"
     , says rep "suite" (drop 4 suite)
     , says rep "param.initial_source_connection_id" (hex ours)
@@ -339,7 +343,7 @@ noAlpn = do
   -- takes (only a server checks the 1200 minimum)
   let closeIn = [ B.length (dBytes d) | d <- ds, dWay d == In
                                       , Pkt InitialSpace _ (Just fs) <- dPkts d, ConnectionClose {} <- fs ]
-  pure $ withLogs r problems $ conjoin
+  pure $ withLogs r rep problems $ conjoin
     [ says rep "handshake" "failed"
     , counterexample "handshake_failure (0x0128) from aioquic, for its CRYPTO frame"
         (drained 90 (TransportCode (TransportError 0x128) 6) ds outs states)
@@ -410,7 +414,7 @@ closingRun r peer drops check = do
   live <- finish r peer
   rep <- peerReport peer
   p <- check ds outs states rep
-  pure $ withLogs r problems $ p .&&. common drops live outs
+  pure $ withLogs r rep problems $ p .&&. common drops live outs
 
 ------------------------------------------------------------------------
 -- Runs 7 and 7b: our client closes during the handshake
@@ -571,7 +575,7 @@ theirUpdates = do
   problems <- runProblems r
   live <- finish r peer
   rep <- peerReport peer
-  pure $ withLogs r problems $ conjoin
+  pure $ withLogs r rep problems $ conjoin
     [ says rep "handshake" "completed"
     , says rep "key-updates" "3"
     , says rep "key-phase" "1"
@@ -724,8 +728,10 @@ streamRun r peer ours sids snapRef check = do
             [ counterexample "streams our connection still names" ([ (sid, ms) | sid <- sids, let ms = connMentions sid c, not (null ms) ] === [])
             , counterexample "our credit (received, credited)" (got === credited)
             , counterexample "the application's misuses" (misuses a === []) ]
-  pure $ label info $ withLogs r problems $
-    if isNothing lost then counterexample "no report from aioquic (see its peer-stderr.txt)" False
+  pure $ label info $ withLogs r rep problems $
+    if isNothing lost
+      then counterexample ("no stream report from aioquic: handshake " ++ fromMaybe "?" (M.lookup "handshake" rep)
+                           ++ maybe "" (", " ++) (M.lookup "error" rep) ++ " (see its peer-stderr.txt)") False
     else if missing > 0 || lost /= Just "0"
       then counterexample ("loss: " ++ show missing ++ " of aioquic's packet numbers missing, aioquic declared "
                            ++ fromMaybe "?" lost ++ " lost") False
@@ -740,7 +746,9 @@ streamRun r peer ours sids snapRef check = do
 -- | The loss witnesses on made-up records: a packet of aioquic's
 -- numbered one past a gap, missing one; a packet of ours, ack-eliciting,
 -- that no ACK covers; a packet of aioquic's, ack-eliciting and long
--- before the end, that none of ours covers.
+-- before the end, that none of ours covers. Each made-up packet is
+-- named, whatever else is (the real records are judged elsewhere, with
+-- their allowances).
 witnessesBite :: [Dgram] -> Property
 witnessesBite ds =
   let numbers w = [ n | d <- ds, dWay d == w, Pkt _ (Just n) _ <- dPkts d ]
@@ -751,9 +759,9 @@ witnessesBite ds =
   in conjoin
     [ counterexample "a gap in aioquic's numbers, counted" (theirMissing (ds ++ [made In end (theirTop + 2)]) === 1)
     , counterexample "a packet of ours unacknowledged, named"
-        (map fst (unacknowledged (ds ++ [made Out end (ourTop + 1)])) === [ourTop + 1])
+        ((ourTop + 1) `elem` map fst (unacknowledged (ds ++ [made Out end (ourTop + 1)])))
     , counterexample "a packet of aioquic's we never acknowledged, named"
-        (unacknowledgedTheirs (Time (end + 1000000000)) (made In 0 (theirTop + 1000) : ds) === [theirTop + 1000]) ]
+        ((theirTop + 1000) `elem` unacknowledgedTheirs (Time (end + 1000000000)) (made In 0 (theirTop + 1000) : ds)) ]
 
 -- | aioquic's client to our echo server.
 theirStreamsRun :: String -> [Word64] -> [String] -> IO (Run, Peer, IORef (Maybe Snap))

@@ -8684,7 +8684,7 @@ connection on both sides, run 17 included (L8):
   (run 16) or once half is in STREAM frames (run 15, aioquic's client),
   and the final size asserted from 64 to 128 KiB; the wire check holds
   it to what the STREAM frames reached. The reset then goes with data
-  still in flight. (First built exact, by sending only half; Fable's
+  still unacknowledged, and perhaps some not yet sent. (First built exact, by sending only half; Fable's
   review, L4, pointed out that this lost the in-flight case.)
 - **aioquic's reset of our stream 8 in run 16 need not have final
   size 0** (a correction to M4). Our connection never opens a stream on
@@ -8730,15 +8730,21 @@ All 8 new mutants are caught, with the one from part 3.4 (9 of 9, about
 5 minutes):
 - the echo's fin not echoed (`App`);
 - the core's stream raise off: aioquic's client gives up at 15 s and
-  run 13 fails as never done, with `streams-ok` 0; runs 14 and 16 end
-  on the time limit (L8 of the review);
+  run 13 fails as never done, with `streams-ok` 0; runs 14 and 16 fail
+  as never done at about 15.5 s, when aioquic's server stops waiting
+  (`--wait-close 15`), not on our 20 s limit (L8 of the review, and L3
+  of the review of the fixes);
 - STOP_SENDING unanswered (`stopSendingReceived`);
 - a peer's NO_ERROR reset reported with another code (run 16's stream
   8);
 - the driver's wire check dropped;
 - each loss witness off (`theirMissing` always 0, and each side's
-  packets taken as all acknowledged), caught by run 13's made-up
-  records (M1 of the review).
+  packets taken as all acknowledged; M1 of the review). Run 13's
+  made-up records catch the first and the third. The second is caught
+  sooner: with every packet of ours taken as acknowledged, runs 13, 15
+  and 17 take their snapshot too early and fail on the streams our
+  connection still names, before the made-up record is looked at,
+  which would catch it alone.
 
 The four in our code the shell suite catches as well. This was run as
 a check, not taken from the review: the fin, the STOP_SENDING answer
@@ -8777,8 +8783,8 @@ match:
   unread packet at an end of the range).
 - **L6:** `unacknowledgedTheirs`'s window is 40 ms, twice our 20 ms ACK
   timer, with that as the stated reason.
-- **L7:** a missing report from aioquic fails as "no report", not as
-  loss.
+- **L7:** a report from aioquic without its stream lines fails as "no
+  stream report", with its handshake outcome and error, not as loss.
 - **L8, L9:** the raise mutant's description says how each run fails,
   and the wording is fixed.
 
@@ -8791,3 +8797,35 @@ match:
   unexplained, and it is not in the stream runs. Runs 1 and 3 changed
   only in the driver's socket (the receive buffer, `recvWithin`). It is
   noted here to look at if it recurs, in CI or locally.
+
+### Fable's review of the fixes (2026-12-16)
+
+Fable reviewed the fixes (`~/src/quic-survey/fable-step3d-iii-fixes-review.md`):
+every finding taken as asked, no High or Medium, five Lows, all taken.
+It ran the three witness mutants and the raise mutant by hand with
+their output kept.
+- **L1:** the mutant on our packets' acknowledgement is caught by the
+  early snapshot, not by the made-up record; its description and the
+  as-built say so.
+- **L2:** the made-up-record checks ask that the made-up packet is
+  named, not that it is the only one, so that a real record's lateness
+  cannot read as the witness not biting.
+- **L3:** under the raise mutant, runs 14 and 16 fail as never done when
+  aioquic's server stops waiting, at about 15.5 s; the text says so.
+- **L4:** the in-flight resets go with data "unacknowledged", which is
+  certain, not "in flight", which is not (in Fable's run our final size
+  on 4 was 131072, all sent, half unacknowledged; aioquic's in run 15
+  was 69031).
+- **L5:** the missing-report failure names a report without stream
+  lines, with its handshake outcome and error.
+
+**The unexplained handshake failure.** From the code, Fable found none
+of the 3d-iii driver changes a plausible cause: `recvWithin` can add
+at most one 20 ms turn of latency, and the receive buffer, the empty
+application hook and the 10 s default are inert for runs 1-12. Its
+candidates are older: the fixed waits at start-up (the port, 5 s; the
+run's 10 s, Python's start included; aioquic's 5 s wait_connected;
+`finish`'s 5 s), or, less likely, the loop's datagram-then-deadline
+order meeting aioquic's close. Every run's failure now carries aioquic's
+report (its handshake outcome, error and the rest, less the parameters),
+so a recurrence names its cause.
