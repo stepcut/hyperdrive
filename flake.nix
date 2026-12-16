@@ -135,13 +135,13 @@
               pname = "hyperdrive-quic-ngtcp2";
               configureFlags = (old.configureFlags or [ ]) ++ [ "-fngtcp2" ];
               testSystemDepends = (old.testSystemDepends or [ ]) ++ [ n.dev n ];
-              testTarget = "hyperdrive-quic-ngtcp2";
+              testTargets = [ "hyperdrive-quic-ngtcp2" ];
             });
         differential-ngtcp2-tls = let p = self.packages.${pkgs.stdenv.hostPlatform.system}; in
           pkgs.haskell.lib.overrideCabal p.hyperdrive-tls (old: {
             pname = "hyperdrive-tls-ngtcp2";
             configureFlags = (old.configureFlags or [ ]) ++ [ "-fngtcp2" ];
-            testTarget = "hyperdrive-tls-ngtcp2";
+            testTargets = [ "hyperdrive-tls-ngtcp2" ];
             preCheck = (old.preCheck or "") + ''
               export NGTCP2_DERIVE=${p.ngtcp2-derive}/bin/ngtcp2-derive
             '';

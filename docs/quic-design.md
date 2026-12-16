@@ -5880,7 +5880,11 @@ gaps, five nits; all taken.
     final size and past a window, the stream's or the connection's, is
     FLOW_CONTROL_ERROR. 4.1's MUST goes before 4.5's SHOULD. ngtcp2
     1.23.0 checks the windows first for STREAM but the final size first
-    for RESET_STREAM; ours is one rule for both.
+    for RESET_STREAM; ours is one rule for both. The one exception is
+    an empty STREAM frame without a fin past a final size: it is judged
+    against the stream's window, where its offset is a claim, but not
+    against the connection's, since it adds nothing to the largest
+    offset received (R7).
   - MAX_STREAMS and STREAMS_BLOCKED above 2^60: FRAME_ENCODING_ERROR (the
     codec). A MAX_STREAMS, MAX_DATA or MAX_STREAM_DATA that does not
     raise the limit is ignored.
@@ -7851,9 +7855,10 @@ Each is confirmed by a run and narrowed to what it names, as part 6's
 4. STREAM_DATA_BLOCKED's offset. ngtcp2 charges it to flow control; we
    ignore it. The matcher looks back for an earlier STREAM_DATA_BLOCKED
    whose offset passed what had arrived.
-5. A STREAM frame past a final size and **either window**, the stream's
-   or the connection's (M5): we close with FINAL_SIZE_ERROR, ngtcp2 with
-   FLOW_CONTROL_ERROR.
+5. (Retired after Fable's audit of part 3d, L1: both now close with
+   FLOW_CONTROL_ERROR.) A STREAM frame past a final size and **either
+   window**, the stream's or the connection's (M5): we closed with
+   FINAL_SIZE_ERROR, ngtcp2 with FLOW_CONTROL_ERROR.
 6. A frame between the two sent windows: the server with the lower one
    closes with FLOW_CONTROL_ERROR. This applies to both classes at the
    connection, and to the consumption class at a stream (H2). Only
@@ -8904,7 +8909,9 @@ amended).
   - One more difference (ours freeing a unidirectional stream at its end
     and ignoring a later frame) was seen once before that fix. It was
     not seen again in 24,000 scenarios with its matcher off, so no
-    matcher was kept for it.
+    matcher was kept for it. (Wrongly put down to that fix: it was a
+    gap in known 4's matcher, found and pinned after Fable's review of
+    these fixes, below.)
 - **M3, refused frames:** a refused frame now goes alone in its packet,
   and known 2 accepts only ngtcp2's three codes for it. A MAX_STREAMS
   past 2^60 alone is agreement, with a test.
@@ -8984,3 +8991,71 @@ resending a lost MAX_*):
   - the shell's `test/Harness.hs` mutants, 21, three of them updated
     for the reshaped lines;
   - `mutants-interop`'s 10.
+
+### Fable's review of the audit's fixes (2026-12-16)
+
+Fable reviewed `f78c7e3`: no High findings, two Medium, nine Low. Its
+own runs agreed with ours, and its mutant counting a frame's whole end
+in `beyond` was caught. All are taken.
+
+**M2, the difference seen once.** The `ssAckHeld` fix could not have
+explained it: a peer's unidirectional stream has no sending part for an
+ACK to finish. Its frames, kept from the failing run, were rebuilt as a
+scenario and it reproduced on `f78c7e3`:
+- the peer sends a STREAM_DATA_BLOCKED on its unidirectional stream 2,
+  then a packet of a RESET_STREAM at final size 0 and one octet of data
+  at offset 0;
+- ngtcp2 charged the STREAM_DATA_BLOCKED's offset as the stream's
+  largest, so the reset is below it: FINAL_SIZE_ERROR, known 4;
+- ours ignores the STREAM_DATA_BLOCKED (R5), takes the reset and frees
+  the stream at once (R9), and so ignores the data after it;
+- known 4's matcher asks that ours took the packet only if no later
+  frame is one ours must reject, and counted the data as one.
+
+The matcher now reads ours's held streams after each frame of the
+packet (`ssPrefixHeld`, alongside `ssPrefixes`), and a frame on a stream
+ours freed earlier in the packet is not one it must reject. The
+scenario is an expected-verdict test (known 4). A failing random
+scenario now prints the scenario itself, to replay with
+`NGTCP2_STREAM_SCENARIO`. 24,000 scenarios after the changes: 1,136
+disagreements, none unexplained.
+
+**M1, known 9 held tighter.** Ours's code must be the one its own
+windows call for (FLOW_CONTROL_ERROR if the frame is past one, else
+FINAL_SIZE_ERROR), as known 8 asks. ngtcp2 must take the packet, or
+there must be a later frame in it that ngtcp2 could close on: past its
+limits, at odds with a final size, or a BLOCKED frame above what it
+sent.
+
+**The Lows:**
+- **L1:** a second floor of 2% on both sides closing FINAL_SIZE_ERROR,
+  and the first raised to 2%.
+- **L2:** the generator resolves the frames against ours after the
+  packet's ACK, as the matcher reads it.
+- **L3:** the final-size class's last packet goes without its ACK three
+  times in four, so the ACK does not free the stream it aims at.
+  FINAL_SIZE_ERROR on both sides rose from about 3% to 4-5%.
+- **L4:** R6 names the empty-frame exception.
+- **L5:** the flake checks use `testTargets`.
+- **L6:** a stream run whose acknowledgement allowance reaches 100 ms is
+  classified as vacuous, and its label gives the allowance.
+- **L7:** `mutants-interop` has R15's mutant: run 18 catches it.
+- **L8:** known 2 accepts ngtcp2's two codes the generator can reach,
+  0x03 and 0x04.
+- **L9:** known 5 is marked retired in the list.
+
+**One more gap, found while checking M1.** With L1's order undone at
+the connection's window, the differential passed: the random scenarios
+seldom put a STREAM frame past a final size and the connection's window
+at once, though the core's unit tests caught it. An expected-verdict
+test now does it (data past a fin, within the stream's window, one octet
+past the connection's: both FLOW_CONTROL_ERROR). `mutants-ngtcp2` gains
+L1 undone at each window, both caught.
+
+**After these fixes:**
+- the ngtcp2 differential passes (26 QUIC tests, 2 TLS), 7 runs in a
+  row, and both flake checks build without the deprecation warning;
+- the interop suite passes (23), with allowances of 40-57 ms;
+- with `oursFreed` off, the new known-4 test fails as unexplained;
+- mutants: `mutants-ngtcp2` 13 of 13, `mutants-interop`'s two in
+  `Stream.hs` (R15's among them) 2 of 2.

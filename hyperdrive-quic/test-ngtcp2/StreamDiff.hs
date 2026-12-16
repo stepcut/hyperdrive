@@ -186,9 +186,12 @@ scenario = do
   -- and some well-behaved until a last packet that breaks a final size
   -- on a stream that has one, so that the final-size rules are compared
   -- (Fable's audit of part 3d, M2)
+  -- the last packet mostly without its ACK, which would free a stream
+  -- ended in the packet before (Fable's review of the audit's fixes, L3)
+  let lastAck = frequency [(3, pure False), (1, pure True)]
   Scenario cls rst ps <$> frequency
     [ (6, vectorOf n (event False benignFrame)), (2, vectorOf n (event True frameEv))
-    , (1, (++) <$> vectorOf n (event False benignFrame) <*> ((: []) . Send True . (: []) <$> finalSizeEv)) ]
+    , (1, (++) <$> vectorOf n (event False benignFrame) <*> ((: []) <$> (Send <$> lastAck <*> ((: []) <$> finalSizeEv)))) ]
 
 -- | A frame at odds with a stream's final size: data past it, a fin at
 -- another size, a RESET_STREAM below or above it.
@@ -331,6 +334,8 @@ data StepS = StepS
   , ssPrefixes    :: [Outcome]        -- ^ ours on the packet cut after each frame (lazy: for the matchers)
   , ssAckHeld     :: Set.Set Word64   -- ^ the named streams ours held after the packet's ACK, before its
                                       --   other frames (lazy: for the matchers; the ACK can free a stream)
+  , ssPrefixHeld  :: [Set.Set Word64] -- ^ the named streams ours held after each frame, as 'ssPrefixes'
+                                      --   (lazy: ours frees a peer's unidirectional stream mid-packet, R9)
   } deriving (Show)
 
 clientBidi, clientUni :: Word64 -> Word64
@@ -372,17 +377,21 @@ runStreams sc = do
     go _ _ [] acc = pure (reverse acc)
     go h r (e : es) acc = do
       theirBefore <- theirLimits h ps (M.keys (rStreams r))
+      let (ackO, ackT) = case e of
+            Send True _ -> (ackOf [ (p, 0) | p <- Set.toList (rOursSent r) ], ackOf [ (p, 0) | p <- Set.toList (rTheirsSent r) ])
+            _ -> ([], [])
+          pn = rNext r
+          -- ours after the packet's ACK alone, before its other frames:
+          -- the ACK can free a stream (Fable's review of the audit's
+          -- fixes, L2)
+          (_, cAck, _) = if null ackO then (Nothing, rConn r, []) else ourRead (rNow r) (rConn r) pn 0 False ackO
       (frames, r1) <- case e of
-        Send _ fevs -> pure (resolve ps r theirBefore fevs)
+        Send _ fevs -> pure (resolve ps r cAck theirBefore fevs)
         Wait _ -> pure ([], r)
       let now = case e of
             Wait ms -> rNow r1 + ms * 1000000
             _ -> rNow r1
           t = Time now
-          (ackO, ackT) = case e of
-            Send True _ -> (ackOf [ (p, 0) | p <- Set.toList (rOursSent r1) ], ackOf [ (p, 0) | p <- Set.toList (rTheirsSent r1) ])
-            _ -> ([], [])
-          pn = rNext r1
       -- ours: the packet (or the timer), then the application's inputs
       let (oursOut, c1, outs) = case e of
             Wait _ -> let (c', o) = feed t Timeout (rConn r1) in (outcome (Just 0) o, c', o)
@@ -415,10 +424,12 @@ runStreams sc = do
           st = StepS e frames oursOut theirOut (rOurs r) theirBefore (rStreams r)
                      (lStreams ourAfter, lStreams theirAfter) (oursHeld, theirHeld) ourAfter theirAfter
                      (breaches sc c2 app' r1 ourAfter) misuse
-                     [ let (tried, _, o) = ourRead now (rConn r1) pn 0 False (ackO ++ take k frames) in outcome tried o
+                     (map fst prefixes)
+                     (Set.fromList [ sid | sid <- M.keys (rStreams r), not (null (connMentions sid cAck)) ])
+                     (map snd prefixes)
+          prefixes = [ let (tried, ck, o) = ourRead now (rConn r1) pn 0 False (ackO ++ take k frames)
+                       in (outcome tried o, Set.fromList [ sid | sid <- named, not (null (connMentions sid ck)) ])
                      | k <- [1 .. length frames] ]
-                     (let (_, cAck, _) = if null ackO then (Nothing, rConn r1, []) else ourRead now (rConn r1) pn 0 False ackO
-                      in Set.fromList [ sid | sid <- M.keys (rStreams r), not (null (connMentions sid cAck)) ])
           stop = codeOf oursOut /= codeOf theirOut || isClose oursOut || isClose theirOut
                  || lStreams ourAfter /= lStreams theirAfter || oursHeld /= theirHeld
                  || not (null (ssBreaches st)) || not (null misuse)
@@ -466,8 +477,8 @@ noteSent l f = case f of
 ------------------------------------------------------------------------
 -- Resolving the peer's frames
 
-resolve :: Params -> Run -> Limits -> [FrameEv] -> ([Frame], Run)
-resolve ps r0 theirs fevs = go r0 fevs []
+resolve :: Params -> Run -> Conn -> Limits -> [FrameEv] -> ([Frame], Run)
+resolve ps r0 cAck theirs fevs = go r0 fevs []
   where
     go r [] acc = (reverse acc, r)
     go r (f : fs) acc = let (fr, r') = one r f in go r' fs (fr : acc)
@@ -478,7 +489,8 @@ resolve ps r0 theirs fevs = go r0 fevs []
     nextIndex r k = case [ sid `div` 4 | sid <- M.keys (named r), peerStream sid, bidiStream sid == (k == Bidi) ] of
       [] -> 0
       is -> maximum is + 1
-    oursHolds sid = not (null (connMentions sid (rConn r0)))
+    -- held by ours after the packet's ACK
+    oursHolds sid = not (null (connMentions sid cAck))
     -- named before the packet and freed by ours: both ignore its frames
     ignored sid = M.member sid (rStreams r0) && not (oursHolds sid)
     openStreams r = [ sid | (sid, s) <- M.toList (named r), peerStream sid, psFinal s == Nothing, not (psReset s), oursHolds sid ]
@@ -715,7 +727,9 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
   -- kind, count and window first (lib/ngtcp2_conn.c 7407-7431); a
   -- MAX_STREAMS past 2^60 both refuse alike (Fable's audit of part 3d, M3)
   (Closes 0x07 _, Closes t _)
-    | [f] <- frames, refused f, t `elem` [0x03, 0x04, 0x05] ->
+    -- (0x05, a local stream's, is ngtcp2's exit too; the generator
+    -- names only the peer's next bidirectional stream)
+    | [f] <- frames, refused f, t `elem` [0x03, 0x04] ->
         Just "2: a frame our decoder refuses: we FRAME_ENCODING_ERROR for the packet, ngtcp2 what its per-frame checks find"
   (_, Closes 0x07 _)
     | culprit (\_ f -> case f of { StreamsBlocked k v -> v > countOf k theirs; _ -> False }) ->
@@ -749,13 +763,16 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
   -- releases it, and holds a frame at odds with its final size to 4.5's
   -- "even after a stream is closed" (FLOW_CONTROL_ERROR if it is past a
   -- window as well, R6). ngtcp2 takes the frame, or closes at a later
-  -- one for a reason of its own. Ours closes at the frame, having taken
-  -- every one before it, none of them past ngtcp2's limits (found by the
-  -- final-size scenarios of Fable's audit of part 3d, M2)
-  (Closes c _, _)
-    | c `elem` [0x03, 0x06]
-    , or [ live sid && not (Set.member sid (snd (ssHeld s)))
+  -- one it could reject. Ours closes at the frame, having taken every
+  -- one before it, none of them past ngtcp2's limits, with the code its
+  -- own windows call for (found by the final-size scenarios of Fable's
+  -- audit of part 3d, M2; held to the windows and to a later frame by
+  -- Fable's review of the audit's fixes, M1)
+  (Closes c _, t)
+    | or [ live sid && not (Set.member sid (snd (ssHeld s)))
+           && c == (if pastAt ours i then 0x03 else 0x06)
            && prefix i == [Closes c Nothing] && (i == 0 || (prefix (i - 1) == [Taken] && not (pastAt theirs (i - 1))))
+           && (t == Taken || any theirsCould [i + 1 .. length frames - 1])
          | (i, f) <- zip [0 :: Int ..] frames, Just sid <- [atOdds i f] ] ->
         Just "9: a frame at odds with a final size on a stream ngtcp2 freed earlier in the packet: ngtcp2 ignores it; we still hold the stream and close (Section 4.5, \"even after a stream is closed\")"
   (o, t)
@@ -788,11 +805,26 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
       ResetStream sid _ final -> if maybe False (/= final) (finalAt i sid) then Just sid else Nothing
       _ -> Nothing
     -- a frame ours must reject: past our limits, or at odds with a final
-    -- size known (Fable's review of the fixes, M2)
+    -- size known (Fable's review of the fixes, M2), on a stream ours has
+    -- not freed earlier in the packet (a peer's unidirectional stream is
+    -- freed as its receiving part ends, R9; Fable's review of the audit's
+    -- fixes, M2)
     mustReject k = pastAt ours k || case frames !! k of
-      Stream sid off d fin | live sid, Just fv <- finalAt k sid ->
+      Stream sid off d fin | live sid, not (oursFreed k sid), Just fv <- finalAt k sid ->
         let e = off + fromIntegral (B.length d) in e > fv || (fin && e /= fv)
-      ResetStream sid _ final | live sid, Just fv <- finalAt k sid -> final /= fv
+      ResetStream sid _ final | live sid, not (oursFreed k sid), Just fv <- finalAt k sid -> final /= fv
+      _ -> False
+    -- ours held the stream after the ACK or opened it earlier in the
+    -- packet, and no longer holds it before the packet's kth frame
+    oursFreed k sid =
+      (Set.member sid (ssAckHeld s) || any ((== Just sid) . streamOf) (take k frames))
+      && not (Set.member sid (if k == 0 then ssAckHeld s else ssPrefixHeld s !! (k - 1)))
+    -- a frame ngtcp2 could close on: past its limits, at odds with a
+    -- final size, or a BLOCKED frame above what it sent or a final size
+    theirsCould k = pastAt theirs k || isJust (atOdds k (frames !! k)) || case frames !! k of
+      StreamDataBlocked sid v -> v > streamLimit ps theirs sid || maybe False (v >) (finalAt k sid)
+      DataBlocked v -> v > lConn theirs
+      StreamsBlocked k' v -> v > countOf k' theirs
       _ -> False
     refused f = case f of
       Stream _ off d _ -> off + fromIntegral (B.length d) > 2 ^ (62 :: Int) - 1

@@ -54,3 +54,19 @@ why: our reset, acknowledged, ends the sending part ("Reset Recvd"), so the stre
 why: a RESET_STREAM's final size below what arrived is FINAL_SIZE_ERROR, in both
 - | size < rHighest r = Left FinalSize
 + | False = Left FinalSize
+
+# Fable's review of the audit's fixes: L1's order, undone, reaches the
+# differential at both windows (the connection's through its own
+# expected-verdict test, which the random scenarios seldom reach)
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: a STREAM frame past a final size and the stream's window is FLOW_CONTROL_ERROR, as ngtcp2 checks it (R6)
+- | end > rLimit r = Left FlowControl
++ | end > rLimit r, rFinal r == Nothing = Left FlowControl
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a STREAM frame past a final size and the connection's window is FLOW_CONTROL_ERROR, as ngtcp2 checks it (R6)
+- Left St.FinalSize | not (B.null d && not fin), Left stop <- flowReceived 0x08 (beyond (off + fromIntegral (B.length d)) r) c -> Left stop
++ Left St.FinalSize | False, Left stop <- flowReceived 0x08 (beyond (off + fromIntegral (B.length d)) r) c -> Left stop

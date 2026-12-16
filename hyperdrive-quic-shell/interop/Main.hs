@@ -703,7 +703,7 @@ streamRun r peer ours sids snapRef check = do
       took = let Time e = stopAt in (e - t0') `div` 1000000
       info = "rcvbuf ours " ++ show (runRcvBuf r) ++ ", aioquic's " ++ fromMaybe "?" (M.lookup "rcvbuf" rep)
              ++ "; aioquic's probes " ++ show (theirProbes ds) ++ "; " ++ show took ++ " ms"
-             ++ "; longest turn " ++ show (turn `div` 1000000) ++ " ms"
+             ++ "; longest turn " ++ show (turn `div` 1000000) ++ " ms, allowance " ++ show (allowance `div` 1000000) ++ " ms"
       atSnap = case snap of
         Nothing -> counterexample ("never done with every packet acknowledged; unacknowledged: "
                                    ++ show [ (pn, filter S.isAckEliciting fs) | (pn, fs) <- take 10 unacked ]) False
@@ -713,7 +713,11 @@ streamRun r peer ours sids snapRef check = do
             [ counterexample "streams our connection still names" ([ (sid, ms) | sid <- sids, let ms = connMentions sid c, not (null ms) ] === [])
             , counterexample "our credit (received, credited)" (got === credited)
             , counterexample "the application's misuses" (misuses a === []) ]
-  pure $ label info $ withLogs r rep problems $
+  -- an allowance reaching aioquic's 100 ms close delay leaves its last
+  -- exchange unchecked: said, not silent (Fable's review of the audit's
+  -- fixes, L6)
+  pure $ classify (allowance >= 100000000) "acknowledgement check vacuous: allowance at or past aioquic's 100 ms close delay"
+       $ label info $ withLogs r rep problems $
     if isNothing lost
       then counterexample ("no stream report from aioquic: handshake " ++ fromMaybe "?" (M.lookup "handshake" rep)
                            ++ maybe "" (", " ++) (M.lookup "error" rep) ++ " (see its peer-stderr.txt)") False

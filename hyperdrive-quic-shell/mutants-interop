@@ -29,6 +29,10 @@ why: the core raises a stream's limit as the application consumes: aioquic stops
 - raise = rFinal r == Nothing && limit - rLimit r >= rWindow r `div` 2
 + raise = False
 
+why: a reset after everything was delivered is ignored (R15): with the guard off, run 18's application is told of aioquic's reset after the fin, and the run fails on it alone (Fable's review of the audit's fixes, L7; in mutants too)
+- | finDelivered r = Right (ResetIgnored, r)
++ | False = Right (ResetIgnored, r)
+
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
 
 why: a STOP_SENDING is answered with a reset (R4): run 15's resets-seen lacks 8:9 (3d-i's test 6 catches it too)

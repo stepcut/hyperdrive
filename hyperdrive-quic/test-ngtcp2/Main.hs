@@ -89,6 +89,8 @@ streamTests =
   , testProperty "a reset, then data past the window on the same stream in the packet: both FLOW_CONTROL_ERROR (the window first, R6; once known difference 5)"
       (once (lastOutcomes (plain [StreamDiff.Send False [Reset (Next Bidi) FinalEqual 1, Data (Freed 0) PastBoth 1 NoFin]])
                           (Closes 0x03 Nothing, Closes 0x03 Nothing)))
+  , testProperty "data past a fin and the connection's window, within the stream's: both FLOW_CONTROL_ERROR (the windows first, R6)"
+      (once (lastOutcomes pastFinalAndConn (Closes 0x03 Nothing, Closes 0x03 Nothing)))
   , testProperty "a fin, then a RESET_STREAM at another size past the window: known difference 8"
       (once (verdictIs (plain [StreamDiff.Send False [Data (Next Bidi) Contig 1 FinEnd, Reset (Freed 7) FinalPastWindow 1]])
                        (\v -> case v of { StreamKnown ('8' : _) -> True; _ -> False })))
@@ -96,6 +98,9 @@ streamTests =
       (once (verdictIs ((plain [StreamDiff.Send False [Stop (Next Bidi) 9], StreamDiff.Send True [Data (Open 6) Contig 1 FinEnd, Data (EndedStream 1) Contig 1 NoFin]])
                           { scReset = True, scParams = Params 16384 4096 4 2 })
                        (\v -> case v of { StreamKnown ('9' : _) -> True; _ -> False })))
+  , testProperty "a STREAM_DATA_BLOCKED, then a reset below it and data on a unidirectional stream ours freed at the reset: known difference 4"
+      (once (verdictIs (plain [StreamDiff.Send True [StreamDataBlockedEv (Next Uni) AtOurs], StreamDiff.Send True [Reset (Open 0) FinalEqual 1, Data (EndedStream 0) Contig 1 NoFin]])
+                       (\v -> case v of { StreamKnown ('4' : _) -> True; _ -> False })))
   , testProperty "a STREAM frame past 2^62 - 1 alone in its packet: known difference 2"
       (once (verdictIs (plain [StreamDiff.Send False [RefusedEv StreamPastMax]]) (\v -> case v of { StreamKnown ('2' : _) -> True; _ -> False })))
   , testProperty "a MAX_STREAMS past 2^60 alone in its packet: both FRAME_ENCODING_ERROR"
@@ -152,6 +157,15 @@ streamTests =
        ++ [ StreamDiff.Send True [Data (Next Bidi) Contig 1000 NoFin] ]
        ++ replicate 2 (StreamDiff.Send True [Data (Open 3) Contig 1000 NoFin])
        ++ [ StreamDiff.Send True [Data (Open 3) Contig 1 NoFin, DataBlockedEv Above] ])
+    -- streams 0, 4 and 8 full, unidirectional stream 2 at 1000, stream
+    -- 12 ended by a fin at 1000 (14,288 of the connection's 16,384);
+    -- then 2097 octets on 12 past its fin: within its window (3097),
+    -- one octet past the connection's (Fable's review of the audit's
+    -- fixes: the random scenarios seldom reach both at once)
+    pastFinalAndConn = plain
+      (fill [0, 1, 2]
+       ++ [ StreamDiff.Send True [Data (Next Uni) Contig 1000 NoFin], StreamDiff.Send True [Data (Next Bidi) Contig 1000 FinEnd]
+          , StreamDiff.Send False [Data (EndedStream 0) Contig 2097 NoFin] ])
     -- (L2: replay B) stream 0 filled and reset at 4096, stream 4 reset
     -- at 1000: 5,096 given back, past a quarter of 16,384 (ngtcp2 sends
     -- MAX_DATA 21,480) and under half (ours stays at 16,384); streams 8,
@@ -203,9 +217,12 @@ streamAgrees sc = ioProperty $ do
     $ cover 30 (saw "a RESET_STREAM from the peer") "a RESET_STREAM from the peer"
     $ cover 30 (saw "a STOP_SENDING from the peer") "a STOP_SENDING from the peer"
     -- the final-size rules, compared (Fable's audit of part 3d, M2)
-    $ cover 1.5 (saw "closed 6") "closed FINAL_SIZE_ERROR"
+    $ cover 2 (saw "closed 6") "closed FINAL_SIZE_ERROR"
+    -- and with ngtcp2 closing alike (Fable's review of the audit's fixes, L1)
+    $ cover 2 (saw "both closed FINAL_SIZE_ERROR") "both closed FINAL_SIZE_ERROR"
     $ case v of
-        StreamUnexplained k -> counterexample (k ++ "\n" ++ unlines (map show steps)) False
+        -- the scenario itself, to replay with NGTCP2_STREAM_SCENARIO
+        StreamUnexplained k -> counterexample (k ++ "\n" ++ show sc ++ "\n" ++ unlines (map show steps)) False
         _ -> property True
 
 -- | One stream scenario's steps and verdict, for a survey's example.
