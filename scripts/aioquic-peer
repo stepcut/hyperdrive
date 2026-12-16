@@ -3,8 +3,10 @@
 (docs/quic-design.md, "Part 3.4"). Run by hyperdrive-quic-shell's
 interop suite, which reads its report from standard output:
 
-  aioquic-peer client PORT CAFILE [--suite NAME] [--alpn A] [--idle S] [--wait-close S] [--key-update N] [--log-dir DIR]
-  aioquic-peer server CERT KEY [--suite NAME] [--retry] [--alpn A] [--idle S] [--wait-close S] [--log-dir DIR]
+  aioquic-peer client PORT CAFILE [--suite NAME] [--alpn A] [--idle S] [--wait-close S] [--key-update N]
+               [--streams N --size S [--reset K:C] [--stop K:C]] [--max-data B] [--max-stream-data B] [--log-dir DIR]
+  aioquic-peer server CERT KEY [--suite NAME] [--retry] [--alpn A] [--idle S] [--wait-close S] [--echo]
+               [--max-data B] [--max-stream-data B] [--log-dir DIR]
 
 --idle sets aioquic's idle_timeout, in seconds. With --wait-close,
 neither role closes: each waits up to that many seconds for the
@@ -12,6 +14,25 @@ connection to end (docs/quic-design.md, "Part 4c"), then reports.
 With --key-update N, a client, once confirmed, N times asks for a key
 update and sends a PING, waiting up to 1 s for its acknowledgement
 (docs/quic-design.md, "Part 6").
+
+Streams (docs/quic-design.md, "Part 3d-iii"). --max-data and
+--max-stream-data set aioquic's windows (one for all three kinds of
+stream). A server with --echo sends each stream's data back as it
+arrives, with its fin, and answers a peer's reset with its own, the
+same code. aioquic's QuicStreamSender.write asserts once the stream's
+sending part has been reset or has sent its fin, so the echo never
+writes on such a stream: one whose fin it has echoed, one it has reset,
+or one the peer has sent STOP_SENDING for (aioquic then resets it
+itself, with NO_ERROR). A client with --streams opens N bidirectional
+streams, each S octets with the fin, all at once, and waits until each
+has come back whole or been reset. With --reset K:C, only half of
+stream K is sent, without the fin, and K is reset with C once all of
+that half is in STREAM frames, so the reset's final size is exactly
+S/2. --stop K:C sends STOP_SENDING with C on stream K right after the
+data that opens it. It then waits 100 ms before closing, so that its
+last ACKs go first (aioquic acknowledges after 1 ms, and its close
+carries none). Stream data is collected from the events, not read
+through StreamReader, which never ends on a reset.
 
 A server prints `port=N` first. Then, at the end, `key=value` lines and
 `end`:
@@ -30,6 +51,17 @@ A server prints `port=N` first. Then, at the end, `key=value` lines and
   key-phase    the 1-RTT Key Phase aioquic read and wrote after the last
                datagram it received
   key-updates  with --key-update: the updates whose PING was acknowledged
+  streams-ok   with --streams: the streams that came back whole, with
+               their fin
+  streams-bad  stream:octets for each stream neither side reset that
+               did not
+  resets-seen  stream:code for each StreamReset event (the peer's
+               RESET_STREAM), in stream order
+  stops-seen   stream:code for each StopSendingReceived event
+  streams-blocked-sent  each STREAMS_BLOCKED aioquic wrote, kind:limit
+  packets-lost the packets aioquic declared lost
+  rcvbuf       its socket's receive buffer, asked to be 4 MiB, as
+               granted
 With --log-dir: transcript.txt (every datagram each way, its size and
 packet types), keylog.txt (SSLKEYLOGFILE) and a qlog.
 
@@ -41,6 +73,7 @@ import argparse
 import asyncio
 import dataclasses
 import os
+import socket
 import sys
 import time
 
@@ -49,6 +82,8 @@ from aioquic.asyncio import QuicConnectionProtocol, connect, serve
 from aioquic.buffer import Buffer
 from aioquic.quic import connection as qc
 from aioquic.quic import events
+from aioquic.quic import recovery
+from aioquic.quic.packet import QuicFrameType
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.logger import QuicFileLogger
 from aioquic.quic.packet import QuicPacketType, pull_quic_header, pull_quic_transport_parameters
@@ -58,6 +93,8 @@ peer_params = {}      # QuicConnection -> (identifiers, decoded)
 last_recv = {}        # QuicConnection -> time.monotonic() of the last datagram received
 key_phases = {}       # QuicConnection -> its 1-RTT Key Phase after the last datagram received
 t_start = time.monotonic()
+streams_blocked = []  # (kind, limit) of each STREAMS_BLOCKED written
+packets_lost = [0]
 
 
 def packet_types(data):
@@ -114,12 +151,30 @@ def parse_transport_parameters(self, data, from_session_ticket=False):
     return original_parse(self, data, from_session_ticket)
 qc.QuicConnection._parse_transport_parameters = parse_transport_parameters
 
+original_streams_blocked = qc.QuicConnection._write_streams_blocked_frame
+def write_streams_blocked_frame(self, builder, frame_type, limit):
+    kind = "uni" if frame_type == QuicFrameType.STREAMS_BLOCKED_UNI else "bidi"
+    streams_blocked.append(f"{kind}:{limit}")
+    return original_streams_blocked(self, builder, frame_type, limit)
+qc.QuicConnection._write_streams_blocked_frame = write_streams_blocked_frame
+
+original_lost = recovery.QuicPacketRecovery._on_packets_lost
+def on_packets_lost(self, *, now, packets, space):
+    packets = list(packets)
+    packets_lost[0] += len(packets)
+    return original_lost(self, now=now, packets=packets, space=space)
+recovery.QuicPacketRecovery._on_packets_lost = on_packets_lost
+
 
 def configure(conf, args):
     if args.suite:
         conf.cipher_suites = [tls.CipherSuite[args.suite.removeprefix("TLS_")]]
     if args.idle is not None:
         conf.idle_timeout = args.idle
+    if args.max_data is not None:
+        conf.max_data = args.max_data
+    if args.max_stream_data is not None:
+        conf.max_stream_data = args.max_stream_data
     if args.log_dir:
         os.makedirs(args.log_dir, exist_ok=True)
         conf.secrets_log_file = open(os.path.join(args.log_dir, "keylog.txt"), "a")
@@ -178,6 +233,113 @@ class Counting(QuicConnectionProtocol):
             self.pings.add(event.uid)
 
 
+def payload(sid, n):
+    """A stream's data: the same pattern as the interop suite's."""
+    return bytes((i * 7 + sid * 13) % 251 for i in range(n))
+
+
+def receive_buffer(transport):
+    """The socket's receive buffer asked to be 4 MiB; what was granted
+    (the kernel clamps it to net.core.rmem_max)."""
+    sock = transport.get_extra_info("socket")
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+    return sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+
+
+class Streams(Counting):
+    """Each stream's data, fin, reset and STOP_SENDING, from the
+    events; with echo, each stream's data sent back as it arrives."""
+    def __init__(self, *a, echo=False, **kw):
+        super().__init__(*a, **kw)
+        self.echo = echo
+        self.data = {}          # stream -> bytearray
+        self.fin = set()
+        self.resets = {}        # stream -> code, the peer's RESET_STREAM
+        self.stops = {}         # stream -> code, the peer's STOP_SENDING
+        self.send_closed = set()  # streams aioquic's write would assert on
+
+    def quic_event_received(self, event):
+        super().quic_event_received(event)
+        if isinstance(event, events.StreamDataReceived):
+            sid = event.stream_id
+            self.data.setdefault(sid, bytearray()).extend(event.data)
+            if event.end_stream:
+                self.fin.add(sid)
+            if self.echo and sid not in self.send_closed:
+                self._quic.send_stream_data(sid, event.data, end_stream=event.end_stream)
+                if event.end_stream:
+                    self.send_closed.add(sid)
+        elif isinstance(event, events.StreamReset):
+            self.resets[event.stream_id] = event.error_code
+            if self.echo and event.stream_id not in self.send_closed:
+                self._quic.reset_stream(event.stream_id, event.error_code)
+                self.send_closed.add(event.stream_id)
+        elif isinstance(event, events.StopSendingReceived):
+            self.stops[event.stream_id] = event.error_code
+            self.send_closed.add(event.stream_id)
+
+
+def pairs(m):
+    return ",".join(f"{k}:{v}" for k, v in sorted(m.items()))
+
+
+def stream_report(proto, rcvbuf, sent=None, reset_or_stopped=()):
+    lines = []
+    if sent is not None:
+        ok = [sid for sid, d in sent.items() if bytes(proto.data.get(sid, b"")) == d and sid in proto.fin]
+        bad = {sid: len(proto.data.get(sid, b"")) for sid in sent
+               if sid not in ok and sid not in proto.resets and sid not in reset_or_stopped}
+        lines.append(f"streams-ok={len(ok)}")
+        lines.append(f"streams-bad={pairs(bad)}")
+    lines.append(f"resets-seen={pairs(proto.resets)}")
+    lines.append(f"stops-seen={pairs(proto.stops)}")
+    lines.append(f"streams-blocked-sent={','.join(streams_blocked)}")
+    lines.append(f"packets-lost={packets_lost[0]}")
+    lines.append(f"rcvbuf={rcvbuf}")
+    return lines
+
+
+def stream_and_code(v):
+    k, c = v.split(":")
+    return int(k), int(c)
+
+
+async def stream_run(proto, args):
+    """The streams sent at once, then waited for: each whole with its
+    fin, or reset. Returns what was sent."""
+    q = proto._quic
+    sent = {4 * i: payload(4 * i, args.size) for i in range(args.streams)}
+    for sid, d in sent.items():
+        if args.reset is not None and args.reset[0] == sid:
+            # half, without the fin, reset once all of it is in STREAM
+            # frames: the reset's final size is then exactly half
+            q.send_stream_data(sid, d[:args.size // 2])
+        else:
+            q.send_stream_data(sid, d, end_stream=True)
+        if args.stop is not None and args.stop[0] == sid:
+            # after the data that creates it (stop_stream raises for a
+            # stream that does not exist); written before its first
+            # STREAM frame
+            q.stop_stream(sid, args.stop[1])
+    proto.transmit()
+    reset_done = args.reset is None
+    end = time.monotonic() + 15.0
+    while time.monotonic() < end:
+        if not reset_done:
+            st = q._streams.get(args.reset[0])
+            if st is not None and st.sender.highest_offset >= args.size // 2:
+                q.reset_stream(args.reset[0], args.reset[1])
+                proto.transmit()
+                reset_done = True
+        if all(sid in proto.fin or sid in proto.resets for sid in sent):
+            break
+        await asyncio.sleep(0.002)
+    # aioquic's ACK timer (1 ms) fires before its close, which carries
+    # no ACK (Fable's plan review, H2)
+    await asyncio.sleep(0.1)
+    return sent
+
+
 async def key_updates(proto, n):
     """n updates, each with a PING; the number whose PING was
     acknowledged."""
@@ -215,8 +377,9 @@ async def as_client(args):
     configure(conf, args)
     proto = None
     try:
-        async with connect("127.0.0.1", args.port, configuration=conf, create_protocol=Counting,
+        async with connect("127.0.0.1", args.port, configuration=conf, create_protocol=Streams,
                            wait_connected=False) as proto:
+            rcvbuf = receive_buffer(proto._transport)
             proto.transmit()   # without wait_connected, connect sends nothing
             try:
                 await asyncio.wait_for(proto.wait_connected(), 5.0)
@@ -232,6 +395,10 @@ async def as_client(args):
             extra = []
             if args.key_update:
                 extra.append(f"key-updates={await key_updates(proto, args.key_update)}")
+            if args.streams:
+                sent = await stream_run(proto, args)
+                ours = [x[0] for x in (args.reset, args.stop) if x is not None]
+                extra.extend(stream_report(proto, rcvbuf, sent, ours))
             if args.wait_close is not None:
                 await wait_closed(proto, args.wait_close)
             report(proto._quic, "completed", proto.cids, extra, proto=proto)
@@ -247,11 +414,12 @@ async def as_server(args):
     protos = []
 
     def make(*a, **kw):
-        p = Counting(*a, **kw)
+        p = Streams(*a, echo=args.echo, **kw)
         protos.append(p)
         return p
 
     server = await serve("127.0.0.1", 0, configuration=conf, create_protocol=make, retry=args.retry)
+    rcvbuf = receive_buffer(server._transport)
     print(f"port={server._transport.get_extra_info('sockname')[1]}", flush=True)
     end = time.monotonic() + 8.0
     outcome = "timeout"
@@ -268,7 +436,8 @@ async def as_server(args):
             break
         await asyncio.sleep(0.005)
     p = protos[-1] if protos else None
-    report(p._quic if p else None, outcome, p.cids if p else 0, proto=p)
+    extra = stream_report(p, rcvbuf) if p is not None and args.echo else []
+    report(p._quic if p else None, outcome, p.cids if p else 0, extra, proto=p)
     server.close()
 
 
@@ -279,16 +448,23 @@ def main():
     c.add_argument("port", type=int)
     c.add_argument("cafile")
     c.add_argument("--key-update", type=int)
+    c.add_argument("--streams", type=int)
+    c.add_argument("--size", type=int)
+    c.add_argument("--reset", type=stream_and_code)
+    c.add_argument("--stop", type=stream_and_code)
     s = sub.add_parser("server")
     s.add_argument("cert")
     s.add_argument("key")
     s.add_argument("--retry", action="store_true")
+    s.add_argument("--echo", action="store_true")
     for p in (c, s):
         p.add_argument("--alpn", default="hq-interop")
         p.add_argument("--suite")
         p.add_argument("--log-dir")
         p.add_argument("--idle", type=float)
         p.add_argument("--wait-close", type=float)
+        p.add_argument("--max-data", type=int)
+        p.add_argument("--max-stream-data", type=int)
     args = ap.parse_args()
     try:
         asyncio.run(as_client(args) if args.mode == "client" else as_server(args))

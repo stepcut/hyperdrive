@@ -8569,3 +8569,165 @@ fact the plan cites. Everything it found is taken above:
   mutant only a real peer catches; one code option per reset and stop;
   our ACKs of aioquic's packets checked; run 17's windows stated;
   `runApp` for the predicates.
+
+### As built: part 3d-iii, streams against aioquic (2026-12-16)
+
+Built to the plan above, with the departures and the one finding below.
+Runs 13-17 pass, with the rest of the interop suite (22 tests), and the
+suite ran 60 times in a row with no failure.
+
+**The driver** (`hyperdrive-quic-shell/interop/Driver.hs`):
+- `RunOpts` carries the application and the time limit;
+  `runServerWith` and `runClientWith` take it, and `runServer` and
+  `runClient` keep 10 s and no application for runs 1-12.
+- The application is fed last in `entryPoint`: after the entry's
+  datagrams are read back and sent and the validation check is done,
+  and not once the run has ended (M1). What it answers is fed at once,
+  each input its own entry point. `appCommand` and `runApp` serve the
+  stop predicates.
+- The socket asks for 4 MiB of `SO_RCVBUF` and keeps what was granted
+  (M3). Here both sockets got 8 MiB (getsockopt reports twice what was
+  asked).
+- `streamParams`, `serverConfigParams` and `clientConfigParams` set
+  our windows.
+- Over a run's records:
+  - `unacknowledged`: our ack-eliciting 1-RTT packets no packet of
+    aioquic's acknowledges;
+  - `unacknowledgedTheirs`: aioquic's ack-eliciting 1-RTT packets none
+    of ours acknowledges, of those received at least 30 ms before the
+    first close either way (our max_ack_delay is 25 ms);
+  - `theirMissing`: aioquic's packet numbers missing between the least
+    and the greatest we read, less the packets we could not read.
+    aioquic 1.3.0 has one packet-number counter for all spaces, so
+    the gap is counted across all levels;
+  - `theirProbes`: aioquic's 1-RTT packets of a PING with nothing else
+    ack-eliciting;
+  - `wireProblems`: the records as `Harness.Rec`s, both directions,
+    given to `streamLimitProblems` with our parameters and aioquic's.
+- `App` is in the interop suite's `other-modules` (L1).
+
+**The peer** (`scripts/aioquic-peer`):
+- A `Streams` protocol collects each stream's data, fin, reset and
+  STOP_SENDING from the events (L2).
+- With `--echo` it sends back what arrives, answers a reset with the
+  same code, and never writes on a stream whose fin it has echoed,
+  that it has reset, or that the peer stopped (H1).
+- `--streams N --size S [--reset K:C] [--stop K:C]` for the client
+  (L6). The client waits 100 ms after its last stream before closing
+  (H2).
+- `--max-data` and `--max-stream-data` set aioquic's windows.
+- New report lines: `streams-ok`, `streams-bad`, `resets-seen`,
+  `stops-seen`, `streams-blocked-sent` (from a hook on
+  `_write_streams_blocked_frame`), `packets-lost` (from a hook on
+  `QuicPacketRecovery._on_packets_lost`, M2) and `rcvbuf`.
+
+**The runs** (`interop/Main.hs`), 16 KiB a stream and 64 KiB the
+connection on both sides, run 17 included (L8):
+- **Every run.** A stream run is done when its application's streams
+  are done, the connection is Confirmed, and `unacknowledged` is empty
+  (H2). The freeing, credit and misuse checks read the connection and
+  the application at that moment, and for our client the shutdown
+  follows it. The checks, in order:
+  - first the loss witnesses: if aioquic's packet numbers have a gap,
+    or it declared any packet lost, the run fails as loss and nothing
+    else is examined;
+  - then `unacknowledgedTheirs`, the wire check both ways, no
+    `ProtocolMisuse`, the run's own checks, and `common`.
+
+  Each run is labelled with both receive buffers, aioquic's probes and
+  how long it took.
+- **13.** Our MAX_STREAM_DATA on each stream and our MAX_DATA rise by
+  at least half a window each time. aioquic's double from 16 KiB and
+  64 KiB. `streams-ok` is 4.
+- **14.**
+  - Each of our four streams sends a STREAM_DATA_BLOCKED at 16384
+    first, then one at each later limit it reaches, rising; DATA_BLOCKED
+    starts at 65536, the same way.
+  - aioquic's raises double, and every echo is exact.
+  - The close is ours, 0x100.
+  - A made-up frame past every limit, added to the records, is flagged.
+- **15.**
+  - Our `StreamResetByPeer 4 7` and `StreamStopSending 8 9`.
+  - aioquic's RESET_STREAM on 4 has final size 65536.
+  - Our resets are (4, 0) and (8, 9), the one on 8 with final size 0.
+  - aioquic's report: `resets-seen` is `4:0,8:9`, `stops-seen` empty,
+    `streams-ok` 2.
+- **16.**
+  - Our resets out: (4, 7) with final size 65536.
+  - aioquic's resets: (4, 7) and (8, 0). On our side,
+    `StreamResetByPeer` 4 7 and 8 0.
+  - aioquic's report: `resets-seen` is `4:7`, `stops-seen` `8:9`.
+  - Run 14's BLOCKED assertions; the echoes of 0 and 12 exact.
+- **17.**
+  - aioquic's STREAMS_BLOCKED is present, all at 100: one, in each run
+    looked at (M6).
+  - Our MAX_STREAMS goes past 100: 51-56 frames, up to 250.
+  - `streams-ok` is 150.
+
+**Departures from the plan:**
+- **The mid-upload resets are made exact.** The plan had run 16 reset
+  stream 4 once 64 KiB was acknowledged, and asserted a final size
+  strictly between 0 and 128 KiB. With aioquic doubling its window on
+  receipt, all 128 KiB can be sent before 64 KiB is acknowledged, and
+  the assertion would then fail. So our client puts only the first
+  64 KiB of stream 4, without the fin, and resets once all of it is
+  acknowledged: the final size is exactly 65536. aioquic's client does
+  the same in run 15: half of stream 4, reset once all of that half is
+  in STREAM frames. Both are asserted equal to 65536.
+- **aioquic's reset of our stream 8 in run 16 need not have final
+  size 0** (a correction to M4). Our connection never opens a stream on
+  a STOP_SENDING (`stopSending`: "It never opens a stream"; it is a
+  misuse), so the `Stop` follows the `Put`, whose first datagram goes
+  at once. aioquic's echo may send some of 8 before our STOP_SENDING
+  arrives. Its reset's code is certainly 0, since our fin on 8 comes
+  long after; its final size is whatever it sent, which the wire check
+  holds to equality.
+- **One BLOCKED frame a limit, not one in all.** The plan's M5 expected
+  a single STREAM_DATA_BLOCKED at 16384 a stream. We send one more at
+  each later limit we reach as aioquic doubles (32768, 65536), which is
+  right; the assertion is "16384 first, then rising".
+- **Done waits for Confirmed** as well, so that a client's snapshot is
+  not taken before HANDSHAKE_DONE.
+
+**A finding: the driver lost datagrams.** The first 30 runs of the
+whole suite had one failure, run 15 failing as loss. aioquic's qlog
+showed its packet 5 sent, our ACK covering 6 but not 5, and 5 declared
+lost; our records had no packet 5. The loop called
+`timeout (...) (recvFrom ...)`. A timeout delivered just as `recvFrom`
+returns loses the datagram it has taken from the kernel. Now only the
+wait for the socket to be readable is under the timeout
+(`recvWithin`), and the read follows. After the change, the whole suite
+ran 60 times in a row with no failure. Runs 1-12 used the same loop
+all along; a datagram lost this way there would have looked like a
+flake. The loss witnesses are what caught it: without them it would
+have been a stall or a bad count, not "loss".
+
+**Nothing flagged on aioquic's side.** On every loss-free run, the wire
+check found nothing in aioquic's frames: its final sizes equal its
+STREAM frames' reach, it sent nothing after a reset, and its
+STREAMS_BLOCKED values are counts we sent. aioquic sent no probes and
+declared nothing lost (`theirProbes` 0, `packets-lost` 0).
+
+**Mutants** (`mutants-interop`, `scripts/interop-aioquic --mutants`):
+All 5 new mutants are caught, with the one from part 3.4 (6 of 6, about
+3 minutes):
+- the echo's fin not echoed (`App`);
+- the core's stream raise off;
+- STOP_SENDING unanswered (`stopSendingReceived`);
+- a peer's NO_ERROR reset reported with another code (run 16's stream
+  8);
+- the driver's wire check dropped.
+
+The four in our code the shell suite catches as well. This was run as
+a check, not taken from the review: the fin, the STOP_SENDING answer
+and the reset code each fail a shell test, and the raise is in
+`mutants` already. The fifth is the driver's own; the harness's check
+has its own mutant, caught by `asymmetric`.
+
+L5 proposed the reset code as a mutant only a real peer would catch,
+on the grounds that our two shells never send a NO_ERROR reset. They
+do: `App` answers a peer's reset with code 0, and 3d-i's reset test
+("a reset each way mid-transfer...") checks that this 0 arrives; the
+mutant fails it with `(Just 7,Just 1) /= (Just 7,Just 0)`. So no stream
+mutant here needs aioquic to be caught. The runs against aioquic catch
+each one on their own, which is what they must do.

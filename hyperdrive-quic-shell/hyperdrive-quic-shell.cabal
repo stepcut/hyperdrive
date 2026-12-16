@@ -69,7 +69,8 @@ test-suite hyperdrive-quic-shell-interop
   type:             exitcode-stdio-1.0
   hs-source-dirs:   interop test
   main-is:          Main.hs
-  other-modules:    Driver
+  other-modules:    App
+                    Driver
                     Harness
   default-language: GHC2021
   ghc-options:      -threaded

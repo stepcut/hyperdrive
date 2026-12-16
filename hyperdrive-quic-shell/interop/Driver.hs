@@ -17,6 +17,12 @@
 -- aioquic pads by appending zero octets after its last packet (review
 -- E2): the transcript counts such a tail as padding, and our core drops
 -- it as 'Unparseable' 'FixedBitZero'.
+--
+-- A run may carry an application ('App', part 3d-iii): each entry
+-- point's outputs go to it last, and what it answers is fed back, each
+-- its own entry point. Over a run's records, both directions are held
+-- to the limits each side sent ('wireProblems'), and the loss
+-- witnesses say whether every packet each way arrived.
 module Driver
   ( -- * The peer
     Peer
@@ -29,8 +35,16 @@ module Driver
   , Way(..)
   , Dgram(..)
   , Run
+  , RunOpts(..)
+  , defaultRunOpts
   , runServer
   , runClient
+  , runServerWith
+  , runClientWith
+  , runIsServer
+  , runRcvBuf
+  , runApp
+  , appCommand
   , runShell
   , runOutputs
   , runDgrams
@@ -41,6 +55,12 @@ module Driver
   , shutdownNow
   , inputNow
   , finish
+    -- * What a run's records show
+  , unacknowledged
+  , unacknowledgedTheirs
+  , theirMissing
+  , theirProbes
+  , wireProblems
     -- * Settings
   , q13
   , serverConfig
@@ -48,22 +68,27 @@ module Driver
   , clientConfig
   , clientConfigWith
   , clientConfigLimited
+  , streamParams
+  , serverConfigParams
+  , clientConfigParams
   ) where
 
-import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent (forkIO, threadDelay, threadWaitRead)
+import App (App, Command, Event(..), step)
 import Control.Monad (forM, forM_, unless, when)
 import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.Map.Strict as M
+import Data.List (sortOn)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
-import Harness (Pkt(..), levelOfHeader, load, openCopy)
+import Harness (End(..), Pkt(..), Rec(Rec), levelOfHeader, load, openCopy, streamLimitProblems)
 import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connReceived, connSpace, connState, connValidated)
 import Hyperdrive.QUIC.Connection.Types
-import Hyperdrive.QUIC.Frame (Frame, decodeFrames)
+import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Discard(..), Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import qualified Hyperdrive.QUIC.Space as S
@@ -79,6 +104,7 @@ import qualified Network.Socket.ByteString as NB
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.Environment (lookupEnv)
 import System.IO
+import System.Posix.Types (Fd(..))
 import System.Process
 import System.Timeout (timeout)
 
@@ -162,12 +188,16 @@ serverConfig = serverConfigWith (tpMaxIdleTimeout q13)
 
 -- | With our max_idle_timeout, in milliseconds.
 serverConfigWith :: Word64 -> String -> Maybe ByteString -> IO ShellConfig
-serverConfigWith idle cert suite = do
+serverConfigWith idle = serverConfigParams q13 { tpMaxIdleTimeout = idle }
+
+-- | With our transport parameters (part 3d-iii).
+serverConfigParams :: TransportParameters -> String -> Maybe ByteString -> IO ShellConfig
+serverConfigParams tp cert suite = do
   c <- load (cert ++ ".pem")
   k <- load (cert ++ ".key")
   either (fail . show) pure =<< newShellConfig
     (defaultConfigSettings T.Server) { csCertificate = Just (c, k), csCiphersuites = suite }
-    (interopSettings idle)
+    (interopSettings tp)
 
 -- | X25519 first: AWS-LC's default would work too (review E3), but this
 -- keeps the ClientHello in one Initial.
@@ -176,21 +206,32 @@ clientConfig = clientConfigWith (tpMaxIdleTimeout q13)
 
 -- | With our max_idle_timeout, in milliseconds.
 clientConfigWith :: Word64 -> [ByteString] -> IO ShellConfig
-clientConfigWith idle alpn = either (fail . show) pure =<< newShellConfig
+clientConfigWith idle = clientConfigParams q13 { tpMaxIdleTimeout = idle }
+
+-- | With our transport parameters (part 3d-iii).
+clientConfigParams :: TransportParameters -> [ByteString] -> IO ShellConfig
+clientConfigParams tp alpn = either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just "X25519:P-256" }
-  (interopSettings idle) { csAlpn = alpn }
+  (interopSettings tp) { csAlpn = alpn }
 
 -- | With a confidentiality limit, so that a run reaches key updates
 -- (part 6).
 clientConfigLimited :: Word64 -> IO ShellConfig
 clientConfigLimited limit = either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just "X25519:P-256" }
-  (interopSettings (tpMaxIdleTimeout q13)) { csConfidentialityLimit = limit }
+  (interopSettings q13) { csConfidentialityLimit = limit }
 
--- | Q13's parameters, and a 10 ms initial RTT, so that closing and
+-- | Q13's parameters with these stream windows (part 3d-iii): max_data,
+-- and one window for all three kinds of stream, as aioquic has one.
+streamParams :: Word64 -> Word64 -> TransportParameters
+streamParams md w = q13
+  { tpInitialMaxData = md, tpInitialMaxStreamDataBidiLocal = w
+  , tpInitialMaxStreamDataBidiRemote = w, tpInitialMaxStreamDataUni = w }
+
+-- | The parameters, and a 10 ms initial RTT, so that closing and
 -- draining last 90-165 ms (part 4 review G8).
-interopSettings :: Word64 -> ConnSettings
-interopSettings idle = defaultConnSettings { csParameters = q13 { tpMaxIdleTimeout = idle }, csInitialRtt = milliseconds 10 }
+interopSettings :: TransportParameters -> ConnSettings
+interopSettings tp = defaultConnSettings { csParameters = tp, csInitialRtt = milliseconds 10 }
 
 ------------------------------------------------------------------------
 -- A run
@@ -234,7 +275,48 @@ data Run = Run
   , rEnded     :: IORef (Maybe Time)                       -- ^ the entry point that output Closed
   , rSecrets   :: IORef [ByteString]                       -- ^ the first 1-RTT write key's secret, kept for read-back (part 6)
   , rLogDir    :: FilePath
+  , rApp       :: IORef (Maybe App)                        -- ^ the application above our connection (part 3d-iii)
+  , rLimit     :: Word64                                   -- ^ the run's time limit, in milliseconds
+  , rRcvBuf    :: Int                                      -- ^ our socket's receive buffer, as granted
   }
+
+-- | A run's application, if any, and its time limit in milliseconds
+-- (part 3d-iii; Fable's plan review, M7).
+data RunOpts = RunOpts
+  { roApp     :: Maybe App
+  , roLimitMs :: Word64
+  }
+
+defaultRunOpts :: RunOpts
+defaultRunOpts = RunOpts Nothing 10000
+
+runIsServer :: Run -> Bool
+runIsServer r = rRole r == OurServer
+
+-- | Our socket's receive buffer, as the kernel granted it (getsockopt
+-- reports twice what it holds for data).
+runRcvBuf :: Run -> Int
+runRcvBuf = rRcvBuf
+
+runApp :: Run -> IO (Maybe App)
+runApp = readIORef . rApp
+
+-- | A command to the application, from a stop predicate; what it
+-- answers is fed.
+appCommand :: Run -> Command -> IO ()
+appCommand r c = feedApp r (Command c)
+
+-- | An event to the application, and each input it answers with fed
+-- at once, its own entry point, as the harness's 'feedInputs' does.
+feedApp :: Run -> Event -> IO ()
+feedApp r ev = do
+  ma <- readIORef (rApp r)
+  forM_ ma $ \a -> do
+    let (a', is) = step ev a
+    writeIORef (rApp r) (Just a')
+    forM_ is $ \i -> withShell r $ \sh -> do
+      now <- now'
+      input sh now i >>= entryPoint r now
 
 runShell :: Run -> IO (Maybe Shell)
 runShell = readIORef . rShell
@@ -282,15 +364,21 @@ logDirFor name = do
   createDirectoryIfMissing True d
   pure d
 
-newRun :: Role' -> String -> IO Run
-newRun role name = do
+-- | A run's socket, its receive buffer asked to be 4 MiB: the kernel
+-- clamps it to net.core.rmem_max, silently, so what it granted is read
+-- back and reported (Fable's plan review, M3).
+newRun :: RunOpts -> Role' -> String -> IO Run
+newRun opts role name = do
   sock <- socket AF_INET Datagram defaultProtocol
+  setSocketOption sock RecvBuffer (4 * 1024 * 1024)
+  rcvbuf <- getSocketOption sock RecvBuffer
   bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
   SockAddrInet port _ <- getSocketName sock
   dir <- logDirFor name
   Run role sock (Address (IPv4 0x7f000001) (fromIntegral port)) <$> newIORef Nothing <*> newIORef Nothing
     <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
     <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef Nothing <*> newIORef [] <*> pure dir
+    <*> newIORef (roApp opts) <*> pure (roLimitMs opts) <*> pure rcvbuf
 
 addressOf :: SockAddr -> IO Address
 addressOf a = case a of
@@ -313,8 +401,12 @@ initialKeys d = do
 -- | Our server: starts aioquic's client at our port, waits for its
 -- first datagram, then runs until @stop@ says so or 10 s pass.
 runServer :: String -> ShellConfig -> (FilePath -> Int -> IO Peer) -> (Peer -> Run -> IO Bool) -> IO (Run, Peer)
-runServer name sc startIt stop = do
-  r <- newRun OurServer name
+runServer = runServerWith defaultRunOpts
+
+-- | With an application and a time limit.
+runServerWith :: RunOpts -> String -> ShellConfig -> (FilePath -> Int -> IO Peer) -> (Peer -> Run -> IO Bool) -> IO (Run, Peer)
+runServerWith opts name sc startIt stop = do
+  r <- newRun opts OurServer name
   let Address _ port = rLocal r
   peer <- startIt (rLogDir r) (fromIntegral port)
   (\r' -> (r', peer)) <$> loop r (stop peer) (\now from d -> do
@@ -336,8 +428,12 @@ runServer name sc startIt stop = do
 
 -- | Our client: starts aioquic's server, then connects to its port.
 runClient :: String -> ShellConfig -> (FilePath -> IO Peer) -> (Peer -> Run -> IO Bool) -> IO (Run, Peer)
-runClient name cc startIt stop = do
-  r <- newRun OurClient name
+runClient = runClientWith defaultRunOpts
+
+-- | With an application and a time limit.
+runClientWith :: RunOpts -> String -> ShellConfig -> (FilePath -> IO Peer) -> (Peer -> Run -> IO Bool) -> IO (Run, Peer)
+runClientWith opts name cc startIt stop = do
+  r <- newRun opts OurClient name
   peer <- startIt (rLogDir r)
   port <- peerPort peer
   let server = SockAddrInet (fromIntegral port) (tupleToHostAddress (127, 0, 0, 1))
@@ -356,17 +452,18 @@ runClient name cc startIt stop = do
       entryPoint r now sent
   (\r' -> (r', peer)) <$> loop r (stop peer) (\_ _ _ -> fail "the client has a shell from the start")
 
--- | Waits for a datagram or the deadline, until @stop@ or 10 s. The
+-- | Waits for a datagram or the deadline, until @stop@ or the run's
+-- limit (10 s unless set). The
 -- first datagram from the peer goes to @first@ when there is no shell
 -- yet (a server's), then to 'receive'.
 loop :: Run -> (Run -> IO Bool) -> (Time -> SockAddr -> ByteString -> IO ()) -> IO Run
 loop r stop first = do
   t0 <- now'
-  let limit = addDuration t0 (milliseconds 10000)
+  let limit = addDuration t0 (milliseconds (rLimit r))
       go = do
         done <- stop r
         now <- now'
-        if done then pure () else if now >= limit then problem r "the 10 s limit" else do
+        if done then pure () else if now >= limit then problem r ("the " ++ show (rLimit r `div` 1000) ++ " s limit") else do
           dl <- readIORef (rDeadline r)
           let Time n = now
               waitUs = case dl of
@@ -374,7 +471,7 @@ loop r stop first = do
                               | otherwise -> 0
                 Nothing -> 20000
           -- at most 20 ms at a time, so that stop and the limit are seen
-          got <- timeout (min 20000 waitUs) (NB.recvFrom (rSock r) 65536)
+          got <- recvWithin (rSock r) (min 20000 waitUs)
           now2 <- now'
           case got of
             Just (d, from) -> do
@@ -393,6 +490,20 @@ loop r stop first = do
           go
   go
   pure r
+
+-- | A datagram, or none within this many microseconds. Only the wait
+-- for the socket to be readable is under 'timeout': a timeout delivered
+-- as 'NB.recvFrom' returns would lose the datagram it had taken from
+-- the kernel, which part 3d-iii's first runs showed as one of
+-- aioquic's packets missing, and declared lost by aioquic, about one
+-- run in 30. The socket is ours alone, so once it is readable the read
+-- does not block.
+recvWithin :: Socket -> Int -> IO (Maybe (ByteString, SockAddr))
+recvWithin sock us = do
+  ready <- withFdSocket sock $ \fd -> timeout us (threadWaitRead (Fd fd))
+  case ready of
+    Nothing -> pure Nothing
+    Just () -> Just <$> NB.recvFrom sock 65536
 
 withShell :: Run -> (Shell -> IO ()) -> IO ()
 withShell r act = readIORef (rShell r) >>= maybe (pure ()) act
@@ -470,6 +581,12 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
     let sent = sum [ B.length (dBytes x) | x <- ds, dWay x == Out ]
     when (sent > 3 * connReceived c) $
       problem r ("before validation, " ++ show sent ++ " sent for " ++ show (connReceived c) ++ " received")
+  -- the application last, so that what it answers, each its own entry
+  -- point, is recorded and sent after this entry's datagrams, and its
+  -- last deadline is the timer; nothing once we have ended (Fable's
+  -- plan review, M1)
+  ended <- isJust <$> readIORef (rEnded r)
+  unless ended $ feedApp r (Outputs outs)
 
 -- | Our close, read from what the core built: its write keys went in the
 -- entry that sealed it. Its packet numbers are new the first time, and
@@ -622,6 +739,84 @@ finish r peer = do
       live <- liveKeys s
       closeShell s
       pure live
+
+------------------------------------------------------------------------
+-- What a run's records show (part 3d-iii)
+
+-- | Ranges, merged, for membership.
+newtype Covered = Covered (M.Map Word64 Word64)
+
+covering :: [(Word64, Word64)] -> Covered
+covering rs = Covered (M.fromList (merge (sortOn fst rs)))
+  where
+    merge ((a, b) : (c, d) : rest)
+      | c <= b + 1 = merge ((a, max b d) : rest)
+      | otherwise = (a, b) : merge ((c, d) : rest)
+    merge xs = xs
+
+covers :: Covered -> Word64 -> Bool
+covers (Covered m) n = maybe False (\(_, b) -> n <= b) (M.lookupLE n m)
+
+-- | The 1-RTT ACK ranges in the datagrams one way.
+ackedBy :: Way -> [Dgram] -> Covered
+ackedBy w ds = covering [ rg | d <- ds, dWay d == w, Pkt ApplicationSpace _ (Just fs) <- dPkts d, Ack { ackRanges = rs } <- fs, rg <- rs ]
+
+-- | Our ack-eliciting 1-RTT packets no packet of aioquic's acknowledges,
+-- with their frames: the witness that every one of ours arrived. A
+-- close is not ack-eliciting, nor is a packet of ACKs alone.
+unacknowledged :: [Dgram] -> [(Word64, [Frame])]
+unacknowledged ds =
+  let acked = ackedBy In ds
+  in [ (pn, fs) | d <- ds, dWay d == Out, Pkt ApplicationSpace (Just pn) (Just fs) <- dPkts d
+                , any S.isAckEliciting fs, not (covers acked pn) ]
+
+-- | aioquic's ack-eliciting 1-RTT packets no packet of ours
+-- acknowledges, of those received at least 30 ms before @until@ (our
+-- max_ack_delay is 25 ms).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.1
+-- # An endpoint MUST acknowledge all ack-eliciting Initial and Handshake
+-- # packets immediately and all ack-eliciting 0-RTT and 1-RTT packets
+-- # within its advertised max_ack_delay, with the following exception.
+unacknowledgedTheirs :: Time -> [Dgram] -> [Word64]
+unacknowledgedTheirs (Time until') ds =
+  let acked = ackedBy Out ds
+  in [ pn | d <- ds, dWay d == In, let Time t = dTime d, t + 30000000 <= until'
+          , Pkt ApplicationSpace (Just pn) (Just fs) <- dPkts d, any S.isAckEliciting fs, not (covers acked pn) ]
+
+-- | The witness that every packet of aioquic's arrived: its one packet
+-- number counter runs across all spaces (aioquic 1.3.0,
+-- @QuicConnection._packet_number@), so the numbers missing between the
+-- least and the greatest we read, less the packets we could not read
+-- (at a level whose keys were gone, or not yet ours), were lost. Over
+-- loopback, delivery is in order to one socket.
+theirMissing :: [Dgram] -> Int
+theirMissing ds =
+  let ins = [ p | d <- ds, dWay d == In, p <- dPkts d ]
+      known = [ n | Pkt _ (Just n) _ <- ins ]
+      unread = length [ () | Pkt _ Nothing _ <- ins ]
+      distinct = M.size (M.fromList [ (n, ()) | n <- known ])
+  in case known of
+       [] -> 0
+       _ -> max 0 (fromIntegral (maximum known - minimum known + 1) - distinct - unread)
+
+-- | aioquic's 1-RTT packets of a PING with nothing else ack-eliciting:
+-- its probes.
+theirProbes :: [Dgram] -> Int
+theirProbes ds = length
+  [ () | d <- ds, dWay d == In, Pkt ApplicationSpace _ (Just fs) <- dPkts d
+       , Ping `elem` fs, all (\f -> f == Ping || not (S.isAckEliciting f)) fs ]
+
+-- | Both directions of a run held to the limits each side sent
+-- (Harness's 'streamLimitProblems'): ours to aioquic's parameters, its
+-- to ours. Given whether ours is the server, our parameters and
+-- aioquic's.
+wireProblems :: Bool -> TransportParameters -> TransportParameters -> [Dgram] -> [String]
+wireProblems ourServer ours theirs ds =
+  let (us, them) = if ourServer then (TheServer, TheClient) else (TheClient, TheServer)
+      recs = [ Rec (if dWay d == Out then us else them) (dTime d) (dEntry d) (dBytes d) (dPkts d) | d <- ds ]
+      (sp, cp) = if ourServer then (ours, theirs) else (theirs, ours)
+  in streamLimitProblems sp cp recs
 
 randomBytes :: Int -> IO ByteString
 randomBytes n = withBinaryFile "/dev/urandom" ReadMode (`B.hGet` n)

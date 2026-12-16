@@ -1,7 +1,8 @@
-# Deliberate bugs that only the handshake against aioquic catches
-# (docs/quic-design.md, part 3.4): mistakes both of our sides would make
-# alike, so every test between two of our shells passes. Run by
-# scripts/interop-aioquic --mutants (see scripts/mutation-test).
+# Deliberate bugs for the runs against aioquic (docs/quic-design.md,
+# parts 3.4 and 3d-iii): mistakes both of our sides would make alike, so
+# every test between two of our shells passes, or that the runs against
+# aioquic must catch on their own. Run by scripts/interop-aioquic
+# --mutants (see scripts/mutation-test).
 
 constraint: hyperdrive-quic-shell +interop
 suites: hyperdrive-quic-shell-interop
@@ -11,3 +12,35 @@ file: src/Hyperdrive/QUIC/Shell.hs
 why: TLS's Handshake read secret is for reading and its write secret for writing. Both arrive in one TLS step on both sides, so a swap at this level alone passes all of 3.3c's tests (part 3.4 review E1); against aioquic no handshake completes. The full swap, and the Initial role, are in mutants
 - pure (TlsKeys lvl' (if w then Write else Read) kid : evs, st'')
 + pure (TlsKeys lvl' (if w /= (lvl' == HandshakeSpace) then Write else Read) kid : evs, st'')
+
+# Part 3d-iii: streams. The four in our code the shell suite catches as
+# well; the runs against aioquic must catch them on their own (Fable's
+# plan review, L5). The fifth is the driver's own check.
+
+file: test/App.hs
+
+why: the echo's fin echoed: run 13's streams never complete at aioquic (3d-i's echoes catches it too)
+- , sOutFin = sOutFin s || (echo && fin)
++ , sOutFin = sOutFin s
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Stream.hs
+
+why: the core raises a stream's limit as the application consumes: aioquic stops at 16 KiB a stream, sends no STREAM_DATA_BLOCKED, and run 13 ends on the time limit (in mutants too)
+- raise = rFinal r == Nothing && limit - rLimit r >= rWindow r `div` 2
++ raise = False
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: a STOP_SENDING is answered with a reset (R4): run 15's resets-seen lacks 8:9 (3d-i's test 6 catches it too)
+- let (c', outs) = resetPart (St.sendStop e) sid s c
++ let (c', outs) = (c, [])
+
+why: the peer's reset is reported with its code: aioquic's NO_ERROR answer to our STOP_SENDING (run 16, stream 8). Proposed as one no shell test sees (Fable's plan review, L5), but 3d-i's reset test sees it too: App answers a peer's reset with code 0
+- outs ++ [StreamResetByPeer (StreamId sid) e]
++ outs ++ [StreamResetByPeer (StreamId sid) (if e == 0 then 1 else e)]
+
+file: interop/Driver.hs
+
+why: the driver holds both directions to the limits each side sent: run 14's made-up frame past every limit is flagged (3d-i's asymmetric catches the harness's own)
+- in streamLimitProblems sp cp recs
++ in streamLimitProblems sp cp []
