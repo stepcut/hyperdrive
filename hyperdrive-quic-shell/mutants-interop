@@ -19,13 +19,13 @@ why: TLS's Handshake read secret is for reading and its write secret for writing
 
 file: test/App.hs
 
-why: the echo's fin echoed: run 13's streams never complete at aioquic (3d-i's echoes catches it too)
+why: the echo's fin not echoed: run 13's streams never complete at aioquic (3d-i's echoes catches it too)
 - , sOutFin = sOutFin s || (echo && fin)
 + , sOutFin = sOutFin s
 
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Stream.hs
 
-why: the core raises a stream's limit as the application consumes: aioquic stops at 16 KiB a stream, sends no STREAM_DATA_BLOCKED, and run 13 ends on the time limit (in mutants too)
+why: the core raises a stream's limit as the application consumes: aioquic stops at 16 KiB a stream and sends no STREAM_DATA_BLOCKED; its client gives up at 15 s and run 13 fails as never done, with streams-ok 0, and runs 14 and 16 end on the time limit (in mutants too)
 - raise = rFinal r == Nothing && limit - rLimit r >= rWindow r `div` 2
 + raise = False
 
@@ -44,3 +44,18 @@ file: interop/Driver.hs
 why: the driver holds both directions to the limits each side sent: run 14's made-up frame past every limit is flagged (3d-i's asymmetric catches the harness's own)
 - in streamLimitProblems sp cp recs
 + in streamLimitProblems sp cp []
+
+# After Fable's review of the build (M1): the loss witnesses, each
+# shown to bite by run 13's made-up records
+
+why: aioquic's missing packet numbers are counted
+- _ -> max 0 (fromIntegral (maximum known - minimum known + 1) - distinct - unread)
++ _ -> 0
+
+why: a packet of ours is acknowledged only by an ACK of aioquic's
+- let acked = ackedBy In ds
++ let acked = covering [(0, maxBound)]
+
+why: a packet of aioquic's is acknowledged only by an ACK of ours
+- let acked = ackedBy Out ds
++ let acked = covering [(0, maxBound)]

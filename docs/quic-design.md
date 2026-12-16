@@ -8594,12 +8594,18 @@ suite ran 60 times in a row with no failure.
   - `unacknowledged`: our ack-eliciting 1-RTT packets no packet of
     aioquic's acknowledges;
   - `unacknowledgedTheirs`: aioquic's ack-eliciting 1-RTT packets none
-    of ours acknowledges, of those received at least 30 ms before the
-    first close either way (our max_ack_delay is 25 ms);
+    of ours acknowledges, of those received at least 40 ms before the
+    first close either way. Our core owes the ACK of a lone
+    ack-eliciting packet 20 ms after receipt, and our close carries
+    none; 40 ms is twice that timer, room for the loop's lateness
+    (first built as 30 ms, "max_ack_delay 25 ms", which was not the
+    reason; Fable's review, L6);
   - `theirMissing`: aioquic's packet numbers missing between the least
     and the greatest we read, less the packets we could not read.
     aioquic 1.3.0 has one packet-number counter for all spaces, so
-    the gap is counted across all levels;
+    the gap is counted across all levels. An unread packet is taken to
+    lie inside the range; one at an end would hide a loss, which the
+    stream runs cannot reach (L5 of the review);
   - `theirProbes`: aioquic's 1-RTT packets of a PING with nothing else
     ack-eliciting;
   - `wireProblems`: the records as `Harness.Rec`s, both directions,
@@ -8638,22 +8644,26 @@ connection on both sides, run 17 included (L8):
   how long it took.
 - **13.** Our MAX_STREAM_DATA on each stream and our MAX_DATA rise by
   at least half a window each time. aioquic's double from 16 KiB and
-  64 KiB. `streams-ok` is 4.
+  64 KiB. `streams-ok` is 4. The loss witnesses bite on made-up records
+  added to the run's (Fable's review, M1): a packet of aioquic's one
+  past a gap counts one missing, a packet of ours that no ACK covers is
+  named, and so is one of aioquic's, long before the end, that none of
+  ours covers.
 - **14.**
   - Each of our four streams sends a STREAM_DATA_BLOCKED at 16384
-    first, then one at each later limit it reaches, rising; DATA_BLOCKED
-    starts at 65536, the same way.
+    first, then rising values; DATA_BLOCKED starts at 65536, the same
+    way. That each value is a limit aioquic sent is the wire check's.
   - aioquic's raises double, and every echo is exact.
   - The close is ours, 0x100.
   - A made-up frame past every limit, added to the records, is flagged.
 - **15.**
   - Our `StreamResetByPeer 4 7` and `StreamStopSending 8 9`.
-  - aioquic's RESET_STREAM on 4 has final size 65536.
+  - aioquic's RESET_STREAM on 4 has a final size from 64 to 128 KiB.
   - Our resets are (4, 0) and (8, 9), the one on 8 with final size 0.
   - aioquic's report: `resets-seen` is `4:0,8:9`, `stops-seen` empty,
     `streams-ok` 2.
 - **16.**
-  - Our resets out: (4, 7) with final size 65536.
+  - Our resets out: (4, 7), with a final size from 64 to 128 KiB.
   - aioquic's resets: (4, 7) and (8, 0). On our side,
     `StreamResetByPeer` 4 7 and 8 0.
   - aioquic's report: `resets-seen` is `4:7`, `stops-seen` `8:9`.
@@ -8665,15 +8675,17 @@ connection on both sides, run 17 included (L8):
   - `streams-ok` is 150.
 
 **Departures from the plan:**
-- **The mid-upload resets are made exact.** The plan had run 16 reset
-  stream 4 once 64 KiB was acknowledged, and asserted a final size
-  strictly between 0 and 128 KiB. With aioquic doubling its window on
-  receipt, all 128 KiB can be sent before 64 KiB is acknowledged, and
-  the assertion would then fail. So our client puts only the first
-  64 KiB of stream 4, without the fin, and resets once all of it is
-  acknowledged: the final size is exactly 65536. aioquic's client does
-  the same in run 15: half of stream 4, reset once all of that half is
-  in STREAM frames. Both are asserted equal to 65536.
+- **The mid-upload resets' final sizes are bounded, not "strictly
+  between".** The plan had run 16 reset stream 4 once 64 KiB was
+  acknowledged, and asserted a final size strictly between 0 and
+  128 KiB. With aioquic doubling its window on receipt, all 128 KiB can
+  be sent before 64 KiB is acknowledged, so that could fail. Stream 4
+  is now sent whole without the fin, reset once 64 KiB is acknowledged
+  (run 16) or once half is in STREAM frames (run 15, aioquic's client),
+  and the final size asserted from 64 to 128 KiB; the wire check holds
+  it to what the STREAM frames reached. The reset then goes with data
+  still in flight. (First built exact, by sending only half; Fable's
+  review, L4, pointed out that this lost the in-flight case.)
 - **aioquic's reset of our stream 8 in run 16 need not have final
   size 0** (a correction to M4). Our connection never opens a stream on
   a STOP_SENDING (`stopSending`: "It never opens a stream"; it is a
@@ -8682,10 +8694,11 @@ connection on both sides, run 17 included (L8):
   arrives. Its reset's code is certainly 0, since our fin on 8 comes
   long after; its final size is whatever it sent, which the wire check
   holds to equality.
-- **One BLOCKED frame a limit, not one in all.** The plan's M5 expected
-  a single STREAM_DATA_BLOCKED at 16384 a stream. We send one more at
-  each later limit we reach as aioquic doubles (32768, 65536), which is
-  right; the assertion is "16384 first, then rising".
+- **A BLOCKED frame at each limit reached, not only the first.** The
+  plan listed the first values, 16384 a stream and 65536 for the
+  connection. We also send one at later limits as aioquic doubles
+  (32768, 65536), which is right; the assertion is "the first value,
+  then rising".
 - **Done waits for Confirmed** as well, so that a client's snapshot is
   not taken before HANDSHAKE_DONE.
 
@@ -8694,10 +8707,14 @@ whole suite had one failure, run 15 failing as loss. aioquic's qlog
 showed its packet 5 sent, our ACK covering 6 but not 5, and 5 declared
 lost; our records had no packet 5. The loop called
 `timeout (...) (recvFrom ...)`. A timeout delivered just as `recvFrom`
-returns loses the datagram it has taken from the kernel. Now only the
-wait for the socket to be readable is under the timeout
-(`recvWithin`), and the read follows. After the change, the whole suite
-ran 60 times in a row with no failure. Runs 1-12 used the same loop
+returns loses the datagram it has taken from the kernel: network
+imports recvfrom unsafe, so the exception lands after the syscall,
+while the address and the ByteString are built. Now only the wait for
+the socket to be readable is under the timeout (`recvWithin`), and the
+read follows. The mechanism is the proof, as Fable's review checked
+in network's and base's source (L1); the 60 runs in a row with no
+failure after the change are consistent with it, but at one in 30
+they would show nothing about 13% of the time. Runs 1-12 used the same loop
 all along; a datagram lost this way there would have looked like a
 flake. The loss witnesses are what caught it: without them it would
 have been a stall or a bad count, not "loss".
@@ -8709,20 +8726,26 @@ STREAMS_BLOCKED values are counts we sent. aioquic sent no probes and
 declared nothing lost (`theirProbes` 0, `packets-lost` 0).
 
 **Mutants** (`mutants-interop`, `scripts/interop-aioquic --mutants`):
-All 5 new mutants are caught, with the one from part 3.4 (6 of 6, about
-3 minutes):
+All 8 new mutants are caught, with the one from part 3.4 (9 of 9, about
+5 minutes):
 - the echo's fin not echoed (`App`);
-- the core's stream raise off;
+- the core's stream raise off: aioquic's client gives up at 15 s and
+  run 13 fails as never done, with `streams-ok` 0; runs 14 and 16 end
+  on the time limit (L8 of the review);
 - STOP_SENDING unanswered (`stopSendingReceived`);
 - a peer's NO_ERROR reset reported with another code (run 16's stream
   8);
-- the driver's wire check dropped.
+- the driver's wire check dropped;
+- each loss witness off (`theirMissing` always 0, and each side's
+  packets taken as all acknowledged), caught by run 13's made-up
+  records (M1 of the review).
 
 The four in our code the shell suite catches as well. This was run as
 a check, not taken from the review: the fin, the STOP_SENDING answer
 and the reset code each fail a shell test, and the raise is in
 `mutants` already. The fifth is the driver's own; the harness's check
-has its own mutant, caught by `asymmetric`.
+has its own mutant, caught by `asymmetric`. The loss witnesses'
+three are the driver's too.
 
 L5 proposed the reset code as a mutant only a real peer would catch,
 on the grounds that our two shells never send a NO_ERROR reset. They
@@ -8731,3 +8754,40 @@ do: `App` answers a peer's reset with code 0, and 3d-i's reset test
 mutant fails it with `(Just 7,Just 1) /= (Just 7,Just 0)`. So no stream
 mutant here needs aioquic to be caught. The runs against aioquic catch
 each one on their own, which is what they must do.
+
+### Fable's review of part 3d-iii as built (2026-12-16)
+
+Fable reviewed the build (`~/src/quic-survey/fable-step3d-iii-impl-review.md`),
+re-ran runs 13-17 and the mutants, and read aioquic's qlogs and the
+network and base source. It found the build matched the plan and took
+every item of the plan review correctly. It found the four departures
+justified and the correction of its L5 right. There was nothing High.
+All of its findings are taken, and the as-built above is amended to
+match:
+- **M1:** the loss witnesses decided every run but were never shown to
+  bite. Run 13 now adds made-up records each witness must name, and
+  `mutants-interop` has a mutant for each, all caught.
+- **L1:** the mechanism of the lost datagram, not the 60 runs, is the
+  proof; the as-built says so.
+- **L2, L3:** `recvWithin`'s comment gives the reasons a readable
+  socket cannot then block, and says what 0 microseconds does.
+- **L4:** the mid-upload resets go with data in flight again, their
+  final sizes bounded from 64 to 128 KiB and pinned by the wire check.
+- **L5:** `theirMissing`'s comment names the case it cannot see (an
+  unread packet at an end of the range).
+- **L6:** `unacknowledgedTheirs`'s window is 40 ms, twice our 20 ms ACK
+  timer, with that as the stated reason.
+- **L7:** a missing report from aioquic fails as "no report", not as
+  loss.
+- **L8, L9:** the raise mutant's description says how each run fails,
+  and the wording is fixed.
+
+**After the fixes:**
+- The whole suite passes, and 9 of 9 interop mutants are caught.
+- The whole suite ran 290 times in all. One run failed: a handshake
+  run, "TLS_AES_128_GCM_SHA256" in run 1 or run 3. It came in a loop
+  that kept only the summary lines, and it did not come again in the
+  260 runs after it, which kept the full output of any failure. It is
+  unexplained, and it is not in the stream runs. Runs 1 and 3 changed
+  only in the driver's socket (the receive buffer, `recvWithin`). It is
+  noted here to look at if it recurs, in CI or locally.

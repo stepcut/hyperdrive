@@ -22,7 +22,7 @@ import Data.Char (intToDigit)
 import Data.IORef
 import qualified Data.Map.Strict as M
 import Data.List (sort)
-import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM_, unless, when)
 import Driver
@@ -725,7 +725,8 @@ streamRun r peer ours sids snapRef check = do
             , counterexample "our credit (received, credited)" (got === credited)
             , counterexample "the application's misuses" (misuses a === []) ]
   pure $ label info $ withLogs r problems $
-    if missing > 0 || lost /= Just "0"
+    if isNothing lost then counterexample "no report from aioquic (see its peer-stderr.txt)" False
+    else if missing > 0 || lost /= Just "0"
       then counterexample ("loss: " ++ show missing ++ " of aioquic's packet numbers missing, aioquic declared "
                            ++ fromMaybe "?" lost ++ " lost") False
       else conjoin
@@ -735,6 +736,24 @@ streamRun r peer ours sids snapRef check = do
         , counterexample "no ProtocolMisuse" ([ m | ProtocolMisuse m <- outs ] === [])
         , check ds outs rep
         , common [] live outs ]
+
+-- | The loss witnesses on made-up records: a packet of aioquic's
+-- numbered one past a gap, missing one; a packet of ours, ack-eliciting,
+-- that no ACK covers; a packet of aioquic's, ack-eliciting and long
+-- before the end, that none of ours covers.
+witnessesBite :: [Dgram] -> Property
+witnessesBite ds =
+  let numbers w = [ n | d <- ds, dWay d == w, Pkt _ (Just n) _ <- dPkts d ]
+      theirTop = maximum (0 : numbers In)
+      ourTop = maximum (0 : numbers Out)
+      Time end = maybe (Time 0) dTime (listToMaybe (reverse ds))
+      made w t n = Dgram w (Time t) 0 B.empty [Pkt ApplicationSpace (Just n) (Just [Ping])] 0 []
+  in conjoin
+    [ counterexample "a gap in aioquic's numbers, counted" (theirMissing (ds ++ [made In end (theirTop + 2)]) === 1)
+    , counterexample "a packet of ours unacknowledged, named"
+        (map fst (unacknowledged (ds ++ [made Out end (ourTop + 1)])) === [ourTop + 1])
+    , counterexample "a packet of aioquic's we never acknowledged, named"
+        (unacknowledgedTheirs (Time (end + 1000000000)) (made In 0 (theirTop + 1000) : ds) === [theirTop + 1000]) ]
 
 -- | aioquic's client to our echo server.
 theirStreamsRun :: String -> [Word64] -> [String] -> IO (Run, Peer, IORef (Maybe Snap))
@@ -773,7 +792,9 @@ fourStreams = [0, 4, 8, 12]
 -- Run 13: aioquic's client to our echo
 
 -- | Our raises at half (D6), each stream's and the connection's;
--- aioquic's by doubling; every stream back whole at aioquic.
+-- aioquic's by doubling; every stream back whole at aioquic. And the
+-- loss witnesses bite: made-up records, added to the run's, are named
+-- (Fable's review of the build, M1).
 theirStreams :: IO Property
 theirStreams = do
   (r, peer, snap) <- theirStreamsRun "streams-server" fourStreams ["--streams", "4", "--size", show (kib 128 :: Int)]
@@ -782,6 +803,7 @@ theirStreams = do
         theirs = framesOf In ds
     in conjoin
       [ says rep "streams-ok" "4", says rep "streams-bad" ""
+      , witnessesBite ds
       , conjoin [ counterexample ("our MAX_STREAM_DATA on " ++ show sid) (halfSteps (kib 16) [ v | MaxStreamData s v <- ours, s == sid ]) | sid <- fourStreams ]
       , counterexample "our MAX_DATA" (halfSteps (kib 64) [ v | MaxData v <- ours ])
       , conjoin [ counterexample ("aioquic's MAX_STREAM_DATA on " ++ show sid) (doubling (kib 16) [ v | MaxStreamData s v <- theirs, s == sid ]) | sid <- fourStreams ]
@@ -834,7 +856,9 @@ ourBlocked ds =
 ------------------------------------------------------------------------
 -- Run 15: aioquic's client resets and stops
 
--- | aioquic's client sends half of stream 4 and resets it with 7, and
+-- | aioquic's client sends stream 4 without the fin and resets it with
+-- 7 once half of it is in STREAM frames, the rest perhaps queued or in
+-- flight, and
 -- sends STOP_SENDING with 9 on stream 8 as it opens it. Our application
 -- answers the reset with its own, code 0; our connection answers the
 -- STOP_SENDING with a reset with 9 (R4), final size 0, since aioquic's
@@ -852,16 +876,19 @@ theirResets = do
       , says rep "resets-seen" "4:0,8:9", says rep "stops-seen" ""
       , counterexample "aioquic's reset" ([ () | StreamResetByPeer (StreamId 4) 7 <- outs ] === [()])
       , counterexample "aioquic's STOP_SENDING" ([ () | StreamStopSending (StreamId 8) 9 <- outs ] === [()])
-      , counterexample "aioquic's RESET_STREAM on 4, half of 128 KiB" ([ f | ResetStream 4 7 f <- theirs ] === [kib 64])
+      , counterexample "aioquic's RESET_STREAM on 4, from half to all of 128 KiB"
+          (let fs = [ f | ResetStream 4 7 f <- theirs ] in counterexample (show fs) (length fs == 1 && all (\f -> f >= kib 64 && f <= kib 128) fs))
       , counterexample "our RESET_STREAMs" (sort [ (sid, code) | ResetStream sid code _ <- ours ] === [(4, 0), (8, 9)])
       , counterexample "ours on 8, final size 0" ([ f | ResetStream 8 _ f <- ours ] === [0]) ]
 
 ------------------------------------------------------------------------
 -- Run 16: our client resets and stops
 
--- | Our client puts half of stream 4, without the fin, and resets it
--- with 7 once all of that half is acknowledged, so its final size is
--- exactly 64 KiB; it sends STOP_SENDING with 9 on stream 8 right after
+-- | Our client puts all of stream 4 without the fin and resets it with
+-- 7 once 64 KiB is acknowledged, data perhaps still in flight, so its
+-- final size is from 64 to 128 KiB, and the wire check holds it to
+-- what our STREAM frames reached (Fable's review of the build, L4); it
+-- sends STOP_SENDING with 9 on stream 8 right after
 -- the Put that opens it (our connection never opens a stream on a
 -- STOP_SENDING, so the Put's first datagram goes first). aioquic's echo
 -- answers our reset with its own, code 7, and its connection answers
@@ -876,7 +903,7 @@ ourResets = do
   resetDone <- newIORef False
   let start' r = do
         put r 0 (kib 128) True
-        put r 4 (kib 64) False
+        put r 4 (kib 128) False
         put r 8 (kib 128) True
         appCommand r (Stop (StreamId 8) 9)
         put r 12 (kib 128) True
@@ -900,7 +927,8 @@ ourResets = do
       [ counterexample "echoes wrong (stream, octets back)" (maybe [] (`wrongEchoes` whole) a === [])
       , says rep "resets-seen" "4:7", says rep "stops-seen" "8:9"
       , counterexample "aioquic's resets" (sort [ (sid, code) | StreamResetByPeer (StreamId sid) code <- outs ] === [(4, 7), (8, 0)])
-      , counterexample "our RESET_STREAM on 4, final size 64 KiB" ([ (code, f) | ResetStream 4 code f <- ours ] === [(7, kib 64)])
+      , counterexample "our RESET_STREAM on 4, final size from 64 to 128 KiB"
+          (let rs = [ (code, f) | ResetStream 4 code f <- ours ] in counterexample (show rs) (map fst rs == [7] && all (\(_, f) -> f >= kib 64 && f <= kib 128) rs))
       , counterexample "aioquic's RESET_STREAMs" (sort [ (sid, code) | ResetStream sid code _ <- theirs ] === [(4, 7), (8, 0)])
       , ourBlocked ds
       , says rep "terminated" "0x100,none,bye" ]

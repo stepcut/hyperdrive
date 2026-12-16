@@ -494,10 +494,16 @@ loop r stop first = do
 -- | A datagram, or none within this many microseconds. Only the wait
 -- for the socket to be readable is under 'timeout': a timeout delivered
 -- as 'NB.recvFrom' returns would lose the datagram it had taken from
--- the kernel, which part 3d-iii's first runs showed as one of
--- aioquic's packets missing, and declared lost by aioquic, about one
--- run in 30. The socket is ours alone, so once it is readable the read
--- does not block.
+-- the kernel (network imports recvfrom unsafe, so the exception lands
+-- after the syscall, as the address and the ByteString are built),
+-- which part 3d-iii's first runs showed as one of aioquic's packets
+-- missing, and declared lost by aioquic, about one run in 30. Once the
+-- socket is readable the read does not block: the socket is ours
+-- alone, loopback corrupts nothing for the kernel to drop between the
+-- wait and the read, and an unconnected UDP socket reports no ICMP
+-- error there. With 0 microseconds (a deadline already passed) nothing
+-- is read this turn: 'timeout' 0 does not run the wait, and the
+-- datagram waits for the next.
 recvWithin :: Socket -> Int -> IO (Maybe (ByteString, SockAddr))
 recvWithin sock us = do
   ready <- withFdSocket sock $ \fd -> timeout us (threadWaitRead (Fd fd))
@@ -771,8 +777,12 @@ unacknowledged ds =
                 , any S.isAckEliciting fs, not (covers acked pn) ]
 
 -- | aioquic's ack-eliciting 1-RTT packets no packet of ours
--- acknowledges, of those received at least 30 ms before @until@ (our
--- max_ack_delay is 25 ms).
+-- acknowledges, of those received at least 40 ms before @until@. Our
+-- core owes an ACK for a lone ack-eliciting packet 20 ms after receipt
+-- (csAckDelay), at once for two, and our close carries none; 40 ms is
+-- twice the timer, room for the loop's lateness, so that a slow turn
+-- does not read as an ACK fault of the core's (Fable's review of the
+-- build, L6).
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.1
 -- # An endpoint MUST acknowledge all ack-eliciting Initial and Handshake
@@ -781,7 +791,7 @@ unacknowledged ds =
 unacknowledgedTheirs :: Time -> [Dgram] -> [Word64]
 unacknowledgedTheirs (Time until') ds =
   let acked = ackedBy Out ds
-  in [ pn | d <- ds, dWay d == In, let Time t = dTime d, t + 30000000 <= until'
+  in [ pn | d <- ds, dWay d == In, let Time t = dTime d, t + 40000000 <= until'
           , Pkt ApplicationSpace (Just pn) (Just fs) <- dPkts d, any S.isAckEliciting fs, not (covers acked pn) ]
 
 -- | The witness that every packet of aioquic's arrived: its one packet
@@ -789,7 +799,11 @@ unacknowledgedTheirs (Time until') ds =
 -- @QuicConnection._packet_number@), so the numbers missing between the
 -- least and the greatest we read, less the packets we could not read
 -- (at a level whose keys were gone, or not yet ours), were lost. Over
--- loopback, delivery is in order to one socket.
+-- loopback, delivery is in order to one socket. An unread packet is
+-- taken to lie inside the range; one at either end would hide a lost
+-- packet, which the stream runs cannot reach (their unread packets are
+-- Handshake stragglers, long before the end; Fable's review of the
+-- build, L5).
 theirMissing :: [Dgram] -> Int
 theirMissing ds =
   let ins = [ p | d <- ds, dWay d == In, p <- dPkts d ]

@@ -25,10 +25,9 @@ writes on such a stream: one whose fin it has echoed, one it has reset,
 or one the peer has sent STOP_SENDING for (aioquic then resets it
 itself, with NO_ERROR). A client with --streams opens N bidirectional
 streams, each S octets with the fin, all at once, and waits until each
-has come back whole or been reset. With --reset K:C, only half of
-stream K is sent, without the fin, and K is reset with C once all of
-that half is in STREAM frames, so the reset's final size is exactly
-S/2. --stop K:C sends STOP_SENDING with C on stream K right after the
+has come back whole or been reset. With --reset K:C, stream K is sent
+without the fin and reset with C once half of it is in STREAM frames,
+the rest perhaps still queued or in flight. --stop K:C sends STOP_SENDING with C on stream K right after the
 data that opens it. It then waits 100 ms before closing, so that its
 last ACKs go first (aioquic acknowledges after 1 ms, and its close
 carries none). Stream data is collected from the events, not read
@@ -311,9 +310,9 @@ async def stream_run(proto, args):
     sent = {4 * i: payload(4 * i, args.size) for i in range(args.streams)}
     for sid, d in sent.items():
         if args.reset is not None and args.reset[0] == sid:
-            # half, without the fin, reset once all of it is in STREAM
-            # frames: the reset's final size is then exactly half
-            q.send_stream_data(sid, d[:args.size // 2])
+            # without the fin, reset once half is in STREAM frames, the
+            # rest perhaps queued or in flight
+            q.send_stream_data(sid, d)
         else:
             q.send_stream_data(sid, d, end_stream=True)
         if args.stop is not None and args.stop[0] == sid:
