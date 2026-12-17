@@ -649,7 +649,7 @@ plus a mutant. The proposed values, with the range others use:
 | out-of-order stream data | bytes: the window (Q13); pieces: 1024 per stream and 4096 per connection, else close. Without the per-connection cap, 100 streams × 1024 one-octet pieces cost about 10 MB of heap for 100 KB of data (second review CONCERN 8). CRYPTO pieces count toward the same 4096. | quinn 1024, Kazu 1024, quic-go 4096, neqo 4096, ngtcp2 4000, per stream; none in quiche, picoquic, s2n-quic |
 | response data held, unsent or unacknowledged | 1 MiB per stream, 2 MiB per connection. `StreamWritable` reports room in these, so a handler waits for acknowledgements, not just for sends (second review CONCERN 2). HTTP/2's 16 KiB and 256 KiB (D6) bounded only unsent data, which QUIC can't use: it keeps data until it is acknowledged. Benchmarks may raise them for bulk transfers. | |
 | ACK ranges remembered | 64 per packet-number space | 10 to 128 |
-| sent packets tracked | ack-eliciting packets: bounded by the congestion window. ACK-only packets: the newest 1000 kept, older ones forgotten (they're never resent). While we send only ACKs, a PING goes out once per round trip so the client acknowledges something (RFC 9000 §13.2.4). This replaces "25,000, then close" (second review SUGGESTION 7). | quiche 22,000; quic-go 25,000; quinn 1000 of the ACK-only tail |
+| sent packets tracked | ack-eliciting packets: bounded by the congestion window. ACK-only packets: the newest 1000 kept, older ones forgotten (they're never resent). While we send only ACKs, a PING goes out once per round trip so the client acknowledges something (RFC 9000 §13.2.4). This replaces "25,000, then close" (second review SUGGESTION 7). Step 4 (4a-i, 4c): in-flight packets (ack-eliciting or padded) by the window and a count backstop of 20,000; packets not in flight, the newest 1000, permanently. | quiche 22,000; quic-go 25,000; quinn 1000 of the ACK-only tail |
 | PATH_RESPONSE waiting | one per path, a newer challenge replaces it: a recorded deviation (below) | 1 to 256 |
 | peer's connection IDs / RETIRE waiting | 4 / 8 (Q5) | |
 | paths | 4, with stable identifiers (Q14) | 3 to 15 |
@@ -1517,6 +1517,8 @@ taken in as marked "(review C…/G…)".
 The user agreed three choices on 2026-12-03:
 - **(A) Real TLS in the tests:** real AWS-LC on both sides, in one
   process. The scripted null TLS is for step 4's lossy simulator.
+  (Superseded: the simulator runs the AWS-LC shell, part 3.3; see
+  "Step 4: loss recovery".)
 - **(B) No loss recovery yet:** a lossless test link; retransmission and
   the loss timers are step 4's.
 - **(C) Secrets never reach Haskell:** the shim turns each TLS secret
@@ -1773,7 +1775,9 @@ since each key comes labelled with its level and direction.)
   error): 0x0128, handshake_failure (review G, S7, F4).
 - **Testing 0x016d:** AWS-LC as the test client always sends the
   extension, so the alert-to-code mapping is tested directly, and
-  through the scripted TLS in step 4 (review C, F5).
+  through the scripted TLS in step 4 (review C, F5). (No scripted TLS
+  is built, so the alert-to-code mapping's direct test is the one;
+  "Step 4: loss recovery".)
 - **CRYPTO in 1-RTT packets after TLS is freed:** we send no session
   tickets, so the only TLS message a client could send there is a
   KeyUpdate, which RFC 9001 §6 makes 0x010a (review G, F1).
@@ -7075,7 +7079,9 @@ the tests don't take. It made five findings:
    - **For step 4:** a packet of control frames is kept until it is
      acknowledged or declared lost, and the congestion window bounds
      those (Q9's table); this interim limit goes when loss detection
-     comes.
+     comes. (Step 4's plan: from 4a-i only packets not in flight are
+     forgettable; in-flight ones are bounded by the window and, in 4c,
+     a count backstop.)
    - **The queue is a `Set`, not a `Seq`:** with PING-only packets now
      queued, L-9's no-thunk test found the `Seq`'s lazy middle holding
      a thunk (ACK-only packets had always done so, untested). The
@@ -9074,3 +9080,481 @@ stream of the server's, and known 6 takes ours's FINAL_SIZE_ERROR at a
 frame at odds with a final size. Each scenario is an expected-verdict
 test (30 in all). 96,000 scenarios afterwards: 4,509 disagreements,
 none unexplained; `mutants-ngtcp2` 13 of 13.
+
+## Step 4: loss recovery (plan, 2026-12-16; revised after Fable's two reviews)
+
+RFC 9002 at the connection: RTT estimation, loss detection, the probe
+timeout, retransmission, congestion control and pacing; the lossy link
+Q18 asks for; then path MTU probing (Q12). Fable reviewed the first
+draft (`~/src/quic-survey/fable-step4-plan-review.md`: 4 errors, 8
+concerns, 13 gaps, 10 suggestions); the decisions it left were surveyed
+across nine stacks and decided by the user (both at the end). Fable then
+re-reviewed the revision (`fable-step4-plan-rereview.md`: 3 errors, 8
+concerns, 11 gaps, 7 suggestions), and the user accepted its seven
+recommendations. This text is the plan as revised; "(F n)" marks a
+change from the first review's finding n, "(R x)" from the re-review's
+finding x (E errors, C concerns, G gaps, S suggestions).
+
+### What is decided already
+
+- **Q11:** RFC 9002 as written: initial RTT 333 ms (`csInitialRtt`,
+  kInitialRtt; tests that shorten it keep their meaning only until the
+  first sample, F20), the initial window (Section 7.2: ten times the
+  datagram size, "while limiting the window to the larger of 14,720
+  bytes or twice the maximum datagram size"), packet threshold 3, time
+  threshold 9/8, persistent congestion. PTO backoff doubles with no cap.
+- **Pacing from the start:** rate 1.25 x cwnd / smoothed RTT; a burst of
+  2 ms at the rate, never below the initial window in octets (14,720 at
+  1200 octets, 13 packets; 14,520 at 1452) and never above 256 packets
+  (F7, R S2). Packets of
+  ACKs alone are not paced (Section 7.7: "packets containing only ACK
+  frames SHOULD therefore not be paced").
+- **Optimistic ACKs:** packet numbers skipped at random, exponentially
+  spaced (quinn's spacing); an ACK of a skipped number, or of one never
+  sent (`AcknowledgedUnsent`, built), is PROTOCOL_VIOLATION.
+- **Randomness** from the shell, never a seeded generator in the core
+  ("Randomness", second review ERROR 5).
+- **The `Congestion` interface:** a record of functions over a state
+  (quinn's `Controller`), so CUBIC drops in later; NewReno now.
+- **Probes:** two datagrams on a PTO when the amplification limit
+  allows, else one; while the limit blocks a server, no PTO.
+- **R13, retransmission from state:** a lost packet's `Carried` records
+  are re-emitted from the current state: ranges while their part is not
+  reset and the range not acknowledged; RESET_STREAM until
+  acknowledged; STOP_SENDING while owed (never for a freed stream, the
+  3c audit's finding 4); MAX_DATA, MAX_STREAM_DATA (while the final size
+  is unknown, R8) and MAX_STREAMS at the newest limit; a BLOCKED frame
+  while still blocked at the same limit; HANDSHAKE_DONE until
+  acknowledged.
+- **Not supported:** ECN, ACK_FREQUENCY.
+- **The lossy link runs the real shells** (part 3.3, the user's
+  decision): AWS-LC on both sides. The 2026-12-03 choice (A)'s "scripted
+  null TLS is for step 4's lossy simulator" and the 0x016d note are
+  superseded.
+
+### The survey (`~/src/quic-survey/`, 2026-12-16)
+
+Two passes over quinn, ngtcp2, neqo, quiche, quic-go, msquic, s2n-quic,
+picoquic and lsquic, the second for the decisions below. What bears on
+the plan:
+- **Retransmission from state** everywhere. CRYPTO: quinn keeps each
+  packet's octets; neqo and ngtcp2 keep a send buffer per level with
+  `(offset, length)` records, as we will.
+- **Lost packets' records:** kept by most (ngtcp2 3 x PTO, at most 256;
+  neqo one PTO; msquic two; picoquic 1 s), and a late ACK still marks
+  their stream and CRYPTO data acknowledged (ngtcp2, neqo, msquic,
+  picoquic). Most also undo a spurious congestion response. quinn and
+  s2n-quic keep nothing.
+- **Persistent congestion:** no stack does it across spaces; all gate on
+  the first RTT sample, ngtcp2 also on confirmation; ngtcp2 and s2n-quic
+  reset the RTT estimate.
+- **Probes:** neqo, msquic and quic-go do not pace them; quinn, ngtcp2
+  and s2n-quic do (quinn `connection/mod.rs:636`: "Loss probes should be
+  subject to pacing"; the first survey had quinn on the other side, R G8). ngtcp2 and neqo probe every space with data in
+  flight (a server's Initial and Handshake together); five stacks probe
+  only the space that fired. Content: new data, else the oldest
+  packet's records, else a PING.
+- **The early resend** on a duplicate Initial: ngtcp2 and neqo once a
+  connection, picoquic each duplicate; the rest never.
+- **Skipping:** nearly all skip, mostly in the application space, most
+  remembering only the last number; ngtcp2 keeps each as an entry with a
+  lost record's lifetime. All but quic-go let skips count in the
+  packet threshold.
+- **The pacer:** before a sample, the initial RTT; below 1-2 ms msquic,
+  s2n-quic and picoquic turn pacing off; bursts are about 10 packets.
+- **A count backstop:** only quic-go (20,000 tracked packets: ACKs and
+  probes only; 25,000: nothing).
+- **PTO-based timers** (idle floor, closing, old keys): six stacks use
+  the PTO without backoff.
+- **Path MTU:** probes capped by the peer's max_udp_payload_size, a size
+  failed after 3 lost probes, probe loss outside congestion control;
+  most search, ngtcp2 uses a list; only s2n-quic recalculates the
+  initial window (Section 7.2's SHOULD).
+- **Lossy tests:** neqo (1% and 10% loss, 0-50 ms delay, 0-10 ms
+  jitter, tail-drop links; random seeds logged and replayable), picoquic
+  (burst loss, fixed seeds, completion bounded in simulated time).
+- **No stack runs Appendix A beside its recovery.**
+- **Known faults:** quiche's CVE-2025-4820 and CVE-2025-4821; quic-go's
+  CVE-2025-29785 (found by a randomized sent-packet test).
+
+### Parts, each committed when its tests and mutants pass
+
+**4a. RTT, loss detection and the probe timeout,** in three commits
+(R S1): **4a-i** `Recovery.hs` (RTT, loss detection, the PTO and its
+probes, the one timer), `spLost`, `inFlight`, the new forgettable rule,
+`largest_acked` from the frame, the PTO in the waits with the tests it
+moves, and the oracle in the core's tests; **4a-ii** skipped numbers
+with `Entropy`, the PING once a round trip, and Retry; **4a-iii** the
+oracle beside each shell. Each builds and passes on its own; 4a-ii and
+4a-iii can swap. `Recovery.hs`, pure:
+per connection the RTT, `pto_count`, the congestion and pacer state
+(4c); per space `loss_time`, `time_of_last_ack_eliciting_packet` and
+`largest_acked`; the sent records stay in `Space` (`spSent`, and a new
+`spLost`) (F28).
+- **Sent records** gain their size and `inFlight = eliciting || padded`
+  (F4). `packet` writes the record before `datagram` pads, and `pad`
+  pads the datagram's last packet, so `datagram` patches that packet's
+  record (size, `inFlight`) after `pad`; the oracle's sent event comes
+  from there (R C5).
+- **The forgettable rule changes in 4a-i** (R C4): `spForgettable`
+  holds exactly the packets not in flight, the newest 1000, a cap that
+  is permanent: the window never bounds ACK-only packets (Section 7:
+  they "do not count toward bytes in flight and are not congestion
+  controlled") (F3). An in-flight CRYPTO or control packet is never
+  forgotten, or its bytes would leave flight by no event. The
+  `SpaceTests` case of 1500 packets moves here.
+- **RTT (Section 5):** a sample only when the largest acknowledged is
+  newly acknowledged and some newly acknowledged packet is
+  ack-eliciting; ack_delay subtracted when plausible ("MUST NOT subtract
+  the acknowledgment delay from the RTT sample if the resulting value is
+  smaller than the min_rtt"), capped at the peer's max_ack_delay only
+  after confirmation, as A.7 (F2); not ignored for Initial ACKs (the
+  MAY not taken, so A.7 is the oracle unchanged). Not taken either, and
+  cited for duvet: ignoring a sample that the delay would take below
+  `min_rtt` before confirmation (Section 5.3's MAY; A.7 uses the
+  unadjusted sample) (R G5). An ACK in a replayed buffered packet uses
+  its arrival time (F16).
+- **Largest acknowledged from the frame** (R E2): the per-space
+  `largest_acked` is the maximum with the ACK's Largest Acknowledged
+  field, as A.7, even when that packet's record is gone (a forgotten
+  ACK-only packet, Q9's case) or in `spLost`. "Newly acknowledged",
+  for the RTT sample and the controller, means a record found in
+  `spSent` only: a packet in `spLost` was removed from A.10's
+  `sent_packets`, so its late ACK gives no sample and no
+  `OnPacketAcked`; only its `Carried` records act.
+- **Loss detection (Section 6.1):** packet threshold counted in packet
+  numbers, as A.10 (skips count; F9); time threshold; the loss time per
+  space. **A packet declared lost moves to `spLost`**, its bytes leave
+  in flight, and an ACK reaching it still acts on its records (RFC 9000
+  Section 13.3: "A sender SHOULD avoid retransmitting information from
+  packets once they are acknowledged. This includes packets that are
+  acknowledged after being declared lost"). Kept until 3 x PTO after
+  the loss, at most the newest 256 (ngtcp2's); no congestion undo (F1,
+  F5). **The lifetimes' PTO** (lost records, skipped numbers) is one
+  value for all spaces: smoothed_rtt + max(4 x rttvar, kGranularity) +
+  max_ack_delay, without backoff, as Section 7.6.1 includes
+  max_ack_delay "irrespective of the packet number spaces"; otherwise
+  on the harness a pre-confirmation PTO of 1 ms would forget a 1-RTT
+  record before the peer's 20 ms ACK timer (R C3). Loss is never
+  ignored (Section 7.4's MAY not taken, so its MUST NOT holds; R G5).
+- **Why the suite passes in 4a with nothing resent** (R S4): the
+  reordering tests (`reverseEach 64`) declare loss from the first run,
+  but the harness delivers the most complete ACK first in the next
+  batch (an ACK at once on reordering), so at most a batch's last packet
+  per direction is declared lost, its late ACK comes within two batches
+  or at the 20 ms timer, and neither the 256 nor the lifetime is
+  reached. A test pins the failure that would follow an early eviction:
+  a `Timeout` past the lifetime before the late ACK, and the stream
+  never ends. "Declared lost, later acknowledged, nothing resent twice"
+  is 4b's test as much as 4a's.
+- **PTO (Section 6.2):** the earlier of Initial and Handshake, none for
+  application data before confirmation; `pto_count` reset on an ACK
+  except at a client in Initial, and to 0 when a space is discarded
+  (A.11, F14), increased once per expiry, not per space (R G11); off
+  while the amplification limit blocks a server, "blocks" judged per
+  probe: armed when the allowance can carry a probe for the PTO's space
+  (1200 for an Initial, a header, a PING and the tag otherwise), so a
+  server with 600 octets of allowance and Handshake data in flight still
+  probes (R G9); when a datagram unblocks it, the passed timer fires in
+  the step that takes `DatagramArrived` (A.6, F8b); a client's
+  anti-deadlock timer, whose probe is a Handshake packet if it has
+  Handshake keys, else an Initial in a datagram padded to 1200 (Section
+  6.2.2.1's MUSTs; R G2);
+  a space's state dropped with its keys (Section 6.4). Loss and PTO
+  timers are off in closing and draining (RFC 9000 Section 13.3:
+  connection close signals "are not sent again when packet loss is
+  detected"; F21).
+- **One timer, two actions (F23):** `Recovery.hs` exports its own
+  deadline (the earliest loss time, else the PTO, as A.8). `expire`
+  declares losses before the input is applied; `send` sends a probe
+  after it.
+- **Probes:** one or two datagrams, each coalescing a probe for every
+  space with data in flight (Section 6.2.4: "up to two full-sized
+  datagrams ... to transmit data from multiple packet number spaces";
+  a server's Initial and Handshake together; R G11), not paced and not
+  held by the window. Every probe packet is ack-eliciting ("All probe
+  packets sent on a PTO MUST be ack-eliciting"): in 4a it carries what
+  is owed that is ack-eliciting, with a PING added when nothing owed is
+  (R G3); 4b fills it.
+- **The PTO everywhere:** `pto` reads the estimate. Closing and
+  draining, the idle floor and key update's waits use the PTO without
+  backoff (F25). The tests these move are named and updated in 4a-i
+  (F20, R G1): `ClosingTests`, `ConnectionTests`, `KeyUpdateTests`, the
+  shell's `HandshakeTests`, `ClosingShellTests`, `KeyUpdateShellTests`,
+  `ShellTests`, the interop runs, and the ngtcp2 connection
+  differential (`ConnDiff.hs`), whose key-update expectations ("within
+  a PTO", "three PTOs after") are re-derived: there our PTO goes from
+  about 1 s to about 26 ms. On the harness (`csInitialRtt` 10 ms) 3 x
+  PTO goes from 165 ms (90 ms before confirmation) to 78 ms (3 ms
+  before) after a 0 ns sample.
+- **Skipped packet numbers:** in the application space; every skipped
+  number remembered (a `Set`) until ACKs pass it or 3 x PTO; an ACK
+  range covering one is PROTOCOL_VIOLATION (F9). Forgetting one once
+  an ACK passes it is safe only because there is no congestion undo: a
+  receiver that acknowledges past the skip and later covers it gains
+  only the packets inside the threshold, already declared lost. **If a
+  congestion undo on late ACKs is ever added, skipped numbers must be
+  kept 3 x PTO after being passed** (R C7). A skip is scheduled
+  only when entropy is at hand: the core never waits for it, and with
+  none it does not skip (F11). `csSkipPacketNumbers` is test-only, as
+  `csFlightCap` (F33).
+- **A PING when only ACKs go out,** once a round trip (RFC 9000 Section
+  13.2.4).
+- **Retry** (client): recovery reset, in-flight records dropped, timers
+  and `pto_count` reset (Section 6.3: "Clients that receive a Retry
+  packet reset congestion control and loss recovery state, including
+  resetting any pending timers"); the Retry round trip **replaces the
+  initial RTT** (Section 6.3: "The client MAY use this value in place of
+  its default for the initial RTT estimate"): A.4 re-run with it, not a
+  sample, so `min_rtt` and the first sample stay unset (F13, R E1).
+- **The oracle (F26, F27):** RFC 9002 A.4-A.11 and B.3-B.8
+  transliterated in the test suite with A.1's names, fed events (sent,
+  datagram received, ACK received with the application-limited verdict,
+  timeout, space discarded, confirmed, Handshake keys, the peer's
+  max_ack_delay at `TlsDone`, Retry received) and compared after each
+  on the RTT variables, `loss_time`, `time_of_last_ack_eliciting_packet`
+  and `largest_acked_packet` per space, `pto_count`, the timer and its
+  mode, the newly declared lost set and bytes in flight; 4c adds the
+  window, ssthresh and the recovery start (R G6). The model's timeout
+  runs only when its own timer is at or before now: the harness's
+  `Timeout` comes at the minimum of every deadline. Its sentinels are
+  `Maybe`, not the pseudocode's zeros (R C8). B.5's
+  `IsAppOrFlowControlLimited` is our verdict, fed in, so the branch is
+  compared and the predicate is not; B.7 never runs (no ECN).
+  Where Appendix A differs from the body or from us, the model follows
+  the appendix and the comparison abstracts: probes (A.9 probes one
+  space; compared is the timer's firing, its space and `pto_count`),
+  lost records (compared as "newly declared"), skipped numbers (counted
+  as numbers, as A.10), PMTU probes (outside the lost set compared). Not
+  covered, so pinned by their own tests: persistent congestion, probe
+  content, pacing, application-limited growth. It runs in the core's
+  tests under random event sequences, and beside each shell in the
+  harness, fed from `record`'s read-back through one `connRecovery`
+  accessor.
+- Unit tests for each MUST; mutants for every check.
+
+**4b. Retransmission.**
+- **CRYPTO as a `Stream.Send` per level** (F29): octets from TLS kept
+  until acknowledged, `CarriedCrypto level offset length` records,
+  acknowledged by `sendAcked`, re-emitted by one `sendSlice` that
+  streams share. It replaces `cClientHello`, `cryptoQueue`,
+  `cryptoNextFrame` and `cryptoResend`; a Retry rebuilds the Initial
+  level's part at offset 0.
+- **Re-emission** of every `Carried` kind by R13 from `spLost`; a record
+  naming a freed stream is ignored; a range a late ACK acknowledged is
+  skipped. The resent MAX_DATA raises `cFlowAdvertised` in `settle`. A
+  lost range goes before the stream's new data (RFC 9000 Section 13.3:
+  "Endpoints SHOULD prioritize retransmission of data over sending new
+  data"); across streams the scheduler decides; a test that stream A's
+  lost range precedes A's new data (R G4).
+- **Probe content:** new data, else the oldest in-flight packet's
+  records (taken, so not sent twice), else a PING (Section 6.2.4).
+- **The early resend** on a duplicate client Initial: unacknowledged
+  CRYPTO at once, within the limit, **once a connection** (Section
+  6.2.3: "Doing so at most once for each connection is adequate"); a
+  test that the second duplicate draws nothing early (F15).
+- **`Probe n` and `ProbeAcked n`:** the application's PING carries a
+  number; its acknowledgement is reported; if its packet is lost, a PING
+  with the same number goes again (`CarriedPing n`) (F34). `ProbeAcked
+  n` is reported once, at the first acknowledgement of either packet;
+  the number is echoed, not checked (R G7).
+
+**4c. Congestion control and pacing.**
+- **`Congestion`:** on sent, on acknowledged (with application-limited,
+  Section 7.8 and B.5's `IsAppOrFlowControlLimited`; F17), on congestion
+  event, on persistent congestion, the window. NewReno as Section 7
+  (slow start, recovery period, congestion avoidance, minimum window of
+  two datagrams); probes not blocked but counted (Section 7.5). Not
+  taken: sending one packet on entering recovery (Section 7's "unless"
+  and B.6's `MaybeSendOnePacket`), cited for duvet (R G5). On a link of
+  no delay every packet of a flush is sent at the recovery start, so
+  the recovery period never ends within it and the window does not
+  regrow after a loss; window growth after loss is tested on 4d's event
+  queue with delay (R C8).
+- **Persistent congestion** in the application space only (the MAY:
+  "MAY use state for just the packet number space that was
+  acknowledged"; Appendix B.8 is per space and the oracle cannot check
+  more), gated on the first RTT sample and on confirmation; then
+  `min_rtt` reset to the newest sample (Section 5.2: "Endpoints SHOULD
+  set the min_rtt to the newest RTT sample after persistent congestion
+  is established"). Pinned by Section 7.6.3's example as a table test,
+  each condition a mutant (F6).
+- **The brakes on `datagram`** (F22): its budget is the least of the
+  datagram size, the amplification allowance, the window's room and the
+  pacer's tokens; ACK-only packets ignore the last two, never the
+  allowance; PTO probes ignore the window and the pacer; a packet is
+  checked against the window's room before it is built.
+- **A count backstop** (F12, R C1, R C2), beside the window, of which it
+  is the count analogue: at 20,000 in-flight records across the spaces,
+  nothing ack-eliciting goes but probes; ACKs always go (RFC 9000
+  Section 13.2.1's MUST). One tier: quic-go's second (25,000, nothing)
+  cannot be reached here, since past the first only ACK-only packets
+  (capped at 1000) and probes add records. A test-only knob
+  (`csRecordCap`, as `csFlightCap`) lets a test reach it. It is a
+  throughput ceiling too: 20,000 x 1452 octets is 29 MB in flight,
+  about 2.3 Gbit/s at 100 ms. In 4c, not 4b, because it can hold the
+  packet carrying a raised MAX_STREAM_DATA, which `rAdvertised` must
+  then cover (R20).
+- **The pacer:** quinn's token bucket in `Word64` nanoseconds, waiting
+  for a whole burst's tokens; its next send time in the `Deadline`.
+  Before the first sample it paces from the initial RTT; with a smoothed
+  RTT under 1 ms it does not pace (F7; msquic's, s2n-quic's and
+  picoquic's rule; the harness's clock stands still, so its RTT is 0).
+  **Bursts are still limited then** (R C6; Section 7.7: "Senders MUST
+  either use pacing or limit such bursts"): at most one burst (the
+  initial window's octets) per step, the rest after a 1 ms `Deadline`.
+  For Q19's pacing on/off comparison this means loopback runs are the
+  pacer-off case both times; it needs a delay of 1 ms or more (netem) to
+  mean anything.
+- **`rAdvertised` (the 3d-ii review's M4):** a stream's limit raised but
+  not yet sent is not held against the peer; the test (credit due, no
+  packet built, a frame past the old limit is FLOW_CONTROL_ERROR) runs
+  under a window hold, a pacer hold and a backstop hold (F30, R C2).
+
+**4d. The lossy link.**
+- **First commit: an event queue** in `test/Harness.hs` (F10): datagrams
+  in flight as (deliver-at, destination, datagram), merged with both
+  sides' deadlines, the clock moving to the earliest event. Events due
+  at one time are kept in insertion order (a (time, sequence) key), and
+  `fOrder` is applied to the set due at the current time, so a link of
+  no delay and no loss reproduces today's batches exactly and the
+  `reordered` test's `reverseEach 64` keeps its meaning; every existing
+  test passes on it unchanged. `fBound` counts deliveries, not the
+  pacer's wake-ups, or becomes a bound on simulated time (R S3).
+- **Then the faults, seeded:** loss at 0%, 1% and up to 10%, in bursts
+  of at most 3 datagrams (picoquic's); delay 0-50 ms with jitter of
+  0-10 ms, which reorders; duplication; a bandwidth limit with a
+  tail-drop queue of a few bandwidth-delay products (neqo's ranges). The
+  seed is printed on failure and replayed with `HYPERDRIVE_LINK_SEED`.
+  `nix flake check` runs a fixed list of seeds; the weekly job runs
+  random ones.
+- **Properties** (Q18): every stream's data arrives exactly once and in
+  order; neither side exceeds a limit the other sent (the harness's
+  check); a server never sends past three times what it received before
+  validation; and every scenario completes, all its data delivered,
+  **before the idle timeout and the handshake deadline**, and within k
+  x its lossless simulated time plus m x PTO_max, where PTO_max is
+  computed before the run from the link's parameters ((delay + jitter)
+  x 3 + 25 ms, doubled at most n times, n fixed per loss rate) (R E3).
+  A run that ends by a timeout is a failure with its seed printed; with
+  the harness's 10 ms initial RTT the handshake deadline is out of reach
+  at 10% loss, so no legitimate ending is excluded. k, m and n are fixed
+  in 4d from the lossless runs.
+- **The handshake cases left to step 4:** each first flight lost; the
+  client's ACK lost while the server is held by the limit; the server
+  on its timers alone.
+- **3d-i's eight tests** on the lossy link, with the wire rules (no
+  STREAM after RESET_STREAM, a RESET_STREAM's final size unchanged).
+- **The oracle beside each shell** (4a's), fed from the harness.
+- **aioquic:** the driver drops chosen datagrams (seeded), each way
+  (R S6). Dropped incoming: `theirMissing` equals the number dropped,
+  and aioquic's `packets-lost` is at least the ack-eliciting ones among
+  them (F31). Dropped outgoing: the witness is ours, the "done"
+  predicate: nothing owed (every dropped packet's records re-sent and
+  acknowledged under new numbers), not every number acknowledged; an
+  unacknowledged PING-only packet of ours is not a loss. The ACK Delay check of
+  3.4's G4: ours as aioquic's qlog decodes it within the driver's
+  measured delay, and aioquic's as we decode it within what the driver
+  saw (F19).
+- **ngtcp2:** a timerless case: a peer ACK with a gap of three declares
+  the gap lost, and each server's next packet carries the lost frames
+  (a range, MAX_STREAM_DATA at the newest limit, HANDSHAKE_DONE,
+  RESET_STREAM); both acknowledge the retransmission. Expected
+  differences: probe content, ngtcp2's lost-record lifetime, its skips,
+  its frame order (F32). `ConnDiff`'s key-update expectations are
+  re-derived in 4a-i (R G1).
+
+**4e. Path MTU probing (Q12).** After confirmation, probes of the fixed
+list (1472 over IPv4, 1452 over IPv6), largest first, each at the
+smaller of its size and **the peer's max_udp_payload_size** (RFC 9000
+Section 18.2: it "does act as an additional constraint on datagram
+size"; ngtcp2's rule; a peer advertising 1350 gets a 1350 probe and no
+1452, R G10c), each a PING with PADDING marked as a probe. A probe acknowledged raises the path's datagram
+size; a size fails after 3 lost probes, or at once when the socket
+refuses it (`SendFailed`, which un-records the probe: neither lost nor
+in flight; F24). A lost probe is no congestion signal (RFC 9000 Section
+14.4) and not counted toward persistent congestion, but its bytes leave
+in flight. Unlike a PTO probe it is held by the window and the pacer
+(RFC 9000 Section 14.4: "PMTU probes consume congestion window") (R
+G10a, b). At a new size, the initial and
+minimum windows are recalculated (Section 7.2's SHOULD), the window
+raised to the new initial one if it is still at the old, and the
+pacer's burst follows (F18). `maxDatagram` becomes the path's size, and
+the Initial's 1200 (padding and the `initialCrypto` budget) a separate
+constant the tests name; the harness's "no datagram past 1200" becomes
+"past the path's size" (R G10d). The lossy link gains an MTU. 4e comes
+after 4c, whose windows it recalculates. `IP_PMTUDISC_PROBE` on the socket is step 6's.
+
+### What changes from step 3
+
+- `pto` from the estimate, and every test of closing, draining, the idle
+  floor and key update's waits, and `ConnDiff`'s expectations (4a-i,
+  F20, R G1).
+- `spForgettable` for packets not in flight only (4a-i, R C4). Q9's row
+  "sent packets tracked" and the 3c audit's interim note now point here:
+  the permanent 1000 for packets not in flight, the window and the count
+  backstop for the rest (R S7).
+- `maxDatagram` 1200 and the "no datagram past 1200" invariant (4e).
+- The interop runs' loss witnesses and "done" predicate (4d).
+- `reordered`'s bound and undecryptable count, re-pinned in 4b (when
+  retransmissions interleave) and 4c (when the window shapes bursts),
+  not 4a (R S5).
+- The handshake deadline's note that a client is not held to
+  HANDSHAKE_DONE "which nothing retransmits before step 4": kept (the
+  deadline is a total; HANDSHAKE_DONE is now resent).
+
+### Interface (public types)
+
+- `Entropy ByteString`, `entropyWanted` (a hint; the core never waits),
+  and the first entropy in `NewConn` and `ClientStart`, as
+  `docs/quic-interface.hs` has.
+- `Probe Word64` and `ProbeAcked Word64` (4b).
+- `ConnSettings`: `csPacing :: Bool` (Q19 compares with pacing on and
+  off), `csCongestion` (NewReno only); `csSkipPacketNumbers` and
+  `csRecordCap` test-only.
+- `SendFailed` with 4e; `Sent n` (datagrams the socket did not take,
+  counted lost without a congestion response) with the driver in step 6.
+
+### Decided by the user (2026-12-16)
+
+After Fable's review and the second survey, every recommendation was
+accepted:
+1. Lost packets' records kept for 3 x PTO, at most 256, a late ACK
+   acting on them; no congestion undo (recorded for later, measured).
+2. Persistent congestion in the application space only, gated on the
+   first sample and confirmation, `min_rtt` reset after.
+3. Skipped numbers in the application space, all remembered until passed
+   or 3 x PTO, counted in the threshold; the setting test-only.
+4. Probes not paced; ACK-only packets not paced.
+5. Probes in every space with data in flight.
+6. The early resend once a connection.
+7. The pacer from the initial RTT before a sample, off below 1 ms.
+8. Bursts by Q11's rule, worded as the initial window.
+9. A count backstop (amended after the re-review: one tier, in 4c).
+10. The idle floor, closing and key update's waits on the PTO without
+    backoff; old keys still 3 x PTO (part 6).
+11. Path MTU: Q12's list, capped by the peer's max_udp_payload_size, 3
+    losses fail a size, no congestion response to a probe's loss, the
+    windows recalculated at a new size.
+12. The lossy link: neqo's ranges with picoquic's bursts of up to 3, a
+    bound on simulated completion time, fixed seeds on every push and
+    random seeds weekly, each printed for replay.
+13. `Probe n` re-sent with the same number when its packet is lost.
+
+Also settled with the plan: the order 4a-4e; the interface above;
+path MTU's core half in step 4 and the socket's in step 6.
+
+After Fable's re-review, the user accepted its seven recommendations
+(2026-12-16):
+1. The Retry round trip replaces the initial RTT; it is not a sample.
+2. The count backstop: one tier at 20,000 in-flight records, in 4c
+   beside the window, with a test-only knob.
+3. The lifetimes of lost records and skipped numbers: 3 x the PTO with
+   max_ack_delay, one value for all spaces, without backoff.
+4. With pacing off below 1 ms, at most one burst a step.
+5. 4d's bound: completion before the idle timeout and the handshake
+   deadline, within k x the lossless time plus m x a PTO_max computed
+   from the link's parameters.
+6. 4a in three commits (4a-i, 4a-ii, 4a-iii).
+7. 4e's probes at the smaller of the list's size and the peer's
+   max_udp_payload_size.
