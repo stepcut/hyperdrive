@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Check that every mutant's `-` text still occurs exactly once in its file.
+
+After editing code, a mutant whose anchor no longer matches (or now
+matches twice) is reported STALE by scripts/mutation-test only when it
+runs. This checks every mutants file at once, in seconds, without
+building anything:
+
+  scripts/check-mutant-anchors                 every */mutants* file
+  scripts/check-mutant-anchors PKG/mutants ... the files given
+
+It reads the files with scripts/mutation-test's own parser, so the rule
+is the same: the `-` text, whitespace removed, must occur exactly once.
+Exits 1 if any anchor does not.
+"""
+import glob
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import sys
+
+root = pathlib.Path(__file__).resolve().parent.parent
+os.chdir(root)
+loader = importlib.machinery.SourceFileLoader("mutation_test", "scripts/mutation-test")
+spec = importlib.util.spec_from_loader("mutation_test", loader)
+mt = importlib.util.module_from_spec(spec)
+loader.exec_module(mt)
+
+files = sys.argv[1:] or sorted(f for f in glob.glob("*/mutants*") if os.path.isfile(f))
+bad = 0
+for mfile in files:
+    pkg = os.path.dirname(mfile)
+    mutants, _ = mt.parse_mutants(pathlib.Path(mfile))
+    for m in mutants:
+        src = open(os.path.join(pkg, m.file)).read()
+        n = src.count(m.old)
+        if n != 1:
+            bad += 1
+            print(f"{mfile}:{m.line}: {n} matches in {m.file}: {m.why}")
+    print(f"{mfile}: {len(mutants)} mutants")
+sys.exit(1 if bad else 0)

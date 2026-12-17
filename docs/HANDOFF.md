@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-16, after step 3)
+# Handoff (updated 2026-12-16, after step 3 and the step 4 plan)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -8,12 +8,15 @@ user" sections.
 
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
-spec conformance. Branch `rfc9110-core`, pushed through aa60595.
-CI (`.github/workflows`) runs `nix flake check` on every push (about
-23-32 min before the two ngtcp2 checks were added in f78c7e3; the
-first run with them took over an hour, to be watched). A failing run
-keeps its build directories and uploads any interop logs (untried
-until a run fails). The mutation job runs only on the weekly schedule
+spec conformance. Branch `rfc9110-core`, pushed through e4bc206
+(the step 4 plan); this file's update follows it.
+CI (`.github/workflows`) runs `nix flake check` on every push, about
+18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
+limit were haddock deadlocking on a dependency (StateVar, tasty-hunit;
+GHC 9.14 has nothing in the binary cache, so CI builds every
+dependency): since fbeb35b only our packages build documentation, which
+keeps the check that ours builds. A failing run keeps its build
+directories and uploads any interop logs (untried until a run fails). The mutation job runs only on the weekly schedule
 (Mondays 06:00 UTC) or by hand (`workflow_dispatch`); it also runs the
 ngtcp2 and interop mutants.
 
@@ -41,15 +44,29 @@ Fable's review):
   The user decided that a frame past both a final size and a window is
   FLOW_CONTROL_ERROR, for STREAM and RESET_STREAM alike (R6).
 
-Nothing is resent yet: every test link is lossless, and loss is
+After the audit, CI and larger surveys (96,000 scenarios) found three
+gaps in the stream differential's matchers, none a difference of ours;
+each is closed and pinned by an expected-verdict test (55535ba, 30
+tests). Nothing is resent yet: every test link is lossless, and loss is
 witnessed (a run with a lost packet fails as "loss").
 
+**Step 4 is planned, not started** (docs/quic-design.md, "Step 4: loss
+recovery", e4bc206). Fable reviewed it twice
+(`~/src/quic-survey/fable-step4-plan-review.md` and
+`fable-step4-plan-rereview.md`); the decisions both left were surveyed
+across nine stacks and all recommendations accepted by the user (the
+section's two "Decided by the user" lists). The user said not to start
+building yet: wait for their word.
+
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
-1. **Step 4: loss recovery,** NewReno and pacing (Q11), with the
-   simulated network (Q18), then path MTU probing (Q12). What step 4
-   must resend and re-check is recorded through step 3 under "for step
-   4" (R13 and the 3b-ii, 3c and 3d notes); the 3d audit's section
-   ends with a list of its own.
+1. **Step 4: loss recovery,** as planned, in parts committed one by
+   one: 4a-i (`Recovery.hs`: RTT, loss detection, the PTO; lost records
+   kept in `spLost`; RFC 9002 Appendix A as a reference model in the
+   core's tests), 4a-ii (skipped packet numbers with `Entropy`, the
+   PING once a round trip, Retry), 4a-iii (the model beside each shell),
+   4b (retransmission; CRYPTO as a `Stream.Send` per level), 4c
+   (NewReno, pacing, the count backstop, `rAdvertised`), 4d (the
+   harness's lossy link on an event queue), 4e (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner, step 7
    HTTP/3 and QPACK (with the 3d audit's step 7 list: M4,
@@ -286,8 +303,16 @@ Open:
 - Mutants are one `-` line and one `+` line; the `-` text, whitespace
   removed, must occur exactly once in the file, and a new line that
   contains an existing mutant's text makes that mutant STALE. After
-  editing code, check every mutants file for stale anchors (a small
-  script that counts matches, run from the root over `*/mutants`).
+  editing code, run `scripts/check-mutant-anchors` (every `*/mutants*`
+  file, in seconds). It found two anchors stale since 6a74321, fixed
+  and caught in this update's commit; a STALE mutant is silently not
+  run.
+- A differential's matcher tightened to stop hiding bugs can start
+  rejecting real known differences: after tightening one, run a large
+  survey (`scripts/stream-survey-replay 48000`), not only the 2,000 of
+  one CI run.
+- Haddock can deadlock (0% CPU) building a dependency; CI's watchdog
+  (`ps` every 5 minutes) is what showed it.
 - `scripts/mutation-test` runs every buildable test suite of a
   package; a suite behind a flag must say `buildable: False`.
 - The server's tests read `test/data/*.pem` relative to the package:
@@ -341,7 +366,10 @@ Open:
   differential lists every kind of difference (the stream survey runs
   N/10 scenarios); `NGTCP2_STREAM_SCENARIO='Scenario {...}'
   scripts/differential-ngtcp2` replays one stream scenario step by
-  step.
+  step; `scripts/stream-survey-replay N` (or `--from FILE`) surveys N
+  stream scenarios and replays each unexplained one.
+- `scripts/check-mutant-anchors [FILE ...]`: every mutant's anchor
+  occurs exactly once (no build).
 - `scripts/http2-core-repl [FILE.ghci]`: GHCi on the HTTP/2 core with
   StreamTests' harness in scope.
 - QUIC flow checks: `nix develop -c runghc -ispike/quic-flows

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# The stream differential's unexplained scenarios, replayed one by one
+# (docs/quic-design.md, part 3d-ii; how the matcher gaps after Fable's
+# review of the 3d audit's fixes were found):
+#
+#   scripts/stream-survey-replay 48000          survey that many stream
+#                                               scenarios, then replay each
+#                                               kind of unexplained one
+#   scripts/stream-survey-replay --from FILE    replay those in a saved survey
+#                                               (NGTCP2_SURVEY's output)
+#
+# For each, the last two steps are printed (long STREAM data shortened)
+# and the verdict. The survey alone prints only an example per kind; the
+# steps say which frame each server closed at and with what code. A
+# survey of N stream scenarios is NGTCP2_SURVEY=10N; 48,000 takes about
+# two minutes.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ "${1:-}" = "--from" ]; then
+  survey=$2
+else
+  survey=$(mktemp)
+  trap 'rm -f "$survey"' EXIT
+  NGTCP2_SURVEY=$(( ${1:?a count of scenarios, or --from FILE} * 10 )) scripts/differential-ngtcp2 > "$survey" 2>&1
+fi
+grep -E 'streams at the connection' "$survey" || true
+grep -A1 'UNEXPLAINED' "$survey" | sed -n 's/^ *e\.g\. \(Scenario .*\)$/\1/p' | while IFS= read -r sc; do
+  echo "== $sc" | cut -c1-200
+  NGTCP2_STREAM_SCENARIO="$sc" scripts/differential-ngtcp2 2>&1 \
+    | grep -E '^(StepS|Stream[A-Za-z]+)' | tail -3 | sed -E 's/a{5,}/a…/g' | cut -c1-2000
+done

@@ -1651,8 +1651,8 @@ why: only the stream named opened, not the lower ones (RFC 9000 Section 3.2)
 + | idx' <- [idx] ]
 
 why: the connection's data limit one octet loose (RFC 9000 Section 4.1)
-- | total > cFlowLimit c = Left
-+ | total > cFlowLimit c + 1 = Left
+- | total > cFlowAdvertised c = Left
++ | total > cFlowAdvertised c + 1 = Left
 
 why: one more piece than 1024 held on a stream (Q9)
 - | St.recvPieces after > maxStreamPieces = Left
@@ -1679,8 +1679,8 @@ why: a raised MAX_STREAM_DATA never sent
 + , cStreamDataDue = cStreamDataDue c' })
 
 why: MAX_DATA sent again in every packet once raised
-- S.CarriedMaxData -> c { cMaxDataDue = False }
-+ S.CarriedMaxData -> c
+- S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
++ S.CarriedMaxData -> c { cFlowAdvertised = cFlowLimit c }
 
 # Step 3, part 3a: Fable's review (fable-step3a-impl-review.md)
 
