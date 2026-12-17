@@ -22,6 +22,12 @@
       # with no wake-up (hyperdrive-tls-tests hung about 3% of runs under
       # load; none in 200 on 9.14.1)
       haskellPackages = pkgs: pkgs.haskell.packages.ghc914.extend (final: prev: {
+        # documentation for our packages only, which checks that it
+        # builds: nothing for GHC 9.14 is in the binary cache, so CI builds
+        # every dependency, and haddock has hung on two of them (StateVar,
+        # tasty-hunit) until the job's 90 minutes ran out
+        mkDerivation = args: prev.mkDerivation (args // {
+          doHaddock = if pkgs.lib.hasPrefix "hyperdrive" (args.pname or "") then args.doHaddock or true else false; });
         # the differential tests run Python's ipaddress module; the tests
         # read the structured-field corpus from SF_TESTS
         hyperdrive-semantics = (pkgs.haskell.lib.addTestToolDepends
@@ -115,6 +121,8 @@
         interop-aioquic = pkgs.haskell.lib.overrideCabal
           self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-quic-shell (old: {
             pname = "hyperdrive-quic-shell-interop";
+            # the documentation is the package's own check's
+            doHaddock = false;
             configureFlags = (old.configureFlags or [ ]) ++ [ "-finterop" ];
             # callCabal2nix read the suite's dependencies with the flag off
             testHaskellDepends = (old.testHaskellDepends or [ ]) ++ [ (haskellPackages pkgs).network ];
@@ -133,6 +141,7 @@
           pkgs.haskell.lib.overrideCabal
             self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-quic (old: {
               pname = "hyperdrive-quic-ngtcp2";
+              doHaddock = false;
               configureFlags = (old.configureFlags or [ ]) ++ [ "-fngtcp2" ];
               testSystemDepends = (old.testSystemDepends or [ ]) ++ [ n.dev n ];
               testTargets = [ "hyperdrive-quic-ngtcp2" ];
@@ -140,6 +149,7 @@
         differential-ngtcp2-tls = let p = self.packages.${pkgs.stdenv.hostPlatform.system}; in
           pkgs.haskell.lib.overrideCabal p.hyperdrive-tls (old: {
             pname = "hyperdrive-tls-ngtcp2";
+            doHaddock = false;
             configureFlags = (old.configureFlags or [ ]) ++ [ "-fngtcp2" ];
             testTargets = [ "hyperdrive-tls-ngtcp2" ];
             preCheck = (old.preCheck or "") + ''
