@@ -9059,3 +9059,18 @@ L1 undone at each window, both caught.
 - with `oursFreed` off, the new known-4 test fails as unexplained;
 - mutants: `mutants-ngtcp2` 13 of 13, `mutants-interop`'s two in
   `Stream.hs` (R15's among them) 2 of 2.
+
+**After the commit: CI and a larger survey.** CI's run of `aa60595`
+failed on a random scenario (it printed the scenario, as M2 asked):
+known 9's new condition on ngtcp2 missed a later frame naming a stream
+past ngtcp2's count. A survey of 48,000 scenarios then found two more
+matcher gaps: ngtcp2's known 9 closing at a STOP_SENDING on the
+server's unopened stream, and a fin past a final size that took ngtcp2
+past its lower connection window (FLOW_CONTROL_ERROR) while ours,
+within its own, closed FINAL_SIZE_ERROR as R6 says (known 6's second
+clause took only ours taking the frame). Neither was a difference of
+ours. `theirsCould` now counts a stream past ngtcp2's count and a
+stream of the server's, and known 6 takes ours's FINAL_SIZE_ERROR at a
+frame at odds with a final size. Each scenario is an expected-verdict
+test (30 in all). 96,000 scenarios afterwards: 4,509 disagreements,
+none unexplained; `mutants-ngtcp2` 13 of 13.

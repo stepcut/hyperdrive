@@ -820,12 +820,24 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
       (Set.member sid (ssAckHeld s) || any ((== Just sid) . streamOf) (take k frames))
       && not (Set.member sid (if k == 0 then ssAckHeld s else ssPrefixHeld s !! (k - 1)))
     -- a frame ngtcp2 could close on: past its limits, at odds with a
-    -- final size, or a BLOCKED frame above what it sent or a final size
-    theirsCould k = pastAt theirs k || isJust (atOdds k (frames !! k)) || case frames !! k of
+    -- final size, naming a peer's stream past the count it sent or a
+    -- stream of the server's (none is opened in these scenarios), or a
+    -- BLOCKED frame above what it sent or a final size
+    theirsCould k = pastAt theirs k || isJust (atOdds k (frames !! k)) || pastCount (frames !! k) || serverStream (frames !! k) || case frames !! k of
       StreamDataBlocked sid v -> v > streamLimit ps theirs sid || maybe False (v >) (finalAt k sid)
       DataBlocked v -> v > lConn theirs
       StreamsBlocked k' v -> v > countOf k' theirs
       _ -> False
+    serverStream f = case f of
+      Stream sid _ _ _ -> not (peerStream sid)
+      ResetStream sid _ _ -> not (peerStream sid)
+      StopSending sid _ -> not (peerStream sid)
+      MaxStreamData sid _ -> not (peerStream sid)
+      StreamDataBlocked sid _ -> not (peerStream sid)
+      _ -> False
+    pastCount f = case streamOf f of
+      Just sid -> peerStream sid && sid `div` 4 >= countOf (if bidiStream sid then Bidirectional else Unidirectional) theirs
+      Nothing -> False
     refused f = case f of
       Stream _ off d _ -> off + fromIntegral (B.length d) > 2 ^ (62 :: Int) - 1
       MaxStreams _ v -> v > 2 ^ (60 :: Int)
@@ -886,8 +898,13 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
       in case (codeOf o, codeOf t) of
            (Closes 0x03 _, t') | t' /= flowClose ->
              or [ ok ours k && prefix k == [flowClose] && (k == 0 || prefix (k - 1) == [Taken]) | k <- firstPast ours ]
+           -- ours takes the frame, or closes FINAL_SIZE_ERROR at it, being
+           -- within its own window but at odds with a final size (R6)
            (o', Closes 0x03 _) | o' /= flowClose ->
-             or [ ok theirs k && prefix k == [Taken] | k <- firstPast theirs ]
+             or [ ok theirs k && (prefix k == [Taken]
+                                  || (o' == Closes 0x06 Nothing && prefix k == [Closes 0x06 Nothing]
+                                      && isJust (atOdds k (frames !! k)) && (k == 0 || prefix (k - 1) == [Taken])))
+                | k <- firstPast theirs ]
            _ -> False
 
 ------------------------------------------------------------------------
