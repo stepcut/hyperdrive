@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-10, after part 6)
+# Handoff (updated 2026-12-16, after step 3)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -8,34 +8,58 @@ user" sections.
 
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
-spec conformance. Branch `rfc9110-core`, pushed through c5144fb;
-the commit after it (QUIC step 2 part 5, with this file) is local
-until the user says to push. CI (`.github/workflows`) runs `nix flake
-check` on every push (about 26-30 min); its mutation job runs only on
-the weekly schedule (Mondays 06:00 UTC) or by hand
-(`workflow_dispatch`).
+spec conformance. Branch `rfc9110-core`, pushed through aa60595.
+CI (`.github/workflows`) runs `nix flake check` on every push (about
+23-32 min before the two ngtcp2 checks were added in f78c7e3; the
+first run with them took over an hour, to be watched). A failing run
+keeps its build directories and uploads any interop logs (untried
+until a run fails). The mutation job runs only on the weekly schedule
+(Mondays 06:00 UTC) or by hand (`workflow_dispatch`); it also runs the
+ngtcp2 and interop mutants.
 
 ## Start here
 
 HTTP/1.1, HTTP/2 and TLS are built, hardened and benchmarked. **The
-main line is HTTP/3: QUIC step 2 (the handshake) is done, parts 1-6.**
-Part 5 (2026-12-09/10) added the handshake's deadline
-(`csHandshakeTimeout`, 10 s from creation, ended silently with
-`HandshakeTimeout`), tests pinning the precedence of errors, and a
-saturating clock (`Time.hs`). Part 6 (2026-12-10) added key update both
-ways with the AEAD limits (`csConfidentialityLimit` 2^23,
-`csIntegrityLimit` 2^36), aioquic runs 11-12, and a connection-level
-differential against ngtcp2 (`test-ngtcp2/conn.c`, `ConnDiff.hs`); see
-"As built: part 5" and "As built: part 6" in docs/quic-design.md. Between 2026-12-07 and 12-09 two independent
-reviews were worked through; both are closed (below).
+main line is HTTP/3. QUIC step 2 (the handshake, parts 1-6, to
+2026-12-10) and step 3 (streams and flow control, 2026-12-10 to 12-16)
+are done.**
+
+Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
+(decisions R1-R15 there; each part has a plan, an "As built" and
+Fable's review):
+- **3a, 3b-i, 3b-ii:** receiving, sending, and the control frames
+  (MAX_*, *_BLOCKED, RESET_STREAM, STOP_SENDING) in the core
+  (`Stream.hs`, `Connection.hs`).
+- **3c:** stream lifetime: freeing, MAX_STREAMS, the application's
+  `StreamRelease`; Fable's audit of 3c.
+- **3d, the cross-checks:** 3d-i two shells over a harness that holds
+  both directions to the limits each side sent; 3d-ii a stream
+  differential against ngtcp2 (`test-ngtcp2/StreamDiff.hs`, random
+  scenarios with nine numbered known differences, each from ngtcp2's
+  source); 3d-iii runs 13-18 against aioquic over loopback UDP.
+- **Fable's audit of all of 3d** (f78c7e3) and its review (aa60595).
+  The user decided that a frame past both a final size and a window is
+  FLOW_CONTROL_ERROR, for STREAM and RESET_STREAM alike (R6).
+
+Nothing is resent yet: every test link is lossless, and loss is
+witnessed (a run with a lost packet fails as "loss").
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
-1. **Step 3: streams and flow control** (Q9, Q13). Q13's windows and
-   stream counts are already the core's defaults (87e8a42).
-2. Then step 4 loss recovery (NewReno, pacing, simulated network),
-   step 5 the endpoint (routing, Version Negotiation, Retry, stateless
-   reset), step 6 the UDP driver and interop runner, step 7 HTTP/3 and
-   QPACK, step 8 benchmarks against Kazu's stack and tokio-quiche.
+1. **Step 4: loss recovery,** NewReno and pacing (Q11), with the
+   simulated network (Q18), then path MTU probing (Q12). What step 4
+   must resend and re-check is recorded through step 3 under "for step
+   4" (R13 and the 3b-ii, 3c and 3d notes); the 3d audit's section
+   ends with a list of its own.
+2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
+   stateless reset), step 6 the UDP driver and interop runner, step 7
+   HTTP/3 and QPACK (with the 3d audit's step 7 list: M4,
+   unidirectional streams and a peer's stream count against a real
+   peer), step 8 benchmarks against Kazu's stack and tokio-quiche.
+
+**Open, small:**
+- A handshake failure of the interop suite, once in about 290 runs,
+  unexplained.
+- The CI log upload is untried until a run fails.
 
 **Other candidates the user has been offered (2026-12-09):**
 - Re-measure HTTP/1.1, HTTP/2 and TLS against warp: the last timings
@@ -109,11 +133,13 @@ Decisions the user made during them, each recorded in its note:
   (docs/tls-design.md). OpenSSL 3.5 (T9) is postponed until after
   HTTP/3 (the user, 2026-11-30).
 - `hyperdrive-quic`: the sans-IO QUIC core: codecs, keys, spaces,
-  the connection's `step` through the handshake and closing
-  (docs/quic-design.md, docs/quic-interface.hs, docs/quic-survey.md).
+  the connection's `step` through the handshake, key update, streams,
+  flow control and closing (docs/quic-design.md,
+  docs/quic-interface.hs, docs/quic-survey.md).
 - `hyperdrive-quic-shell`: the IO shell around the core and TLS, a
-  test-only UDP driver, and interop runs against aioquic
-  (`scripts/interop-aioquic`, flake check `interop-aioquic`).
+  test-only UDP driver, a two-shell harness (`test/Harness.hs`), and
+  interop runs against aioquic (`scripts/interop-aioquic`, flake check
+  `interop-aioquic`).
 - `hyperdrive-server`: the IO driver (docs/server-design.md,
   docs/http2-driver-design.md): thread per connection, HTTP/1.1, h2c,
   TLS with ALPN, `Hyperdrive.Server.HTTP2`, `Hyperdrive.Server.TLS`.
@@ -125,8 +151,10 @@ Decisions the user made during them, each recorded in its note:
 rest expected, `scripts/h2spec-expected.txt`); tlsfuzzer
 (`scripts/tlsfuzzer`, every failure listed with its reason); llhttp,
 h11 and Go differentials for HTTP/1.1; nghttp2 for HPACK and frames;
-ngtcp2 for the QUIC codecs and key derivation; aioquic for the QUIC
-handshake and closing. The differentials sit behind cabal flags and
+ngtcp2 for the QUIC codecs, key derivation, the connection and its
+streams (flake checks `differential-ngtcp2` and
+`differential-ngtcp2-tls`); aioquic for the QUIC handshake, closing,
+key update and streams (runs 1-18). The differentials sit behind cabal flags and
 their own nix shells (each script's header says how to run it).
 
 **Performance** (docs/benchmarks.md has every timing and method):
@@ -272,6 +300,16 @@ Open:
 - hyperdrive reads a head only when all of it has arrived, and llhttp
   refuses as soon as it can: a differential test compares only the
   requests both finish.
+- A `timeout` around a blocking `recvFrom` can lose the datagram it
+  has just taken from the kernel: put only the wait for readability
+  under the timeout (the driver's `recvWithin`, 3d-iii).
+- A differential's matcher of known differences can hide a bug: hold
+  each to the narrowest condition, give each an expected-verdict test,
+  and check with core mutants that the comparison (not only the unit
+  tests) catches them. A random counterexample must print the whole
+  scenario, not only the failing step, or it cannot be replayed.
+- A difference explained by belief is not explained: replay it before
+  dropping a matcher (the 3d audit's "seen once", which was known 4).
 - The intermittent hang of hyperdrive-tls-tests (threads
   `BlockedOnBlackHole`) was a GHC 9.10 RTS bug; it does not happen on
   9.14.1, which the project uses since 271d0a7.
@@ -300,7 +338,10 @@ Open:
   `scripts/differential-llhttp`, `scripts/differential-nghttp2`,
   `scripts/differential-ngtcp2`, `scripts/differential-http1`;
   `scripts/interop-aioquic [--mutants]`. `*_SURVEY=N` in front of a
-  differential lists every kind of difference.
+  differential lists every kind of difference (the stream survey runs
+  N/10 scenarios); `NGTCP2_STREAM_SCENARIO='Scenario {...}'
+  scripts/differential-ngtcp2` replays one stream scenario step by
+  step.
 - `scripts/http2-core-repl [FILE.ghci]`: GHCi on the HTTP/2 core with
   StreamTests' harness in scope.
 - QUIC flow checks: `nix develop -c runghc -ispike/quic-flows
