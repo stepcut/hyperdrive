@@ -66,6 +66,7 @@ test-suite hyperdrive-semantics-tests
                     MessageTests
                     PriorityTests
                     ReviewTests
+                    ThirdReviewTests
                     SafePathTests
                     SecurityTests
                     StructuredFieldTests

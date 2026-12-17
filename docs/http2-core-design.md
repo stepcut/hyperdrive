@@ -477,9 +477,9 @@ names and values already separated.
   connection's own security is `contextSecure` either way. All nine
   implementations surveyed accept `https` over cleartext; only nghttpx
   can refuse it, with an option that is off by default.
-- Whitespace around a field value is removed, as HTTP/1.1 removes it,
-  rather than making the request malformed (decided 2026-11-25 after
-  the survey): RFC 9113 Section 8.2.1 says "A field value MUST NOT
+- Whitespace around a field value is removed rather than making the
+  request malformed (decided 2026-11-25 after the survey; its reason
+  restated 2026-12-17, below): RFC 9113 Section 8.2.1 says "A field value MUST NOT
   start or end with an ASCII whitespace character" and calls such a
   message malformed, but of nine implementations only h2o refuses it
   (Go, warp, nginx, Rust's h2 and Envoy pass it through, mod_http2
@@ -488,6 +488,19 @@ names and values already separated.
   at Lyft (Envoy issue 23266). A known deviation, recorded in duvet as
   an exception with this reason. NUL, CR, LF and other control
   characters remain malformed.
+  The third independent review (2026-12-17) found the first reason
+  given, "as HTTP/1.1 removes it", unsound: RFC 9110 Section 5.5 asks
+  for the removal only where a version of HTTP allows the whitespace,
+  and RFC 9113 does not. For HTTP/2 the reason is the survey and
+  Envoy's experience alone. For HTTP/3, which shares this mapping,
+  stripping is no deviation: RFC 9114 has no whitespace rule (Section
+  4.1.2 and 10.3 make only invalid characters malformed, and SP and
+  HTAB are valid), so RFC 9110 Section 5.5's "MUST exclude such
+  whitespace" applies. Of eight HTTP/3 implementations surveyed on
+  2026-12-17 (versions in `~/src/quic-survey`) none refuses it:
+  haproxy strips it (in HTTP/2 too), nghttp3 drops the field, and
+  quiche, quic-go, neqo, hyperium's h3, lsquic and Kazu Yamamoto's
+  http3 pass it through. The user decided to keep stripping for both.
 - Malformed (D10's case 2: RST_STREAM PROTOCOL_ERROR): what Section 8
   calls malformed. A field name that is not a token, has upper case or
   a colon; a value with NUL, CR, LF or another character outside

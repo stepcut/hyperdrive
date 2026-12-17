@@ -43,7 +43,7 @@ REASONS = {
     "unused-permission":  "A permission hyperdrive does not use: it does not cache responses.",
     "no-push":      "Applies to sending server push, which hyperdrive does not do (docs/http2-core-design.md, D7).",
     "no-client-certs": "Applies to requesting client certificates, which hyperdrive does not do (docs/tls-design.md, T2); a renegotiation is refused with a fatal alert in any case.",
-    "ws-stripped":  "Deliberately not followed: whitespace around a field value is removed, as HTTP/1.1 removes it, rather than making the message malformed. Of nine implementations surveyed only h2o refuses it, and enforcing it broke real deployments (docs/http2-core-design.md, D11).",
+    "ws-stripped":  "Deliberately not followed: whitespace around a field value is removed rather than making the message malformed. Of nine HTTP/2 implementations surveyed only h2o refuses it, and when nghttp2 began to enforce it Envoy turned the check off after failures in deployment (Envoy issue 23266; docs/http2-core-design.md, D11).",
 }
 
 # subject patterns, in priority order

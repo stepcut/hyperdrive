@@ -7,7 +7,7 @@ quote = '''
 character (ASCII SP or HTAB, 0x20 or 0x09).
 '''
 reason = '''
-Deliberately not followed: whitespace around a field value is removed, as HTTP/1.1 removes it, rather than making the message malformed. Of nine implementations surveyed only h2o refuses it, and enforcing it broke real deployments (docs/http2-core-design.md, D11).
+Deliberately not followed: whitespace around a field value is removed rather than making the message malformed. Of nine HTTP/2 implementations surveyed only h2o refuses it, and when nghttp2 began to enforce it Envoy turned the check off after failures in deployment (Envoy issue 23266; docs/http2-core-design.md, D11).
 '''
 
 [[exception]]

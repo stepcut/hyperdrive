@@ -1,9 +1,11 @@
 {-# LANGUAGE OverloadedStrings, PatternSynonyms #-}
 -- | Requests and responses as the field lists of HTTP/2 and HTTP/3:
 -- control data in pseudo-header fields (RFC 9113, Section 8.3; RFC
--- 9114, Section 4.3, which repeats it), the field validity rules of RFC
--- 9113 Section 8.2, and the mapping to and from 'Request' and
--- 'Response' (docs/http2-core-design.md, D11).
+-- 9114, Section 4.3, which follows it with differences of its own: its
+-- rules on @:authority@ and @Host@, and @:path@ as path-absolute), the
+-- field validity rules of RFC 9113 Section 8.2, and the mapping to and
+-- from 'Request' and 'Response' (docs/http2-core-design.md, D11). One
+-- mapping serves both protocols.
 --
 -- A request that breaks a rule is either malformed (RFC 9113 Section
 -- 8.1.1: the stream is reset with PROTOCOL_ERROR) or well formed but
@@ -69,7 +71,7 @@ data Malformation
   | TENotTrailers                      -- ^ Section 8.2.2
   | HostDiffersFromAuthority           -- ^ Section 8.3.1 (D11)
   | PseudoHeaderInTrailers !ByteString -- ^ Section 8.1
-  | FramingFieldInTrailers !ByteString -- ^ refused as HTTP/1.1 refuses it
+  | FramingFieldInTrailers !ByteString -- ^ our policy, as our HTTP/1.1 parser's: the RFCs forbid only sending it
   deriving (Eq, Show)
 
 -- | Why a well-formed request is refused, as HTTP/1.1 would refuse it.
@@ -121,13 +123,26 @@ validName n = isToken n && not (B.any (\w -> w >= 0x41 && w <= 0x5A) n)
 validValue :: ByteString -> Bool
 validValue = B.all (\w -> isFieldVChar w || w == 0x20 || w == 0x09)
 
--- | Whitespace around a regular field's value is removed, as HTTP/1.1
--- removes it, rather than making the message malformed as RFC 9113
--- Section 8.2.1 says ("A field value MUST NOT start or end with an
--- ASCII whitespace character"): of nine implementations surveyed only
--- h2o refuses it, and enforcing it broke real deployments
--- (docs/http2-core-design.md, D11). A pseudo-header field's value is
--- not stripped: whitespace makes it invalid by its own syntax.
+-- | Whitespace around a regular field's value is removed, for both
+-- protocols (docs/http2-core-design.md, D11, revisited 2026-12-17 after
+-- the third independent review):
+--
+-- * HTTP/2: a recorded deviation. RFC 9113 Section 8.2.1 makes such a
+--   message malformed ("A field value MUST NOT start or end with an
+--   ASCII whitespace character"); of nine implementations surveyed only
+--   h2o refuses it, and when nghttp2 began to enforce it Envoy turned the
+--   check off after failures in deployment (Envoy issue 23266).
+-- * HTTP/3: RFC 9114 has no such rule, only "invalid characters", and SP
+--   and HTAB are valid; RFC 9110 Section 5.5 then asks for the removal,
+--   below. Of eight HTTP/3 implementations surveyed none refuses it.
+--
+-- A pseudo-header field's value is not stripped: whitespace makes it
+-- invalid by its own syntax.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9110#section-5.5
+-- # When a specific version of HTTP allows such whitespace to appear in a
+-- # message, a field parsing implementation MUST exclude such whitespace
+-- # prior to evaluating the field value.
 stripWhitespace :: ByteString -> ByteString
 stripWhitespace = B.dropWhileEnd ws . B.dropWhile ws
   where ws w = w == 0x20 || w == 0x09
@@ -406,9 +421,12 @@ finish method target parts = do
 -- # response as malformed (Section 8.1.1).
 
 -- | A request's trailer section from its field list. @Content-Length@
--- and @Transfer-Encoding@ are refused, as HTTP/1.1 refuses them (the
--- second is also connection-specific); @TE@ is connection-specific
--- here, the exception being for a request's header section.
+-- and @Transfer-Encoding@ make it malformed, as our HTTP/1.1 parser
+-- refuses them in a trailer section (the second is also
+-- connection-specific). That is this server's policy: RFC 9110 Section
+-- 6.5.1 and RFC 9112 Section 7.1.2 forbid only sending them. @TE@ is
+-- connection-specific here, the exception being for a request's header
+-- section.
 trailersFromFields :: [(ByteString, ByteString)] -> Either Malformation Fields
 trailersFromFields list = fieldsFromList <$> traverse one list
   where

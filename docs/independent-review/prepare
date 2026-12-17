@@ -13,8 +13,9 @@ out=$1
 mkdir -p "$out"
 here="$repo/docs/independent-review"
 
-python3 "$repo/scripts/extract-api" "$repo"/hyperdrive-semantics/src/Hyperdrive/Semantics/*.hs > "$out/API.md"
-for n in 9110 9112 3986 5952; do
+python3 "$repo/scripts/extract-api" "$repo"/hyperdrive-semantics/src/Hyperdrive/Semantics/*.hs \
+  "$repo"/hyperdrive-schedule/src/Hyperdrive/Priority.hs > "$out/API.md"
+for n in 9110 9112 3986 5952 9113 9114 9651 9218; do
   cp "$repo/.duvet/specifications/www.rfc-editor.org/rfc/rfc$n.txt" "$out/"
 done
 for n in 1123 952; do
@@ -31,7 +32,7 @@ cd "\$(dirname "\$0")"
 REPO=$repo
 nix develop "\$REPO" -c ghc -fno-code -Wall -Wno-unused-imports \\
   -package-db "\$REPO/dist-newstyle/packagedb/ghc-\$(nix develop "\$REPO" -c ghc --numeric-version 2>/dev/null)" \\
-  -package hyperdrive-semantics -package bytestring -package containers \\
+  -package hyperdrive-semantics -package hyperdrive-schedule -package bytestring -package containers \\
   ReviewTests.hs 2>&1 | grep -v "^warning: Git tree"
 CHECK
 chmod +x "$out/check.sh"

@@ -57,7 +57,8 @@ data TargetContext = TargetContext
 -- | Which registered names a server accepts in a request's @Host@ and
 -- target authority (docs/design-notes.md, P8 and P10). A name refused
 -- is answered with 400 (Bad Request). IP addresses are always
--- accepted, and IPvFuture never is (P3).
+-- accepted, and IPvFuture never is (P3): 'hostAllowed' passes it, and
+-- its callers refuse it with a reason of their own.
 data HostNames
   = AnyRegName
     -- ^ any registered name RFC 3986 allows

@@ -23,6 +23,7 @@ import IndependentTests (independentTests)
 import MessageTests (messageTests)
 import PriorityTests (priorityTests)
 import ReviewTests (reviewTests)
+import ThirdReviewTests (thirdReviewTests)
 import SafePathTests (safePathTests)
 import SecurityTests (securityTests)
 import StructuredFieldTests (structuredFieldTests)
@@ -72,6 +73,8 @@ main = do
       [ testProperty d (once b) | (d, b) <- independentTests ]
   , testGroup "Second independent review"
       [ testProperty d (once b) | (d, b) <- reviewTests ]
+  , testGroup "Third independent review (2026-12-17)"
+      [ testProperty d (once b) | (d, b) <- thirdReviewTests ]
   ]
 
 ------------------------------------------------------------------------------

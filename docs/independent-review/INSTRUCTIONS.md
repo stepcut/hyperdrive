@@ -17,7 +17,9 @@ Only the files in this directory:
   appear in export lists (some unexported helper signatures appear too).
 - `rfc9110.txt` (HTTP Semantics), `rfc9112.txt` (HTTP/1.1),
   `rfc3986.txt` (URI syntax), `rfc5952.txt` (IPv6 text form),
-  `rfc1123.txt` and `rfc952.txt` (host names).
+  `rfc1123.txt` and `rfc952.txt` (host names), `rfc9113.txt` (HTTP/2),
+  `rfc9114.txt` (HTTP/3), `rfc9651.txt` (Structured Field Values) and
+  `rfc9218.txt` (Extensible Priorities).
 
 You may fetch other RFCs as plain text from https://www.rfc-editor.org/
 if one of these cites something you need. Do not read anything else on
@@ -29,21 +31,32 @@ than looking further.
 
 ## Scope
 
-An earlier review covered methods, status codes, URI parsing, targets and
-SafePath. Concentrate on what has been added since:
+Two earlier reviews covered methods, status codes, URI parsing, targets,
+SafePath, `Message.hs`, `FieldSyntax.hs`, `Field.hs` and host comparison
+and rendering in `URI.hs`. Concentrate on what has been added or changed
+since:
 
-1. `Message.hs`: Request and Response (RFC 9110 Section 6), including what
-   may and may not be part of a message, content, trailers, and the
-   handling of framing and connection fields (RFC 9110 Sections 6, 7.6,
-   8.6; RFC 9112 Sections 6 and 7).
-2. `FieldSyntax.hs`: lists, tokens, quoted strings, comments and
-   parameters (RFC 9110 Section 5.6), and `Field.hs`: field names and
-   values, combining field lines, and the handling of duplicate fields
-   and parameters (RFC 9110 Sections 5.1 to 5.5).
-3. Host comparison and rendering in `URI.hs`: `canonicalHost`,
-   `authorityKey`, `effectivePort`, `isDnsHostName`,
-   `isNumericLookalike`, `renderHost` and `renderAuthority` (RFC 9110
-   Sections 4.2 and 4.3, RFC 3986 Sections 3.2 and 6, RFC 5952, RFC 1123).
+1. `ControlData.hs`: requests and responses as HTTP/2 and HTTP/3 field
+   lists. Pseudo-header fields and control data (RFC 9113 Section 8.3,
+   RFC 9114 Section 4.3), field validity and malformed messages (RFC
+   9113 Sections 8.1.1 and 8.2, RFC 9114 Sections 4.1.2 and 4.2),
+   connection-specific fields, `:authority` against `Host`, CONNECT,
+   trailers, and which failures are malformations (a stream error) and
+   which are refusals answered with a status.
+2. `StructuredField.hs`: Structured Field Values (RFC 9651), its parsing
+   algorithms (Section 4.2) and serialization (Section 4.1), including
+   combining field lines, failure, and the limits on each type.
+3. `Priority.hs` (and `Priority` from `Hyperdrive.Priority`): the
+   `Priority` field and PRIORITY_UPDATE values of RFC 9218 (Sections 4
+   to 8): urgency and incremental, defaults, unknown and out-of-range
+   parameters, and what a field that does not parse means.
+4. `Target.hs`: `TargetContext`, `HostNames` and `hostAllowed`,
+   `connectTarget`, `validForMethod`, `normalizeEmptyPath` (RFC 9110
+   Sections 4.2, 7.1, 7.2 and 9.3.6; RFC 9112 Section 3.2 and 3.3),
+   and host-name syntax (RFC 1123, RFC 952, RFC 3986 Section 3.2.2).
+5. The handling of field names that
+   contain an underscore (`UnderscoreFields`), and anything else whose
+   documentation is new.
 
 Report problems you notice anywhere else too.
 

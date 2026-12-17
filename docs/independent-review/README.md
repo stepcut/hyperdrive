@@ -15,6 +15,10 @@ Reviews so far:
 - 2026-11-17, by a separate Claude Opus 5.5 agent:
   `hyperdrive-semantics/test/ReviewTests.hs` and `ReviewTests.notes.md`.
   `API-2026-11-17.md` is the API it saw.
+- 2026-12-17, by Fable, run as a separate agent:
+  `hyperdrive-semantics/test/ThirdReviewTests.hs` and
+  `ThirdReviewTests.notes.md`. `API-2026-12-17.md` is the API it saw;
+  the package added RFC 9113, 9114, 9651 and 9218.
 
 ## Running a review
 
