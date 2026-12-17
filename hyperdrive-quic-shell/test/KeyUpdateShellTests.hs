@@ -24,7 +24,7 @@ keyUpdateShellTests = testGroup "Key update between two shells (step 2, part 6)"
   , testProperty "a Key Phase bit changed in flight: a failed decryption, not an update" (once corruptedPhase)
   ]
 
--- | A side sends a PING every 200 ms (more than three PTOs, 165 ms),
+-- | A side sends a PING every 200 ms (more than three PTOs, 78 ms),
 -- forty times; the other only acknowledges, and from three quarters of
 -- its own limit its ACKs carry a PING.
 updates :: End -> Property

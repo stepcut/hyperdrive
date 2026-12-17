@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-16, after step 3 and the step 4 plan)
+# Handoff (updated 2026-12-17, after part 4a-i and the third semantics review)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -50,19 +50,19 @@ each is closed and pinned by an expected-verdict test (55535ba, 30
 tests). Nothing is resent yet: every test link is lossless, and loss is
 witnessed (a run with a lost packet fails as "loss").
 
-**Step 4 is planned, not started** (docs/quic-design.md, "Step 4: loss
-recovery", e4bc206). Fable reviewed it twice
-(`~/src/quic-survey/fable-step4-plan-review.md` and
-`fable-step4-plan-rereview.md`); the decisions both left were surveyed
-across nine stacks and all recommendations accepted by the user (the
-section's two "Decided by the user" lists). The user said not to start
-building yet: wait for their word.
+**Step 4 is under way** (docs/quic-design.md, "Step 4: loss recovery",
+planned in e4bc206 and reviewed twice by Fable). **Part 4a-i is built**
+(2026-12-17): `Recovery.hs` (RTT, loss detection, the PTO, A.4-A.11
+event for event), lost records in `spLost`, in-flight bookkeeping, the
+PTO from the estimate everywhere; RFC 9002 Appendix A as an oracle in
+the core's tests (`RecoveryModel.hs`, `RecoveryTests.hs`). Fable reviewed
+the build (`~/src/quic-survey/fable-step4a-i-review.md`); its C1, C2 and
+G1 were fixed. See the part's "As built" for every departure and every
+test the PTO moved. Next is 4a-ii.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 4: loss recovery,** as planned, in parts committed one by
-   one: 4a-i (`Recovery.hs`: RTT, loss detection, the PTO; lost records
-   kept in `spLost`; RFC 9002 Appendix A as a reference model in the
-   core's tests), 4a-ii (skipped packet numbers with `Entropy`, the
+   one: 4a-i (done), 4a-ii (skipped packet numbers with `Entropy`, the
    PING once a round trip, Retry), 4a-iii (the model beside each shell),
    4b (retransmission; CRYPTO as a `Stream.Send` per level), 4c
    (NewReno, pacing, the count backstop, `rAdvertised`), 4d (the
@@ -83,10 +83,10 @@ building yet: wait for their word.
   are from 2026-11-30, and about 20 commits since then added copies,
   holds and checks (timings: ask first).
 - The open performance items below.
-- A new blind review of `hyperdrive-semantics` against the RFCs
-  (`docs/independent-review/prepare`; the last was 2026-11-17, and the
-  API has changed since: `HostNames`, `UnderscoreFields`,
-  `TargetContext`'s new field).
+- The third blind review of `hyperdrive-semantics` (2026-12-17,
+  30e3975) left notes open: C5 to C7, A1 to A12, G1 to G6, and whether
+  the shared mapping meets RFC 9114's own `:authority`/`Host` and
+  `:path` rules (`ThirdReviewTests.notes.md`'s table).
 
 ## The process that has worked
 

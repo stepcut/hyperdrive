@@ -620,15 +620,17 @@ verdictFirst = ioProperty $ do
     .&&. counterexample (unlines ps) (null ps)
 
 -- | The client's first flight reaches the server, which answers; the
--- answer never reaches the client, which sends nothing more. The
--- server ends at its deadline, silently, and the shell frees its TLS
--- (a regression check: the shell frees TLS at every 'Closed').
+-- answer never reaches the client, and nothing the client sends after
+-- it reaches the server (from step 4 its PTO probes; it ends at its 5 s
+-- idle timeout). The server ends at its deadline, silently, and the
+-- shell frees its TLS (a regression check: the shell frees TLS at every
+-- 'Closed').
 stoppedClient :: Property
 stoppedClient = ioProperty $ do
-  l <- start defaultSetup { suHandshake = Just (milliseconds 10000) }
+  l <- start defaultSetup { suHandshake = Just (milliseconds 10000), suIdle = (0, 5000) }
   deliverAll l TheServer
   _ <- held l TheClient   -- lost
-  flush l
+  flushWith defaultFlush { fOrder = filter ((/= TheServer) . fst) } l
   so <- outputsOf l TheServer
   now <- linkNow l
   tls <- tlsHeld (lServer l)

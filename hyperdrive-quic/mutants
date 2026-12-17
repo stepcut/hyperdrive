@@ -409,8 +409,8 @@ why: the largest acknowledged grows with each ACK
 + , spLargestAcked = spLargestAcked sp } )
 
 why: the largest acknowledged only grows: an ACK of lower packets leaves it
-- Just (pn, _) -> Just $! maybe pn (max pn) (spLargestAcked sp)
-+ Just (pn, _) -> Just $! pn
+- largest' = Just $! maybe largest (max largest) (spLargestAcked sp)
++ largest' = Just $! largest
 
 why: everything up to the floor is a duplicate, the floor included
 - | maybe False (pn <=) (spFloor sp) = Duplicate
@@ -473,8 +473,8 @@ why: Initial and Handshake ACKs carry no delay
 + in Just (Ack largest delay rs Nothing)
 
 why: an ACK of the largest packet sent is fine; one above it is not
-- (_, largest) : _ | largest >= spNext sp -> Left (AcknowledgedUnsent largest)
-+ (_, largest) : _ | largest > spNext sp -> Left (AcknowledgedUnsent largest)
+- _ | largest >= spNext sp -> Left (AcknowledgedUnsent largest)
++ _ | largest > spNext sp -> Left (AcknowledgedUnsent largest)
 
 why: a range includes its lowest packet number
 - let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (< lo)
@@ -865,13 +865,13 @@ why: closing frees every key (review G7)
 + pure ()
 
 why: datagram octets are counted for the amplification limit (RFC 9000 Section 8.1)
-- DatagramArrived _ n -> modify (\c -> c { cReceived = cReceived c + n, cEntryDatagram = False })
-+ DatagramArrived _ _ -> modify (\c -> c { cEntryDatagram = False })
+- modify (\c -> c { cReceived = cReceived c + n, cEntryDatagram = False })
++ modify (\c -> c { cEntryDatagram = False })
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: after a Retry the ClientHello goes again from offset 0 (RFC 9000 Section 17.2.5.3)
-- , cInitial = S.cryptoResend (cClientHello c') (cInitial c') }
+- , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (spaceOf InitialSpace c')) (cSpaces c') }
 + }
 
 why: a client keeps the ClientHello it sent, for a Retry (review E5)
@@ -951,8 +951,8 @@ why: an ACK goes when it is due
 + ack = if True
 
 why: HANDSHAKE_DONE is ack-eliciting (RFC 9002 Section 2)
-- eliciting = done || ping || not (B.null cryptoBytes)
-+ eliciting = ping || not (B.null cryptoBytes)
+- owedEliciting = done || ping || not (B.null cryptoBytes)
++ owedEliciting = ping || not (B.null cryptoBytes)
 
 why: at least 4 - pnLen octets of frames, for the sample (RFC 9001 Section 5.4.2; review E3)
 - let payload = B.replicate (4 - pnLen - B.length frames) 0 <> frames
@@ -989,8 +989,8 @@ why: a send's key actions follow its Transmit, which may hold an Initial sealed 
 + (sent, keyActions) <- (\d -> (d, [])) <$> datagrams []
 
 why: a Probe's PING makes its packet ack-eliciting
-- eliciting = done || ping || not (B.null cryptoBytes)
-+ eliciting = done || not (B.null cryptoBytes)
+- owedEliciting = done || ping || not (B.null cryptoBytes)
++ owedEliciting = done || not (B.null cryptoBytes)
 
 why: a Probe's PING goes at the highest level with keys (as quinn's ping)
 - l : _ -> Just l
@@ -1085,12 +1085,8 @@ why: closing and draining last three PTOs (RFC 9000 Section 10.2)
 + threePto c = let Duration d = pto c in Duration d
 
 why: once confirmed, the PTO adds the peer's max_ack_delay (RFC 9002 Section 6.2.1)
-- | cState c == Confirmed = milliseconds (maybe 25 tpMaxAckDelay (cPeerParams c))
-+ | False = milliseconds (maybe 25 tpMaxAckDelay (cPeerParams c))
-
-why: the PTO is at least kGranularity (RFC 9002 Section 6.2.1)
-- in Duration (rtt + max (4 * (rtt `div` 2)) granularity + ackDelay)
-+ in Duration (rtt + 4 * (rtt `div` 2) + ackDelay)
+- pto c = R.ptoPeriod (if cState c == Confirmed then peerMaxAckDelay c else Duration 0) (cRecovery c)
++ pto c = R.ptoPeriod (if False then peerMaxAckDelay c else Duration 0) (cRecovery c)
 
 why: the end comes at, not after, its time
 - st | st == Closing || st == Draining, Just e <- cEnd c, now >= e ->
@@ -1174,33 +1170,21 @@ why: below the bound is strictly below
 
 file: src/Hyperdrive/QUIC/Space.hs
 
-why: only the newest 1000 packets whose ACK nothing acts on are tracked (Q9)
-- Just (oldest, rest) | Set.size queued > maxForgettable -> (rest, M.delete oldest sent)
-+ Just (oldest, rest) | False -> (rest, M.delete oldest sent)
+why: only the newest 1000 packets not in flight are tracked (Q9)
+- Just (oldest, rest) | Set.size queued > maxForgettable -> sp { spForgettable = rest, spSent = M.delete oldest (spSent sp) }
++ Just (oldest, rest) | False -> sp { spForgettable = rest, spSent = M.delete oldest (spSent sp) }
 
 why: exactly 1000 are kept
-- Just (oldest, rest) | Set.size queued > maxForgettable -> (rest, M.delete oldest sent)
-+ Just (oldest, rest) | Set.size queued >= maxForgettable -> (rest, M.delete oldest sent)
+- Just (oldest, rest) | Set.size queued > maxForgettable -> sp { spForgettable = rest, spSent = M.delete oldest (spSent sp) }
++ Just (oldest, rest) | Set.size queued >= maxForgettable -> sp { spForgettable = rest, spSent = M.delete oldest (spSent sp) }
 
 why: the limit is 1000 (Q9)
 - maxForgettable = 1000
 + maxForgettable = 2000
 
-why: packets with stream data or a reset are never forgotten
-- queued = if any actedOnAtAck carried then spForgettable sp else Set.insert pn (spForgettable sp)
-+ queued = Set.insert pn (spForgettable sp)
-
-why: packets of control frames or PINGs are forgotten too (the 3c audit, finding 1)
-- queued = if any actedOnAtAck carried then spForgettable sp else Set.insert pn (spForgettable sp)
-+ queued = if eliciting then spForgettable sp else Set.insert pn (spForgettable sp)
-
-why: a packet with stream data is kept, or the stream's end is lost
-- CarriedStream {} -> True
-+ CarriedStream {} -> False
-
-why: a packet with a RESET_STREAM is kept, or the reset's ACK is lost
-- CarriedReset {}  -> True
-+ CarriedReset {}  -> False
+why: a packet in flight is never forgotten, or its bytes leave flight by no event (step 4, R C4)
+- in pn `seq` forgettable (if eliciting then Nothing else Just pn) counted { spNext = pn + 1, spSent = sent }
++ in pn `seq` forgettable (Just pn) counted { spNext = pn + 1, spSent = sent }
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -1403,8 +1387,8 @@ why: a packet in the step at the deadline processed (the timers are checked firs
 +       if False then when (isPacket input) (emit (Dropped AfterClose)) else do
 
 why: the Deadline output without the handshake's deadline (part 5)
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c]
-+ | otherwise = [ackAt, idleAt c, cPreviousUntil c]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c)]
++ | otherwise = [ackAt, idleAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c)]
 
 why: a client's CONNECTION_CLOSE in an Initial dropped as forgeable (part 5, question 4: acted on, as every surveyed server does)
 -       Left (PeerClosed reason) -> enterDraining reason
@@ -1519,8 +1503,8 @@ why: a second update does not re-arm the previous keys' timer (part 6 review 7)
 + , cPreviousUntil = Just (fromMaybe (addDuration now (threePto c')) (cPreviousUntil c'))
 
 why: the previous keys' timer not in the Deadline (part 6)
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c]
-+ | otherwise = [ackAt, idleAt c, handshakeAt c]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c)]
++ | otherwise = [ackAt, idleAt c, handshakeAt c, fst <$> R.lossTimer (cRecovery c)]
 
 why: the peer's update leaves the acknowledgement of our previous generation standing (part 6)
 - , cPhaseAcked = if K.writeGeneration keys' /= K.writeGeneration (cKeys c') then Nothing else cPhaseAcked c' }
@@ -1543,20 +1527,20 @@ why: an acknowledgement of any generation allows the next update (RFC 9001 Secti
 + any (\p -> isJust (S.sentKeyGen p)) acked
 
 why: an ACK under old keys of a packet under newer ones accepted (RFC 9001 Section 6.2, MAY; Q4)
-- | Just g <- carrying, any (\p -> maybe False (> g) (S.sentKeyGen p)) acked ->
-+ | Just g <- carrying, False, any (\p -> maybe False (> g) (S.sentKeyGen p)) acked ->
+- , Just g <- carrying, any (\p -> maybe False (> g) (S.sentKeyGen p)) acked ->
++ , Just g <- carrying, False, any (\p -> maybe False (> g) (S.sentKeyGen p)) acked ->
 
 why: an ACK of a packet under the same keys taken as under newer ones (part 6 review 4: strict)
 - maybe False (> g) (S.sentKeyGen p)
 + maybe False (>= g) (S.sentKeyGen p)
 
 why: acknowledged packets compared with the current read keys, not the carrying packet's (part 6)
-- | Just g <- carrying, any
-+ | Just _ <- carrying, let g = K.generationOf K.Current (cKeys c), any
+- , Just g <- carrying, any
++ , Just _ <- carrying, let g = K.generationOf K.Current (cKeys c), any
 
 why: sent packets record generation 0 (part 6)
-- (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) carried sp')
-+ (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just 0 else Nothing) carried sp')
+- (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp')
++ (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just 0 else Nothing) size carried sp')
 
 file: src/Hyperdrive/QUIC/Connection/Types.hs
 
@@ -1875,8 +1859,8 @@ why: a stream answered stays waiting, and every later ACK answers it again (R12)
 + c' = c
 
 why: acknowledgements not given to the streams
-- in Right (streamsAcked acked (setSpace lvl sp c) { cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
-+ in Right ((setSpace lvl sp c) { cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }, [])
+- in Right (streamsAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
++ in Right (c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }, [])
 
 why: the connection's limit ignored (RFC 9000 Section 4.1)
 - could = min (St.sendAvailable s) credit
@@ -2522,3 +2506,333 @@ why: an empty STREAM frame without a fin moves nothing, past a final size as any
 why: a RESET_STREAM past a final size and the connection's window is the window's error
 - Left St.FinalSize | Left stop <- flowReceived 0x04 (beyond size r) c -> Left stop
 + Left St.FinalSize | False, Left stop <- flowReceived 0x04 (beyond size r) c -> Left stop
+
+# Step 4, part 4a-i: loss detection and the PTO (2026-12-17)
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: kPacketThreshold is 3 (RFC 9002 Section 6.1.1)
+- packetThreshold = 3
++ packetThreshold = 4
+
+why: kGranularity is 1 ms (RFC 9002 Section 6.1.2)
+- granularity = milliseconds 1
++ granularity = milliseconds 2
+
+why: kTimeThreshold is 9/8 (RFC 9002 Section 6.1.2)
+- timeThreshold (Duration d) = Duration (clamp (toInteger d * 9 `div` 8))
++ timeThreshold (Duration d) = Duration (clamp (toInteger d * 8 `div` 8))
+
+why: the initial RTT variation is half the initial RTT (A.4)
+- { rLatest = Duration 0, rSmoothed = Duration initial, rVar = Duration (initial `div` 2), rMin = Duration 0
++ { rLatest = Duration 0, rSmoothed = Duration initial, rVar = Duration initial, rMin = Duration 0
+
+why: a packet not in flight sets no timer (A.5)
+- | not inFlight = r
++ | False = r
+
+why: only an ack-eliciting packet is the last ack-eliciting packet (A.5)
+- | otherwise = setTimer ctx now sps (if elicits then r { rLastEliciting = setIn k (Just now) (rLastEliciting r) } else r)
++ | otherwise = setTimer ctx now sps (r { rLastEliciting = setIn k (Just now) (rLastEliciting r) })
+
+why: an ACK that newly acknowledges nothing does nothing more (A.7)
+- if null newly then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r) else do
++ if False then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r) else do
+
+why: a sample only when the largest acknowledged is newly acknowledged (RFC 9002 Section 5.1)
+- p : _ | sentNumber p == largest, any sentAckEliciting newly -> updateRtt ctx now (since now (sentAt p)) delay r
++ p : _ | any sentAckEliciting newly -> updateRtt ctx now (since now (sentAt p)) delay r
+
+why: a sample only when a newly acknowledged packet was ack-eliciting (RFC 9002 Section 5.1)
+- p : _ | sentNumber p == largest, any sentAckEliciting newly -> updateRtt ctx now (since now (sentAt p)) delay r
++ p : _ | sentNumber p == largest -> updateRtt ctx now (since now (sentAt p)) delay r
+
+why: a client unsure of its validation keeps its PTO backoff (RFC 9002 Section 6.2.1)
+- r3 = if ctxPeerValidated ctx then r2 { rPtoCount = 0 } else r2
++ r3 = r2 { rPtoCount = 0 }
+
+why: the first sample's variation is half of it (RFC 9002 Section 5.3)
+- Nothing -> r { rLatest = latest, rMin = latest, rSmoothed = latest, rVar = Duration (l `div` 2), rFirst = Just now }
++ Nothing -> r { rLatest = latest, rMin = latest, rSmoothed = latest, rVar = latest, rFirst = Just now }
+
+why: min_rtt is the least sample (RFC 9002 Section 5.2)
+- let Duration mn = min (rMin r) latest
++ let Duration mn = rMin r
+
+why: the ACK delay is capped at max_ack_delay only once confirmed (RFC 9002 Section 5.3)
+- Duration d = if ctxConfirmed ctx then min delay (ctxMaxAckDelay ctx) else delay
++ Duration d = min delay (ctxMaxAckDelay ctx)
+
+why: once confirmed, the ACK delay is capped at max_ack_delay (RFC 9002 Section 5.3)
+- Duration d = if ctxConfirmed ctx then min delay (ctxMaxAckDelay ctx) else delay
++ Duration d = delay
+
+why: the delay is not subtracted below min_rtt (RFC 9002 Section 5.3)
+- adjusted = if toInteger l >= toInteger mn + toInteger d then l - d else l
++ adjusted = if toInteger l >= toInteger d then l - d else l
+
+why: rttvar's weight is 3/4 (RFC 9002 Section 5.3)
+- var' = clamp ((3 * toInteger var + abs (toInteger sm - toInteger adjusted)) `div` 4)
++ var' = clamp ((2 * toInteger var + abs (toInteger sm - toInteger adjusted)) `div` 4)
+
+why: smoothed_rtt's weight is 7/8 (RFC 9002 Section 5.3)
+- sm' = clamp ((7 * toInteger sm + toInteger adjusted) `div` 8)
++ sm' = clamp ((6 * toInteger sm + toInteger adjusted) `div` 8)
+
+why: the loss delay is at least kGranularity (RFC 9002 Section 6.1.2)
+- let delay = max granularity (timeThreshold (max (rLatest r) (rSmoothed r)))
++ let delay = timeThreshold (max (rLatest r) (rSmoothed r))
+
+why: the loss delay is from the larger of latest_rtt and smoothed_rtt (RFC 9002 Section 6.1.2)
+- let delay = max granularity (timeThreshold (max (rLatest r) (rSmoothed r)))
++ let delay = max granularity (timeThreshold (rSmoothed r))
+
+why: sent exactly the loss delay ago is lost (A.10: time_sent <= lost_send_time)
+- lostBy p = addDuration (sentAt p) delay <= now || largest >= sentNumber p + packetThreshold
++ lostBy p = addDuration (sentAt p) delay < now || largest >= sentNumber p + packetThreshold
+
+why: exactly kPacketThreshold below the largest is lost (A.10)
+- lostBy p = addDuration (sentAt p) delay <= now || largest >= sentNumber p + packetThreshold
++ lostBy p = addDuration (sentAt p) delay <= now || largest > sentNumber p + packetThreshold
+
+why: the loss time is the earliest (A.10)
+- _ -> Just $! minimum [ addDuration (sentAt p) delay | p <- waiting ]
++ _ -> Just $! maximum [ addDuration (sentAt p) delay | p <- waiting ]
+
+why: the timer fires at its time, not after it
+- Just (t, _) | t <= now -> case earliestLoss r of
++ Just (t, _) | t < now -> case earliestLoss r of
+
+why: each PTO doubles the next (RFC 9002 Section 6.2.1)
+- let r' = r { rPtoCount = rPtoCount r + 1 }
++ let r' = r { rPtoCount = rPtoCount r }
+
+why: the anti-deadlock probe is a Handshake packet with Handshake keys (RFC 9002 Section 6.2.2.1)
+- | not (anyEliciting sps) = AntiDeadlockFired (if ctxHandshakeKeys ctx then HandshakeSpace else InitialSpace)
++ | not (anyEliciting sps) = AntiDeadlockFired InitialSpace
+
+why: no probe of Application Data before confirmation (RFC 9002 Section 6.2.1)
+- , k /= ApplicationSpace || ctxConfirmed ctx ]
++ ]
+
+why: a server held by the limit sets its timer again when a datagram arrives (A.6)
+- | not (rBlocked r) = (NotDue, sps, r)
++ | True = (NotDue, sps, r)
+
+why: a passed timer fires when the datagram unblocks the server (A.6)
+- Just (t, _) | t < now -> onTimeout ctx now sps r'
++ Just (t, _) | False -> onTimeout ctx now sps r'
+
+why: discarding keys resets the PTO count (A.11)
+- setTimer ctx now sps r { rLossTime = setIn k Nothing (rLossTime r), rLastEliciting = setIn k Nothing (rLastEliciting r), rPtoCount = 0 }
++ setTimer ctx now sps r { rLossTime = setIn k Nothing (rLossTime r), rLastEliciting = setIn k Nothing (rLastEliciting r) }
+
+why: discarding keys resets the space's loss time (A.11)
+- setTimer ctx now sps r { rLossTime = setIn k Nothing (rLossTime r), rLastEliciting = setIn k Nothing (rLastEliciting r), rPtoCount = 0 }
++ setTimer ctx now sps r { rLastEliciting = setIn k Nothing (rLastEliciting r), rPtoCount = 0 }
+
+why: the earliest loss time wins, the first space on a tie (A.8)
+- ts -> Just (foldr1 (\a b -> if fst b < fst a then b else a) ts)
++ ts -> Just (foldr1 (\a b -> if fst b <= fst a then b else a) ts)
+
+why: the earliest loss time wins (A.8)
+- ts -> Just (foldr1 (\a b -> if fst b < fst a then b else a) ts)
++ ts -> Just (foldr1 (\a b -> if fst b > fst a then b else a) ts)
+
+why: the anti-deadlock timer is for a Handshake packet with Handshake keys (A.8)
+- | not (anyEliciting sps) = Just (addDuration now base, if ctxHandshakeKeys ctx then HandshakeSpace else InitialSpace)
++ | not (anyEliciting sps) = Just (addDuration now base, InitialSpace)
+
+why: the anti-deadlock timer runs from now (A.8)
+- | not (anyEliciting sps) = Just (addDuration now base, if ctxHandshakeKeys ctx then HandshakeSpace else InitialSpace)
++ | not (anyEliciting sps) = Just (addDuration now (Duration 0), if ctxHandshakeKeys ctx then HandshakeSpace else InitialSpace)
+
+why: the PTO backs off (RFC 9002 Section 6.2.1)
+- base = backedOff (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity))
++ base = plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity)
+
+why: the PTO's variation term is four times rttvar (RFC 9002 Section 6.2.1)
+- base = backedOff (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity))
++ base = backedOff (plusDuration (rSmoothed r) (max (times 2 (rVar r)) granularity))
+
+why: the PTO is at least kGranularity (RFC 9002 Section 6.2.1)
+- base = backedOff (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity))
++ base = backedOff (plusDuration (rSmoothed r) (times 4 (rVar r)))
+
+why: no PTO for Application Data before confirmation (RFC 9002 Section 6.2.1)
+- | k == ApplicationSpace, not (ctxConfirmed ctx) = best
++ | False = best
+
+why: Application Data's PTO adds max_ack_delay (RFC 9002 Section 6.2.1)
+- let duration = if k == ApplicationSpace then plusDuration base (backedOff (ctxMaxAckDelay ctx)) else base
++ let duration = base
+
+why: max_ack_delay backs off with the rest (A.8)
+- let duration = if k == ApplicationSpace then plusDuration base (backedOff (ctxMaxAckDelay ctx)) else base
++ let duration = if k == ApplicationSpace then plusDuration base (ctxMaxAckDelay ctx) else base
+
+why: the earliest PTO wins, the first space on a tie (A.8)
+- Just (b, _) | b <= t -> best
++ Just (b, _) | b < t -> best
+
+why: a validated peer with nothing in flight needs no timer (A.8)
+- | not (anyEliciting sps) && ctxPeerValidated ctx -> r { rTimer = Nothing, rBlocked = False }
++ | not (anyEliciting sps) -> r { rTimer = Nothing, rBlocked = False }
+
+why: no PTO while the limit leaves no room for its probe (RFC 9002 Section 6.2.2.1)
+- | not (ctxCanProbe ctx k) -> r { rTimer = Nothing, rBlocked = True }
++ | False -> r { rTimer = Nothing, rBlocked = True }
+
+why: the PTO period is at least kGranularity (RFC 9002 Section 6.2.1)
+- ptoPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity)) ackDelay
++ ptoPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (times 4 (rVar r))) ackDelay
+
+why: the ACK Delay field is in microseconds (RFC 9000 Section 19.3)
+- decodeAckDelay scale field = Duration (clamp (toInteger field * 2 ^ min 64 scale * 1000))
++ decodeAckDelay scale field = Duration (clamp (toInteger field * 2 ^ min 64 scale * 100))
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: an ack-eliciting packet counts toward bytes in flight (RFC 9002 Section 2)
+- counted = if eliciting then sp { spInFlight = spInFlight sp + size, spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
++ counted = if False then sp { spInFlight = spInFlight sp + size, spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
+
+why: a padded packet is in flight (RFC 9002 Section 2)
+- in sp { spSent = M.insert pn p { sentSize = size, sentInFlight = True } (spSent sp)
++ in sp { spSent = M.insert pn p { sentSize = size } (spSent sp)
+
+why: a padded packet's bytes count toward bytes in flight, once
+- , spInFlight = spInFlight sp - before + size }
++ , spInFlight = spInFlight sp + size }
+
+why: a padded packet is not forgotten (step 4, R C4)
+- , spForgettable = Set.delete pn (spForgettable sp)
++ , spForgettable = spForgettable sp
+
+why: an ACK's own Largest Acknowledged, never sent, is a PROTOCOL_VIOLATION
+- _ | largest >= spNext sp -> Left (AcknowledgedUnsent largest)
++ _ | False -> Left (AcknowledgedUnsent largest)
+
+why: a late ACK reaches the lost packets kept (RFC 9000 Section 13.3)
+- late = M.unions [ inRange r (spLost sp) | r <- ranges ]
++ late = M.empty
+
+why: an acknowledged packet leaves flight
+- , spInFlight = spInFlight sp - sum (map sentSize ackedOut)
++ , spInFlight = spInFlight sp
+
+why: an acknowledged ack-eliciting packet is no longer ack-eliciting in flight
+- , spElicitingInFlight = spElicitingInFlight sp - length (filter sentAckEliciting ackedOut)
++ , spElicitingInFlight = spElicitingInFlight sp
+
+why: only what carried something is kept once lost
+- kept = M.union (spLost sp) (M.map (\p -> (now, p)) (M.filter (not . null . sentCarried) gone))
++ kept = M.union (spLost sp) (M.map (\p -> (now, p)) (M.filter (const False) gone))
+
+why: at most 256 lost packets' records (step 4, decided by the user, 1)
+- maxLost = 256
++ maxLost = 512
+
+why: the newest are kept
+- capped = if M.size kept > maxLost then M.drop (M.size kept - maxLost) kept else kept
++ capped = if M.size kept > maxLost then M.take maxLost kept else kept
+
+why: a lost packet leaves flight
+- , spInFlight = spInFlight sp - sum (map sentSize lostOut)
++ , spInFlight = spInFlight sp
+
+why: a lost ack-eliciting packet is no longer ack-eliciting in flight
+- , spElicitingInFlight = spElicitingInFlight sp - length (filter sentAckEliciting lostOut) }
++ , spElicitingInFlight = spElicitingInFlight sp }
+
+why: a lost record's lifetime ends exactly at its end
+- pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life > now) (spLost sp) }
++ pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life >= now) (spLost sp) }
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a Handshake ACK tells a client its address is validated (RFC 9002 A.8)
+- let c0 = if lvl == HandshakeSpace then c { cHandshakeAcked = True } else c
++ let c0 = c
+
+why: lost packets' records live three PTOs (step 4, decided by the user, 1)
+- lostLifetime c = let Duration d = R.ptoPeriod (peerMaxAckDelay c) (cRecovery c) in Duration (if d > maxBound `div` 3 then maxBound else 3 * d)
++ lostLifetime c = let Duration d = R.ptoPeriod (peerMaxAckDelay c) (cRecovery c) in Duration (if d > maxBound `div` 3 then maxBound else 2 * d)
+
+why: a server is the peer whose validation the client completes (A.8)
+- , R.ctxPeerValidated = cRole c == Server || cHandshakeAcked c || cState c == Confirmed
++ , R.ctxPeerValidated = cHandshakeAcked c || cState c == Confirmed
+
+why: a confirmed client's peer has validated it (A.8)
+- , R.ctxPeerValidated = cRole c == Server || cHandshakeAcked c || cState c == Confirmed
++ , R.ctxPeerValidated = cRole c == Server || cHandshakeAcked c
+
+why: the amplification limit judges each probe (R G9)
+- , R.ctxCanProbe = \lvl -> allowance c >= probeSize c lvl }
++ , R.ctxCanProbe = \_ -> True }
+
+why: an Initial probe is padded to 1200 (RFC 9000 Section 14.1)
+- | lvl == InitialSpace = maxDatagram
++ | lvl == InitialSpace = 600
+
+why: loss detection's timer fires
+- | st < Closing -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
++ | False -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
+
+why: two probe datagrams on a PTO (RFC 9002 Section 6.2.4)
+- R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = lvls })
++ R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 1, cProbeSpaces = lvls })
+
+why: one anti-deadlock probe (A.9)
+- R.AntiDeadlockFired lvl -> modify (\c' -> c' { cProbes = 1, cProbeSpaces = [lvl] })
++ R.AntiDeadlockFired lvl -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = [lvl] })
+
+why: a datagram can unblock a server (A.6)
+- when (st < Closing) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
++ when False $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
+
+why: loss detection's timer is among the deadlines
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c)]
++ | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c]
+
+why: discarding keys resets loss recovery's timer (A.11)
+- modify (\c' -> c' { cRecovery = R.onSpaceDiscarded (recoveryContext c') (cNow c') lvl (cSpaces c') (cRecovery c')
++ modify (\c' -> c' { cRecovery = cRecovery c'
+
+why: a late ACK acts on what the lost packet carried (RFC 9000 Section 13.3)
+- in Right (streamsAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
++ in Right (streamsAcked newly c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
+
+why: a padded packet's record is padded (R C5)
+- when padded $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
++ when False $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
+
+why: loss recovery is told a padded packet is in flight (A.5)
+- let inFlight = bEliciting b || (padded && bNumber b == bNumber lastB && bLevel b == bLevel lastB)
++ let inFlight = bEliciting b
+
+why: a probe's packet is ack-eliciting (RFC 9002 Section 6.2.4)
+- probePing = if probe && not owedEliciting then encodeFrame F.Ping else B.empty
++ probePing = B.empty
+
+why: a server's Initial probe only when it can be padded (RFC 9000 Section 14.1)
+- probe = probing && cryptoAllowed
++ probe = probing
+
+why: the ACK Delay is scaled by the peer's ack_delay_exponent (RFC 9000 Section 19.3)
+- scale = maybe 3 tpAckDelayExponent (cPeerParams c0)
++ scale = maybe 3 (const 3) (cPeerParams c0)
+
+why: the ACK Delay reaches the RTT estimate (RFC 9002 Section 5.3)
+- in case R.onAckReceived (recoveryContext c0) (cNow c0) lvl largest (R.decodeAckDelay scale delay) ranges
++ in case R.onAckReceived (recoveryContext c0) (cNow c0) lvl largest (Duration 0) ranges
+
+why: a probe at a lower level leaves room for the higher levels' (Fable's review of 4a-i, C2)
+- let reserve = sum [ probeSize c' l | l <- probe, l > lvl, isJust (K.writeKey l (cKeys c')), l `notElem` cDiscarded c' ]
++ let reserve = 0
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: the timer's time is forced, or it holds the connection while draining (Fable's review of 4a-i, C1)
+- armed t m = t `seq` m `seq` r { rTimer = Just (t, m), rBlocked = False }
++ armed t m = m `seq` r { rTimer = Just (t, m), rBlocked = False }

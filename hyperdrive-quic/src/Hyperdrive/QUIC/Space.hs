@@ -6,6 +6,10 @@ module Hyperdrive.QUIC.Space
   ( SpaceKind(..)
   , Space
   , newSpace
+  , Spaces(..)
+  , newSpaces
+  , spaceIn
+  , withSpace
     -- * Received packets
   , Received(..)
   , receivePacket
@@ -25,8 +29,19 @@ module Hyperdrive.QUIC.Space
   , largestAcked
   , packetSent
   , packetSentCarrying
+  , packetPadded
   , ackReceived
+  , Acked(..)
+  , acknowledge
   , AckError(..)
+    -- * In flight and lost
+  , bytesInFlight
+  , elicitingInFlight
+  , sentUpTo
+  , declareLost
+  , pruneLost
+  , lostPackets
+  , maxLost
     -- * CRYPTO
   , maxForgettable
   , maxCryptoBuffer
@@ -66,8 +81,12 @@ data Space = Space
     -- sent
   , spNext            :: !Word64
   , spSent            :: !(M.Map Word64 SentPacket)
-  , spForgettable     :: !(Set.Set Word64)                 -- ^ packets sent whose ACK nothing acts on, at most 'maxForgettable'; a Set, not a Seq, whose lazy middle held thunks
-  , spLargestAcked    :: !(Maybe Word64)                   -- ^ for the packet number's length (RFC 9000 Section 17.1)
+  , spForgettable     :: !(Set.Set Word64)                 -- ^ packets sent not in flight, at most 'maxForgettable'; a Set, not a Seq, whose lazy middle held thunks
+  , spLargestAcked    :: !(Maybe Word64)                   -- ^ the largest the peer's ACKs name (RFC 9002 A.7's largest_acked_packet),
+                                                           --   also for the packet number's length (RFC 9000 Section 17.1)
+  , spLost            :: !(M.Map Word64 (Time, SentPacket)) -- ^ declared lost, with when: kept for a late ACK, at most 'maxLost'
+  , spInFlight        :: !Int                              -- ^ the octets of the sent packets in flight
+  , spElicitingInFlight :: !Int                            -- ^ how many of those are ack-eliciting
     -- CRYPTO
   , spCryptoIn        :: !Word64                     -- ^ delivered to TLS up to here
   , spCryptoPieces    :: !(M.Map Word64 ByteString)  -- ^ out of order, by offset
@@ -77,7 +96,29 @@ data Space = Space
   } deriving (Eq, Show)
 
 newSpace :: SpaceKind -> Space
-newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Set.empty Nothing 0 M.empty B.empty 0 False
+newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Set.empty Nothing M.empty 0 0 0 M.empty B.empty 0 False
+
+-- | The three spaces of a connection.
+data Spaces = Spaces
+  { spacesInitial     :: !Space
+  , spacesHandshake   :: !Space
+  , spacesApplication :: !Space
+  } deriving (Eq, Show)
+
+newSpaces :: Spaces
+newSpaces = Spaces (newSpace InitialSpace) (newSpace HandshakeSpace) (newSpace ApplicationSpace)
+
+spaceIn :: SpaceKind -> Spaces -> Space
+spaceIn k sps = case k of
+  InitialSpace -> spacesInitial sps
+  HandshakeSpace -> spacesHandshake sps
+  ApplicationSpace -> spacesApplication sps
+
+withSpace :: SpaceKind -> Space -> Spaces -> Spaces
+withSpace k sp sps = case k of
+  InitialSpace -> sps { spacesInitial = sp }
+  HandshakeSpace -> sps { spacesHandshake = sp }
+  ApplicationSpace -> sps { spacesApplication = sp }
 
 ------------------------------------------------------------------------
 -- Received packets
@@ -208,6 +249,8 @@ data SentPacket = SentPacket
   , sentAckEliciting :: !Bool
   , sentKeyGen      :: !(Maybe Word64) -- ^ 1-RTT packets' key generation; the Key Phase bit is its parity (part 6)
   , sentCarried     :: ![Carried]      -- ^ what it carried that is acknowledged, or, from step 4, resent
+  , sentSize        :: !Int            -- ^ its octets, sealed (RFC 9002 A.1.1's sent_bytes)
+  , sentInFlight    :: !Bool           -- ^ ack-eliciting, or padded: it counts toward bytes in flight (RFC 9002 Section 2)
   } deriving (Eq, Show)
 
 -- | What a packet carried, kept for its acknowledgement and, from step
@@ -244,66 +287,148 @@ nextPacketNumber = spNext
 largestAcked :: Space -> Maybe Word64
 largestAcked = spLargestAcked
 
--- | Q9: the newest 1000 packets sent whose acknowledgement nothing acts
--- on are tracked; older ones are forgotten. Without the limit, a peer
--- that sends PINGs and acknowledges nothing grows the sent packets
--- without end (coverage audit Q-2, space-leak review L-2). Until step
--- 4's loss detection, that is every packet but one carrying stream data
--- or a RESET_STREAM ('actedOnAtAck'): ACK-only packets, which are never
--- resent, and packets of only PING, CRYPTO or control frames, which
--- nothing resends yet. A peer that frees unidirectional streams and
--- acknowledges nothing draws a MAX_STREAMS each round, so the second
--- kind needs the limit too (the 3c audit, finding 1). Step 4 keeps a
--- packet of control frames until it is acknowledged or declared lost,
--- and the congestion window bounds those instead.
+-- | Q9: the newest 1000 packets sent that are not in flight are
+-- tracked; older ones are forgotten. Without the limit, a peer that
+-- sends PINGs and acknowledges nothing grows the sent packets without
+-- end (coverage audit Q-2, space-leak review L-2). Those are the
+-- packets of ACKs alone, never resent and outside congestion control:
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7
+-- # Packets containing only ACK frames do not count toward bytes in
+-- # flight and are not congestion controlled.
+--
+-- A packet in flight is never forgotten: it leaves only when it is
+-- acknowledged or declared lost, or its bytes would leave flight by no
+-- event (docs/quic-design.md, step 4, R C4). Step 4c's congestion
+-- window and count backstop bound those.
 maxForgettable :: Int
 maxForgettable = 1000
 
--- | What the peer's acknowledgement of a packet acts on before step 4:
--- the stream data and resets it carried ('streamsAcked').
-actedOnAtAck :: Carried -> Bool
-actedOnAtAck carried = case carried of
-  CarriedStream {} -> True
-  CarriedReset {}  -> True
-  _                -> False
-
--- | A packet was sent with the next packet number. One whose ACK nothing
--- acts on, past the newest 'maxForgettable', pushes the oldest out.
-packetSent :: Time -> Bool -> Maybe Word64 -> Space -> Space
-packetSent now eliciting gen = packetSentCarrying now eliciting gen []
+-- | A packet was sent with the next packet number: when, whether it is
+-- ack-eliciting, its key generation, and its size. In flight if
+-- ack-eliciting; 'packetPadded' adds one padded after it was built.
+packetSent :: Time -> Bool -> Maybe Word64 -> Int -> Space -> Space
+packetSent now eliciting gen size = packetSentCarrying now eliciting gen size []
 
 -- | 'packetSent', with what the packet carried.
-packetSentCarrying :: Time -> Bool -> Maybe Word64 -> [Carried] -> Space -> Space
-packetSentCarrying now eliciting gen carried sp =
+packetSentCarrying :: Time -> Bool -> Maybe Word64 -> Int -> [Carried] -> Space -> Space
+packetSentCarrying now eliciting gen size carried sp =
   let pn = spNext sp
-      sent = M.insert pn (SentPacket pn now eliciting gen carried) (spSent sp)
-      queued = if any actedOnAtAck carried then spForgettable sp else Set.insert pn (spForgettable sp)
-      (forgettable, sent') = case Set.minView queued of
-        Just (oldest, rest) | Set.size queued > maxForgettable -> (rest, M.delete oldest sent)
-        _ -> (queued, sent)
-  in pn `seq` sp { spNext = pn + 1, spSent = sent', spForgettable = forgettable }
+      sent = M.insert pn (SentPacket pn now eliciting gen carried size eliciting) (spSent sp)
+      counted = if eliciting then sp { spInFlight = spInFlight sp + size, spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
+  in pn `seq` forgettable (if eliciting then Nothing else Just pn) counted { spNext = pn + 1, spSent = sent }
+
+-- | A packet not in flight queued to be forgotten, and the oldest
+-- forgotten past 'maxForgettable'.
+forgettable :: Maybe Word64 -> Space -> Space
+forgettable new sp =
+  let queued = maybe id Set.insert new (spForgettable sp)
+  in case Set.minView queued of
+       Just (oldest, rest) | Set.size queued > maxForgettable -> sp { spForgettable = rest, spSent = M.delete oldest (spSent sp) }
+       _ -> sp { spForgettable = queued }
+
+-- | The datagram's padding went into a packet after its record was
+-- written: its size now, and it is in flight (RFC 9002 Section 2:
+-- "Packets are considered in flight when they are ack-eliciting or
+-- contain a PADDING frame").
+packetPadded :: Word64 -> Int -> Space -> Space
+packetPadded pn size sp = case M.lookup pn (spSent sp) of
+  Nothing -> sp
+  Just p ->
+    let before = if sentInFlight p then sentSize p else 0
+    in sp { spSent = M.insert pn p { sentSize = size, sentInFlight = True } (spSent sp)
+          , spForgettable = Set.delete pn (spForgettable sp)
+          , spInFlight = spInFlight sp - before + size }
 
 data AckError = AcknowledgedUnsent !Word64
   deriving (Eq, Show)
 
--- | The peer's ACK ranges: the packets they newly acknowledge, highest
--- first, and the space without them. A range reaching a packet number
--- never sent is a PROTOCOL_VIOLATION (docs/quic-design.md, step 2,
--- review F3; RFC 9000 Section 13.1).
-ackReceived :: [AckRange] -> Space -> Either AckError ([SentPacket], Space)
-ackReceived ranges sp = case ranges of
-  (_, largest) : _ | largest >= spNext sp -> Left (AcknowledgedUnsent largest)
+-- | What an ACK newly acknowledged: packets still tracked as sent
+-- (RFC 9002 A.7's newly_acked_packets), and packets declared lost
+-- before (RFC 9000 Section 13.3), each highest first.
+data Acked = Acked
+  { ackedSent :: ![SentPacket]
+  , ackedLost :: ![SentPacket]
+  } deriving (Eq, Show)
+
+-- | The peer's ACK, its Largest Acknowledged and ranges: what it newly
+-- acknowledges, and the space without them. A range reaching a packet
+-- number never sent is a PROTOCOL_VIOLATION (docs/quic-design.md, step
+-- 2, review F3; RFC 9000 Section 13.1). The largest acknowledged is the
+-- frame's, as RFC 9002 A.7 has it, even when that packet's record is
+-- gone (step 4, R E2).
+acknowledge :: Word64 -> [AckRange] -> Space -> Either AckError (Acked, Space)
+acknowledge largest ranges sp = case ranges of
+  _ | largest >= spNext sp -> Left (AcknowledgedUnsent largest)
+  (_, hi) : _ | hi >= spNext sp -> Left (AcknowledgedUnsent hi)
   _ ->
     let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (< lo)
         acked = M.unions [ inRange r (spSent sp) | r <- ranges ]
+        late = M.unions [ inRange r (spLost sp) | r <- ranges ]
+        ackedOut = [ p | p <- M.elems acked, sentInFlight p ]
         -- the number itself, not a thunk holding the packets just
         -- acknowledged until the next ACK (space-leak review L-9)
-        largest' = case M.lookupMax acked of
-          Just (pn, _) -> Just $! maybe pn (max pn) (spLargestAcked sp)
-          Nothing      -> spLargestAcked sp
-    in Right ( reverse (M.elems acked)
+        largest' = Just $! maybe largest (max largest) (spLargestAcked sp)
+    in Right ( Acked (reverse (M.elems acked)) (reverse (map snd (M.elems late)))
              , sp { spSent = spSent sp `M.difference` acked
+                  , spLost = spLost sp `M.difference` late
+                  , spForgettable = foldr Set.delete (spForgettable sp) [ sentNumber p | p <- M.elems acked, not (sentInFlight p) ]
+                  , spInFlight = spInFlight sp - sum (map sentSize ackedOut)
+                  , spElicitingInFlight = spElicitingInFlight sp - length (filter sentAckEliciting ackedOut)
                   , spLargestAcked = largest' } )
+
+-- | 'acknowledge', by the ranges alone, giving the packets still tracked
+-- as sent.
+ackReceived :: [AckRange] -> Space -> Either AckError ([SentPacket], Space)
+ackReceived ranges sp = case ranges of
+  [] -> Right ([], sp)
+  (_, largest) : _ -> fmap (\(a, sp') -> (ackedSent a, sp')) (acknowledge largest ranges sp)
+
+bytesInFlight :: Space -> Int
+bytesInFlight = spInFlight
+
+elicitingInFlight :: Space -> Int
+elicitingInFlight = spElicitingInFlight
+
+-- | The sent packets up to a packet number, lowest first: those loss
+-- detection looks at (RFC 9002 A.10).
+sentUpTo :: Word64 -> Space -> [SentPacket]
+sentUpTo pn sp = M.elems (M.takeWhileAntitone (<= pn) (spSent sp))
+
+-- | Q9's bound on lost packets' records kept for a late ACK, as ngtcp2's
+-- (docs/quic-design.md, step 4, decided by the user, 1).
+maxLost :: Int
+maxLost = 256
+
+-- | Packets declared lost at a time: out of the sent packets and out of
+-- flight; those that carried something kept for a late ACK, the newest
+-- 'maxLost'.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # A sender SHOULD avoid retransmitting information from packets once
+-- # they are acknowledged.  This includes packets that are acknowledged
+-- # after being declared lost, which can happen in the presence of
+-- # network reordering.
+declareLost :: Time -> [Word64] -> Space -> Space
+declareLost now pns sp =
+  let gone = M.restrictKeys (spSent sp) (Set.fromList pns)
+      lostOut = [ p | p <- M.elems gone, sentInFlight p ]
+      kept = M.union (spLost sp) (M.map (\p -> (now, p)) (M.filter (not . null . sentCarried) gone))
+      capped = if M.size kept > maxLost then M.drop (M.size kept - maxLost) kept else kept
+  in sp { spSent = spSent sp `M.difference` gone
+        , spLost = capped
+        , spForgettable = foldr Set.delete (spForgettable sp) [ sentNumber p | p <- M.elems gone, not (sentInFlight p) ]
+        , spInFlight = spInFlight sp - sum (map sentSize lostOut)
+        , spElicitingInFlight = spElicitingInFlight sp - length (filter sentAckEliciting lostOut) }
+
+-- | Lost packets' records past their lifetime forgotten: kept until
+-- that long after they were declared lost.
+pruneLost :: Time -> Duration -> Space -> Space
+pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life > now) (spLost sp) }
+
+-- | The records kept of lost packets, lowest first.
+lostPackets :: Space -> [SentPacket]
+lostPackets = map snd . M.elems . spLost
 
 ------------------------------------------------------------------------
 -- CRYPTO

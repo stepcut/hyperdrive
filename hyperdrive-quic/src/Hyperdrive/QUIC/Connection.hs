@@ -36,6 +36,9 @@ module Hyperdrive.QUIC.Connection
   , connHeld
   , connCredit
   , connMentions
+  , connRecovery
+  , connSpaces
+  , connIdleAt
   , takeFitting
   ) where
 
@@ -57,7 +60,8 @@ import Hyperdrive.QUIC.Keys (KeyAction(..), KeyId, Keys, ReadChoice(..))
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), decodePacketNumber, keyPhase, longHeader,
                                packetNumberLengthFor, reservedBitsClear, shortHeader)
-import Hyperdrive.QUIC.Space (Received(..), Space, SpaceKind(..))
+import qualified Hyperdrive.QUIC.Recovery as R
+import Hyperdrive.QUIC.Space (Received(..), Space, SpaceKind(..), Spaces)
 import qualified Hyperdrive.QUIC.Space as S
 import qualified Hyperdrive.QUIC.Stream as St
 import Hyperdrive.QUIC.Time
@@ -71,9 +75,11 @@ data Conn = Conn
   , cSettings      :: !ConnSettings
   , cState         :: !State
   , cPath          :: !PathInfo
-  , cInitial       :: !Space
-  , cHandshake     :: !Space
-  , cApplication   :: !Space
+  , cSpaces        :: !Spaces
+  , cRecovery      :: !R.Recovery            -- ^ the RTT, loss detection and the PTO (step 4, part 4a)
+  , cHandshakeAcked :: !Bool                 -- ^ a Handshake ACK received: at a client, the server has validated us
+  , cProbes        :: !Int                   -- ^ probe datagrams owed after a PTO
+  , cProbeSpaces   :: ![Level]               -- ^ the levels each carries a probe at
   , cKeys          :: !Keys
   , cDiscarded     :: ![Level]               -- ^ levels whose keys are gone (RFC 9001 Section 4.9)
   , cOurId         :: !ConnectionId          -- ^ our Source Connection ID
@@ -174,8 +180,8 @@ held (S g) = S $ \c -> let (a, c', o) = g c in ((a, o []), c', id)
 blank :: Role -> ConnSettings -> Time -> PathInfo -> ConnectionId -> ConnectionId -> ConnectionId -> Bool -> Conn
 blank role settings now path ours peer original spin = Conn
   { cRole = role, cSettings = settings, cState = Handshaking, cPath = path
-  , cInitial = S.newSpace InitialSpace, cHandshake = S.newSpace HandshakeSpace
-  , cApplication = S.newSpace ApplicationSpace, cKeys = K.noKeys, cDiscarded = []
+  , cSpaces = S.newSpaces, cRecovery = R.newRecovery (csInitialRtt settings), cHandshakeAcked = False
+  , cProbes = 0, cProbeSpaces = [], cKeys = K.noKeys, cDiscarded = []
   , cOurId = ours, cPeerId = peer, cOriginalDcid = original, cRetryScid = Nothing
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
   , cClientHello = B.empty, cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
@@ -356,7 +362,12 @@ step now input c
 
 input' :: Time -> Input -> S ()
 input' now input = case input of
-  DatagramArrived _ n -> modify (\c -> c { cReceived = cReceived c + n, cEntryDatagram = False })
+  DatagramArrived _ n -> do
+    modify (\c -> c { cReceived = cReceived c + n, cEntryDatagram = False })
+    -- a server the amplification limit held: its timer again, and fired
+    -- now if it has passed (RFC 9002 A.6, step 4 F8b)
+    st <- cState <$> get
+    when (st < Closing) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
   PacketOpened path op payload -> do
     st <- cState <$> get
     case st of
@@ -818,12 +829,9 @@ closeUs code ft why = enterClosing (TransportCode code (fromMaybe 0 ft)) (bytes 
 ------------------------------------------------------------------------
 -- Closing, draining, idle (part 4)
 
--- | The probe timeout before step 4's RTT estimate: the initial RTT as
--- the smoothed RTT, half of it as the variance, and the peer's
--- max_ack_delay once confirmed.
---
--- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
--- # PTO = smoothed_rtt + max(4*rttvar, kGranularity) + max_ack_delay
+-- | The probe timeout without backoff, from the RTT estimate, with the
+-- peer's max_ack_delay once confirmed: for closing, draining, the idle
+-- floor and key update's waits (step 4, decided by the user, 10).
 --
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
 -- # When the PTO is armed for Initial or Handshake packet number spaces,
@@ -835,13 +843,39 @@ closeUs code ft why = enterClosing (TransportCode code (fromMaybe 0 ft)) (bytes 
 -- # The PTO period MUST be at least kGranularity to avoid the timer
 -- # expiring immediately.
 pto :: Conn -> Duration
-pto c =
-  let Duration rtt = csInitialRtt (cSettings c)
-      Duration granularity = milliseconds 1
-      Duration ackDelay
-        | cState c == Confirmed = milliseconds (maybe 25 tpMaxAckDelay (cPeerParams c))
-        | otherwise = Duration 0
-  in Duration (rtt + max (4 * (rtt `div` 2)) granularity + ackDelay)
+pto c = R.ptoPeriod (if cState c == Confirmed then peerMaxAckDelay c else Duration 0) (cRecovery c)
+
+-- | The peer's max_ack_delay: 25 ms until its parameters say otherwise
+-- (RFC 9000 Section 18.2).
+peerMaxAckDelay :: Conn -> Duration
+peerMaxAckDelay c = milliseconds (maybe 25 tpMaxAckDelay (cPeerParams c))
+
+-- | How long lost packets' records are kept: three PTOs, with the
+-- peer's max_ack_delay in every space, without backoff (step 4, R C3):
+-- one value for all spaces, as RFC 9002 Section 7.6.1 counts
+-- max_ack_delay "irrespective of the packet number spaces"; a PTO
+-- without it would forget a 1-RTT record before the peer's ACK timer.
+lostLifetime :: Conn -> Duration
+lostLifetime c = let Duration d = R.ptoPeriod (peerMaxAckDelay c) (cRecovery c) in Duration (if d > maxBound `div` 3 then maxBound else 3 * d)
+
+-- | What loss recovery needs to know of the connection.
+recoveryContext :: Conn -> R.Context
+recoveryContext c = R.Context
+  { R.ctxServer = cRole c == Server
+  , R.ctxConfirmed = cState c == Confirmed
+  , R.ctxHandshakeKeys = isJust (K.writeKey HandshakeSpace (cKeys c)) && HandshakeSpace `notElem` cDiscarded c
+  , R.ctxPeerValidated = cRole c == Server || cHandshakeAcked c || cState c == Confirmed
+  , R.ctxMaxAckDelay = peerMaxAckDelay c
+  , R.ctxCanProbe = \lvl -> allowance c >= probeSize c lvl }
+
+-- | The room a probe at a level needs: an Initial padded to 1200, else
+-- a header, a PING, padding for the header protection sample and the
+-- tag (step 4, R G9).
+probeSize :: Conn -> Level -> Int
+probeSize c lvl
+  | lvl == InitialSpace = maxDatagram
+  | otherwise = let (pn, pnLen) = numbered (spaceOf lvl c)
+                in B.length (packetHeader c lvl False pnLen pn (4 + tagLength)) + max 1 (4 - pnLen) + tagLength
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2
 -- # These states SHOULD persist for at least three
@@ -918,7 +952,37 @@ expire now = do
     st | st == Closing || st == Draining, Just e <- cEnd c, now >= e ->
            end (fromMaybe IdleTimeout (cEndReason c))
        | st < Closing, (t, r) : _ <- timers, now >= t -> end r
+       -- loss detection's timer, off once closing (F21): losses are
+       -- declared before the input, a probe is sent after it ('send')
+       --
+       -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+       -- # *  Connection close signals, including packets that contain
+       -- #    CONNECTION_CLOSE frames, are not sent again when packet loss is
+       -- #    detected.
+       | st < Closing -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
        | otherwise -> pure ()
+
+-- | One of loss recovery's events that can fire its timer: losses are
+-- declared (and, from part 4b, their frames owed again), probes owed.
+recover :: (R.Context -> Spaces -> R.Recovery -> (R.Fired, Spaces, R.Recovery)) -> S ()
+recover event = do
+  c <- get
+  let (fired, sps, r) = event (recoveryContext c) (cSpaces c) (cRecovery c)
+  modify (\c' -> c' { cSpaces = sps, cRecovery = r })
+  case fired of
+    R.NotDue -> pure ()
+    R.LossFired _ _ -> pure ()   -- nothing is resent before part 4b
+    -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.4
+    -- # An endpoint MAY send up to two full-sized datagrams containing
+    -- # ack-eliciting packets to avoid an expensive consecutive PTO
+    -- # expiration due to a single lost datagram or to transmit data from
+    -- # multiple packet number spaces.
+    R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = lvls })
+    -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.2.1
+    -- # When the PTO fires, the client MUST send a Handshake packet if it
+    -- # has Handshake keys, otherwise it MUST send an Initial packet in a UDP
+    -- # datagram with a payload of at least 1200 bytes.
+    R.AntiDeadlockFired lvl -> modify (\c' -> c' { cProbes = 1, cProbeSpaces = [lvl] })
 
 -- | The connection's end: every key freed (review G7), then 'Closed'
 -- and the endpoint told.
@@ -1028,7 +1092,8 @@ closePacket code phrase lvl = do
           (pn, pnLen) = numbered sp
           frames = encodeFrame (closeFrame code phrase lvl)
           payload = frames <> B.replicate (4 - pnLen - B.length frames) 0
-          sp' = S.packetSent (cNow c) False (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) sp
+          size = B.length (packetHeader c lvl phase pnLen pn (B.length payload + tagLength)) + B.length payload + tagLength
+          sp' = S.packetSent (cNow c) False (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size sp
       modify $ \c' -> (setSpace lvl sp' c')
         { cKeys = (if lvl == ApplicationSpace then K.sealed else id) (cKeys c') }
       pure (Just (Built lvl key pn pnLen (packetHeader c lvl phase pnLen pn) payload False))
@@ -1101,16 +1166,17 @@ enterDraining reason = do
     emit (DrainingUntil until')
 
 -- | The earliest timer: closing's or draining's end; otherwise the ACK
--- timer, the idle timeout and the handshake's deadline.
+-- timer, the idle timeout, the handshake's deadline, old keys' end and
+-- loss detection's timer.
 deadline :: Time -> S ()
 deadline now = do
   c <- get
-  let ackAt = case S.ackOwed (csAckDelay (cSettings c)) (cApplication c) of
+  let ackAt = case S.ackOwed (csAckDelay (cSettings c)) (spaceOf ApplicationSpace c) of
         S.AckAt t | t > now, ApplicationSpace `notElem` cDiscarded c -> Just t
         _ -> Nothing
       timers
         | cState c >= Closing = [cEnd c]
-        | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c]
+        | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c)]
   case [ t | Just t <- timers ] of
     [] -> pure ()
     ts -> emit (Deadline (minimum ts))
@@ -1121,16 +1187,10 @@ keyAction a = emit $ case a of
   Discard k -> KeysDiscard k
 
 spaceOf :: Level -> Conn -> Space
-spaceOf l c = case l of
-  InitialSpace -> cInitial c
-  HandshakeSpace -> cHandshake c
-  ApplicationSpace -> cApplication c
+spaceOf l = S.spaceIn l . cSpaces
 
 setSpace :: Level -> Space -> Conn -> Conn
-setSpace l sp c = case l of
-  InitialSpace -> c { cInitial = sp }
-  HandshakeSpace -> c { cHandshake = sp }
-  ApplicationSpace -> c { cApplication = sp }
+setSpace l sp c = c { cSpaces = S.withSpace l sp (cSpaces c) }
 
 -- | A level's keys and space gone (RFC 9001 Section 4.9): its owed ACK,
 -- its sent packets and its CRYPTO with it.
@@ -1140,6 +1200,9 @@ discardLevel lvl = do
   unless (lvl `elem` cDiscarded c) $ do
     let (keys', actions) = K.discardLevel lvl (cKeys c)
     modify (\c' -> setSpace lvl (S.newSpace lvl) c' { cKeys = keys', cDiscarded = lvl : cDiscarded c' })
+    modify (\c' -> c' { cRecovery = R.onSpaceDiscarded (recoveryContext c') (cNow c') lvl (cSpaces c') (cRecovery c')
+                      , cProbeSpaces = filter (/= lvl) (cProbeSpaces c')
+                      , cProbes = if all (== lvl) (cProbeSpaces c') then 0 else cProbes c' })
     mapM_ keyAction actions
 
 ------------------------------------------------------------------------
@@ -1246,24 +1309,32 @@ frame :: Level -> Maybe Word64 -> Frame -> Conn -> Either Stop (Conn, [Output])
 frame lvl carrying f c = case f of
   F.Padding _ -> Right (c, [])
   F.Ping -> Right (c, [])
-  F.Ack _ _ ranges _ -> case S.ackReceived ranges (spaceOf lvl c) of
+  F.Ack largest delay ranges _ ->
+    let c0 = if lvl == HandshakeSpace then c { cHandshakeAcked = True } else c
+        scale = maybe 3 tpAckDelayExponent (cPeerParams c0)
+    in case R.onAckReceived (recoveryContext c0) (cNow c0) lvl largest (R.decodeAckDelay scale delay) ranges
+              (lostLifetime c0) (cSpaces c0) (cRecovery c0) of
     -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.1
     -- # An endpoint SHOULD treat receipt of an acknowledgment for a packet it
     -- # did not send as a connection error of type PROTOCOL_VIOLATION, if it
     -- # is able to detect the condition.
     Left _ -> Left (Fail protocolViolation (Just 0x02) "an ACK of a packet never sent")
-    Right (acked, sp)
+    -- what the newly acknowledged and the late acknowledged carried acts
+    -- alike; only the newly acknowledged are RTT samples (R E2)
+    Right (R.AckOutcome newly late _, sps, r)
+      | let acked = newly ++ late
       -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.2
       -- # An endpoint that receives an acknowledgment that is carried in a
       -- # packet protected with old keys where any acknowledged packet was
       -- # protected with newer keys MAY treat that as a connection error of
       -- # type KEY_UPDATE_ERROR.
-      | Just g <- carrying, any (\p -> maybe False (> g) (S.sentKeyGen p)) acked ->
+      , Just g <- carrying, any (\p -> maybe False (> g) (S.sentKeyGen p)) acked ->
           Left (Fail keyUpdateError (Just 0x02) "an ACK under old keys of a packet under newer ones")
       | otherwise ->
-          let gen = K.writeGeneration (cKeys c)
+          let acked = newly ++ late
+              gen = K.writeGeneration (cKeys c)
               first = isNothing (cPhaseAcked c) && any (\p -> S.sentKeyGen p == Just gen) acked
-          in Right (streamsAcked acked (setSpace lvl sp c) { cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
+          in Right (streamsAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
   F.Crypto off d -> case S.cryptoReceived off d (spaceOf lvl c) of
     Left S.CryptoBufferExceeded -> Left (Fail cryptoBufferExceeded (Just 0x06) "CRYPTO past 16 KiB held")
     Left _ -> Left (Fail protocolViolation (Just 0x06) "CRYPTO past the end of a level TLS has left")
@@ -1787,7 +1858,7 @@ retry scid token = do
         let (keys', actions) = K.discardLevel InitialSpace (cKeys c)
         modify $ \c' -> c'
           { cKeys = keys', cPeerId = scid, cRetryScid = Just scid, cToken = token, cRetrySeen = True
-          , cInitial = S.cryptoResend (cClientHello c') (cInitial c') }
+          , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (spaceOf InitialSpace c')) (cSpaces c') }
         mapM_ keyAction actions
         emit (InitialKeys scid)
 
@@ -1814,8 +1885,14 @@ send now = do
   unless (null sent) $ emit (Transmit (cPath c) sent)
   mapM_ emit keyActions
   where
+    -- a PTO's probes first, filled with what is owed (RFC 9002 Section
+    -- 6.2.4: "new data if available"); a probe carries all that a datagram
+    -- would, so one that cannot be built ends the probing and the sending
     datagrams acc = do
-      d <- datagram now
+      c <- get
+      let probing = cProbes c > 0
+      d <- datagram now (if probing then cProbeSpaces c else [])
+      when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' - 1 else 0 })
       case d of
         Nothing -> pure (reverse acc)
         Just dg -> datagrams (dg : acc)
@@ -1841,9 +1918,12 @@ ackDue now c lvl = case S.ackOwed (csAckDelay (cSettings c)) (spaceOf lvl c) of
   S.AckAt t -> t <= now
   S.NoAckOwed -> False
 
--- | One datagram, if anything is owed and the limit allows it.
-datagram :: Time -> S (Maybe OutDatagram)
-datagram now = do
+-- | One datagram, if anything is owed and the limit allows it; with an
+-- ack-eliciting packet at each level given, for a probe: a lower level
+-- leaves room for the probes of the higher ones, or what it owes could
+-- crowd them out of the datagram (Fable's review of 4a-i, C2).
+datagram :: Time -> [Level] -> S (Maybe OutDatagram)
+datagram now probe = do
   c <- get
   let budget = min maxDatagram (allowance c)
       -- an ack-eliciting Initial must be padded to 1200; if the
@@ -1855,6 +1935,15 @@ datagram now = do
     let built = pad (cRole c) packets
         dg = OutDatagram (map finish built)
     modify (\c' -> c' { cSent = cSent c' + datagramSize dg })
+    -- the padding went into the last packet after its record was
+    -- written (step 4, R C5); then loss recovery is told of each packet
+    -- (RFC 9002 A.5), with the allowance after the datagram
+    let lastB = last built
+        padded = builtSize lastB /= builtSize (last packets)
+    when padded $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
+    forM_ built $ \b -> modify $ \c' ->
+      let inFlight = bEliciting b || (padded && bNumber b == bNumber lastB && bLevel b == bLevel lastB)
+      in c' { cRecovery = R.onPacketSent (recoveryContext c') now (bLevel b) (bEliciting b) inFlight (cSpaces c') (cRecovery c') }
     -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
     -- # An endpoint also restarts its
     -- # idle timer when sending an ack-eliciting packet if no other ack-
@@ -1872,7 +1961,9 @@ datagram now = do
   where
     fill _ _ [] = pure []
     fill room initialCrypto (lvl : rest) = do
-      p <- packet now lvl room (lvl /= InitialSpace || initialCrypto)
+      c' <- get
+      let reserve = sum [ probeSize c' l | l <- probe, l > lvl, isJust (K.writeKey l (cKeys c')), l `notElem` cDiscarded c' ]
+      p <- packet now lvl (room - reserve) (lvl /= InitialSpace || initialCrypto) (lvl `elem` probe)
       case p of
         Nothing -> fill room initialCrypto rest
         Just b -> (b :) <$> fill (room - builtSize b) initialCrypto rest
@@ -1924,9 +2015,10 @@ pad role bs
     short = maxDatagram - sum (map builtSize bs)
 
 -- | One packet at a level, within the room, if the level has keys and
--- something is owed: an ACK, CRYPTO, a server's HANDSHAKE_DONE.
-packet :: Time -> Level -> Int -> Bool -> S (Maybe Built)
-packet now lvl room cryptoAllowed = do
+-- something is owed: an ACK, CRYPTO, a server's HANDSHAKE_DONE; or, for
+-- a probe, always, and ack-eliciting.
+packet :: Time -> Level -> Int -> Bool -> Bool -> S (Maybe Built)
+packet now lvl room cryptoAllowed probing = do
   (allowed, needPing) <- if lvl == ApplicationSpace then confidentiality now else pure (True, False)
   c <- get
   let sp = spaceOf lvl c
@@ -1937,9 +2029,16 @@ packet now lvl room cryptoAllowed = do
       | otherwise -> do
           let (pn, pnLen) = numbered sp
               header = packetHeader c lvl phase pnLen pn
+              -- a probe is ack-eliciting: what is owed that is, else a
+              -- PING, whose octet is kept for it (step 4, R G3); an
+              -- Initial only if it may be padded, as Initial CRYPTO
+              --
+              -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.4
+              -- # All probe packets sent on a PTO MUST be ack-eliciting.
+              probe = probing && cryptoAllowed
               -- room for frames: the header (its Length takes two
               -- octets) and the tag
-              frameRoom = room - B.length (header (pnLen + 2)) - tagLength
+              frameRoom = room - B.length (header (pnLen + 2)) - tagLength - (if probe then 1 else 0)
               ack = if ackDue now c lvl
                       then S.ackFrame now (fromIntegral (tpAckDelayExponent (csParameters (cSettings c)))) sp
                       else Nothing
@@ -1968,9 +2067,11 @@ packet now lvl room cryptoAllowed = do
               -- stream data last, in the room left (part 3b-i)
               (streamBytes, ranges, cStream) =
                 if lvl == ApplicationSpace then streamFrames (afterFixed - B.length cryptoBytes) c else (B.empty, [], c)
-              frames = ackBytes <> pingBytes <> doneBytes <> controlBytes <> cryptoBytes <> streamBytes
+              owedEliciting = done || ping || not (B.null cryptoBytes) || not (B.null controlBytes) || not (null ranges)
+              probePing = if probe && not owedEliciting then encodeFrame F.Ping else B.empty
+              frames = ackBytes <> pingBytes <> probePing <> doneBytes <> controlBytes <> cryptoBytes <> streamBytes
               carried = [ S.CarriedHandshakeDone | done ] ++ sentControl ++ ranges
-              eliciting = done || ping || not (B.null cryptoBytes) || not (B.null controlBytes) || not (null ranges)
+              eliciting = owedEliciting || not (B.null probePing)
           -- refused by the confidentiality limit: the close, if this
           -- packet had anything to carry (not for the send loop's last
           -- look, which finds nothing owed)
@@ -1985,8 +2086,9 @@ packet now lvl room cryptoAllowed = do
             -- The padding goes first: a STREAM frame without a Length
             -- runs to the packet's end.
             let payload = B.replicate (4 - pnLen - B.length frames) 0 <> frames
+                size = B.length (header (B.length payload + tagLength)) + B.length payload + tagLength
                 sp'' = (if isJust ack then S.ackSent else id)
-                         (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) carried sp')
+                         (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp')
             modify $ \c' -> foldr settle (setSpace lvl sp'' c')
               { cKeys = (if lvl == ApplicationSpace && isJust ack then K.ackSentInPhase else id)
                           ((if lvl == ApplicationSpace then K.sealed else id) (cKeys c'))
@@ -2267,6 +2369,19 @@ connPeerId = cPeerId
 
 connPeerParameters :: Conn -> Maybe TransportParameters
 connPeerParameters = cPeerParams
+
+-- | Loss recovery's state (step 4, part 4a): for the tests and the
+-- harness's model.
+connRecovery :: Conn -> R.Recovery
+connRecovery = cRecovery
+
+connSpaces :: Conn -> Spaces
+connSpaces = cSpaces
+
+-- | When the idle timeout would end the connection, for the tests: the
+-- 'Deadline' is the earliest of every timer.
+connIdleAt :: Conn -> Maybe Time
+connIdleAt = idleAt
 
 connSpace :: Level -> Conn -> Space
 connSpace = spaceOf

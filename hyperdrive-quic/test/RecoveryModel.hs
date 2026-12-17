@@ -1,0 +1,252 @@
+-- | RFC 9002 Appendix A.4 to A.11, transliterated with its own names, as
+-- the oracle 'Hyperdrive.QUIC.Recovery' is compared with
+-- (docs/quic-design.md, step 4, part 4a; F26, F27). It shares no code
+-- with the core. Times are Integer nanoseconds.
+--
+-- Where it departs from the pseudocode, each for a reason the plan
+-- records:
+--
+-- * Unset times and the infinite largest acknowledged are 'Nothing', not
+--   zero (R C8): GetLossTimeAndSpace's zero would otherwise win over a
+--   loss time that is set.
+-- * 3/4, 7/8 and 9/8 of a time are rounded down once: (3 * a + b) / 4,
+--   (7 * a + b) / 8, 9 * a / 8.
+-- * "server is at anti-amplification limit" is judged per probe: the
+--   timer is not set when the probe of the PTO's space would not fit
+--   (R G9). The environment says whether it fits.
+-- * Probes are not sent here: OnLossDetectionTimeout records which space
+--   it would probe, and the packets come as their own sent events.
+-- * B's bytes_in_flight is kept, without the rest of Appendix B, for
+--   the comparison.
+module RecoveryModel
+  ( Model(..)
+  , SentP(..)
+  , Mode(..)
+  , Env(..)
+  , Space(..)
+  , Fire(..)
+  , initialize
+  , onPacketSent
+  , onDatagramReceived
+  , onAckReceived
+  , onLossDetectionTimeout
+  , onPacketNumberSpaceDiscarded
+  , kGranularity
+  ) where
+
+import qualified Data.Map.Strict as M
+
+data Space = Initial | Handshake | ApplicationData
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+-- | A.1.1.
+data SentP = SentP
+  { packet_number :: Integer
+  , ack_eliciting :: Bool
+  , in_flight     :: Bool
+  , sent_bytes    :: Integer
+  , time_sent     :: Integer
+  } deriving (Eq, Show)
+
+data Mode = LossMode Space | PtoMode Space
+  deriving (Eq, Show)
+
+-- | What the endpoint knows that the pseudocode asks about.
+data Env = Env
+  { isServer           :: Bool
+  , handshakeConfirmed :: Bool
+  , hasHandshakeKeys   :: Bool
+  , max_ack_delay      :: Integer
+  , probeFits          :: Space -> Bool
+  }
+
+-- | A.3.
+data Model = Model
+  { latest_rtt                        :: Integer
+  , smoothed_rtt                      :: Integer
+  , rttvar                            :: Integer
+  , min_rtt                           :: Integer
+  , first_rtt_sample                  :: Maybe Integer
+  , loss_detection_timer              :: Maybe (Integer, Mode)
+  , pto_count                         :: Int
+  , time_of_last_ack_eliciting_packet :: M.Map Space (Maybe Integer)
+  , largest_acked_packet              :: M.Map Space (Maybe Integer)
+  , loss_time                         :: M.Map Space (Maybe Integer)
+  , sent_packets                      :: M.Map Space (M.Map Integer SentP)
+  , bytes_in_flight                   :: Integer
+  , atAmplificationLimit              :: Bool      -- ^ the last SetLossDetectionTimer found the server there
+  , receivedHandshakeAck              :: Bool
+  } deriving (Eq, Show)
+
+-- | A.2.
+kPacketThreshold :: Integer
+kPacketThreshold = 3
+
+kGranularity :: Integer
+kGranularity = 1000000
+
+spaces :: [Space]
+spaces = [minBound .. maxBound]
+
+perSpace :: a -> M.Map Space a
+perSpace v = M.fromList [ (s, v) | s <- spaces ]
+
+-- | A.4, with kInitialRtt given.
+initialize :: Integer -> Model
+initialize kInitialRtt = Model
+  { latest_rtt = 0, smoothed_rtt = kInitialRtt, rttvar = kInitialRtt `div` 2, min_rtt = 0
+  , first_rtt_sample = Nothing, loss_detection_timer = Nothing, pto_count = 0
+  , time_of_last_ack_eliciting_packet = perSpace Nothing, largest_acked_packet = perSpace Nothing
+  , loss_time = perSpace Nothing, sent_packets = perSpace M.empty, bytes_in_flight = 0
+  , atAmplificationLimit = False, receivedHandshakeAck = False }
+
+-- | A.5.
+onPacketSent :: Env -> Integer -> Integer -> Space -> Bool -> Bool -> Integer -> Model -> Model
+onPacketSent env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0 =
+  let p = SentP packet_number' ack_eliciting' in_flight' sent_bytes' now
+      m = m0 { sent_packets = M.adjust (M.insert packet_number' p) pn_space (sent_packets m0) }
+  in if in_flight'
+       then setLossDetectionTimer env now
+              (if ack_eliciting' then m { time_of_last_ack_eliciting_packet = M.insert pn_space (Just now) (time_of_last_ack_eliciting_packet m) } else m)
+                { bytes_in_flight = bytes_in_flight m + sent_bytes' }
+       else m
+
+-- | What a timeout did.
+data Fire = NoFire | LostOnTimer Space [Integer] | Probed Space | AntiDeadlock Space
+  deriving (Eq, Show)
+
+-- | A.6.
+onDatagramReceived :: Env -> Integer -> Model -> (Fire, Model)
+onDatagramReceived env now m
+  | atAmplificationLimit m =
+      let m' = setLossDetectionTimer env now m
+      in case loss_detection_timer m' of
+           Just (t, _) | t < now -> onLossDetectionTimeout env now m'
+           _ -> (NoFire, m')
+  | otherwise = (NoFire, m)
+
+-- | A.7: the newly lost packets' numbers, and the model.
+onAckReceived :: Env -> Integer -> Space -> Integer -> [(Integer, Integer)] -> Integer -> Model -> ([Integer], Model)
+onAckReceived env now pn_space largest_acked ranges ack_delay m0 =
+  let m1 = m0 { largest_acked_packet = M.insert pn_space (Just (maybe largest_acked (max largest_acked) (M.findWithDefault Nothing pn_space (largest_acked_packet m0)))) (largest_acked_packet m0)
+              , receivedHandshakeAck = receivedHandshakeAck m0 || pn_space == Handshake }
+      (newly_acked_packets, m2) = detectAndRemoveAckedPackets ranges pn_space m1
+  in if null newly_acked_packets then ([], m2) else
+       let largest = last newly_acked_packets
+           m3 = if packet_number largest == largest_acked && includesAckEliciting newly_acked_packets
+                  then updateRtt env now ack_delay m2 { latest_rtt = now - time_sent largest }
+                  else m2
+           (lost_packets, m4) = detectAndRemoveLostPackets now pn_space m3
+           m5 = onPacketsAcked newly_acked_packets (onPacketsLost lost_packets m4)
+           m6 = if peerCompletedAddressValidation env m5 then m5 { pto_count = 0 } else m5
+       in (map packet_number lost_packets, setLossDetectionTimer env now m6)
+
+includesAckEliciting :: [SentP] -> Bool
+includesAckEliciting = any ack_eliciting
+
+-- | Lowest first.
+detectAndRemoveAckedPackets :: [(Integer, Integer)] -> Space -> Model -> ([SentP], Model)
+detectAndRemoveAckedPackets ranges pn_space m =
+  let sent = M.findWithDefault M.empty pn_space (sent_packets m)
+      acked = M.filterWithKey (\pn _ -> any (\(lo, hi) -> lo <= pn && pn <= hi) ranges) sent
+  in (M.elems acked, m { sent_packets = M.insert pn_space (sent `M.difference` acked) (sent_packets m) })
+
+updateRtt :: Env -> Integer -> Integer -> Model -> Model
+updateRtt env now ack_delay0 m = case first_rtt_sample m of
+  Nothing -> m { min_rtt = latest_rtt m, smoothed_rtt = latest_rtt m, rttvar = latest_rtt m `div` 2, first_rtt_sample = Just now }
+  Just _ ->
+    let min_rtt' = min (min_rtt m) (latest_rtt m)
+        ack_delay = if handshakeConfirmed env then min ack_delay0 (max_ack_delay env) else ack_delay0
+        adjusted_rtt = if latest_rtt m >= min_rtt' + ack_delay then latest_rtt m - ack_delay else latest_rtt m
+    in m { min_rtt = min_rtt'
+         , rttvar = (3 * rttvar m + abs (smoothed_rtt m - adjusted_rtt)) `div` 4
+         , smoothed_rtt = (7 * smoothed_rtt m + adjusted_rtt) `div` 8 }
+
+onPacketsLost :: [SentP] -> Model -> Model
+onPacketsLost ps m = m { bytes_in_flight = bytes_in_flight m - sum [ sent_bytes p | p <- ps, in_flight p ] }
+
+onPacketsAcked :: [SentP] -> Model -> Model
+onPacketsAcked ps m = m { bytes_in_flight = bytes_in_flight m - sum [ sent_bytes p | p <- ps, in_flight p ] }
+
+-- | A.8.
+getLossTimeAndSpace :: Model -> Maybe (Integer, Space)
+getLossTimeAndSpace m = go spaces Nothing
+  where
+    go [] best = best
+    go (s : rest) best = case M.findWithDefault Nothing s (loss_time m) of
+      Just t | maybe True (\(b, _) -> t < b) best -> go rest (Just (t, s))
+      _ -> go rest best
+
+noAckElicitingInFlight :: Model -> Space -> Bool
+noAckElicitingInFlight m s = not (any (\p -> ack_eliciting p && in_flight p) (M.findWithDefault M.empty s (sent_packets m)))
+
+getPtoTimeAndSpace :: Env -> Integer -> Model -> Maybe (Integer, Space)
+getPtoTimeAndSpace env now m
+  | all (noAckElicitingInFlight m) spaces =
+      Just (now + duration0, if hasHandshakeKeys env then Handshake else Initial)
+  | otherwise = go spaces duration0 Nothing
+  where
+    duration0 = (smoothed_rtt m + max (4 * rttvar m) kGranularity) * 2 ^ pto_count m
+    go [] _ best = best
+    go (s : rest) duration best
+      | noAckElicitingInFlight m s = go rest duration best
+      | s == ApplicationData, not (handshakeConfirmed env) = best
+      | otherwise =
+          let duration' = if s == ApplicationData then duration + max_ack_delay env * 2 ^ pto_count m else duration
+              t = maybe 0 id (M.findWithDefault Nothing s (time_of_last_ack_eliciting_packet m)) + duration'
+          in go rest duration' (if maybe True (\(b, _) -> t < b) best then Just (t, s) else best)
+
+peerCompletedAddressValidation :: Env -> Model -> Bool
+peerCompletedAddressValidation env m = isServer env || receivedHandshakeAck m || handshakeConfirmed env
+
+setLossDetectionTimer :: Env -> Integer -> Model -> Model
+setLossDetectionTimer env now m = case getLossTimeAndSpace m of
+  Just (earliest_loss_time, s) -> m { loss_detection_timer = Just (earliest_loss_time, LossMode s), atAmplificationLimit = False }
+  Nothing
+    | all (noAckElicitingInFlight m) spaces && peerCompletedAddressValidation env m ->
+        m { loss_detection_timer = Nothing, atAmplificationLimit = False }
+    | otherwise -> case getPtoTimeAndSpace env now m of
+        Nothing -> m { loss_detection_timer = Nothing, atAmplificationLimit = False }
+        Just (timeout, s)
+          | not (probeFits env s) -> m { loss_detection_timer = Nothing, atAmplificationLimit = True }
+          | otherwise -> m { loss_detection_timer = Just (timeout, PtoMode s), atAmplificationLimit = False }
+
+-- | A.9, when the timer has passed.
+onLossDetectionTimeout :: Env -> Integer -> Model -> (Fire, Model)
+onLossDetectionTimeout env now m = case getLossTimeAndSpace m of
+  Just (_, pn_space) ->
+    let (lost_packets, m1) = detectAndRemoveLostPackets now pn_space m
+    in (LostOnTimer pn_space (map packet_number lost_packets), setLossDetectionTimer env now (onPacketsLost lost_packets m1))
+  Nothing ->
+    let fired
+          | all (noAckElicitingInFlight m) spaces = AntiDeadlock (if hasHandshakeKeys env then Handshake else Initial)
+          | otherwise = maybe NoFire (Probed . snd) (getPtoTimeAndSpace env now m)
+    in (fired, setLossDetectionTimer env now m { pto_count = pto_count m + 1 })
+
+-- | A.10, lowest first.
+detectAndRemoveLostPackets :: Integer -> Space -> Model -> ([SentP], Model)
+detectAndRemoveLostPackets now pn_space m = case M.findWithDefault Nothing pn_space (largest_acked_packet m) of
+  Nothing -> ([], m { loss_time = M.insert pn_space Nothing (loss_time m) })
+  Just largest ->
+    let loss_delay = max (9 * max (latest_rtt m) (smoothed_rtt m) `div` 8) kGranularity
+        lost_send_time = now - loss_delay
+        sent = M.findWithDefault M.empty pn_space (sent_packets m)
+        step (lost, lt) unacked
+          | packet_number unacked > largest = (lost, lt)
+          | time_sent unacked <= lost_send_time || largest >= packet_number unacked + kPacketThreshold = (lost ++ [unacked], lt)
+          | otherwise = (lost, Just (maybe (time_sent unacked + loss_delay) (min (time_sent unacked + loss_delay)) lt))
+        (lost_packets, loss_time') = foldl step ([], Nothing) (M.elems sent)
+    in ( lost_packets
+       , m { loss_time = M.insert pn_space loss_time' (loss_time m)
+           , sent_packets = M.insert pn_space (foldr (M.delete . packet_number) sent lost_packets) (sent_packets m) } )
+
+-- | A.11.
+onPacketNumberSpaceDiscarded :: Env -> Integer -> Space -> Model -> Model
+onPacketNumberSpaceDiscarded env now pn_space m =
+  let sent = M.findWithDefault M.empty pn_space (sent_packets m)
+  in setLossDetectionTimer env now m
+       { bytes_in_flight = bytes_in_flight m - sum [ sent_bytes p | p <- M.elems sent, in_flight p ]
+       , sent_packets = M.insert pn_space M.empty (sent_packets m)
+       , time_of_last_ack_eliciting_packet = M.insert pn_space Nothing (time_of_last_ack_eliciting_packet m)
+       , loss_time = M.insert pn_space Nothing (loss_time m)
+       , pto_count = 0 }

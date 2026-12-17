@@ -67,9 +67,16 @@ t0 = Time 1000000000
 at :: Word64 -> Time
 at ms = addDuration t0 (milliseconds ms)
 
--- | Three PTOs once confirmed: 3 × (999 ms + the peer's 25 ms max_ack_delay).
+-- | Three PTOs once confirmed, after the RTT sample 'acked' gives (step
+-- 4): its packets acknowledged 10 ms after they were sent, so 3 × (10 ms
+-- + 4 × 5 ms + the peer's 25 ms max_ack_delay).
 threePto :: Word64
-threePto = 3072
+threePto = 165
+
+-- | Three PTOs once confirmed with no RTT sample: 3 × (333 ms + 4 × 166.5
+-- ms + 25 ms).
+threePtoUnsampled :: Word64
+threePtoUnsampled = 3072
 
 cid :: Word8 -> ConnectionId
 cid n = ConnectionId (B.replicate 8 n)
@@ -330,26 +337,31 @@ oursCompleted =
        [ k === KeyId 105
        , K.readPhase (connKeys s1) === True
        , discarded o1 === []
-       , lastDeadline o1 === Just (at (t1 + threePto))
+         -- the earliest timer: the probes' PTO comes first (step 4)
+       , counterexample "no timer past the old keys' end" (fmap (<= at (t1 + threePto)) (lastDeadline o1) === Just True)
        , discarded early === []
        , discarded due === [KeyId 5] ]
 
--- | Acknowledged at 10 ms, and again (a packet sent at 500 ms) one PTO
--- later: the update comes three PTOs after the first. One probe short
--- of three quarters plus one, at three PTOs after the first the next
--- packet is under the new key; a millisecond before, it is not.
+-- | Acknowledged at 10 ms, and again at 60 ms (a packet sent at 50 ms):
+-- the update comes three PTOs after the first. One probe short of three
+-- quarters plus one, at three PTOs after the first the next packet is
+-- under the new key; a millisecond before, it is not. The second ACK is
+-- an RTT sample of 10 ms (step 4): the variation goes from 5 ms to 3.75,
+-- so three PTOs are 3 × (10 + 15 + 25) = 150 ms, ending at 160 ms, not
+-- at the 210 ms three PTOs after the second.
 waitFromFirst :: Property
 waitFromFirst =
   let s = acked 8
-      (s1, o1) = feedAt (at 500) [Probe] s
+      (s1, o1) = feedAt (at 50) [Probe] s
       pn = maximum [ x | (x, _, _) <- sent1Rtt o1 ]
-      (s2, _) = feedAt (at 1034) [peer 1 Current [ackOf pn pn]] s1
+      (s2, _) = feedAt (at 60) [peer 1 Current [ackOf pn pn]] s1
       n = K.sealedInPhase (connKeys s2)
+      wait = 150
       -- the key of the last probe's packet
       lastKey t = last (keysOf (snd (feedAt (at t) (probes (fromIntegral (6 - n) + 1)) s2)))
   in counterexample (show n) $ conjoin
-       [ lastKey (10 + threePto) === KeyId 106
-       , lastKey (9 + threePto) === KeyId 6 ]
+       [ lastKey (10 + wait) === KeyId 106
+       , lastKey (9 + wait) === KeyId 6 ]
 
 -- | The peer's update at 100 ms, then a packet of the new phase one PTO
 -- later: the previous keys go three PTOs after the update's packet.
@@ -360,7 +372,7 @@ timerByUpdate =
       (s1, _) = feedAt (at 100) [i1] s
       (_, i2) = keyed s1 11 True [Ping]
       (s2, _) = feedAt (at 1124) [i2] s1
-      Time due = at (100 + threePto)
+      Time due = at (100 + threePtoUnsampled)
       (_, early) = go (Time (due - 1)) Timeout s2
       (_, onTime) = go (Time due) Timeout s2
   in conjoin [ discarded early === [], discarded onTime === [KeyId 5] ]
@@ -503,8 +515,8 @@ peerTwice =
       (s2, _) = feedAt (at 200) [Timeout] s1     -- our ACK under 106
       (k2, i2) = keyed s2 11 False [Ping]
       (s3, o3) = feedAt (at 1000) [i2] s2
-      (_, early) = go (at (100 + threePto)) Timeout s3
-      (_, due) = go (at (1000 + threePto)) Timeout s3
+      (_, early) = go (at (100 + threePtoUnsampled)) Timeout s3
+      (_, due) = go (at (1000 + threePtoUnsampled)) Timeout s3
   in conjoin
        [ k2 === KeyId 205
        , discarded o3 === [KeyId 5, KeyId 106]

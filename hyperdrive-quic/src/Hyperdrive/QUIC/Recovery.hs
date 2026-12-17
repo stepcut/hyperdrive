@@ -1,0 +1,454 @@
+-- | Loss detection and the probe timeout (RFC 9002 Sections 5 and 6),
+-- event for event as its Appendix A: the RTT estimate, the loss time
+-- and the time of the last ack-eliciting packet of each space, the PTO
+-- count, and the one timer (docs/quic-design.md, "Step 4", part 4a).
+-- The sent packets' records stay in their 'Space'. Pure.
+--
+-- Where this differs from Appendix A's pseudocode: its zeros, meaning
+-- unset, are 'Nothing' (so 'GetLossTimeAndSpace' takes the earliest
+-- loss time that is set, step 4's R C8); a packet declared lost is
+-- kept for a late ACK, which acts on what it carried but is no RTT
+-- sample and no newly acknowledged packet ('Space.acknowledge'); a
+-- server's timer is off when the amplification limit leaves no room for
+-- a probe of the timer's space, judged per probe (R G9); and a PTO
+-- probes every space with ack-eliciting packets in flight (R G11).
+-- Durations are whole nanoseconds, each formula rounded down once.
+module Hyperdrive.QUIC.Recovery
+  ( Recovery
+  , newRecovery
+  , Context(..)
+  , TimerMode(..)
+    -- * Events
+  , onPacketSent
+  , onAckReceived
+  , AckOutcome(..)
+  , onTimeout
+  , Fired(..)
+  , onDatagramReceived
+  , onSpaceDiscarded
+    -- * What the connection and the tests read
+  , latestRtt
+  , smoothedRtt
+  , rttVar
+  , minRtt
+  , firstRttSample
+  , ptoCount
+  , lossTime
+  , lastElicitingAt
+  , lossTimer
+  , amplificationBlocked
+  , ptoPeriod
+  , decodeAckDelay
+    -- * Constants
+  , packetThreshold
+  , granularity
+  ) where
+
+import Data.Word (Word64)
+import Hyperdrive.QUIC.Frame (AckRange)
+import Hyperdrive.QUIC.Space (AckError, Acked(..), SentPacket(..), Space, SpaceKind(..), Spaces)
+import qualified Hyperdrive.QUIC.Space as S
+import Hyperdrive.QUIC.Time
+
+-- | One value for each space.
+data PerSpace a = PerSpace !a !a !a
+  deriving (Eq, Show)
+
+inSpace :: SpaceKind -> PerSpace a -> a
+inSpace k (PerSpace i h a) = case k of
+  InitialSpace -> i
+  HandshakeSpace -> h
+  ApplicationSpace -> a
+
+setIn :: SpaceKind -> a -> PerSpace a -> PerSpace a
+setIn k v (PerSpace i h a) = case k of
+  InitialSpace -> PerSpace v h a
+  HandshakeSpace -> PerSpace i v a
+  ApplicationSpace -> PerSpace i h v
+
+data Recovery = Recovery
+  { rLatest        :: !Duration
+  , rSmoothed      :: !Duration
+  , rVar           :: !Duration
+  , rMin           :: !Duration                    -- ^ meaningful once there is a first sample
+  , rFirst         :: !(Maybe Time)                -- ^ when the first RTT sample was taken
+  , rPtoCount      :: !Int
+  , rLossTime      :: !(PerSpace (Maybe Time))
+  , rLastEliciting :: !(PerSpace (Maybe Time))     -- ^ time_of_last_ack_eliciting_packet
+  , rTimer         :: !(Maybe (Time, TimerMode))   -- ^ the loss detection timer
+  , rBlocked       :: !Bool                        -- ^ the last setting found a server at the amplification limit (A.6)
+  } deriving (Eq, Show)
+
+-- | What the timer does when it fires: declare losses in a space, or
+-- probe (RFC 9002 A.8's two modes), with the space it was set for.
+data TimerMode = LossMode !SpaceKind | PtoMode !SpaceKind
+  deriving (Eq, Show)
+
+-- | RFC 9002 A.4, from the initial RTT ('csInitialRtt').
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.2
+-- # When no previous RTT is available, the initial RTT
+-- # SHOULD be set to 333 milliseconds.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-5.3
+-- # Before any RTT samples are available for a new path or when the
+-- # estimator is reset, the estimator is initialized using the initial RTT;
+-- # see Section 6.2.2.
+newRecovery :: Duration -> Recovery
+newRecovery (Duration initial) = Recovery
+  { rLatest = Duration 0, rSmoothed = Duration initial, rVar = Duration (initial `div` 2), rMin = Duration 0
+  , rFirst = Nothing, rPtoCount = 0, rLossTime = PerSpace Nothing Nothing Nothing
+  , rLastEliciting = PerSpace Nothing Nothing Nothing, rTimer = Nothing, rBlocked = False }
+
+-- | What the connection knows that the timer depends on.
+data Context = Context
+  { ctxServer        :: !Bool
+  , ctxConfirmed     :: !Bool                -- ^ the handshake is confirmed (RFC 9001 Section 4.1.2)
+  , ctxHandshakeKeys :: !Bool                -- ^ Handshake keys to send with: a client's anti-deadlock probe is a Handshake packet
+  , ctxPeerValidated :: !Bool                -- ^ A.8's PeerCompletedAddressValidation: a server, or a client with a
+                                             --   Handshake ACK received or the handshake confirmed
+  , ctxMaxAckDelay   :: !Duration            -- ^ the peer's max_ack_delay
+  , ctxCanProbe      :: SpaceKind -> Bool    -- ^ the amplification limit leaves room for a probe at this level
+  }
+
+------------------------------------------------------------------------
+-- Constants (RFC 9002 A.2)
+
+-- | kPacketThreshold.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.1.1
+-- # The RECOMMENDED initial value for the packet reordering threshold
+-- # (kPacketThreshold) is 3, based on best practices for TCP loss
+-- # detection [RFC5681] [RFC6675].
+packetThreshold :: Word64
+packetThreshold = 3
+
+-- | kGranularity.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.1.2
+-- # The RECOMMENDED value of the timer granularity
+-- # (kGranularity) is 1 millisecond.
+granularity :: Duration
+granularity = milliseconds 1
+
+-- | kTimeThreshold, 9/8, applied to a duration.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.1.2
+-- # The RECOMMENDED time threshold (kTimeThreshold), expressed as an
+-- # RTT multiplier, is 9/8.
+timeThreshold :: Duration -> Duration
+timeThreshold (Duration d) = Duration (clamp (toInteger d * 9 `div` 8))
+
+------------------------------------------------------------------------
+-- Events
+
+-- | A packet was sent, its record already in its space (A.5).
+onPacketSent :: Context -> Time -> SpaceKind -> Bool -> Bool -> Spaces -> Recovery -> Recovery
+onPacketSent ctx now k elicits inFlight sps r
+  | not inFlight = r
+  | otherwise = setTimer ctx now sps (if elicits then r { rLastEliciting = setIn k (Just now) (rLastEliciting r) } else r)
+
+-- | What an ACK did: the packets newly acknowledged ('ackedSent'), those
+-- acknowledged after being declared lost ('ackedLost'), and those it
+-- led to be declared lost. Each list's packets are highest first.
+data AckOutcome = AckOutcome
+  { aoAcked :: ![SentPacket]
+  , aoLate  :: ![SentPacket]
+  , aoLost  :: ![SentPacket]
+  } deriving (Eq, Show)
+
+-- | An ACK frame in a space (A.7): its Largest Acknowledged, its delay
+-- decoded, its ranges; and how long lost packets' records are kept.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-5.1
+-- # An endpoint generates an RTT sample on receiving an ACK frame that
+-- # meets the following two conditions:
+-- #
+-- # *  the largest acknowledged packet number is newly acknowledged, and
+-- #
+-- # *  at least one of the newly acknowledged packets was ack-eliciting.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
+-- # The PTO backoff factor is reset when an acknowledgment is received,
+-- # except in the following case.  A server might take longer to respond
+-- # to packets during the handshake than otherwise.  To protect such a
+-- # server from repeated client probes, the PTO backoff is not reset at a
+-- # client that is not yet certain that the server has finished
+-- # validating the client's address.
+onAckReceived :: Context -> Time -> SpaceKind -> Word64 -> Duration -> [AckRange] -> Duration -> Spaces -> Recovery
+              -> Either AckError (AckOutcome, Spaces, Recovery)
+onAckReceived ctx now k largest delay ranges life sps r = do
+  (acked, sp1) <- S.acknowledge largest ranges (S.pruneLost now life (S.spaceIn k sps))
+  let newly = ackedSent acked
+  if null newly then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r) else do
+    let r1 = case newly of
+          p : _ | sentNumber p == largest, any sentAckEliciting newly -> updateRtt ctx now (since now (sentAt p)) delay r
+          _ -> r
+        (lost, sp2, r2) = detectLost now k sp1 r1
+        r3 = if ctxPeerValidated ctx then r2 { rPtoCount = 0 } else r2
+        sps' = S.withSpace k sp2 sps
+    Right (AckOutcome newly (ackedLost acked) lost, sps', setTimer ctx now sps' r3)
+
+-- | A.7's UpdateRtt.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-5.2
+-- # min_rtt MUST be set to the latest_rtt on the first RTT sample.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-5.2
+-- # min_rtt MUST be set to the lesser of min_rtt and latest_rtt
+-- # (Section 5.1) on all other samples.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-5.3
+-- # *  MUST use the lesser of the acknowledgment delay and the peer's
+-- #    max_ack_delay after the handshake is confirmed; and
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-5.3
+-- # *  MUST NOT subtract the acknowledgment delay from the RTT sample if
+-- #    the resulting value is smaller than the min_rtt.
+--
+-- Two MAYs of Section 5.3 are not taken, so A.7 is the model unchanged
+-- (step 4, R G5): ignoring the acknowledgment delay for Initial packets,
+-- and ignoring an RTT sample that the delay would take below min_rtt
+-- before confirmation.
+updateRtt :: Context -> Time -> Duration -> Duration -> Recovery -> Recovery
+updateRtt ctx now latest@(Duration l) delay r = case rFirst r of
+  Nothing -> r { rLatest = latest, rMin = latest, rSmoothed = latest, rVar = Duration (l `div` 2), rFirst = Just now }
+  Just _ ->
+    let Duration mn = min (rMin r) latest
+        Duration d = if ctxConfirmed ctx then min delay (ctxMaxAckDelay ctx) else delay
+        adjusted = if toInteger l >= toInteger mn + toInteger d then l - d else l
+        Duration sm = rSmoothed r
+        Duration var = rVar r
+        var' = clamp ((3 * toInteger var + abs (toInteger sm - toInteger adjusted)) `div` 4)
+        sm' = clamp ((7 * toInteger sm + toInteger adjusted) `div` 8)
+    in r { rLatest = latest, rMin = Duration mn, rVar = Duration var', rSmoothed = Duration sm' }
+
+-- | A.10: the space's packets declared lost, and its loss time.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.1
+-- # A packet is declared lost if it meets all of the following
+-- # conditions:
+-- #
+-- # *  The packet is unacknowledged, in flight, and was sent prior to an
+-- #    acknowledged packet.
+-- #
+-- # *  The packet was sent kPacketThreshold packets before an
+-- #    acknowledged packet (Section 6.1.1), or it was sent long enough in
+-- #    the past (Section 6.1.2).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.1.2
+-- # To avoid declaring
+-- # packets as lost too early, this time threshold MUST be set to at
+-- # least the local timer granularity, as indicated by the kGranularity
+-- # constant.
+detectLost :: Time -> SpaceKind -> Space -> Recovery -> ([SentPacket], Space, Recovery)
+detectLost now k sp r = case S.largestAcked sp of
+  Nothing -> ([], sp, r { rLossTime = setIn k Nothing (rLossTime r) })
+  Just largest ->
+    let delay = max granularity (timeThreshold (max (rLatest r) (rSmoothed r)))
+        lostBy p = addDuration (sentAt p) delay <= now || largest >= sentNumber p + packetThreshold
+        (lost, waiting) = foldr (\p (l, w) -> if lostBy p then (p : l, w) else (l, p : w)) ([], []) (S.sentUpTo largest sp)
+        lossAt = case waiting of
+          [] -> Nothing
+          _ -> Just $! minimum [ addDuration (sentAt p) delay | p <- waiting ]
+    in ( reverse lost
+       , if null lost then sp else S.declareLost now (map sentNumber lost) sp
+       , r { rLossTime = setIn k lossAt (rLossTime r) } )
+
+-- | What the timer did when it fired (A.9): losses declared in a space;
+-- a probe of each space with ack-eliciting packets in flight; or a
+-- client's anti-deadlock probe, at one level.
+data Fired
+  = NotDue
+  | LossFired !SpaceKind ![SentPacket]
+  | ProbeFired ![SpaceKind]
+  | AntiDeadlockFired !SpaceKind
+  deriving (Eq, Show)
+
+-- | The timer, if it is due (A.9).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
+-- # When a PTO timer expires, the PTO backoff MUST be increased,
+-- # resulting in the PTO period being set to twice its current value.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.4
+-- # When a PTO timer expires, a sender MUST send at least one ack-
+-- # eliciting packet in the packet number space as a probe.
+onTimeout :: Context -> Time -> Spaces -> Recovery -> (Fired, Spaces, Recovery)
+onTimeout ctx now sps r = case rTimer r of
+  Just (t, _) | t <= now -> case earliestLoss r of
+    Just (_, k) ->
+      let (lost, sp', r') = detectLost now k (S.spaceIn k sps) r
+          sps' = S.withSpace k sp' sps
+      in (LossFired k lost, sps', setTimer ctx now sps' r')
+    Nothing ->
+      let r' = r { rPtoCount = rPtoCount r + 1 }
+          fired
+            | not (anyEliciting sps) = AntiDeadlockFired (if ctxHandshakeKeys ctx then HandshakeSpace else InitialSpace)
+            | otherwise = ProbeFired [ k | k <- [InitialSpace, HandshakeSpace, ApplicationSpace], eliciting sps k
+                                         , k /= ApplicationSpace || ctxConfirmed ctx ]
+      in (fired, sps, setTimer ctx now sps r')
+  _ -> (NotDue, sps, r)
+
+-- | A datagram arrived (A.6): a server the amplification limit held
+-- sets its timer again, and one already past fires now.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.2.1
+-- # When the server receives a datagram from the client, the
+-- # amplification limit is increased and the server resets the PTO timer.
+-- # If the PTO timer is then set to a time in the past, it is executed
+-- # immediately.
+onDatagramReceived :: Context -> Time -> Spaces -> Recovery -> (Fired, Spaces, Recovery)
+onDatagramReceived ctx now sps r
+  | not (rBlocked r) = (NotDue, sps, r)
+  | otherwise =
+      let r' = setTimer ctx now sps r
+      in case rTimer r' of
+           Just (t, _) | t < now -> onTimeout ctx now sps r'
+           _ -> (NotDue, sps, r')
+
+-- | A space's keys and packets were discarded (A.11); its space in the
+-- spaces given is already empty.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.2
+-- # When
+-- # Initial or Handshake keys are discarded, the PTO and loss detection
+-- # timers MUST be reset, because discarding keys indicates forward
+-- # progress and the loss detection timer might have been set for a now-
+-- # discarded packet number space.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.4
+-- # The sender MUST discard all recovery state
+-- # associated with those packets and MUST remove them from the count of
+-- # bytes in flight.
+onSpaceDiscarded :: Context -> Time -> SpaceKind -> Spaces -> Recovery -> Recovery
+onSpaceDiscarded ctx now k sps r =
+  setTimer ctx now sps r { rLossTime = setIn k Nothing (rLossTime r), rLastEliciting = setIn k Nothing (rLastEliciting r), rPtoCount = 0 }
+
+------------------------------------------------------------------------
+-- The timer (A.8)
+
+eliciting :: Spaces -> SpaceKind -> Bool
+eliciting sps k = S.elicitingInFlight (S.spaceIn k sps) > 0
+
+anyEliciting :: Spaces -> Bool
+anyEliciting sps = any (eliciting sps) [InitialSpace, HandshakeSpace, ApplicationSpace]
+
+-- | GetLossTimeAndSpace: the earliest loss time set, the first space on
+-- a tie.
+earliestLoss :: Recovery -> Maybe (Time, SpaceKind)
+earliestLoss r = case [ (t, k) | k <- [InitialSpace, HandshakeSpace, ApplicationSpace], Just t <- [inSpace k (rLossTime r)] ] of
+  [] -> Nothing
+  ts -> Just (foldr1 (\a b -> if fst b < fst a then b else a) ts)
+
+-- | GetPtoTimeAndSpace; Nothing for A.8's infinite.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
+-- # An endpoint MUST NOT set its PTO timer for the Application Data
+-- # packet number space until the handshake is confirmed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.2.1
+-- # That is, the
+-- # client MUST set the PTO timer if the client has not received an
+-- # acknowledgment for any of its Handshake packets and the handshake is
+-- # not confirmed (see Section 4.1.2 of [QUIC-TLS]), even if there are no
+-- # packets in flight.
+ptoTimeAndSpace :: Context -> Time -> Spaces -> Recovery -> Maybe (Time, SpaceKind)
+ptoTimeAndSpace ctx now sps r
+  | not (anyEliciting sps) = Just (addDuration now base, if ctxHandshakeKeys ctx then HandshakeSpace else InitialSpace)
+  | otherwise = go [InitialSpace, HandshakeSpace, ApplicationSpace] Nothing
+  where
+    base = backedOff (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity))
+    backedOff d = timesPow2 d (rPtoCount r)
+    go [] best = best
+    go (k : ks) best
+      | not (eliciting sps k) = go ks best
+      | k == ApplicationSpace, not (ctxConfirmed ctx) = best
+      | otherwise =
+          let duration = if k == ApplicationSpace then plusDuration base (backedOff (ctxMaxAckDelay ctx)) else base
+              t = addDuration (maybe (Time 0) id (inSpace k (rLastEliciting r))) duration
+          in go ks (case best of
+                      Just (b, _) | b <= t -> best
+                      _ -> Just (t, k))
+
+-- | SetLossDetectionTimer.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.2.1
+-- # If no additional data can be sent, the server's PTO timer MUST NOT be
+-- # armed until datagrams have been received from the client because
+-- # packets sent on PTO count against the anti-amplification limit.
+-- The time and mode are forced: unforced, they are thunks over the context, whose
+-- 'ctxCanProbe' holds the whole connection, kept while draining ignores
+-- the timer (Fable's review of 4a-i, C1).
+setTimer :: Context -> Time -> Spaces -> Recovery -> Recovery
+setTimer ctx now sps r = case earliestLoss r of
+  Just (t, k) -> armed t (LossMode k)
+  Nothing
+    | not (anyEliciting sps) && ctxPeerValidated ctx -> r { rTimer = Nothing, rBlocked = False }
+    | otherwise -> case ptoTimeAndSpace ctx now sps r of
+        Nothing -> r { rTimer = Nothing, rBlocked = False }
+        Just (t, k)
+          | not (ctxCanProbe ctx k) -> r { rTimer = Nothing, rBlocked = True }
+          | otherwise -> armed t (PtoMode k)
+  where
+    armed t m = t `seq` m `seq` r { rTimer = Just (t, m), rBlocked = False }
+
+------------------------------------------------------------------------
+-- Reading
+
+latestRtt, smoothedRtt, rttVar, minRtt :: Recovery -> Duration
+latestRtt = rLatest
+smoothedRtt = rSmoothed
+rttVar = rVar
+minRtt = rMin
+
+firstRttSample :: Recovery -> Maybe Time
+firstRttSample = rFirst
+
+ptoCount :: Recovery -> Int
+ptoCount = rPtoCount
+
+lossTime :: SpaceKind -> Recovery -> Maybe Time
+lossTime k = inSpace k . rLossTime
+
+lastElicitingAt :: SpaceKind -> Recovery -> Maybe Time
+lastElicitingAt k = inSpace k . rLastEliciting
+
+lossTimer :: Recovery -> Maybe (Time, TimerMode)
+lossTimer = rTimer
+
+amplificationBlocked :: Recovery -> Bool
+amplificationBlocked = rBlocked
+
+-- | The PTO period without backoff, with the max_ack_delay given (0
+-- where the peer does not delay its ACKs): for the timers that RFC 9000
+-- sets in PTOs (closing, draining, the idle floor, old keys) and the
+-- lifetime of lost packets' records.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
+-- # PTO = smoothed_rtt + max(4*rttvar, kGranularity) + max_ack_delay
+ptoPeriod :: Duration -> Recovery -> Duration
+ptoPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity)) ackDelay
+
+-- | An ACK frame's ACK Delay field in time: microseconds scaled by 2 to
+-- the peer's ack_delay_exponent (RFC 9000 Section 19.3); saturating.
+decodeAckDelay :: Word64 -> Word64 -> Duration
+decodeAckDelay scale field = Duration (clamp (toInteger field * 2 ^ min 64 scale * 1000))
+
+------------------------------------------------------------------------
+-- Saturating arithmetic
+
+clamp :: Integer -> Word64
+clamp n
+  | n > toInteger (maxBound :: Word64) = maxBound
+  | n < 0 = 0
+  | otherwise = fromInteger n
+
+plusDuration :: Duration -> Duration -> Duration
+plusDuration (Duration a) (Duration b) = Duration (clamp (toInteger a + toInteger b))
+
+times :: Integer -> Duration -> Duration
+times k (Duration a) = Duration (clamp (k * toInteger a))
+
+timesPow2 :: Duration -> Int -> Duration
+timesPow2 d n = times (2 ^ min 64 n) d

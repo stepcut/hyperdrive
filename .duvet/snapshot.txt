@@ -1660,6 +1660,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
   SECTION: [Retransmission of Information](#section-13.3)
     TEXT[!MUST]:       The content of a RESET_STREAM frame MUST NOT change when it is
     TEXT[!MUST]:       sent again.
+    TEXT[implementation,test]:    *  Connection close signals, including packets that contain
+    TEXT[implementation,test]:       CONNECTION_CLOSE frames, are not sent again when packet loss is
+    TEXT[implementation,test]:       detected.
     TEXT[!SHOULD]: An endpoint SHOULD stop sending
     TEXT[!SHOULD]:       MAX_STREAM_DATA frames when the receiving part of the stream
     TEXT[!SHOULD]:       enters a "Size Known" or "Reset Recvd" state.
@@ -1671,8 +1674,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]: A receiver MUST accept packets containing an
     TEXT[!MUST]:    outdated frame, such as a MAX_DATA frame carrying a smaller maximum
     TEXT[!MUST]:    data value than one found in an older packet.
-    TEXT[!SHOULD]:    A sender SHOULD avoid retransmitting information from packets once
-    TEXT[!SHOULD]:    they are acknowledged.
+    TEXT[!SHOULD,implementation,test]:    A sender SHOULD avoid retransmitting information from packets once
+    TEXT[!SHOULD,implementation,test]:    they are acknowledged.
+    TEXT[implementation,test]:   This includes packets that are acknowledged
+    TEXT[implementation,test]:    after being declared lost, which can happen in the presence of
+    TEXT[implementation,test]:    network reordering.
     TEXT[!MUST]:    Upon detecting losses, a sender MUST take appropriate congestion
     TEXT[!MUST]:    control action.
 
@@ -2801,7 +2807,17 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9001
     TEXT[!SHOULD,exception]:    calculating initial secrets.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
+  SECTION: [Conventions and Definitions](#section-2)
+    TEXT[test]: Packets are considered in flight when they are
+    TEXT[test]:       ack-eliciting or contain a PADDING frame, and they have been sent
+    TEXT[test]:       but are not acknowledged, declared lost, or discarded along with
+    TEXT[test]:       old keys.
+
   SECTION: [Generating RTT Samples](#section-5.1)
+    TEXT[implementation]:    An endpoint generates an RTT sample on receiving an ACK frame that
+    TEXT[implementation]:    meets the following two conditions:
+    TEXT[implementation]:    *  the largest acknowledged packet number is newly acknowledged, and
+    TEXT[implementation]:    *  at least one of the newly acknowledged packets was ack-eliciting.
     TEXT[!SHOULD]:    To avoid generating multiple RTT samples for a single packet, an ACK
     TEXT[!SHOULD]:    frame SHOULD NOT be used to update RTT estimates if it does not newly
     TEXT[!SHOULD]:    acknowledge the largest acknowledged packet.
@@ -2809,9 +2825,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MUST]:    does not newly acknowledge at least one ack-eliciting packet.
 
   SECTION: [Estimating min_rtt](#section-5.2)
-    TEXT[!MUST]:    min_rtt MUST be set to the latest_rtt on the first RTT sample.
-    TEXT[!MUST]:    min_rtt MUST be set to the lesser of min_rtt and latest_rtt
-    TEXT[!MUST]:    (Section 5.1) on all other samples.
+    TEXT[!MUST,implementation]:    min_rtt MUST be set to the latest_rtt on the first RTT sample.
+    TEXT[!MUST,implementation]:    min_rtt MUST be set to the lesser of min_rtt and latest_rtt
+    TEXT[!MUST,implementation]:    (Section 5.1) on all other samples.
     TEXT[!SHOULD]:    Endpoints SHOULD set the min_rtt to the newest RTT sample after
     TEXT[!SHOULD]:    persistent congestion is established.
     TEXT[!MAY]:    Endpoints MAY reestablish the min_rtt at other times in the
@@ -2833,23 +2849,34 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MAY]:       of [QUIC-TRANSPORT]);
     TEXT[!SHOULD]:    *  SHOULD ignore the peer's max_ack_delay until the handshake is
     TEXT[!SHOULD]:       confirmed;
-    TEXT[!MUST]:    *  MUST use the lesser of the acknowledgment delay and the peer's
-    TEXT[!MUST]:       max_ack_delay after the handshake is confirmed; and
-    TEXT[!MUST]:    *  MUST NOT subtract the acknowledgment delay from the RTT sample if
-    TEXT[!MUST]:       the resulting value is smaller than the min_rtt.
+    TEXT[!MUST,implementation]:    *  MUST use the lesser of the acknowledgment delay and the peer's
+    TEXT[!MUST,implementation]:       max_ack_delay after the handshake is confirmed; and
+    TEXT[!MUST,implementation]:    *  MUST NOT subtract the acknowledgment delay from the RTT sample if
+    TEXT[!MUST,implementation]:       the resulting value is smaller than the min_rtt.
     TEXT[!SHOULD]: In such
     TEXT[!SHOULD]:    cases, an endpoint SHOULD subtract such local delays from its RTT
     TEXT[!SHOULD]:    sample until the handshake is confirmed.
+    TEXT[implementation]: Before any RTT
+    TEXT[implementation]:    samples are available for a new path or when the estimator is reset,
+    TEXT[implementation]:    the estimator is initialized using the initial RTT; see
+    TEXT[implementation]:    Section 6.2.2.
 
   SECTION: [Acknowledgment-Based Detection](#section-6.1)
+    TEXT[implementation]:    A packet is declared lost if it meets all of the following
+    TEXT[implementation]:    conditions:
+    TEXT[implementation]:    *  The packet is unacknowledged, in flight, and was sent prior to an
+    TEXT[implementation]:       acknowledged packet.
+    TEXT[implementation]:    *  The packet was sent kPacketThreshold packets before an
+    TEXT[implementation]:       acknowledged packet (Section 6.1.1), or it was sent long enough in
+    TEXT[implementation]:       the past (Section 6.1.2).
     TEXT[!MAY]: Implementations with adaptive time
     TEXT[!MAY]:    thresholds MAY choose to start with smaller initial reordering
     TEXT[!MAY]:    thresholds to minimize recovery latency.
 
   SECTION: [Packet Threshold](#section-6.1.1)
-    TEXT[!SHOULD]:    The RECOMMENDED initial value for the packet reordering threshold
-    TEXT[!SHOULD]:    (kPacketThreshold) is 3, based on best practices for TCP loss
-    TEXT[!SHOULD]:    detection [RFC5681] [RFC6675].
+    TEXT[!SHOULD,implementation]:    The RECOMMENDED initial value for the packet reordering threshold
+    TEXT[!SHOULD,implementation]:    (kPacketThreshold) is 3, based on best practices for TCP loss
+    TEXT[!SHOULD,implementation]:    detection [RFC5681] [RFC6675].
     TEXT[!SHOULD]: In order to remain similar to TCP,
     TEXT[!SHOULD]:    implementations SHOULD NOT use a packet threshold less than 3; see
     TEXT[!SHOULD]:    [RFC5681].
@@ -2858,16 +2885,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!SHOULD]:    Once a later packet within the same packet number space has been
     TEXT[!SHOULD]:    acknowledged, an endpoint SHOULD declare an earlier packet lost if it
     TEXT[!SHOULD]:    was sent a threshold amount of time in the past.
-    TEXT[!MUST]: To avoid declaring
-    TEXT[!MUST]:    packets as lost too early, this time threshold MUST be set to at
-    TEXT[!MUST]:    least the local timer granularity, as indicated by the kGranularity
-    TEXT[!MUST]:    constant.
+    TEXT[!MUST,implementation]: To avoid declaring
+    TEXT[!MUST,implementation]:    packets as lost too early, this time threshold MUST be set to at
+    TEXT[!MUST,implementation]:    least the local timer granularity, as indicated by the kGranularity
+    TEXT[!MUST,implementation]:    constant.
     TEXT[!SHOULD]:    If packets sent prior to the largest acknowledged packet cannot yet
     TEXT[!SHOULD]:    be declared lost, then a timer SHOULD be set for the remaining time.
-    TEXT[!SHOULD]:    The RECOMMENDED time threshold (kTimeThreshold), expressed as an RTT
-    TEXT[!SHOULD]:    multiplier, is 9/8.
-    TEXT[!SHOULD]: The RECOMMENDED value of the timer granularity
-    TEXT[!SHOULD]:    (kGranularity) is 1 millisecond.
+    TEXT[!SHOULD,implementation]:    The RECOMMENDED time threshold (kTimeThreshold), expressed as an RTT
+    TEXT[!SHOULD,implementation]:    multiplier, is 9/8.
+    TEXT[!SHOULD,implementation]: The RECOMMENDED value of the timer granularity
+    TEXT[!SHOULD,implementation]:    (kGranularity) is 1 millisecond.
     TEXT[!MAY]:    Implementations MAY experiment with absolute thresholds, thresholds
     TEXT[!MAY]:    from previous connections, adaptive thresholds, or the including of
     TEXT[!MAY]:    RTT variation.
@@ -2887,13 +2914,19 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MUST]:    When ack-eliciting packets in multiple packet number spaces are in
     TEXT[!MUST]:    flight, the timer MUST be set to the earlier value of the Initial and
     TEXT[!MUST]:    Handshake packet number spaces.
-    TEXT[!MUST]:    An endpoint MUST NOT set its PTO timer for the Application Data
-    TEXT[!MUST]:    packet number space until the handshake is confirmed.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST NOT set its PTO timer for the Application Data
+    TEXT[!MUST,implementation,test]:    packet number space until the handshake is confirmed.
     TEXT[!SHOULD]:    A sender SHOULD restart its PTO timer every time an ack-eliciting
     TEXT[!SHOULD]:    packet is sent or acknowledged, or when Initial or Handshake keys are
     TEXT[!SHOULD]:    discarded (Section 4.9 of [QUIC-TLS]).
-    TEXT[!MUST]:    When a PTO timer expires, the PTO backoff MUST be increased,
-    TEXT[!MUST]:    resulting in the PTO period being set to twice its current value.
+    TEXT[!MUST,implementation,test]:    When a PTO timer expires, the PTO backoff MUST be increased,
+    TEXT[!MUST,implementation,test]:    resulting in the PTO period being set to twice its current value.
+    TEXT[implementation]:    The PTO backoff factor is reset when an acknowledgment is received,
+    TEXT[implementation]:    except in the following case.  A server might take longer to respond
+    TEXT[implementation]:    to packets during the handshake than otherwise.  To protect such a
+    TEXT[implementation]:    server from repeated client probes, the PTO backoff is not reset at a
+    TEXT[implementation]:    client that is not yet certain that the server has finished
+    TEXT[implementation]:    validating the client's address.
     TEXT[!MUST]:    The PTO timer MUST NOT be set if a timer is set for time threshold
     TEXT[!MUST]:    loss detection; see Section 6.1.2.
 
@@ -2901,32 +2934,36 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MAY,exception]:    Resumed connections over the same network MAY use the previous
     TEXT[!MAY,exception]:    connection's final smoothed RTT value as the resumed connection's
     TEXT[!MAY,exception]:    initial RTT.
-    TEXT[!SHOULD]: When no previous RTT is available, the initial RTT
-    TEXT[!SHOULD]:    SHOULD be set to 333 milliseconds.
+    TEXT[!SHOULD,implementation]: When no previous RTT is available, the initial RTT
+    TEXT[!SHOULD,implementation]:    SHOULD be set to 333 milliseconds.
     TEXT[!SHOULD]:    A connection MAY use the delay between sending a PATH_CHALLENGE and
     TEXT[!SHOULD]:    receiving a PATH_RESPONSE to set the initial RTT (see kInitialRtt in
     TEXT[!SHOULD]:    Appendix A.2) for a new path, but the delay SHOULD NOT be considered
     TEXT[!SHOULD]:    an RTT sample.
-    TEXT[!MUST]: When
-    TEXT[!MUST]:    Initial or Handshake keys are discarded, the PTO and loss detection
-    TEXT[!MUST]:    timers MUST be reset, because discarding keys indicates forward
-    TEXT[!MUST]:    progress and the loss detection timer might have been set for a now-
-    TEXT[!MUST]:    discarded packet number space.
+    TEXT[!MUST,implementation]: When
+    TEXT[!MUST,implementation]:    Initial or Handshake keys are discarded, the PTO and loss detection
+    TEXT[!MUST,implementation]:    timers MUST be reset, because discarding keys indicates forward
+    TEXT[!MUST,implementation]:    progress and the loss detection timer might have been set for a now-
+    TEXT[!MUST,implementation]:    discarded packet number space.
 
   SECTION: [Before Address Validation](#section-6.2.2.1)
-    TEXT[!MUST]: If
-    TEXT[!MUST]:    no additional data can be sent, the server's PTO timer MUST NOT be
-    TEXT[!MUST]:    armed until datagrams have been received from the client because
-    TEXT[!MUST]:    packets sent on PTO count against the anti-amplification limit.
-    TEXT[!MUST,exception]: That is,
-    TEXT[!MUST,exception]:    the client MUST set the PTO timer if the client has not received an
-    TEXT[!MUST,exception]:    acknowledgment for any of its Handshake packets and the handshake is
-    TEXT[!MUST,exception]:    not confirmed (see Section 4.1.2 of [QUIC-TLS]), even if there are no
-    TEXT[!MUST,exception]:    packets in flight.
-    TEXT[!MUST,exception]: When the PTO fires, the client MUST send a
-    TEXT[!MUST,exception]:    Handshake packet if it has Handshake keys, otherwise it MUST send an
-    TEXT[!MUST,exception]:    Initial packet in a UDP datagram with a payload of at least 1200
-    TEXT[!MUST,exception]:    bytes.
+    TEXT[!MUST,implementation,test]: If
+    TEXT[!MUST,implementation,test]:    no additional data can be sent, the server's PTO timer MUST NOT be
+    TEXT[!MUST,implementation,test]:    armed until datagrams have been received from the client because
+    TEXT[!MUST,implementation,test]:    packets sent on PTO count against the anti-amplification limit.
+    TEXT[implementation,test]:    When the server receives a datagram from the client, the
+    TEXT[implementation,test]:    amplification limit is increased and the server resets the PTO timer.
+    TEXT[implementation,test]:    If the PTO timer is then set to a time in the past, it is executed
+    TEXT[implementation,test]:    immediately.
+    TEXT[!MUST,implementation,test,exception]: That is,
+    TEXT[!MUST,implementation,test,exception]:    the client MUST set the PTO timer if the client has not received an
+    TEXT[!MUST,implementation,test,exception]:    acknowledgment for any of its Handshake packets and the handshake is
+    TEXT[!MUST,implementation,test,exception]:    not confirmed (see Section 4.1.2 of [QUIC-TLS]), even if there are no
+    TEXT[!MUST,implementation,test,exception]:    packets in flight.
+    TEXT[!MUST,implementation,test,exception]: When the PTO fires, the client MUST send a
+    TEXT[!MUST,implementation,test,exception]:    Handshake packet if it has Handshake keys, otherwise it MUST send an
+    TEXT[!MUST,implementation,test,exception]:    Initial packet in a UDP datagram with a payload of at least 1200
+    TEXT[!MUST,implementation,test,exception]:    bytes.
 
   SECTION: [Speeding up Handshake Completion](#section-6.2.3)
     TEXT[!MAY]:    To speed up handshake completion under these conditions, an endpoint
@@ -2936,14 +2973,14 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MAY]:    [QUIC-TRANSPORT].
 
   SECTION: [Sending Probe Packets](#section-6.2.4)
-    TEXT[!MUST]:    When a PTO timer expires, a sender MUST send at least one ack-
-    TEXT[!MUST]:    eliciting packet in the packet number space as a probe.
-    TEXT[!MAY]: An endpoint
-    TEXT[!MAY]:    MAY send up to two full-sized datagrams containing ack-eliciting
-    TEXT[!MAY]:    packets to avoid an expensive consecutive PTO expiration due to a
-    TEXT[!MAY]:    single lost datagram or to transmit data from multiple packet number
-    TEXT[!MAY]:    spaces.
-    TEXT[!MUST]: All probe packets sent on a PTO MUST be ack-eliciting.
+    TEXT[!MUST,implementation,test]:    When a PTO timer expires, a sender MUST send at least one ack-
+    TEXT[!MUST,implementation,test]:    eliciting packet in the packet number space as a probe.
+    TEXT[!MAY,implementation]: An endpoint
+    TEXT[!MAY,implementation]:    MAY send up to two full-sized datagrams containing ack-eliciting
+    TEXT[!MAY,implementation]:    packets to avoid an expensive consecutive PTO expiration due to a
+    TEXT[!MAY,implementation]:    single lost datagram or to transmit data from multiple packet number
+    TEXT[!MAY,implementation]:    spaces.
+    TEXT[!MUST,implementation,test]: All probe packets sent on a PTO MUST be ack-eliciting.
     TEXT[!SHOULD]:    In addition to sending data in the packet number space for which the
     TEXT[!SHOULD]:    timer expired, the sender SHOULD send ack-eliciting packets from
     TEXT[!SHOULD]:    other packet number spaces with in-flight data, coalescing packets if
@@ -2969,14 +3006,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MAY,exception]:    value in place of its default for the initial RTT estimate.
 
   SECTION: [Discarding Keys and Packet State](#section-6.4)
-    TEXT[!MUST]: The sender MUST discard all recovery state
-    TEXT[!MUST]:    associated with those packets and MUST remove them from the count of
-    TEXT[!MUST]:    bytes in flight.
+    TEXT[!MUST,implementation]: The sender MUST discard all recovery state
+    TEXT[!MUST,implementation]:    associated with those packets and MUST remove them from the count of
+    TEXT[!MUST,implementation]:    bytes in flight.
 
   SECTION: [Congestion Control](#section-7)
     TEXT[!MUST]:    If a sender uses a different controller than that specified in this
     TEXT[!MUST]:    document, the chosen controller MUST conform to the congestion
     TEXT[!MUST]:    control guidelines specified in Section 3.1 of [RFC8085].
+    TEXT[implementation]: packets containing only ACK frames do not count
+    TEXT[implementation]:    toward bytes in flight and are not congestion controlled.
     TEXT[!MAY]: Unlike
     TEXT[!MAY]:    TCP, QUIC can detect the loss of these packets and MAY use that
     TEXT[!MAY]:    information to adjust the congestion controller or the rate of ACK-

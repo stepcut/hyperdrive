@@ -557,7 +557,7 @@ ends =
 -- # current Probe Timeout (PTO).
 effective :: Property
 effective =
-  let idleOf ourIdle theirIdle = lastDeadline (snd (feed [Timeout] (serverDoneWith ourIdle theirIdle)))
+  let idleOf ourIdle theirIdle = connIdleAt (fst (feed [Timeout] (serverDoneWith ourIdle theirIdle)))
   in conjoin
        [ idleOf 0 0 === Nothing
        , idleOf 5000 0 === Just (at 5000)
@@ -576,16 +576,16 @@ effective =
 restarts :: Property
 restarts =
   let s = serverDoneWith 5000 0
-      (s1, o1) = feedAt (at 100) [opened ApplicationSpace 0 [Ack 0 0 [(0, 0)] Nothing]] s
-      (s2, o2) = feedAt (at 200) [Probe] s1
-      (_, o3) = feedAt (at 300) [Probe] s2
-      (_, dup) = feedAt (at 400) [opened ApplicationSpace 0 [Ping]] s1
+      (s1, _) = feedAt (at 100) [opened ApplicationSpace 0 [Ack 0 0 [(0, 0)] Nothing]] s
+      (s2, _) = feedAt (at 200) [Probe] s1
+      (s3, o3) = feedAt (at 300) [Probe] s2
+      (dup, _) = feedAt (at 400) [opened ApplicationSpace 0 [Ping]] s1
   in conjoin
-       [ counterexample "a packet processed" (lastDeadline o1 === Just (at 5100))
-       , counterexample "the first ack-eliciting packet after it" (lastDeadline o2 === Just (at 5200))
+       [ counterexample "a packet processed" (connIdleAt s1 === Just (at 5100))
+       , counterexample "the first ack-eliciting packet after it" (connIdleAt s2 === Just (at 5200))
        , transmits o3 === 1
-       , counterexample "not a second" (lastDeadline o3 === Just (at 5200))
-       , counterexample "not a duplicate" (lastDeadline dup === Just (at 5100)) ]
+       , counterexample "not a second" (connIdleAt s3 === Just (at 5200))
+       , counterexample "not a duplicate" (connIdleAt dup === Just (at 5100)) ]
 
 -- | Each packet below arrives at 400 ms, after one processed at 100 ms;
 -- none is processed, so the idle timeout still ends the connection at
@@ -622,7 +622,7 @@ idleHandshake =
   in conjoin
        [ transmits outs === 1
          -- the ClientHello is the first ack-eliciting packet
-       , lastDeadline outs === Just (at 4010)
+       , connIdleAt c === Just (at 4010)
        , closed outs' === [IdleTimeout]
        , connState c' === Ended ]
 

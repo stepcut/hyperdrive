@@ -26,9 +26,11 @@ closingShellTests = testGroup "Closing between two shells (step 2, part 4b)"
   , testProperty "silence: both end with the idle timeout, sending nothing" (once idle)
   ]
 
--- | Three PTOs once confirmed: 3 × (10 + 20 + 25) ms.
+-- | Three PTOs once confirmed, after the harness's RTT samples, all 0 ns
+-- (step 4: the fake clock does not move while datagrams are delivered):
+-- 3 × (0 + 1 ms of granularity + 25) ms.
 threePtoConfirmed :: Word64
-threePtoConfirmed = 165
+threePtoConfirmed = 78
 
 -- | Datagrams a side sent after the first n records.
 sentSince :: Link -> End -> Int -> IO [Rec]

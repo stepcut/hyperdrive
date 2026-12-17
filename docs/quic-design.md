@@ -9558,3 +9558,131 @@ After Fable's re-review, the user accepted its seven recommendations
 6. 4a in three commits (4a-i, 4a-ii, 4a-iii).
 7. 4e's probes at the smaller of the list's size and the peer's
    max_udp_payload_size.
+
+### As built: part 4a-i, RTT, loss detection and the PTO (2026-12-17)
+
+Built to the plan above, with the departures below. The core's suite
+(hyperdrive-quic-tests), the shells' suite, the ngtcp2 differential (30
+tests) and the interop suite (23 tests) pass.
+
+**`Recovery.hs`** (new, pure): the RTT variables, `pto_count`, per space
+`loss_time` and the time of the last ack-eliciting packet, and the
+timer, changed event for event as Appendix A: `onPacketSent` (A.5),
+`onDatagramReceived` (A.6), `onAckReceived` (A.7, A.10),
+`onTimeout` (A.9), `onSpaceDiscarded` (A.11), over the sent records in
+the spaces (`Space.Spaces`, which replaces `Conn`'s three fields).
+Decided while building:
+- **The timer is stored,** as A.8 sets it, not recomputed when read: the
+  anti-deadlock timer counts from when it was set, and the oracle then
+  compares it exactly. Confirmation and new keys do not set it again
+  (A does not); confirmation always comes with a discard, which does.
+- **A server held by the limit** is a flag set when the last setting
+  found no room for the probe of the timer's space; A.6 acts on it.
+- **Durations** are whole nanoseconds, each formula rounded down once
+  (`(3 a + b) / 4`, `(7 a + b) / 8`, `9 a / 8`), saturating.
+- **The ACK Delay** is decoded with the peer's ack_delay_exponent, 3
+  until its parameters come.
+- **The two MAYs of Section 5.3** (Initial ACKs' delay, a sample below
+  min_rtt before confirmation) are not taken, noted in prose, not cited.
+
+**`Space.hs`:** sent records carry their size and whether they are in
+flight; counters of the octets and the ack-eliciting packets in flight;
+`spLost`; `acknowledge` (the frame's Largest Acknowledged, newly
+acknowledged and late records apart), `declareLost`, `pruneLost`,
+`packetPadded`. Lost packets are kept only if they carried something: a
+late ACK of one of ACKs alone acts on nothing. The sample padding of
+RFC 9001 Section 5.4.2 is only ever added to packets of a PING or
+HANDSHAKE_DONE (an ACK frame is at least 5 octets), which are
+ack-eliciting, so "padded" is the datagram's padding.
+
+**`Connection.hs`:** recovery's events at A's call points: sent after
+`pad` (the last packet's record patched), each ACK frame, the timer in
+`expire` (off from closing), `DatagramArrived`, `discardLevel`. Probes
+are the first datagrams of `send`, filled with what is owed; a PING is
+added only to a packet with nothing ack-eliciting, its octet reserved;
+an Initial probe only where it may be padded (as Initial CRYPTO).
+`pto` and the lost records' lifetime read the estimate. `connRecovery`,
+`connSpaces` and `connIdleAt` are exported for the tests (`Deadline` is
+now the earliest of the timers, so the idle tests read the idle timer).
+
+**Tests the PTO moved (F20, R G1),** each for the reason given:
+- `ConnectionTests.sendAcknowledged`: it acknowledged the last of 1300
+  packets first, which now declares the rest lost, past the 256 kept;
+  the 21st first instead, and the original order pins the eviction (a
+  late ACK frees nothing, until 4b resends).
+- `lifeRapidReset`'s churn: its MAX_STREAMS packets are in flight, so
+  all 1101 are tracked; 4c's window and count backstop bound them, not
+  the 1000 (R C4, R S7). Until 4c a peer that acknowledges nothing grows
+  them, as the plan accepted.
+- `SpaceTests.forgettableKept` rewritten for the new rule (2500
+  packets, one padded); `lostKept` new.
+- `ClosingTests`' idle tests read `connIdleAt`.
+- `KeyUpdateTests`: `acked`'s ACK is a 10 ms sample, so three PTOs are
+  165 ms there; 3072 stays for connections with no sample;
+  `waitFromFirst` takes its second ACK 10 ms after its probe (three PTOs
+  then 150 ms, all inside the wait); `oursCompleted` checks the
+  deadline no later than the old keys' end (the probes' PTO is first).
+- Shells: `ClosingShellTests` 78 ms (3 x 26 after the 0 ns samples, as
+  the plan said); `stoppedClient` silences the client after its first
+  flight and gives it a 5 s idle timeout: its PTO otherwise probes
+  without end (no idle timeout, the backoff saturating at the clock's
+  end).
+- Interop: three PTOs from our connection's estimate at the end
+  (`threePtoOf`), since closing and draining take no frames.
+- `ConnDiff` unchanged: its known differences are matched by what
+  happened, not by time, and it passes.
+
+**New tests:** `RecoveryModel` (A.4-A.11 with A's names, sharing no
+code with the core; its departures listed in its header) and
+`RecoveryTests`: random sends, ACKs, timeouts, datagrams, discards,
+confirmation and keys, compared after every event, with coverage
+required (losses on an ACK and on the timer, PTO and anti-deadlock
+probes, the limit, later samples); and ten connection tests (the limit
+and A.6, the anti-deadlock probe and a Handshake ACK's validation, every
+space probed, Application Data only once confirmed, backoff, closing,
+the padded Initial in flight, the ACK Delay, the lost records'
+lifetime). The shells' reordering runs pass with nothing resent, as R S4
+predicted.
+
+**Fable's review of the build** (`~/src/quic-survey/fable-step4a-i-review.md`:
+no errors, 7 concerns, 10 gaps, 6 suggestions), and what was done:
+- C1, fixed: the timer's time and mode were lazy, a thunk over the
+  context whose `ctxCanProbe` holds the whole connection; a PTO fired in
+  the step whose packet was the peer's close left it unread for the
+  draining period. Forced where it is set; `noTimerThunk` walks the heap.
+  (Its own scenario, an ACK and a close in one packet, cannot happen: a
+  close stops the packet and its ACK's effect is dropped with it.)
+- C2, fixed: a lower level's owed frames could fill a probe datagram
+  and crowd out a higher level's probe. A lower level now leaves room
+  for the probes of the higher ones (`probesCrowded`); and the probes
+  owed go to 0 when a discard empties their levels.
+- C3, C4, noted: probes still go after an ACK in the same step empties
+  flight (A.9's order: the timer fires before the input), and
+  `pto_count` grows at an expiry whose probe the limit stops (A.6's
+  shape).
+- C5, for 4c: `lifeRapidReset` pins unbounded in-flight records until
+  the count backstop re-pins it. C6, noted: a lost record's lifetime is
+  measured with the PTO when it is pruned, not when it was lost. C7, for
+  4a-ii: replayed packets' steps also stretch RTT samples, not only
+  losses.
+- G1, fixed: the connection's ACK Delay wiring (`ackDelayWired`), with
+  two mutants. The mutants it expected to survive: the equivalent one
+  was removed, the confirmed client is now acknowledged in
+  `appAfterConfirmed`, `ampBlocked` checks the padded octets in flight
+  and leaves at least 600 octets in its partial case. A mutant on
+  `sentUpTo`'s bound survived and was removed as equivalent: the
+  largest acknowledged packet is never still among the sent ones (its
+  ACK removed it, or it was lost or forgotten).
+- The other gaps and suggestions (a past PTO deadline at the
+  connection, an exported previous-keys deadline for `oursCompleted`,
+  comments) are left for the next part's review.
+
+**Mutants:** 80 new, all caught (appended to `hyperdrive-quic/mutants`), and 20 re-anchored
+where the code they named changed (the four on what kept a packet from
+being forgotten became one: a packet in flight never is).
+
+**Left for later parts:** replayed buffered packets are stepped at
+their arrival time, so what that step sends is stamped in the past and
+its losses may be declared early by time (4a-ii, with Retry); the
+anti-deadlock and probe content are pinned here, their retransmitted
+content is 4b's.

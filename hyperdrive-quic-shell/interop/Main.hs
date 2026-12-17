@@ -28,12 +28,13 @@ import Driver
 import GHC.Clock (getMonotonicTimeNSec)
 import Harness (Pkt(..), later)
 import StreamCheck
-import Hyperdrive.QUIC.Connection (Conn, connCredit, connDiscarded, connBuffered, connKeys, connMentions, connOurId, connPeerParameters, connSpace, connState)
+import Hyperdrive.QUIC.Connection (Conn, connCredit, connRecovery, connDiscarded, connBuffered, connKeys, connMentions, connOurId, connPeerParameters, connSpace, connState)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error (TransportError(..))
 import Hyperdrive.QUIC.Frame (Frame(..))
 import Hyperdrive.QUIC.Packet (Discard(..), Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import qualified Hyperdrive.QUIC.Keys as K
+import qualified Hyperdrive.QUIC.Recovery as R
 import Hyperdrive.QUIC.Shell (shellConn, wipedAtFree)
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Space (SpaceKind(..))
@@ -133,12 +134,12 @@ closeFrames d = [ (pkLevel p, filter isClose (fromMaybe [] (pkFrames p))) | p <-
 
 -- | aioquic closed: we drain from the datagram carrying its close, send
 -- nothing after it, end with its close, and pass through Draining.
-drained :: Word64 -> CloseCode -> [Dgram] -> [Output] -> [State] -> Property
+drained :: Duration -> CloseCode -> [Dgram] -> [Output] -> [State] -> Property
 drained threePto code ds outs states =
   case [ d | d <- ds, dWay d == In, any (any isClose . fromMaybe [] . pkFrames) (dPkts d) ] of
     carrier : _ -> conjoin
       [ counterexample "draining ends three PTOs after aioquic's close"
-          ([ t | DrainingUntil t <- outs ] === [later (dTime carrier) threePto])
+          ([ t | DrainingUntil t <- outs ] === [addDuration (dTime carrier) threePto])
       , counterexample "nothing of ours after it"
           ([ B.length (dBytes d) | d <- ds, dWay d == Out, dEntry d > dEntry carrier ] === [])
       , counterexample "aioquic's close" ([ c | Closed (ClosedByPeer c _) <- outs ] === [code])
@@ -227,6 +228,7 @@ ourServer r peer suite = do
   ds <- runDgrams r
   states <- runStates r
   problems <- runProblems r
+  pto3 <- threePtoOf True r
   live <- finish r peer
   rep <- peerReport peer
   let firstIn = [ dBytes d | d <- ds, dWay d == In ]
@@ -258,7 +260,7 @@ ourServer r peer suite = do
     , counterexample ("the 1-RTT packet after aioquic's Finished taken in the same receive (review C8): " ++ show coalesced)
         (not (null coalesced) && all snd coalesced && connBuffered c == 0)
     -- review C1: aioquic's close is an APPLICATION_CLOSE (0x1d), code 0
-    , drained 165 (ApplicationCode 0) ds outs states
+    , drained pto3 (ApplicationCode 0) ds outs states
     , common [] live outs ]
 
 ------------------------------------------------------------------------
@@ -303,6 +305,7 @@ toTheirServer suite retry = do
   ds <- runDgrams r
   states <- runStates r
   problems <- runProblems r
+  pto3 <- threePtoOf True r
   live <- finish r peer
   rep <- peerReport peer
   let ConnectionId ours = connOurId c
@@ -316,7 +319,7 @@ toTheirServer suite retry = do
     , counterexample "Initial and Handshake keys discarded" (all (`elem` connDiscarded c) [InitialSpace, HandshakeSpace])
     -- the script's server.close() at its end: an application close
     -- in 1-RTT, code 0, as aioquic's client sends (review C1)
-    , drained 165 (ApplicationCode 0) ds outs states
+    , drained pto3 (ApplicationCode 0) ds outs states
     , if retry
         then conjoin
           [ counterexample "one Retry from aioquic" (length retries === 1)
@@ -338,6 +341,7 @@ noAlpn = do
   ds <- runDgrams r
   states <- runStates r
   problems <- runProblems r
+  pto3 <- threePtoOf False r
   live <- finish r peer
   rep <- peerReport peer
   -- review G3: the close comes in a 73-octet Initial, which a client
@@ -347,7 +351,7 @@ noAlpn = do
   pure $ withLogs r rep problems $ conjoin
     [ says rep "handshake" "failed"
     , counterexample "handshake_failure (0x0128) from aioquic, for its CRYPTO frame"
-        (drained 90 (TransportCode (TransportError 0x128) 6) ds outs states)
+        (drained pto3 (TransportCode (TransportError 0x128) 6) ds outs states)
     , counterexample ("in an Initial under 1200 octets: " ++ show closeIn) (any (< 1200) closeIn)
     , counterexample "nothing dropped" ([ d | Dropped d <- outs ] === [])
     , counterexample "no key left after Shutdown" (live === 0) ]
@@ -369,6 +373,18 @@ closingWhen cond code phrase = do
 connNow :: Run -> IO (Maybe Conn)
 connNow r = runShell r >>= maybe (pure Nothing) (fmap Just . shellConn)
 
+-- | Three PTOs of our connection's RTT estimate (step 4), with the
+-- peer's max_ack_delay if the close came once confirmed: closing and
+-- draining process no frames, so the estimate at the end is the one
+-- the close was timed with.
+threePtoOf :: Bool -> Run -> IO Duration
+threePtoOf confirmed r = do
+  mc <- connNow r
+  c <- maybe (fail "no connection") pure mc
+  let delay = if confirmed then milliseconds (maybe 25 tpMaxAckDelay (connPeerParameters c)) else Duration 0
+      Duration d = R.ptoPeriod delay (connRecovery c)
+  pure (Duration (3 * d))
+
 serverCloses :: IO Property
 serverCloses = do
   sc <- serverConfig "ec" (Just "TLS_AES_128_GCM_SHA256")
@@ -378,6 +394,7 @@ serverCloses = do
   (r, peer) <- runServer "close-server" sc
     (\dir port -> startPeer dir (PeerClient port "test/data/ec.pem" (Just "TLS_AES_128_GCM_SHA256") ["--wait-close", "2"]))
     stop
+  pto3 <- threePtoOf True r
   closingRun r peer [] $ \ds outs states rep -> do
     let (frames, sends, same, _) = closeSent ds
     quiet <- quietAfterOurClose r ds
@@ -387,18 +404,18 @@ serverCloses = do
       , counterexample "our close: one 1-RTT packet, 0x1d with its phrase"
           (frames === [(ApplicationSpace, [ConnectionClose 0x100 Nothing "bye"])])
       , counterexample "sent once" ((sends, same) === (1, True))
-      , closingEnded 165 ds outs
+      , closingEnded pto3 ds outs
       , [ c | Closed (ClosedByUs c _) <- outs ] === [ApplicationCode 0x100]
       , counterexample ("closing, then the end: " ++ show states) (endsWith Closing states)
       , quiet ]
 
 -- | Our closing ran three PTOs from the close, and nothing but the close
 -- went after it.
-closingEnded :: Word64 -> [Dgram] -> [Output] -> Property
+closingEnded :: Duration -> [Dgram] -> [Output] -> Property
 closingEnded threePto ds outs = case ourCloses ds of
   c : _ -> conjoin
     [ counterexample "closing ends three PTOs after our close"
-        ([ t | ClosingUntil t <- outs ] === [later (dTime c) threePto])
+        ([ t | ClosingUntil t <- outs ] === [addDuration (dTime c) threePto])
     , counterexample "nothing of ours after the close but the close"
         ([ B.length (dBytes d) | d <- ds, dWay d == Out, dEntry d > dEntry c, dBytes d /= dBytes c ] === []) ]
   [] -> counterexample "no close of ours" False
@@ -432,6 +449,7 @@ clientClosesMid = do
   (r, peer) <- runClient "close-client-mid" cc
     (\dir -> startPeer dir (PeerServer "test/data/interop-rsa5-4096.pem" "test/data/interop-rsa5-4096.key" (Just "TLS_AES_128_GCM_SHA256") False ["--wait-close", "2"]))
     stop
+  pto3 <- threePtoOf False r
   closingRun r peer [] $ \ds outs states rep -> do
     let (frames, sends, same, size) = closeSent ds
         (counted, expected) = answersExpected ds
@@ -444,7 +462,7 @@ clientClosesMid = do
       , counterexample "under 1200 octets" (size < 1200)
         -- aioquic's flight is 3 + 3 + 1 datagrams (part 4c review E1)
       , counterexample ("answers: " ++ show (counted, sends)) (counted >= 4 && sends == expected && same)
-      , closingEnded 90 ds outs
+      , closingEnded pto3 ds outs
       , [ c | Closed (ClosedByUs c _) <- outs ] === [ApplicationCode 0x100]
       , counterexample ("closing, then the end: " ++ show states) (endsWith Closing states)
       , quiet ]
@@ -465,6 +483,7 @@ clientClosesAtOnce = do
     (\dir -> startPeer dir (PeerServer "test/data/ec.pem" "test/data/ec.key" (Just "TLS_AES_128_GCM_SHA256") False ["--wait-close", "2"]))
     stop
   -- aioquic's Handshake packet finds no key of ours (part 4c review E2)
+  pto3 <- threePtoOf False r
   closingRun r peer [NoKeysYet] $ \ds outs states rep -> do
     let (frames, sends, same, size) = closeSent ds
         (counted, expected) = answersExpected ds
@@ -476,7 +495,7 @@ clientClosesAtOnce = do
           (frames === [(InitialSpace, [ConnectionClose 0x0c (Just 0) B.empty])])
       , counterexample "padded to 1200" (size === 1200)
       , counterexample ("answers: " ++ show (counted, sends)) (sends == expected && sends == 2 && same)
-      , closingEnded 90 ds outs
+      , closingEnded pto3 ds outs
       , counterexample ("closing, then the end: " ++ show states) (endsWith Closing states)
       , quiet ]
 
@@ -494,6 +513,7 @@ refusesAlpn = do
   (r, peer) <- runServer "close-server-alpn" sc
     (\dir port -> startPeer dir (PeerClient port "test/data/ec.pem" Nothing ["--alpn", "h3", "--wait-close", "2"]))
     (\_ r -> closed r)
+  pto3 <- threePtoOf False r
   closingRun r peer [] $ \ds outs states rep -> do
     let (frames, sends, _, size) = closeSent ds
     pure $ conjoin
@@ -502,7 +522,7 @@ refusesAlpn = do
       , counterexample "our close: one Initial, 0x0178 for its CRYPTO frame"
           (frames === [(InitialSpace, [ConnectionClose 0x178 (Just 6) "TLS alert"])])
       , counterexample "unpadded" (size < 1200), sends === 1
-      , closingEnded 90 ds outs
+      , closingEnded pto3 ds outs
       , [ r' | Closed r' <- outs ] === [ClosedByUs (TransportCode (TransportError 0x178) 6) "TLS alert"]
       , counterexample ("closing, then the end: " ++ show states) (endsWith Closing states) ]
 

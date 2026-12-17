@@ -138,7 +138,7 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "StreamReset after a release resets the part; the stream freed at its ACK (F11)" (once lifeResetAfterRelease)
     , testProperty "an input or frame for a freed stream is ignored, both roles; an ACK of its packets too (R1, F5)" (once lifeGone)
     , testProperty "MAX_STREAMS: one a kind a packet at the newest limit; the limit checked as sent; the 2^60 cap; the client role (F1)" (once lifeMaxStreams)
-    , testProperty "rapid reset: no slot back without a release and an ACK; unidirectional churn bounded by its limit (F10), and its packets by Q9's 1000" (once lifeRapidReset)
+    , testProperty "rapid reset: no slot back without a release and an ACK; unidirectional churn bounded by its limit (F10); its packets, in flight, all tracked (step 4, R C4)" (once lifeRapidReset)
     ]
   ]
 
@@ -1182,20 +1182,30 @@ sendAcknowledged :: Property
 sendAcknowledged =
   let (c, o1) = feed [StreamSend (StreamId 0) [B.replicate big 1] False] (serving id)
       pns = dataPacketsOf o1
-      (lastOne, rest) = (last pns, init pns)
-      (c2, o2) = feed [ackOf 2 [lastOne]] c
+      lastOne = last pns
+      -- the 21st first: the 18 below it by three are declared lost
+      -- (step 4), and kept for a late ACK, under the 256 kept
+      (one, rest) = (pns !! 20, take 20 pns ++ drop 21 pns)
+      (c2, o2) = feed [ackOf 2 [one]] c
       (c3, o3) = feed [ackOf 3 (take 10 rest)] c2
       (c4, o4) = feed [ackOf 4 (drop 10 rest)] c3
       (_, o5) = feed [ackOf 5 pns] c4
       firstTen = sum [ B.length d | (n, _, fs) <- oneRttSent o1, n `elem` take 10 rest, Stream 0 _ d _ <- fs ]
+      -- the last first: the first ten are among the 1300 declared lost,
+      -- past the newest 256 kept, so their late ACK frees nothing (until
+      -- part 4b resends them)
+      (evicted, _) = feed [ackOf 2 [lastOne]] c
+      (_, late) = feed [ackOf 3 (take 10 pns)] evicted
   in conjoin
-       [ counterexample "the last packet: not the prefix" (acknowledged o2 === [] .&&. writables o2 === [])
+       [ counterexample "the 21st packet: not the prefix" (acknowledged o2 === [] .&&. writables o2 === [])
        , counterexample "the first ten: freed, still past the room" (acknowledged o3 === [(0, firstTen)] .&&. writables o3 === [])
        , counterexample "the rest: all freed, and the answer" (acknowledged o4 === [(0, big - firstTen)] .&&. writables o4 === [(0, 1048576)])
        , counterexample "answered once: a repeated ACK answers nothing" (acknowledged o5 === [] .&&. writables o5 === [])
        , counterexample "no datagram over 1200 octets" (all (<= 1200) (datagramSizes o1))
        , counterexample "packets of stream data alone are ack-eliciting"
-           (fmap (all S.sentAckEliciting . fst) (S.ackReceived [(head pns, lastOne)] (connSpace ApplicationSpace c)) === Right True) ]
+           (fmap (all S.sentAckEliciting . fst) (S.ackReceived [(head pns, lastOne)] (connSpace ApplicationSpace c)) === Right True)
+       , counterexample "lost past the newest 256: a late ACK frees nothing"
+           (length pns > 300 .&&. acknowledged late === [] .&&. length (S.lostPackets (connSpace ApplicationSpace evicted)) === S.maxLost) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-2.2
 -- # An endpoint MUST NOT send data on any stream without ensuring that it
@@ -2145,8 +2155,11 @@ lifeRapidReset =
        , counterexample "unidirectional: past the limit sent in one packet" (closeOf ou1 === Just (streamLimitError, 0x04))
        , counterexample "freed at once, the limit raised once" (all (`isFreed` u2) unis .&&. maxStreamsSent ou2 === [(Unidirectional, 2 * uniLimit)])
        , counterexample "the next round" (closeOf ou3 === Nothing)
-       , counterexample "churn without ACKs: open, and the newest 1000 of its packets tracked"
-           (connState churned === Confirmed .&&. S.nextPacketNumber app > 1100 .&&. tracked === Right S.maxForgettable) ]
+       -- packets in flight are kept until acknowledged or declared lost;
+       -- part 4c's window and count backstop bound them, not Q9's 1000
+       -- for packets not in flight (step 4, R C4, R S7)
+       , counterexample "churn without ACKs: open, and every one of its packets tracked"
+           (connState churned === Confirmed .&&. S.nextPacketNumber app > 1100 .&&. tracked === Right (fromIntegral (S.nextPacketNumber app))) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-20
 -- # QUIC transport error codes and application error codes are 62-bit

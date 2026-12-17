@@ -37,6 +37,7 @@ library
                     Hyperdrive.QUIC.Frame
                     Hyperdrive.QUIC.Keys
                     Hyperdrive.QUIC.Packet
+                    Hyperdrive.QUIC.Recovery
                     Hyperdrive.QUIC.Space
                     Hyperdrive.QUIC.Stream
                     Hyperdrive.QUIC.Time
@@ -58,6 +59,8 @@ test-suite hyperdrive-quic-tests
                     KeysTests
                     KeyUpdateTests
                     PacketTests
+                    RecoveryModel
+                    RecoveryTests
                     SendScenario
                     SendTests
                     SpaceTests

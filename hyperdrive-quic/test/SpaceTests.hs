@@ -41,7 +41,8 @@ spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
     , testProperty "packet numbers are sent in order from 0" (once sentInOrder)
     , testProperty "the largest acknowledged only grows" (once largestAckedGrows)
     , testProperty "packets received past the range cap, sent and acknowledged, leave no thunk (L-9)" (once spaceNoThunks)
-    , testProperty "the newest 1000 packets whose ACK nothing acts on are tracked; ones carrying stream data or a reset all" (once forgettableKept)
+    , testProperty "packets in flight are all tracked, the newest 1000 of the rest (step 4, R C4)" (once forgettableKept)
+    , testProperty "lost packets out of flight, kept for a late ACK: the newest 256, for their lifetime (step 4)" (once lostKept)
     ]
   , testGroup "CRYPTO"
     [ testProperty "pieces in any order are delivered in order, once" prop_cryptoReassembled
@@ -189,7 +190,7 @@ ackFrameFields =
 -- Sent packets
 
 sendN :: Int -> Space
-sendN n = iterate (packetSent t0 True Nothing) (newSpace ApplicationSpace) !! n
+sendN n = iterate (packetSent t0 True Nothing 50) (newSpace ApplicationSpace) !! n
 
 prop_ackReceived :: Property
 prop_ackReceived = forAll (choose (1, 40)) $ \n ->
@@ -225,7 +226,7 @@ spaceNoThunks :: Property
 spaceNoThunks = ioProperty $ do
   -- 71 ranges, so the lowest are dropped under the floor
   received <- evaluate (foldl' (\s p -> recv p True s) (newSpace ApplicationSpace) [0, 2 .. 140])
-  let sent = iterate (packetSent t0 True Nothing) received !! 8
+  let sent = iterate (packetSent t0 True Nothing 50) received !! 8
   acked <- either (error . show) (evaluate . snd) (ackReceived [(3, 5)] sent)
   (,) <$> thunkPaths received <*> thunkPaths acked >>= \paths -> pure (paths === ([], []))
 
@@ -239,8 +240,40 @@ sentInOrder :: Property
 sentInOrder = conjoin
   [ nextPacketNumber (newSpace HandshakeSpace) === 0
   , nextPacketNumber (sendN 3) === 3
-  , fmap fst (ackReceived [(0, 2)] (packetSent (ms 7) False (Just 3) (sendN 2)))
-      === Right [SentPacket 2 (ms 7) False (Just 3) [], SentPacket 1 t0 True Nothing [], SentPacket 0 t0 True Nothing []] ]
+  , fmap fst (ackReceived [(0, 2)] (packetSent (ms 7) False (Just 3) 40 (sendN 2)))
+      === Right [SentPacket 2 (ms 7) False (Just 3) [] 40 False, SentPacket 1 t0 True Nothing [] 50 True, SentPacket 0 t0 True Nothing [] 50 True] ]
+
+-- | Step 4 (R E2, F1, F5): packets declared lost leave flight; those
+-- that carried something are kept, the newest 256, until their lifetime
+-- passes, and an ACK reaching them gives them back apart from the newly
+-- acknowledged. The largest acknowledged is the frame's, even with its
+-- record gone.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # A sender SHOULD avoid retransmitting information from packets once
+-- # they are acknowledged.  This includes packets that are acknowledged
+-- # after being declared lost, which can happen in the presence of
+-- # network reordering.
+lostKept :: Property
+lostKept =
+  let carrying n = [ CarriedMaxData | even n ]
+      sent = foldl (\sp n -> packetSentCarrying t0 True Nothing 100 (carrying n) sp) (newSpace ApplicationSpace) [0 .. 9 :: Word64]
+      lost = declareLost (ms 1) [0 .. 5] sent
+      acked = acknowledge 9 [(0, 9)] lost
+      many = foldl (\sp _ -> packetSentCarrying t0 True Nothing 100 [CarriedMaxData] sp) (newSpace ApplicationSpace) [0 .. 299 :: Word64]
+      bare = declareLost (ms 1) [2] (sendN 3)
+  in conjoin
+       [ map sentNumber (lostPackets lost) === [0, 2, 4]
+       , bytesInFlight lost === 400 .&&. elicitingInFlight lost === 4
+       , fmap (\(a, _) -> (map sentNumber (ackedSent a), map sentNumber (ackedLost a))) acked === Right ([9, 8, 7, 6], [4, 2, 0])
+       , fmap (\(_, sp) -> (lostPackets sp, bytesInFlight sp, elicitingInFlight sp)) acked === Right ([], 0, 0)
+       , counterexample "kept until their lifetime passes"
+           (map sentNumber (lostPackets (pruneLost (ms 10) (Duration 9000001) lost)) === [0, 2, 4]
+            .&&. lostPackets (pruneLost (ms 10) (Duration 9000000) lost) === [])
+       , counterexample "the newest 256" (map sentNumber (lostPackets (declareLost (ms 1) [0 .. 299] many)) === [44 .. 299])
+       , counterexample "the largest from the frame, its record gone"
+           (fmap (\(a, sp) -> (ackedSent a, ackedLost a, largestAcked sp)) (acknowledge 2 [(2, 2)] bare) === Right ([], [], Just 2))
+       , acknowledge 3 [(2, 2)] bare === Left (AcknowledgedUnsent 3) ]
 
 ------------------------------------------------------------------------
 -- CRYPTO
@@ -288,26 +321,31 @@ cryptoCap =
        , fmap fst (cryptoReceived 100 (B.replicate 16384 2) sp) === Right (B.replicate 16384 2)
        , fmap fst (cryptoReceived 0 (B.replicate 100 1) sp) === Right B.empty ]
 
--- | Q9: 1500 packets, every 100th carrying stream data and every 100th
--- after it a reset, the rest ACK-only, PING-only or of control frames
--- (the 3c audit, finding 1), then an ACK of all of them: those with
--- stream data or a reset are all there, of the rest only the newest
--- 1000, and the forgotten ones are not taken for packets never sent.
+-- | Q9 and step 4 (R C4): 2500 packets, every third ack-eliciting and
+-- so in flight, packet 7 padded after it was built and so in flight too,
+-- the rest ACK-only; then an ACK of all of them: every packet in flight
+-- is there, of the rest only the newest 1000, and the forgotten ones are
+-- not taken for packets never sent.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-2
+-- # Packets are considered in flight when they are ack-eliciting or
+-- # contain a PADDING frame, and they have been sent but are not
+-- # acknowledged, declared lost, or discarded along with old keys.
 forgettableKept :: Property
 forgettableKept =
-  let carrying n = case n `mod` 100 of
-        0  -> [CarriedStream 0 n 1 False]
-        50 -> [CarriedMaxData, CarriedReset 4]
-        1  -> [CarriedMaxStreams Unidirectional n]
-        _  -> []
-      heeded n = n `mod` 100 `elem` [0, 50]
-      sent = foldl (\sp n -> packetSentCarrying t0 (n `mod` 3 == 0) Nothing (carrying n) sp) (newSpace ApplicationSpace) [0 .. 1499 :: Word64]
-      acked = fmap (map sentNumber . fst) (ackReceived [(0, 1499)] sent)
-      rest = [ n | n <- [0 .. 1499], not (heeded n) ]
+  let inFlight n = n `mod` 3 == 0 || n == 7
+      one sp n = (if n == 7 then packetPadded 7 1200 else id)
+                   (packetSentCarrying t0 (n `mod` 3 == 0) Nothing 100 [ CarriedMaxStreams Unidirectional n | n `mod` 3 == 0 ] sp)
+      sent = foldl one (newSpace ApplicationSpace) [0 .. 2499 :: Word64]
+      acked = ackReceived [(0, 2499)] sent
+      rest = [ n | n <- [0 .. 2499], not (inFlight n) ]
       kept = drop (length rest - 1000) rest
-      expected = reverse (sort ([ n | n <- [0 .. 1499], heeded n ] ++ kept))
-  in counterexample "the oldest of the rest kept is 480" (take 1 kept === [480])
-     .&&. acked === Right expected
+      expected = reverse (sort ([ n | n <- [0 .. 2499], inFlight n ] ++ kept))
+  in conjoin
+       [ counterexample "the oldest of the rest kept is 1000" (take 1 kept === [1000])
+       , bytesInFlight sent === 834 * 100 + 1200 .&&. elicitingInFlight sent === 834
+       , fmap (map sentNumber . fst) acked === Right expected
+       , fmap (\(_, sp) -> (bytesInFlight sp, elicitingInFlight sp)) acked === Right (0, 0) ]
 
 -- | 16,284 pieces of 100 octets, each one octet past the last, over a
 -- gap at 0 (the coverage audit of 2026-12-07, Q-1): held as one run of

@@ -169,8 +169,9 @@ clientConfigFor su = either (fail . show) pure =<< newShellConfig
 limited :: Setup -> ConnSettings -> ConnSettings
 limited su st = maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)
 
--- | A 10 ms initial RTT, so that closing and draining last 90-165 ms
--- of the fake clock rather than 3 s (part 4 review G8). No handshake
+-- | A 10 ms initial RTT, so that closing and draining last at most 165
+-- ms of the fake clock rather than 3 s (part 4 review G8); 78 ms once
+-- confirmed after the RTT samples, all 0 ns (step 4). No handshake
 -- deadline, as no idle timeout: 'flush' never meets one unless a test
 -- asks for it (part 5 review C4).
 testSettings :: ConnSettings
