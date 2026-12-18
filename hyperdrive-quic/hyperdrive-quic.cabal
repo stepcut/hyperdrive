@@ -48,6 +48,21 @@ library
                   , containers           >= 0.6  && < 0.9
                   , hyperdrive-schedule
 
+-- RFC 9002 Appendix A as the tests' oracle of loss recovery, and what
+-- is compared with the core's (step 4, part 4a): for this package's
+-- tests and hyperdrive-quic-shell's, which put it beside each shell
+-- (4a-iii). Test code; nothing else should depend on it.
+library recovery-oracle
+  import:           warnings
+  visibility:       public
+  hs-source-dirs:   test-model
+  default-language: GHC2021
+  exposed-modules:  RecoveryModel
+                    RecoveryView
+  build-depends:    base
+                  , containers
+                  , hyperdrive-quic
+
 test-suite hyperdrive-quic-tests
   import:           warnings
   type:             exitcode-stdio-1.0
@@ -59,7 +74,6 @@ test-suite hyperdrive-quic-tests
                     KeysTests
                     KeyUpdateTests
                     PacketTests
-                    RecoveryModel
                     RecoveryTests
                     SendScenario
                     SendTests
@@ -74,6 +88,7 @@ test-suite hyperdrive-quic-tests
                   , containers
                   , ghc-heap
                   , hyperdrive-quic
+                  , hyperdrive-quic:recovery-oracle
                   , hyperdrive-schedule
                   , QuickCheck       >= 2.14 && < 2.18
                   , tasty            >= 1.4  && < 1.6

@@ -22,6 +22,8 @@ import Hyperdrive.QUIC.Space (Carried(..), SentPacket(..), SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Time
 import qualified RecoveryModel as M
+import RecoveryView (View(..), dur, kinds, toKind, toSpace)
+import qualified RecoveryView as V
 import Thunks (thunkPaths)
 import Control.Exception (evaluate)
 import Test.QuickCheck hiding (Discard)
@@ -51,6 +53,7 @@ recoveryTests = testGroup "loss recovery (step 4, part 4a)"
     ]
   , testGroup "the connection"
     [ testProperty "a server at the amplification limit arms no PTO; a datagram unblocks it, and a passed timer fires in that step (A.6)" (once ampBlocked)
+    , testProperty "a PTO is armed under the limit only when its probe can be built: each armed one fires with a Handshake probe (Fable's review of 4a-iii, G3)" (once probeRoom)
     , testProperty "a client with nothing ack-eliciting in flight, unvalidated: the anti-deadlock probe, Handshake with its keys, else a padded Initial" (once antiDeadlock)
     , testProperty "a PTO probes every space with ack-eliciting packets in flight, in two datagrams, each packet ack-eliciting" (once probesEverySpace)
     , testProperty "no PTO for Application Data before confirmation; armed, with max_ack_delay, once confirmed" (once appAfterConfirmed)
@@ -117,69 +120,14 @@ env w = M.Env
   { M.isServer = wServer w, M.handshakeConfirmed = wConfirmed w, M.hasHandshakeKeys = wHsKeys w
   , M.max_ack_delay = toInteger maxAckDelay, M.probeFits = probeFits w . toKind }
 
-toKind :: M.Space -> SpaceKind
-toKind = toEnum . fromEnum
-
-toSpace :: SpaceKind -> M.Space
-toSpace = toEnum . fromEnum
-
 now' :: World -> Time
 now' = Time . wNow
 
--- | What is compared after every event.
-data View = View
-  { vRtt      :: (Integer, Integer, Integer, Integer)   -- ^ latest, smoothed, variation, min
-  , vFirst    :: Maybe Integer
-  , vPto      :: Int
-  , vLoss     :: [Maybe Integer]
-  , vLast     :: [Maybe Integer]
-  , vLargest  :: [Maybe Integer]                        -- ^ of the spaces not discarded
-  , vTimer    :: Maybe (Integer, String)
-  , vBlocked  :: Bool
-  , vInFlight :: Integer
-  } deriving (Eq, Show)
-
-kinds :: [SpaceKind]
-kinds = [InitialSpace, HandshakeSpace, ApplicationSpace]
-
-dur :: Duration -> Integer
-dur (Duration d) = toInteger d
-
-time :: Time -> Integer
-time (Time t) = toInteger t
-
 ourView :: World -> View
-ourView w = let r = wRec w in View
-  { vRtt = (dur (R.latestRtt r), dur (R.smoothedRtt r), dur (R.rttVar r), dur (R.minRtt r))
-  , vFirst = time <$> R.firstRttSample r
-  , vPto = R.ptoCount r
-  , vLoss = [ time <$> R.lossTime k r | k <- kinds ]
-  , vLast = [ time <$> R.lastElicitingAt k r | k <- kinds ]
-  , vLargest = [ toInteger <$> S.largestAcked (S.spaceIn k (wSpaces w)) | k <- kinds, k `notElem` wDiscarded w ]
-  , vTimer = (\(t, m) -> (time t, modeName m)) <$> R.lossTimer r
-  , vBlocked = R.amplificationBlocked r
-  , vInFlight = toInteger (sum [ S.bytesInFlight (S.spaceIn k (wSpaces w)) | k <- kinds ]) }
-  where
-    modeName m = case m of
-      LossMode k -> "loss " ++ show k
-      PtoMode k -> "pto " ++ show k
+ourView w = V.ourView (wDiscarded w) (wSpaces w) (wRec w)
 
 model :: World -> View
-model w = let m = wModel w in View
-  { vRtt = (M.latest_rtt m, M.smoothed_rtt m, M.rttvar m, M.min_rtt m)
-  , vFirst = M.first_rtt_sample m
-  , vPto = M.pto_count m
-  , vLoss = [ at' (M.loss_time m) k | k <- kinds ]
-  , vLast = [ at' (M.time_of_last_ack_eliciting_packet m) k | k <- kinds ]
-  , vLargest = [ at' (M.largest_acked_packet m) k | k <- kinds, k `notElem` wDiscarded w ]
-  , vTimer = (\(t, md) -> (t, modeName md)) <$> M.loss_detection_timer m
-  , vBlocked = M.atAmplificationLimit m
-  , vInFlight = M.bytes_in_flight m }
-  where
-    at' mp k = Map.findWithDefault Nothing (toSpace k) mp
-    modeName md = case md of
-      M.LossMode s -> "loss " ++ show (toKind s)
-      M.PtoMode s -> "pto " ++ show (toKind s)
+model w = V.modelView (wDiscarded w) (wModel w)
 
 -- | Highest first, merged.
 rangesOf :: [Word64] -> [(Word64, Word64)]
@@ -216,9 +164,12 @@ apply w ev = case ev of
               else Right w1 { wSpaces = sps, wRec = r, wModel = m }
   Wait d -> Right w { wNow = wNow w + d }
   Fire -> fire w
+  -- the clock kept below 2^62 ns, where no sum of a time and RTTs
+  -- saturates: only a PTO backed off far enough does, which the
+  -- comparison reads as saturated ('V.saturated')
   ToTimer -> case M.loss_detection_timer (wModel w) of
-    Just (t, _) -> fire w { wNow = max (wNow w) (fromInteger t) }
-    Nothing -> Right w
+    Just (t, _) | t < 2 ^ (62 :: Int) -> fire w { wNow = max (wNow w) (fromInteger t) }
+    _ -> Right w
   DropSpace k ->
     let w1 = w { wSpaces = S.withSpace k (S.newSpace k) (wSpaces w), wDiscarded = k : wDiscarded w }
     in Right w1 { wRec = R.onSpaceDiscarded (ctx w1) (now' w1) k (wSpaces w1) (wRec w1)
@@ -494,6 +445,23 @@ ampBlocked =
        , counterexample "1500 octets: one probe" (map (\(l, fs, n) -> (l, elicits fs, n)) (sentOf oneProbe) === [(InitialSpace, True, 1200)])
        , counterexample ("under 1200 left: " ++ show (connSent part))
            (connSent part > 2400 .&&. connSent part <= 3000 .&&. timer part === Nothing .&&. R.amplificationBlocked (connRecovery part) === True) ]
+
+-- | A server held by the limit with Handshake data in flight (its
+-- Initial carries ACKs alone, not in flight, so the PTO's space is the
+-- Handshake), given 3 octets of allowance at a time by datagrams whose
+-- packets are dropped: held while too few for a probe, and whenever the
+-- PTO is armed, it fires with an ack-eliciting Handshake packet. A
+-- probe's room short of what 'packet' needs would arm a PTO with no
+-- probe to send; the limit is judged per probe (step 4, R G9).
+probeRoom :: Property
+probeRoom =
+  let (c0, _) = feedAt t0 [Tls [TlsSend HandshakeSpace (B.replicate 5000 2)]] (serverAt False)
+      tries = [ (n, c, timer c) | n <- [1 .. 30], let (c, _) = feedAt (at 1) [DatagramArrived path n, PacketDropped NoKeysYet] c0 ]
+      fired = [ (n, [ l | (l, fs, _) <- sentOf o, elicits fs ]) | (n, c, Just (t, _)) <- tries, let (_, o) = feedAt t [Timeout] c ]
+  in conjoin
+       [ counterexample ("the limit nearly reached: " ++ show (connSent c0)) (connSent c0 > 3550 .&&. timer c0 === Nothing)
+       , counterexample "held with a little allowance, armed with more" (any (\(_, _, t) -> t == Nothing) tries .&&. not (null fired))
+       , conjoin [ counterexample ("armed with " ++ show (3 * n) ++ " octets more: " ++ show ls) (HandshakeSpace `elem` ls) | (n, ls) <- fired ] ]
 
 -- | The client's ClientHello acknowledged at 10 ms, with the server's
 -- first Initial: what it has in flight is its padded Initial of ACKs,

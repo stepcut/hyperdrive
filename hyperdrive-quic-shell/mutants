@@ -237,8 +237,8 @@ why: a DATA_BLOCKED's value is a limit the receiver sent (review M3)
 + | v > M.findWithDefault (tpInitialMaxData (params r)) r (wConn w) ]
 
 why: the invariants include the wire check: a made-up frame past every limit is flagged by linkOk's check (review M4)
-- pure (found ++ skipped ++ short ++ afterDiscard ++ limits)
-+ pure (found ++ skipped ++ short ++ afterDiscard)
+- pure (found ++ skipped ++ short ++ afterDiscard ++ limits ++ models)
++ pure (found ++ skipped ++ short ++ afterDiscard ++ models)
 
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
 
@@ -321,3 +321,79 @@ file: src/Hyperdrive/QUIC/Shell.hs
 why: the core's entropy is topped up before each step, or nothing is skipped (step 4, part 4a-ii)
 - n | n > 0 -> stEntropy st n >>= \bs -> pure st { stConn = C.addEntropy bs (stConn st) }
 + n | False, n > 0 -> stEntropy st n >>= \bs -> pure st { stConn = C.addEntropy bs (stConn st) }
+
+# Step 4, part 4a-iii: RFC 9002 Appendix A beside each shell
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: every step of the core is told to the observer, or the model beside the shell compares nothing
+-     Just f -> f now i c' outs
++     Just _ -> pure ()
+
+file: test/RecoveryFeed.hs
+
+why: a difference between the core and the model is reported
+-       in if ours /= theirs
++       in if False
+
+why: a padded packet is in flight (RFC 9002 Section 2), read from the wire
+-          eliciting (eliciting || any isPadding fs)
++          eliciting eliciting
+
+why: a client's Initial is discarded after its first datagram with a Handshake packet, which can carry an Initial probe (RFC 9001 Section 4.9.1)
+-     lateInitial = connRole post == Client && InitialSpace `elem` newlyDiscarded
++     lateInitial = False
+
+why: the model's timer does not fire while the core owes a PTO's probes
+-       | bProbes b == 0, Just (t, _) <- M.loss_detection_timer m, t <= now =
++       | Just (t, _) <- M.loss_detection_timer m, t <= now =
+
+why: a Retry the core took resets the model (A.4 again)
+-       RetryReceived _ _ | any isInitialKeys outs ->
++       RetryReceived _ _ | False, any isInitialKeys outs ->
+
+why: a datagram's arrival runs A.6
+-         let (fired6, m') = M.onDatagramReceived (bEnv b (allowanceAfter sentTotal)) now m
++         let (fired6, m') = (M.NoFire, m)
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: the padding goes into the last packet's record, its size and in flight (R C5), as the oracle beside the shells reads the wire
+-     when padded $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
++     when False $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
+
+why: loss recovery is told whether the Handshake keys are there, for the anti-deadlock probe's space
+-   , R.ctxHandshakeKeys = isJust (K.writeKey HandshakeSpace (cKeys c)) && HandshakeSpace `notElem` cDiscarded c
++   , R.ctxHandshakeKeys = False
+
+# Step 4, part 4a-iii: Fable's review of the build, what A does beside the shells
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: a PTO probes every space with ack-eliciting packets in flight; the model's probe level must see an ack-eliciting packet (G1)
+- R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = lvls })
++ R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = take 1 lvls })
+
+why: a PTO's probes are ack-eliciting packets at the levels it names, not whatever is owed (G1)
+- R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = lvls })
++ R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = [] })
+
+why: a client discards its Handshake keys at confirmation (RFC 9001 Section 4.9.2; G2)
+-     discardLevel HandshakeSpace   -- the client's, at confirmation
++     pure ()   -- the client's, at confirmation
+
+why: a server discards its Initial keys when it first processes a Handshake packet (RFC 9001 Section 4.9.1; G2)
+-           discardLevel InitialSpace
++           pure ()
+
+why: a client's peer has validated it on a Handshake ACK only, not an Initial ACK: its PTO count is kept (RFC 9002 A.7; S1)
+- let c0 = if lvl == HandshakeSpace then c { cHandshakeAcked = True } else c
++ let c0 = if True then c { cHandshakeAcked = True } else c
+
+why: the Deadline includes loss recovery's timer (G4)
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
++ | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, probesAt]
+
+why: the probes owed are counted down as they go, or the timer is held for ever (C3)
+- when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' - 1 else 0 })
++ when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' else 0 })

@@ -386,8 +386,8 @@ retryFor su newScid token = do
 -- own ID not the Retry's), linked.
 retriedWith :: Setup -> ByteString -> IO (Link, Shell, ByteString)
 retriedWith su odcid = do
-  sc <- serverConfigFor su
-  cc <- clientConfigFor su
+  (sc, sf) <- observed =<< serverConfigFor su
+  (cc, cf) <- observed =<< clientConfigFor su
   Right (client, (first : _, _)) <- newClient cc t0 (clientStartFor su)
   let retryScid = B.replicate 8 0x44
   retry <- retryFor su retryScid "a token"
@@ -396,6 +396,8 @@ retriedWith su odcid = do
     (_, d) : _ -> do
       server <- serverFor sc su t0 d odcid (Just retryScid)
       l <- newLink t0 retryScid server client sent
+      watch l TheServer sf
+      watch l TheClient cf
       pure (l, client, snd first)
     [] -> fail "nothing after the Retry"
 
@@ -532,12 +534,14 @@ freedByShell :: Property
 freedByShell = ioProperty $ do
   let su = defaultSetup
   before <- unreleasedPacketKeys
-  sc <- serverConfigFor su
-  cc <- clientConfigFor su
+  (sc, sf) <- observed =<< serverConfigFor su
+  (cc, cf) <- observed =<< clientConfigFor su
   Right (client, sent@((_, d) : _, _)) <- newClient cc t0 (clientStartFor su)
   server <- serverFor sc su t0 d (suClientDcid su) Nothing
   m0 <- unreleasedPacketKeys
   l <- newLink t0 (suClientDcid su) server client sent
+  watch l TheServer sf
+  watch l TheClient cf
   m1 <- unreleasedPacketKeys
   flush l
   confirmed <- (,) <$> openSessionsOf sc <*> openSessionsOf cc

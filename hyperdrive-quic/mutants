@@ -2992,3 +2992,11 @@ file: src/Hyperdrive/QUIC/Recovery.hs
 why: the floor is 10 ms (decided by the user, C1)
 - retryRttFloor = milliseconds 10
 + retryRttFloor = milliseconds 1
+
+# Step 4, part 4a-iii: Fable's review of the build
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a probe's room counts the PING's octet and 4 of frame room, or a PTO is armed under the limit whose probe cannot be built (G3)
+- in B.length (packetHeader c lvl False pnLen pn (pnLen + 2)) + 1 + 4 + tagLength
++ in B.length (packetHeader c lvl False pnLen pn (pnLen + 2)) + tagLength

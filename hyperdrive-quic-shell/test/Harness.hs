@@ -16,7 +16,8 @@
 -- repeats are the one exception to new packet numbers (RFC 9000
 -- Section 10.2.1; part 4 review C8); and no STREAM or RESET_STREAM
 -- frame past the receiver's limits as last sent ('streamLimitProblems',
--- part 3d).
+-- part 3d); and each side's loss recovery as RFC 9002 Appendix A has
+-- it, step by step ('watch', step 4, part 4a-iii).
 module Harness
   ( -- * Fixtures
     t0
@@ -30,6 +31,7 @@ module Harness
   , clientConfigFor
   , clientStartFor
   , serverFor
+  , observed
   , dropsOf
   , closedWith
   , endedBy
@@ -47,6 +49,8 @@ module Harness
   , Pkt(..)
   , Rec(..)
   , newLink
+  , watch
+  , feedsOf
   , start
   , shellOf
   , deliver
@@ -108,6 +112,7 @@ import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
 import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
 import qualified Hyperdrive.TLS as T
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, openInPlace)
+import RecoveryFeed (Feed, feedObserver, feedProblems, newFeed)
 import Test.QuickCheck
 
 ------------------------------------------------------------------------
@@ -183,6 +188,14 @@ seeded seed = do
     mix z0 = let z1 = (z0 `xor` (z0 `shiftR` 30)) * 0xbf58476d1ce4e5b9
                  z2 = (z1 `xor` (z1 `shiftR` 27)) * 0x94d049bb133111eb
              in z2 `xor` (z2 `shiftR` 31)
+
+-- | The configuration with RFC 9002 Appendix A beside each connection
+-- made from it (step 4, part 4a-iii): its feed, for 'watch'. One feed
+-- follows one connection.
+observed :: ShellConfig -> IO (ShellConfig, Feed)
+observed sc = do
+  feed <- newFeed (csInitialRtt testSettings)
+  pure (withStepObserver (feedObserver feed) sc, feed)
 
 limited :: Setup -> ConnSettings -> ConnSettings
 limited su st = maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)
@@ -287,6 +300,7 @@ data Link = Link
   , lCloses    :: IORef (M.Map End (OutDatagram, Bool)) -- ^ each side's close as built, and whether it has gone
   , lWriteGen  :: IORef (M.Map End Word64)              -- ^ each side's 1-RTT write generation after its last entry (part 6)
   , lDelivered :: IORef [(End, ByteString)]             -- ^ newest first: each datagram delivered, and to whom
+  , lFeeds     :: IORef [(End, Feed)]                   -- ^ the models beside the sides ('watch')
   }
 
 shellOf :: Link -> End -> Shell
@@ -313,21 +327,32 @@ newLink now initialId server client firstSent = do
   sk <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM ss
   l <- Link server client <$> newIORef now <*> newIORef Seq.empty <*> newIORef M.empty <*> newIORef []
          <*> newIORef [] <*> newIORef 0 <*> newIORef M.empty <*> newIORef [] <*> newIORef []
-         <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty <*> newIORef []
+         <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty <*> newIORef [] <*> newIORef []
   record l TheClient firstSent
   pure l
 
+-- | A side's model, whose differences 'linkProblems' reports.
+watch :: Link -> End -> Feed -> IO ()
+watch l e feed = modifyIORef (lFeeds l) ((e, feed) :)
+
+-- | The models watching the sides.
+feedsOf :: Link -> IO [(End, Feed)]
+feedsOf l = reverse <$> readIORef (lFeeds l)
+
 -- | A client and a server for the setup, linked, the client's first
--- datagrams queued for the server.
+-- datagrams queued for the server, each watched by the model.
 start :: Setup -> IO Link
 start su = do
-  sc <- serverConfigFor su
-  cc <- clientConfigFor su
+  (sc, sf) <- observed =<< serverConfigFor su
+  (cc, cf) <- observed =<< clientConfigFor su
   r <- newClient cc t0 (clientStartFor su)
   case r of
     Right (client, sent@((_, d) : _, _)) -> do
       server <- serverFor sc su t0 d (suClientDcid su) Nothing
-      newLink t0 (suClientDcid su) server client sent
+      l <- newLink t0 (suClientDcid su) server client sent
+      watch l TheServer sf
+      watch l TheClient cf
+      pure l
     Right _ -> fail "the client sent nothing"
     Left e -> fail e
 
@@ -611,7 +636,9 @@ linkProblems l = do
   let limits = case (sp, cp) of
         (Just s, Just c) -> streamLimitProblems s c recs
         _ -> []
-  pure (found ++ skipped ++ short ++ afterDiscard ++ limits)
+  feeds <- readIORef (lFeeds l)
+  models <- concat <$> mapM (\(e, feed) -> map ((show e ++ ": ") ++) <$> feedProblems feed) (reverse feeds)
+  pure (found ++ skipped ++ short ++ afterDiscard ++ limits ++ models)
   where
     eliciting p = any S.isAckEliciting (fromMaybe [] (pkFrames p))
 

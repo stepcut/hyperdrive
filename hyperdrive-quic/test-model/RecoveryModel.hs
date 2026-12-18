@@ -18,6 +18,11 @@
 --   it would probe, and the packets come as their own sent events.
 -- * B's bytes_in_flight is kept, without the rest of Appendix B, for
 --   the comparison.
+-- * No RTT sample from a packet sent after the ACK's time: an ACK in a
+--   replayed packet is taken at its arrival (RFC 9000 Section 13.2.5),
+--   and only a peer acknowledging what it cannot have received makes
+--   that time earlier than the packet's (Fable's review of 4a-ii, C2;
+--   met only beside the shells, part 4a-iii).
 module RecoveryModel
   ( Model(..)
   , SentP(..)
@@ -76,6 +81,7 @@ data Model = Model
   , bytes_in_flight                   :: Integer
   , atAmplificationLimit              :: Bool      -- ^ the last SetLossDetectionTimer found the server there
   , receivedHandshakeAck              :: Bool
+  , samples                           :: Int       -- ^ RTT samples taken, for the tests' coverage
   } deriving (Eq, Show)
 
 -- | A.2.
@@ -98,7 +104,7 @@ initialize kInitialRtt = Model
   , first_rtt_sample = Nothing, loss_detection_timer = Nothing, pto_count = 0
   , time_of_last_ack_eliciting_packet = perSpace Nothing, largest_acked_packet = perSpace Nothing
   , loss_time = perSpace Nothing, sent_packets = perSpace M.empty, bytes_in_flight = 0
-  , atAmplificationLimit = False, receivedHandshakeAck = False }
+  , atAmplificationLimit = False, receivedHandshakeAck = False, samples = 0 }
 
 -- | A.5.
 onPacketSent :: Env -> Integer -> Integer -> Space -> Bool -> Bool -> Integer -> Model -> Model
@@ -134,6 +140,7 @@ onAckReceived env now pn_space largest_acked ranges ack_delay m0 =
   in if null newly_acked_packets then ([], m2) else
        let largest = last newly_acked_packets
            m3 = if packet_number largest == largest_acked && includesAckEliciting newly_acked_packets
+                     && time_sent largest <= now
                   then updateRtt env now ack_delay m2 { latest_rtt = now - time_sent largest }
                   else m2
            (lost_packets, m4) = detectAndRemoveLostPackets now pn_space m3
@@ -152,7 +159,7 @@ detectAndRemoveAckedPackets ranges pn_space m =
   in (M.elems acked, m { sent_packets = M.insert pn_space (sent `M.difference` acked) (sent_packets m) })
 
 updateRtt :: Env -> Integer -> Integer -> Model -> Model
-updateRtt env now ack_delay0 m = case first_rtt_sample m of
+updateRtt env now ack_delay0 m0 = let m = m0 { samples = samples m0 + 1 } in case first_rtt_sample m of
   Nothing -> m { min_rtt = latest_rtt m, smoothed_rtt = latest_rtt m, rttvar = latest_rtt m `div` 2, first_rtt_sample = Just now }
   Just _ ->
     let min_rtt' = min (min_rtt m) (latest_rtt m)

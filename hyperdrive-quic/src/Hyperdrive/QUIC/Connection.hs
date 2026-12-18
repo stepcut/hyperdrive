@@ -38,6 +38,9 @@ module Hyperdrive.QUIC.Connection
   , connMentions
   , connRecovery
   , connSpaces
+  , connProbesOwed
+  , connAllowance
+  , connProbeSize
   , connIdleAt
   , entropyWanted
   , addEntropy
@@ -2515,6 +2518,19 @@ connRecovery = cRecovery
 
 connSpaces :: Conn -> Spaces
 connSpaces = cSpaces
+
+-- | For the shell's oracle (step 4, part 4a-iii): the datagrams a PTO's
+-- probes are still owed, during which the timer does not fire again;
+-- the octets the amplification limit allows ('maxBound' if none); the
+-- room a probe at a level needs.
+connProbesOwed :: Conn -> Int
+connProbesOwed = cProbes
+
+connAllowance :: Conn -> Int
+connAllowance = allowance
+
+connProbeSize :: Conn -> Level -> Int
+connProbeSize = probeSize
 
 -- | When the idle timeout would end the connection, for the tests: the
 -- 'Deadline' is the earliest of every timer.

@@ -90,6 +90,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Harness (End(..), Pkt(..), Rec(Rec), levelOfHeader, load, openCopy, streamLimitProblems)
+import RecoveryFeed (Counts(..), Feed, feedCounts, feedObserver, feedProblems, newFeed)
 import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connReceived, connSpace, connState, connValidated)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
@@ -283,6 +284,7 @@ data Run = Run
   , rLimit     :: Word64                                   -- ^ the run's time limit, in milliseconds
   , rRcvBuf    :: Int                                      -- ^ our socket's receive buffer, as granted
   , rTurn      :: IORef Word64                             -- ^ the longest gap between the loop's turns, in nanoseconds
+  , rFeed      :: Feed                                     -- ^ RFC 9002 Appendix A beside our shell (step 4, part 4a-iii)
   }
 
 -- | A run's application, if any, and its time limit in milliseconds
@@ -389,6 +391,7 @@ newRun opts role name = do
     <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
     <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef Nothing <*> newIORef [] <*> pure dir
     <*> newIORef (roApp opts) <*> pure (roLimitMs opts) <*> pure rcvbuf <*> newIORef 0
+    <*> newFeed (csInitialRtt (interopSettings q13))
 
 addressOf :: SockAddr -> IO Address
 addressOf a = case a of
@@ -415,8 +418,9 @@ runServer = runServerWith defaultRunOpts
 
 -- | With an application and a time limit.
 runServerWith :: RunOpts -> String -> ShellConfig -> (FilePath -> Int -> IO Peer) -> (Peer -> Run -> IO Bool) -> IO (Run, Peer)
-runServerWith opts name sc startIt stop = do
+runServerWith opts name sc0 startIt stop = do
   r <- newRun opts OurServer name
+  let sc = withStepObserver (feedObserver (rFeed r)) sc0
   let Address _ port = rLocal r
   peer <- startIt (rLogDir r) (fromIntegral port)
   (\r' -> (r', peer)) <$> loop r (stop peer) (\now from d -> do
@@ -442,8 +446,9 @@ runClient = runClientWith defaultRunOpts
 
 -- | With an application and a time limit.
 runClientWith :: RunOpts -> String -> ShellConfig -> (FilePath -> IO Peer) -> (Peer -> Run -> IO Bool) -> IO (Run, Peer)
-runClientWith opts name cc startIt stop = do
+runClientWith opts name cc0 startIt stop = do
   r <- newRun opts OurClient name
+  let cc = withStepObserver (feedObserver (rFeed r)) cc0
   peer <- startIt (rLogDir r)
   port <- peerPort peer
   let server = SockAddrInet (fromIntegral port) (tupleToHostAddress (127, 0, 0, 1))
@@ -723,7 +728,13 @@ runStates :: Run -> IO [State]
 runStates r = reverse <$> readIORef (rStates r)
 
 runProblems :: Run -> IO [String]
-runProblems r = reverse <$> readIORef (rProblems r)
+runProblems r = do
+  ps <- reverse <$> readIORef (rProblems r)
+  model <- feedProblems (rFeed r)
+  counts <- feedCounts (rFeed r)
+  states <- runStates r
+  pure (ps ++ model ++ [ "RFC 9002 Appendix A compared no step of ours" | cSteps counts == 0 ]
+           ++ [ "RFC 9002 Appendix A met no RTT sample in a confirmed connection" | Confirmed `elem` states, cSamples counts == 0 ])
 
 -- | Ends a run: the peer waited for (up to 5 s), the socket closed; if
 -- our connection has not ended, Shutdown and its timers run to the end,

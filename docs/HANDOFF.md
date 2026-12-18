@@ -63,14 +63,18 @@ seeded), a PING after 19 ACK-only packets, Retry's reset with its round
 trip (floored at 10 ms) as the initial RTT, replayed packets' arrival
 time; and, from the interop runs, a PTO's probes owed while a datagram
 is taken in wait for the Timeout after the entry. Fable reviewed it
-(`fable-step4a-ii-review.md`, with a "C1 follow-up"). See each part's
-"As built". Next is 4a-iii (the oracle beside each shell; the review's
-list for it is in its file).
+(`fable-step4a-ii-review.md`, with a "C1 follow-up"). **Part 4a-iii is built** (2026-12-17):
+RFC 9002 Appendix A beside each shell, fed by a test-only step observer
+in the shell (`withStepObserver`, decided by the user) and compared
+after every core step, in every harness test and every aioquic run;
+with Fable's review (`fable-step4a-iii-review.md`), it also checks what
+A does: the probes go, keys are discarded when RFC 9001 says, the
+Deadline wakes the shell in time. See each part's "As built". Next is
+4b (retransmission).
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 4: loss recovery,** as planned, in parts committed one by
-   one: 4a-i and 4a-ii (done), 4a-iii (the model beside each shell),
-   4b (retransmission; CRYPTO as a `Stream.Send` per level), 4c
+   one: 4a-i, 4a-ii and 4a-iii (done), 4b (retransmission; CRYPTO as a `Stream.Send` per level), 4c
    (NewReno, pacing, the count backstop, `rAdvertised`), 4d (the
    harness's lossy link on an event queue), 4e (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,

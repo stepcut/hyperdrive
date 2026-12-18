@@ -9836,3 +9836,135 @@ longer observable; left for the next audit.
 **Mutants:** 35 new, all caught (appended to `hyperdrive-quic/mutants`), one in the shell's
 `mutants` (the top-up), three of the shell's re-anchored on `admitted`'s
 new argument.
+
+### As built: part 4a-iii, RFC 9002 Appendix A beside each shell (2026-12-17)
+
+**Decided by the user (2026-12-17): a step observer.** One shell call
+takes many core steps (the datagram, each packet, TLS's answers, the
+replays), and the order of ACKs, sends, discards and confirmation among
+them changes what A.7 computes (a client's ACK before or after the
+HANDSHAKE_DONE in the same packet is capped by max_ack_delay or not).
+Fed per entry from the wire, the model would have to guess which
+packets were opened, buffered or dropped, and in what order; so the
+shell tells a test-only observer of every core step instead:
+`withStepObserver` on the `ShellConfig` (`Observer`: the step's time,
+input, the connection after it, its outputs), called in `stepCore`
+before the outputs are performed, so nested steps come in the core's
+order. Without one, a `Nothing` per step. Three read-only accessors in
+the core for it: `connProbesOwed`, `connAllowance`, `connProbeSize`.
+
+**The feeder** (`hyperdrive-quic-shell/test/RecoveryFeed.hs`) gives the
+model A's events from what each step was given and sent, never from
+loss recovery's own state, and compares after every step
+(`RecoveryView`, now shared with the core's random comparison):
+- the timer before the input, when the model's has passed and the
+  connection is neither closing nor owed a PTO's probes (the core's
+  rule; A's probes go at once);
+- `DatagramArrived`: A.6, the allowance reckoned with the datagram;
+- a packet opened: its ACK frames in order (A.7), at its arrival if
+  replayed, the ACK Delay at the peer's exponent (Fable's list, 1);
+- a Retry the core took (it asks for new Initial keys): A.4 again with
+  the round trip from the first Initial, floored at 10 ms (2);
+- the levels the step discarded, after the input and before the sends;
+  a client's Initial after its first datagram with a Handshake packet,
+  which can carry an Initial probe (found by `dueOnArrival`: applied
+  before the sends, the model kept that probe in flight);
+- each packet of each `Transmit`: level, number and size (header,
+  payload, tag), ack-eliciting from its frames, in flight if
+  ack-eliciting or padded (RFC 9002 Section 2), read from the frames, not
+  the core's flag.
+What A asks of the endpoint (role, confirmation, Handshake keys, the
+peer's max_ack_delay) comes from the connection before the step for
+the timer and the input, after it for the discards and sends. Whether a
+probe fits is the core's judgement (`connProbeSize`, the probe's size
+as after the step: it can be an octet off within a step whose packet
+numbers lengthen, at a server within that octet of its limit) with the
+allowance at that point of the step. Skips need no event (3); the harness's
+entropy is untouched (5); C2's guard is now in the model itself, a
+stated departure from A.7 (6). Comparison is per step, not per entry
+(4). It stops at the first difference, and when the connection closes.
+
+**Where it runs:** every harness test, through `linkProblems`
+(`observed`, `watch`, `start`; the two `HandshakeTests` that build their
+own links); and every aioquic interop run, with real clocks, through
+`runProblems`, which also fails a run whose model compared nothing. The
+model and the view are a public sublibrary of hyperdrive-quic,
+`recovery-oracle` (test code; the flake builds each package from its own
+directory, so the shell cannot reach the core's test directory).
+
+**Tests** (`RecoveryShellTests`): a transfer reordered 64 deep (every
+step compared, samples and losses on ACKs counted); the client's first
+Initial held (its PTO fires); the server's flight 100 ms after the
+client's PTO is due (fired in the datagram's step, the probes owed
+until the Timeout, the timer already past again); the server's first
+flight unanswered (its PTO probes Initial and Handshake); and a Timeout
+the connection did not take as A would, handed to the feeder by hand:
+the difference reported once. A deliberate fault (a padded Initial of ACKs
+not in flight) was caught by every handshake test.
+
+**The core's random comparison, made sound at the edge of time:** about
+one run in 300 the generator's `ToTimer` carried the clock past 2^63
+after many backoffs, where the core's times saturate and the model's
+Integers do not (Fable's review of 4a-i, G9). The clock is now kept
+below 2^62 ns, where no time plus RTTs saturates, and a timer at or
+past the largest `Time` is compared as saturated (its space is then
+the core's tie broken, and it never fires). 1500 runs passed after.
+
+**Not reached beside the shells:** a client's Handshake ACK before
+confirmation (the server discards its Handshake keys at confirmation,
+so on a lossless link none comes; `ctxPeerValidated`'s mutant is the
+core suite's); an ack_delay_exponent or max_ack_delay other than the
+defaults (the harness and aioquic both use them); a replay's arrival
+earlier than its step (the harness's clock; Fable's C6). Left out: the
+mutant of the `inFlight` flag passed to `onPacketSent`, unreachable
+beside the shells (a client sends nothing unpadded and not ack-eliciting
+before its first Handshake ACK, where A.8's `now + duration` would
+show it); the core's random comparison catches it. Also unreachable,
+and handled: a packet the core opens and then refuses whole (an Initial
+with an error after a valid ACK, a level discarded earlier in the
+datagram) gives the model none of its ACKs.
+
+**Fable's review of the build** (`~/src/quic-survey/fable-step4a-iii-review.md`:
+one error in the tree, seven concerns, six gaps, five suggestions). The
+feeder's order and environment were found faithful in every case
+traced; its point was that the oracle checked what A computes and took
+what A does from the connection. What was done:
+- E1: an empty `mutants-new` staged in the index, removed.
+- C1: a refused packet's ACKs are not given (above). C2, C4: the doc's
+  wording (above). C3: the probes-owed gate is now a checked promise: a
+  step not taking a datagram in leaves none owed. C5: our own packet
+  that does not decode is its own problem. C6: A.6's firings counted.
+  C7: the first step's environment is the connection's own.
+- G1: after a PTO, the next step that sends has an ack-eliciting packet
+  in every space with ack-eliciting packets in flight (RFC 9002 Section
+  6.2.4, as the core's random comparison checks), an anti-deadlock
+  probe at its level; the server's PTO with two spaces in flight is the
+  test (`serverUnanswered`). G2: confirmed implies Handshake keys
+  discarded; a server that opened a Handshake packet and a client that
+  sent one, their Initial keys. G3: `probeRoom` in the core's tests: a
+  server held by the limit given 3 octets at a time; every PTO armed
+  fires with a Handshake probe (the mutant that shrank a probe's room by
+  5 octets survived both suites before). G4: the Deadline no later than
+  the model's timer when no probe is owed. G5: the view (both
+  comparisons) holds the numbers still outstanding in flight per space,
+  so which packets were declared lost is compared, not only their
+  bytes (`spLost` keeps only records that carry something, so it is
+  not the measure). G6: the A.6 server with a timer already past is
+  4d's, with the other "not reached" cases.
+- S1: the `cHandshakeAcked` mutant in the shell's list. S2: `diffView`
+  names the fields that differ. S3: the module's header lists the
+  connection's inputs. S4: the ceiling's comment. S5: an interop run
+  that reaches confirmation must meet an RTT sample.
+
+**Mutants:** 16 new in the shell's `mutants`, all caught: the observer's
+call; the feeder's comparison, padding, Initial discard, probes-owed
+gate, Retry and A.6; and the core's wiring, which the oracle beside the
+shells now catches: the padded record, the Handshake keys in the
+context, a PTO probing one space or none, the client's Handshake and
+the server's Initial discards, an Initial ACK taken as validation, the
+loss timer left out of the Deadline, the probes owed never counted
+down. One in the core's (`probeSize`'s room). Two of the shell's
+re-anchored (the wire check in `linkProblems`, the feeder's after its
+rewrite); the shell's mutant 74 still survives, as before step 4.
+Repeated runs: the core's random comparison 500 more times with the
+outstanding numbers in its view, all passed.

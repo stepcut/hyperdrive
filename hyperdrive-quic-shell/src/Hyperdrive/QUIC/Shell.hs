@@ -28,6 +28,8 @@ module Hyperdrive.QUIC.Shell
     ShellConfig
   , newShellConfig
   , withEntropySource
+  , withStepObserver
+  , Observer
     -- * Connections
   , Shell
   , Sent
@@ -89,17 +91,29 @@ data ShellConfig = ShellConfig
   , scSettings :: !ConnSettings
   , scEntropy  :: !(Int -> IO ByteString)   -- ^ random octets for the core ('entropyWanted'): AWS-LC's
                                             --   generator; the tests give a seeded sequence (4a-ii)
+  , scObserver :: !(Maybe Observer)         -- ^ for tests: told of every step of the core (4a-iii)
   }
+
+-- | Told of each step of the core as it is taken: its time, its input,
+-- the connection after it, and its outputs. For the tests' oracle of
+-- loss recovery, which follows the connection step by step (step 4,
+-- part 4a-iii); it reads, and changes nothing.
+type Observer = Time -> Input -> Conn -> [Output] -> IO ()
 
 -- | QUIC over TLS 1.3 only, with the core's ALPN list.
 newShellConfig :: ConfigSettings -> ConnSettings -> IO (Either TLSError ShellConfig)
-newShellConfig tcs cs = fmap (\c -> ShellConfig c cs Q.randomBytes) <$>
+newShellConfig tcs cs = fmap (\c -> ShellConfig c cs Q.randomBytes Nothing) <$>
   T.newConfig tcs { csQuic = True, csVersions = (TLS13, TLS13), csALPN = csAlpn cs }
 
 -- | The configuration with another source of random octets: for tests,
 -- which give a seeded sequence.
 withEntropySource :: (Int -> IO ByteString) -> ShellConfig -> ShellConfig
 withEntropySource f sc = sc { scEntropy = f }
+
+-- | The configuration with every connection's core steps observed: for
+-- tests.
+withStepObserver :: Observer -> ShellConfig -> ShellConfig
+withStepObserver f sc = sc { scObserver = Just f }
 
 ------------------------------------------------------------------------
 -- State
@@ -123,6 +137,7 @@ data St = St
   , stWiped     :: !(Maybe Bool)               -- ^ whether TLS's secrets were all wiped when it was freed
   , stClose     :: !(Maybe ByteString)         -- ^ our CONNECTION_CLOSE, sealed once, sent on each 'SendClose'
   , stEntropy   :: !(Int -> IO ByteString)     -- ^ the configuration's 'scEntropy'
+  , stObserver  :: !(Maybe Observer)           -- ^ the configuration's 'scObserver'
   }
 
 -- | What an entry point gives back: the datagrams to send, in order,
@@ -147,13 +162,14 @@ recvStart, sendStart :: Int
 recvStart = 1500
 sendStart = 1500
 
-newSt :: (Int -> IO ByteString) -> Conn -> Session -> IO St
-newSt entropy c s = do
+newSt :: ShellConfig -> Conn -> Session -> IO St
+newSt sc c s = do
   r <- mallocForeignPtrBytes recvStart
   w <- mallocForeignPtrBytes sendStart
   pure St { stConn = c, stTls = Just s, stTlsDone = False, stKeys = IM.empty, stNextKey = 1
           , stRecv = r, stRecvCap = recvStart, stSend = w, stSendCap = sendStart
-          , stReplays = [], stOut = [], stOutputs = [], stWiped = Nothing, stClose = Nothing, stEntropy = entropy }
+          , stReplays = [], stOut = [], stOutputs = [], stWiped = Nothing, stClose = Nothing, stEntropy = scEntropy sc
+          , stObserver = scObserver sc }
 
 ------------------------------------------------------------------------
 -- Entry points
@@ -163,7 +179,7 @@ newServer :: ShellConfig -> Time -> NewConn -> IO (Shell, Sent)
 newServer sc now nc = do
   let (c, outs) = C.newConn (scSettings sc) now nc
   sess <- T.newSession (scTls sc) Nothing 65536
-  start (scEntropy sc) sess c now outs
+  start sc sess c now outs
 
 -- | A client connection (for tests), with the server's name for SNI.
 newClient :: ShellConfig -> Time -> ClientStart -> IO (Either String (Shell, Sent))
@@ -171,14 +187,14 @@ newClient sc now cs = case C.newClient (scSettings sc) now cs of
   Left e -> pure (Left e)
   Right (c, outs) -> do
     sess <- T.newSession (scTls sc) (Just (clServerName cs)) 65536
-    Right <$> start (scEntropy sc) sess c now outs
+    Right <$> start sc sess c now outs
 
 -- our transport parameters go to TLS before its first step (part 3
 -- review G2)
-start :: (Int -> IO ByteString) -> Session -> Conn -> Time -> [Output] -> IO (Shell, Sent)
-start entropy sess c now outs = do
+start :: ShellConfig -> Session -> Conn -> Time -> [Output] -> IO (Shell, Sent)
+start sc sess c now outs = do
   T.quicSetTransportParams sess (C.ourTransportParameters c) >>= either (bug . ("transport parameters: " ++) . show) pure
-  sh <- Shell <$> (newSt entropy c sess >>= newIORef)
+  sh <- Shell <$> (newSt sc c sess >>= newIORef)
   sent <- entry sh now (handle now outs)
   pure (sh, sent)
 
@@ -239,6 +255,9 @@ freeAll st = do
 stepCore :: Time -> Input -> St -> IO St
 stepCore now i st = do
   let (c', outs) = C.step now i (stConn st)
+  case stObserver st of
+    Nothing -> pure ()
+    Just f -> f now i c' outs
   handle now outs st { stConn = c' }
 
 -- | Performs the outputs that need crypto, in order; 'Replay' waits.
