@@ -10,7 +10,7 @@ import qualified Data.ByteString as B
 import Data.Bits (xor)
 import Data.List (partition)
 import Data.Maybe (fromMaybe, isJust)
-import Hyperdrive.QUIC.Connection (connBuffered, connDiscarded, connKeys, connOurId, connPeerId, connPeerParameters, connReceived, connSent, connSpace, connState, connValidated, ourTransportParameters)
+import Hyperdrive.QUIC.Connection (connBuffered, connCrypto, connDiscarded, connKeys, connOurId, connPeerId, connPeerParameters, connReceived, connSent, connSpace, connState, connValidated, ourTransportParameters)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error (cryptoError, transportParameterError)
 import Hyperdrive.QUIC.Frame (Frame(..), encodeFrames)
@@ -18,6 +18,7 @@ import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), longHeader, parseDatagram, retryPacket, retryPseudoPacket)
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
+import qualified Hyperdrive.QUIC.Stream as St
 import Hyperdrive.QUIC.Shell
 import Hyperdrive.QUIC.Time (milliseconds)
 import qualified Hyperdrive.QUIC.TransportParameters as TP
@@ -131,7 +132,7 @@ confirmedBoth = ioProperty $ do
 serverCounts :: Link -> IO (Int, Int, Bool, Bool)
 serverCounts l = do
   s <- connOf l TheServer
-  pure (connSent s, connReceived s, connValidated s, S.cryptoUnsent (connSpace HandshakeSpace s) == 0)
+  pure (connSent s, connReceived s, connValidated s, maybe True (not . St.sendWants) (connCrypto HandshakeSpace s))
 
 -- room for another Handshake packet with CRYPTO: its header, a frame,
 -- an octet, the tag

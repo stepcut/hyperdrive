@@ -39,6 +39,7 @@ module Hyperdrive.QUIC.Connection
   , connRecovery
   , connSpaces
   , connProbesOwed
+  , connCrypto
   , connAllowance
   , connProbeSize
   , connIdleAt
@@ -97,7 +98,8 @@ data Conn = Conn
   , cPeerKnown     :: !Bool                  -- ^ the peer's Source Connection ID is fixed (RFC 9000 Section 7.2)
   , cRetrySeen     :: !Bool                  -- ^ a client acted on a Retry
   , cToken         :: !ByteString            -- ^ a client's Initial token, from a Retry
-  , cClientHello   :: !ByteString            -- ^ a client's Initial CRYPTO, kept for a Retry (review E5)
+  , cCrypto        :: !(M.Map Level St.Send)  -- ^ each level's CRYPTO from TLS, kept until acknowledged (step 4,
+                                             --   part 4b, F29; a client's Initial is sent again after a Retry, review E5)
   , cReceived      :: !Int                   -- ^ octets received, for the amplification limit
   , cSent          :: !Int                   -- ^ octets sent, likewise
   , cValidated     :: !Bool                  -- ^ the peer's address (RFC 9000 Section 8.1)
@@ -107,6 +109,7 @@ data Conn = Conn
   , cTlsDone       :: !Bool
   , cTlsFreed      :: !Bool                  -- ^ a server freed TLS at confirmation
   , cSendDone      :: !Bool                  -- ^ a server's HANDSHAKE_DONE still to send
+  , cDoneAcked     :: !Bool                  -- ^ a server's HANDSHAKE_DONE acknowledged: not sent again (4b)
   , cGotDone       :: !Bool                  -- ^ a client received HANDSHAKE_DONE
   , cPing          :: !Bool                  -- ^ a 'Probe''s PING still to send
   , cNow           :: !Time                  -- ^ the step's time
@@ -145,6 +148,7 @@ data Conn = Conn
   , cDataBlockedAt :: !(Maybe Word64)         -- ^ the connection's limit a DATA_BLOCKED was last sent at
   , cStreamsBlockedAt :: !(Maybe Word64, Maybe Word64)   -- ^ the limits a STREAMS_BLOCKED was last sent at, by kind
   , cPeerLimit     :: !(Word64, Word64)       -- ^ the MAX_STREAMS we have sent, by kind: our initial_max_streams first (3c)
+  , cStreamsAgain  :: !(Bool, Bool)           -- ^ the newest MAX_STREAMS of a kind went in a packet declared lost (4b)
   , cPeerFreed     :: !(Word64, Word64)       -- ^ the peer's streams freed, by kind
   , cLimitClose    :: !Bool                  -- ^ the confidentiality limit refused a packet: close after sending;
                                              --   set and acted on in one step, never read once closing
@@ -191,8 +195,9 @@ blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   , cProbes = 0, cProbeSpaces = [], cEntropy = B.copy entropy, cAckOnlyRun = 0, cKeys = K.noKeys, cDiscarded = []
   , cOurId = ours, cPeerId = peer, cOriginalDcid = original, cRetryScid = Nothing
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
-  , cClientHello = B.empty, cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
-  , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cGotDone = False, cPing = False
+  , cCrypto = M.fromList [ (l, St.newSend cryptoLimit) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
+  , cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
+  , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cDoneAcked = False, cGotDone = False, cPing = False
   , cNow = now, cIdleFrom = now, cStarted = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
   , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0
   , cPreviousUntil = Nothing, cPhaseAcked = Nothing, cLimitClose = False
@@ -204,7 +209,7 @@ blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   , cOurNext = (0, 0), cOurLimit = (0, 0), cResetDue = Set.empty, cStopDue = M.empty, cStreamBlockedDue = Set.empty
   , cDataBlockedAt = Nothing, cStreamsBlockedAt = (Nothing, Nothing)
   , cPeerLimit = (tpInitialMaxStreamsBidi (csParameters settings), tpInitialMaxStreamsUni (csParameters settings))
-  , cPeerFreed = (0, 0) }
+  , cPeerFreed = (0, 0), cStreamsAgain = (False, False) }
 
 -- | A server connection. Its Initial keys come from the client's
 -- original Destination Connection ID, or after a Retry from the Retry's
@@ -1018,7 +1023,7 @@ recover event = do
   modify (\c' -> c' { cSpaces = sps, cRecovery = r })
   case fired of
     R.NotDue -> pure ()
-    R.LossFired _ _ -> pure ()   -- nothing is resent before part 4b
+    R.LossFired lvl lost -> modify (lostRecords lvl lost)
     -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.4
     -- # An endpoint MAY send up to two full-sized datagrams containing
     -- # ack-eliciting packets to avoid an expensive consecutive PTO
@@ -1041,7 +1046,7 @@ end reason = do
   -- ended connection does not hold its sent packets and CRYPTO
   -- (space-leak review L-6)
   modify (\c' -> foldr (\lvl -> setSpace lvl (S.newSpace lvl))
-                       c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing }
+                       c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty }
                        [InitialSpace, HandshakeSpace, ApplicationSpace])
   mapM_ keyAction actions   -- every key freed
   emit (Closed reason)
@@ -1248,7 +1253,7 @@ discardLevel lvl = do
   c <- get
   unless (lvl `elem` cDiscarded c) $ do
     let (keys', actions) = K.discardLevel lvl (cKeys c)
-    modify (\c' -> setSpace lvl (S.newSpace lvl) c' { cKeys = keys', cDiscarded = lvl : cDiscarded c' })
+    modify (\c' -> setSpace lvl (S.newSpace lvl) c' { cKeys = keys', cDiscarded = lvl : cDiscarded c', cCrypto = M.delete lvl (cCrypto c') })
     modify (\c' -> c' { cRecovery = R.onSpaceDiscarded (recoveryContext c') (cNow c') lvl (cSpaces c') (cRecovery c')
                       , cProbeSpaces = filter (/= lvl) (cProbeSpaces c')
                       , cProbes = if all (== lvl) (cProbeSpaces c') then 0 else cProbes c' })
@@ -1414,7 +1419,7 @@ frame arrival lvl carrying f c = case f of
     Left _ -> Left (Fail protocolViolation (Just 0x02) "an ACK of a packet never sent")
     -- what the newly acknowledged and the late acknowledged carried acts
     -- alike; only the newly acknowledged are RTT samples (R E2)
-    Right (R.AckOutcome newly late _, sps, r)
+    Right (R.AckOutcome newly late lost, sps, r)
       | let acked = newly ++ late
       -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.2
       -- # An endpoint that receives an acknowledgment that is carried in a
@@ -1427,7 +1432,10 @@ frame arrival lvl carrying f c = case f of
           let acked = newly ++ late
               gen = K.writeGeneration (cKeys c)
               first = isNothing (cPhaseAcked c) && any (\p -> S.sentKeyGen p == Just gen) acked
-          in Right (streamsAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
+              -- what was acknowledged first, so that a range both
+              -- acknowledged and lost is not owed again
+              (c1, outs) = streamsAcked lvl acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
+          in Right (lostRecords lvl lost c1, outs)
   F.Crypto off d -> case S.cryptoReceived off d (spaceOf lvl c) of
     Left S.CryptoBufferExceeded -> Left (Fail cryptoBufferExceeded (Just 0x06) "CRYPTO past 16 KiB held")
     Left _ -> Left (Fail protocolViolation (Just 0x06) "CRYPTO past the end of a level TLS has left")
@@ -1665,8 +1673,8 @@ streamReset sid e size c outs = case M.lookup sid (cStreams c) of
 -- takes its part to "Reset Recvd"; the other control frames need
 -- nothing until step 4. Each stream reached is freed if it has ended
 -- (3c); the records of a freed one are ignored.
-streamsAcked :: [S.SentPacket] -> Conn -> (Conn, [Output])
-streamsAcked acked c0 =
+streamsAcked :: Level -> [S.SentPacket] -> Conn -> (Conn, [Output])
+streamsAcked lvl acked c0 =
   let ranges = [ r | p <- acked, r <- S.sentCarried p ]
       (c1, freed) = foldl' one (c0, M.empty) ranges
       one (c, fr) carried = case carried of
@@ -1675,11 +1683,95 @@ streamsAcked acked c0 =
           in if n == 0 then (c { cSends = M.insert sid s' (cSends c) }, fr)
              else (c { cSends = M.insert sid s' (cSends c), cHeld = cHeld c - n }, M.insertWith (+) sid n fr)
         S.CarriedReset sid | Just s <- M.lookup sid (cSends c) ->
-          (c { cSends = M.insert sid (St.sendResetAcked s) (cSends c) }, fr)
+          (c { cSends = M.insert sid (St.sendResetAcked s) (cSends c), cResetDue = Set.delete sid (cResetDue c) }, fr)
+        -- one owed again since its packet was declared lost, and now
+        -- acknowledged after all, is owed no more (step 4, part 4b)
+        S.CarriedStopSending sid code | M.lookup sid (cStopDue c) == Just code -> (c { cStopDue = M.delete sid (cStopDue c) }, fr)
+        S.CarriedMaxStreams sk n | n == byKind sk (cPeerLimit c) -> (c { cStreamsAgain = setKind sk False (cStreamsAgain c) }, fr)
+        S.CarriedCrypto off len -> (c { cCrypto = M.adjust (snd . St.sendAcked off len False) lvl (cCrypto c) }, fr)
+        S.CarriedHandshakeDone -> (c { cDoneAcked = True, cSendDone = False }, fr)
         _ -> (c, fr)
       touched = Set.fromList ([ sid | S.CarriedStream sid _ _ _ <- ranges ] ++ [ sid | S.CarriedReset sid <- ranges ])
       (c2, writable) = answerWaiting (foldr freeIfEnded c1 (Set.toAscList touched))
   in (c2, [ StreamAcknowledged (StreamId sid) n | (sid, n) <- M.toAscList freed ] ++ writable)
+
+-- | What packets declared lost carried, owed again from the state now,
+-- not their octets (R13, as quiche and neqo): a stream's range or the
+-- fin while the part is not reset, and not what has been acknowledged
+-- since; CRYPTO likewise; RESET_STREAM until acknowledged; STOP_SENDING
+-- while the receiving part has not had everything or the peer's reset
+-- (RFC 9000 Section 3.5; never for a freed stream); MAX_DATA at the
+-- newest limit if the lost one was the latest sent; MAX_STREAM_DATA
+-- likewise, while the final size is unknown; the
+-- newest MAX_STREAMS of a kind; a BLOCKED frame while still blocked at
+-- the limit it carried, the latest sent; HANDSHAKE_DONE until acknowledged (step 4, part 4b).
+-- A stream with a range owed again goes back into the schedule.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # Instead, the information that might be carried in frames is
+-- # sent again in new frames as needed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # The HANDSHAKE_DONE frame MUST be retransmitted until it is
+-- # acknowledged.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # Cancellation of stream transmission, as carried in a RESET_STREAM
+-- # frame, is sent until acknowledged or until all stream data is
+-- # acknowledged by the peer
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # Like MAX_DATA, an updated value is sent when a packet
+-- # containing the most recent MAX_STREAMS for a stream type frame is
+-- # declared lost or when the limit is updated, with care taken to
+-- # prevent the frame from being sent too often.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # An updated value is sent in a MAX_DATA frame if the packet
+-- # containing the most recently sent MAX_DATA frame is declared lost
+-- # or when the endpoint decides to update the limit.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # The current maximum stream data offset is sent in MAX_STREAM_DATA
+-- # frames.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # Like MAX_DATA, an updated
+-- # value is sent when the packet containing the most recent MAX_STREAM_DATA
+-- # frame for a stream is lost or when the limit is updated, with care
+-- # taken to prevent the frame from being sent too often.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # An endpoint SHOULD stop sending MAX_STREAM_DATA frames when the
+-- # receiving part of the stream enters a "Size Known" or "Reset Recvd"
+-- # state.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # Blocked signals are carried in DATA_BLOCKED, STREAM_DATA_BLOCKED, and
+-- # STREAMS_BLOCKED frames.
+lostRecords :: Level -> [S.SentPacket] -> Conn -> Conn
+lostRecords lvl lost c0 = foldl' (flip again) c0 [ k | p <- lost, k <- S.sentCarried p ]
+  where
+    again k c = case k of
+      S.CarriedCrypto off len -> c { cCrypto = M.adjust (St.sendLost off len False) lvl (cCrypto c) }
+      S.CarriedStream sid off len fin | Just s <- M.lookup sid (cSends c) ->
+        let s' = St.sendLost off len fin s
+        in c { cSends = M.insert sid s' (cSends c)
+             , cSchedule = if St.sendResending s' && not (heldBack c sid) then Sch.insert sid (St.sendPriority s') (cSchedule c) else cSchedule c }
+      S.CarriedReset sid | Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue = Set.insert sid (cResetDue c) }
+      S.CarriedStopSending sid code | Just r <- M.lookup sid (cStreams c), not (St.recvResetByPeer r), not (St.recvComplete r) ->
+        c { cStopDue = M.insert sid code (cStopDue c) }
+      S.CarriedMaxData v | v == cFlowAdvertised c -> c { cMaxDataDue = True }
+      S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), isNothing (St.recvFinal r), v == St.recvLimit r ->
+        c { cStreamDataDue = Set.insert sid (cStreamDataDue c) }
+      S.CarriedMaxStreams sk n | n == byKind sk (cPeerLimit c) -> c { cStreamsAgain = setKind sk True (cStreamsAgain c) }
+      S.CarriedDataBlocked v | v == cSendLimit c, cDataBlockedAt c == Just v -> c { cDataBlockedAt = Nothing }
+      S.CarriedStreamDataBlocked sid v | Just s <- M.lookup sid (cSends c), St.sendStillBlocked s, St.sendPeerLimit s == v ->
+        c { cStreamBlockedDue = Set.insert sid (cStreamBlockedDue c) }
+      S.CarriedStreamsBlocked sk v | v == byKind sk (cOurLimit c), byKind sk (cStreamsBlockedAt c) == Just v, byKind sk (cOurNext c) > v ->
+        c { cStreamsBlockedAt = setKind sk Nothing (cStreamsBlockedAt c) }
+      S.CarriedHandshakeDone | not (cDoneAcked c) -> c { cSendDone = True }
+      _ -> c
 
 -- | The streams waiting for room that now have some, answered
 -- ('StreamWritable', R12) and no longer waiting: after acknowledgements,
@@ -1838,9 +1930,7 @@ tlsEvent :: TlsEvent -> S ()
 tlsEvent ev = do
   c <- get
   when (cState c < Closing) $ case ev of
-    TlsSend lvl d -> modify $ \c' ->
-      let c'' = setSpace lvl (S.cryptoQueue d (spaceOf lvl c')) c'
-      in if cRole c' == Client && lvl == InitialSpace then c'' { cClientHello = cClientHello c'' <> d } else c''
+    TlsSend lvl d -> modify $ \c' -> c' { cCrypto = M.adjust (St.sendAppend [d] False) lvl (cCrypto c') }
     TlsKeys lvl dir k -> do
       let (keys', actions) = (if dir == Read then K.installRead else K.installWrite) lvl k (cKeys c)
       modify (\c' -> c' { cKeys = keys' })
@@ -1974,7 +2064,8 @@ retry scid token = do
               ts -> max R.retryRttFloor (since (cNow c) (minimum ts))
         modify $ \c' -> c'
           { cKeys = keys', cPeerId = scid, cRetryScid = Just scid, cToken = token, cRetrySeen = True
-          , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (S.forgetSent (spaceOf InitialSpace c'))) (cSpaces c')
+          , cSpaces = S.withSpace InitialSpace (S.forgetSent (spaceOf InitialSpace c')) (cSpaces c')
+          , cCrypto = M.adjust St.sendRestart InitialSpace (cCrypto c')
           , cRecovery = R.newRecovery rtt, cProbes = 0, cProbeSpaces = [] }
         mapM_ keyAction actions
         emit (InitialKeys scid)
@@ -2196,15 +2287,16 @@ packet now lvl room cryptoAllowed probing = do
               controlBytes = B.concat (map snd control)
               sentControl = map fst control
               afterFixed = frameRoom - B.length ackBytes - B.length pingBytes - B.length doneBytes - B.length controlBytes
-              (cryptoBytes, sp') =
-                if cryptoAllowed then cryptoFrames afterFixed sp else (B.empty, sp)
+              crypto0 = M.findWithDefault (St.newSend cryptoLimit) lvl (cCrypto c)
+              (cryptoBytes, cryptoCarried, crypto') =
+                if cryptoAllowed then cryptoFrames afterFixed crypto0 else (B.empty, [], crypto0)
               -- stream data last, in the room left (part 3b-i)
               (streamBytes, ranges, cStream) =
                 if lvl == ApplicationSpace then streamFrames (afterFixed - B.length cryptoBytes) c else (B.empty, [], c)
               owedEliciting = done || ping || not (B.null cryptoBytes) || not (B.null controlBytes) || not (null ranges)
               probePing = if probe && not owedEliciting then encodeFrame F.Ping else B.empty
               frames = ackBytes <> pingBytes <> probePing <> doneBytes <> controlBytes <> cryptoBytes <> streamBytes
-              carried = [ S.CarriedHandshakeDone | done ] ++ sentControl ++ ranges
+              carried = [ S.CarriedHandshakeDone | done ] ++ sentControl ++ cryptoCarried ++ ranges
               eliciting = owedEliciting || not (B.null probePing)
           -- refused by the confidentiality limit: the close, if this
           -- packet had anything to carry (not for the send loop's last
@@ -2222,11 +2314,12 @@ packet now lvl room cryptoAllowed probing = do
             let payload = B.replicate (4 - pnLen - B.length frames) 0 <> frames
                 size = B.length (header (B.length payload + tagLength)) + B.length payload + tagLength
                 sp'' = (if isJust ack then S.ackSent else id)
-                         (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp')
+                         (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp)
             modify $ \c' -> foldr settle (setSpace lvl sp'' c')
               { cKeys = (if lvl == ApplicationSpace && isJust ack then K.ackSentInPhase else id)
                           ((if lvl == ApplicationSpace then K.sealed else id) (cKeys c'))
               , cSendDone = cSendDone c' && not done
+              , cCrypto = if cryptoAllowed then M.insert lvl crypto' (cCrypto c') else cCrypto c'
               , cPing = cPing c' && not ping
               , cAckOnlyRun = if lvl /= ApplicationSpace then cAckOnlyRun c' else if eliciting then 0 else cAckOnlyRun c' + 1
               , cSends = cSends cStream, cSchedule = cSchedule cStream, cSentData = cSentData cStream
@@ -2268,8 +2361,8 @@ maxAckOnly = 19
 -- # stream limit set by its peer; see Section 19.11.
 controlFrames :: Conn -> [(S.Carried, ByteString)]
 controlFrames c =
-  [ (S.CarriedMaxData, encodeFrame (F.MaxData (cFlowLimit c))) | cMaxDataDue c ]
-  ++ [ (S.CarriedMaxStreamData s, encodeFrame (F.MaxStreamData s (St.recvLimit r)))
+  [ (S.CarriedMaxData (cFlowLimit c), encodeFrame (F.MaxData (cFlowLimit c))) | cMaxDataDue c ]
+  ++ [ (S.CarriedMaxStreamData s (St.recvLimit r), encodeFrame (F.MaxStreamData s (St.recvLimit r)))
      | s <- Set.toAscList (cStreamDataDue c), not (heldBack c s), Just r <- [M.lookup s (cStreams c)] ]
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-4.6
   -- # An endpoint MUST NOT wait
@@ -2278,14 +2371,14 @@ controlFrames c =
   -- # entire round trip, and potentially indefinitely if the peer chooses
   -- # not to send STREAMS_BLOCKED frames.
   ++ [ (S.CarriedMaxStreams k n, encodeFrame (F.MaxStreams k n))
-     | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, n > byKind k (cPeerLimit c) ]
+     | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, n > byKind k (cPeerLimit c) || byKind k (cStreamsAgain c) ]
   ++ [ (S.CarriedReset s, encodeFrame (F.ResetStream s code (St.sendNext p)))
      | s <- Set.toAscList (cResetDue c), not (heldBack c s), Just p <- [M.lookup s (cSends c)], Just code <- [St.sendResetCode p] ]
   ++ [ (S.CarriedStopSending s e, encodeFrame (F.StopSending s e)) | (s, e) <- M.toAscList (cStopDue c), not (heldBack c s) ]
-  ++ [ (S.CarriedDataBlocked, encodeFrame (F.DataBlocked (cSendLimit c))) | dataBlocked c ]
-  ++ [ (S.CarriedStreamDataBlocked s, encodeFrame (F.StreamDataBlocked s (St.sendPeerLimit p)))
+  ++ [ (S.CarriedDataBlocked (cSendLimit c), encodeFrame (F.DataBlocked (cSendLimit c))) | dataBlocked c ]
+  ++ [ (S.CarriedStreamDataBlocked s (St.sendPeerLimit p), encodeFrame (F.StreamDataBlocked s (St.sendPeerLimit p)))
      | s <- Set.toAscList (cStreamBlockedDue c), not (heldBack c s), Just p <- [M.lookup s (cSends c)] ]
-  ++ [ (S.CarriedStreamsBlocked k, encodeFrame (F.StreamsBlocked k limit))
+  ++ [ (S.CarriedStreamsBlocked k limit, encodeFrame (F.StreamsBlocked k limit))
      | k <- [Bidirectional, Unidirectional], let limit = byKind k (cOurLimit c)
      , byKind k (cOurNext c) > limit, byKind k (cStreamsBlockedAt c) /= Just limit ]
 
@@ -2304,14 +2397,14 @@ dataBlocked c =
 -- at this limit.
 settle :: S.Carried -> Conn -> Conn
 settle k c = case k of
-  S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
-  S.CarriedMaxStreamData s -> c { cStreamDataDue = Set.delete s (cStreamDataDue c) }
+  S.CarriedMaxData _ -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
+  S.CarriedMaxStreamData s _ -> c { cStreamDataDue = Set.delete s (cStreamDataDue c) }
   S.CarriedReset s -> c { cResetDue = Set.delete s (cResetDue c) }
   S.CarriedStopSending s _ -> c { cStopDue = M.delete s (cStopDue c) }
-  S.CarriedDataBlocked -> c { cDataBlockedAt = Just (cSendLimit c) }
-  S.CarriedStreamDataBlocked s -> c { cStreamBlockedDue = Set.delete s (cStreamBlockedDue c) }
-  S.CarriedStreamsBlocked sk -> c { cStreamsBlockedAt = setKind sk (Just (byKind sk (cOurLimit c))) (cStreamsBlockedAt c) }
-  S.CarriedMaxStreams sk n -> c { cPeerLimit = setKind sk n (cPeerLimit c) }
+  S.CarriedDataBlocked v -> c { cDataBlockedAt = Just v }
+  S.CarriedStreamDataBlocked s _ -> c { cStreamBlockedDue = Set.delete s (cStreamBlockedDue c) }
+  S.CarriedStreamsBlocked sk v -> c { cStreamsBlockedAt = setKind sk (Just v) (cStreamsBlockedAt c) }
+  S.CarriedMaxStreams sk n -> c { cPeerLimit = setKind sk n (cPeerLimit c), cStreamsAgain = setKind sk False (cStreamsAgain c) }
   _ -> c
 
 -- | STREAM frames for the room left in a 1-RTT packet, from the streams
@@ -2337,6 +2430,28 @@ streamFrames room0 c0 = go room0 c0 [] [] (Sch.candidates (cSchedule c0))
     go _ c out carried [] = (B.concat (reverse out), reverse carried, c)
     go room c out carried (sid : rest) = case M.lookup sid (cSends c) of
       Nothing -> go room c { cSchedule = Sch.delete sid (cSchedule c) } out carried rest
+      -- what was lost first, within the room, and then the stream again:
+      -- more lost, or its new data (step 4, part 4b); no credit, as the
+      -- octets counted when first sent
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+      -- # Endpoints SHOULD prioritize retransmission of data over sending new
+      -- # data, unless priorities specified by the application indicate
+      -- # otherwise; see Section 2.3.
+      Just s | Just off <- St.sendResendFrom s ->
+        let dataRoom = room - streamFrameOverhead sid off room
+        -- no room for even a fin alone: the rest in the next packet
+        -- (Fable's review of 4b-i, E1)
+        in case (if dataRoom < 0 then Nothing else St.sendSlice dataRoom s) of
+             Just (off', pieces, fin, s')
+               | dataRoom >= minStreamFrame || not (St.sendResending s') ->
+                   let len = fromIntegral (sum (map B.length pieces)) :: Word64
+                       bytes = encodeStreamPieces sid off' pieces fin
+                       c' = c { cSends = M.insert sid s' (cSends c)
+                              , cSchedule = if St.sendWants s' then cSchedule c else Sch.done sid (cSchedule c) }
+                   in go (room - B.length bytes) c' (bytes : out) (S.CarriedStream sid off' len fin : carried) (sid : rest)
+             -- no room for it: the rest in the next packet
+             _ -> go 0 c out carried []
       Just s ->
         let off = St.sendNext s
             credit = fromIntegral (min (fromIntegral (maxBound :: Int)) (cSendLimit c - cSentData c)) :: Int
@@ -2477,18 +2592,32 @@ highestWritable c = case [ l | l <- [ApplicationSpace, HandshakeSpace, InitialSp
   l : _ -> Just l
   [] -> Nothing
 
--- | CRYPTO frames filling the room: each frame's type, offset and length
--- come out of it (review S1).
-cryptoFrames :: Int -> Space -> (ByteString, Space)
-cryptoFrames room sp
-  | S.cryptoUnsent sp == 0 = (B.empty, sp)
-  | otherwise =
-      -- the frame's own octets: the type, the offset, the length (at
-      -- most two octets, since a datagram is at most 1200)
-      let overhead = 1 + 8 + 2
-      in case S.cryptoNextFrame (room - overhead) sp of
-           Just (f, sp') -> let b = encodeFrame f in (b, sp')
-           Nothing -> (B.empty, sp)
+-- | CRYPTO has no flow control: its 'St.Send' is given the largest
+-- offset a frame can carry (RFC 9000 Section 19.6, a variable-length
+-- integer), which 'St.sendAvailable' can count in an Int.
+cryptoLimit :: Word64
+cryptoLimit = 2 ^ (62 :: Int) - 1
+
+-- | CRYPTO frames filling the room from a level's octets: what was lost
+-- first, then new (step 4, part 4b); each frame's type, offset and
+-- length come out of the room (review S1). The octets, what they
+-- carried, and the level's octets after.
+cryptoFrames :: Int -> St.Send -> (ByteString, [S.Carried], St.Send)
+cryptoFrames room0 s0 = go room0 s0 [] []
+  where
+    -- the frame's own octets: the type, the offset, the length (at most
+    -- two octets, since a datagram is at most 1200)
+    overhead = 1 + 8 + 2
+    go room s out carried = case next (room - overhead) s of
+      Just (off, pieces, s') | not (null pieces) ->
+        let d = B.concat pieces
+            b = encodeFrame (F.Crypto off d)
+        in go (room - B.length b) s' (b : out) (S.CarriedCrypto off (fromIntegral (B.length d)) : carried)
+      _ -> (B.concat (reverse out), reverse carried, s)
+    next n s = case St.sendSlice n s of
+      Just (off, pieces, _, s') -> Just (off, pieces, s')
+      Nothing | n > 0 -> let (pieces, _, s') = St.sendTake n s in Just (St.sendNext s, pieces, s')
+      Nothing -> Nothing
 
 ------------------------------------------------------------------------
 -- What the shell and the tests read
@@ -2523,6 +2652,11 @@ connSpaces = cSpaces
 -- probes are still owed, during which the timer does not fire again;
 -- the octets the amplification limit allows ('maxBound' if none); the
 -- room a probe at a level needs.
+-- | A level's CRYPTO from TLS, kept until acknowledged; none once the
+-- level is discarded.
+connCrypto :: Level -> Conn -> Maybe St.Send
+connCrypto lvl = M.lookup lvl . cCrypto
+
 connProbesOwed :: Conn -> Int
 connProbesOwed = cProbes
 

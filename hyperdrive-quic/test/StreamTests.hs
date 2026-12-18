@@ -19,7 +19,14 @@ import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.QuickCheck (testProperty)
 
 streamTests :: TestTree
-streamTests = testGroup "a stream" [receiving, sending]
+streamTests = testGroup "a stream" [receiving, sending, resending]
+
+resending :: TestTree
+resending = testGroup "its sending part, resent (step 4, part 4b)"
+  [ testProperty "a model: frames lost and acknowledged in any order; each slice is the octets at its offset, none acknowledged; all resent and acknowledged, everything is" (withMaxSuccess 500 resendModel)
+  , testProperty "the fin lost: sent again at the end, alone if no octet is owed; not once acknowledged" (once resendFin)
+  , testProperty "a reset: nothing owed again; a Retry's restart: everything from offset 0" (once resendResetRestart)
+  ]
 
 sending :: TestTree
 sending = testGroup "its sending part (step 3, part 3b-i)"
@@ -426,3 +433,92 @@ completeStopped =
        , counterexample "reset by the peer, not by our stop"
            (map recvResetByPeer [r1, snd (recvStop r1), snd (right (recvReset 5 r1))] === [False, False, True]) ]
   where after = snd . right . recvData 5 (bytes 5) True
+
+------------------------------------------------------------------------
+-- Resending (step 4, part 4b)
+
+data ResendOp = LoseFrame Int | AckFrame Int | Slice Int
+  deriving (Show)
+
+-- | The stream's octets taken in frames; then frames lost and
+-- acknowledged, and what is owed again sliced, at random. Each slice is
+-- the original octets at its offset, owes no octet acknowledged before
+-- it, and is itself a frame that can be lost or acknowledged. At the
+-- end every frame still unacknowledged is lost and everything owed
+-- resent and acknowledged: the part is done.
+resendModel :: Property
+resendModel =
+  forAll (listOf1 (choose (1, 300))) $ \sizes ->
+  forAll (choose (1, 400)) $ \room ->
+  let total = sum sizes
+      original = B.pack (take total (cycle [0 .. 250]))
+      chunks = splitPlaces sizes original
+      s0 = sendAppend chunks True (newSend 1000000)
+      takeAll s acc = let (ps, fin, s') = sendTake room s
+                          len = sum (map B.length ps)
+                      in if len == 0 && not fin then (reverse acc, s)
+                         else takeAll s' ((sendNext s, fromIntegral len, fin) : acc)
+      (frames0, s1) = takeAll s0 []
+  in forAll (listOf (genOp (length frames0))) $ \ops ->
+     -- a frame is declared lost at most once, and not once acknowledged
+     -- (a late ACK of a lost frame is allowed); the frames by index, and
+     -- which were lost or acknowledged
+     let step' (s, frames, done', acked, bad) op = case op of
+           LoseFrame i | let j = i `mod` length frames, j `notElem` done' ->
+             let (o, l, f) = frames !! j in (sendLost o l f s, frames, j : done', acked, bad)
+           AckFrame i | let j = i `mod` length frames ->
+             let (o, l, f) = frames !! j
+             in (snd (sendAcked o l f s), frames, j : done', [ x | x <- [o .. o + l - 1] ] ++ acked, bad)
+           Slice n -> case sendSlice n s of
+             Just (o, ps, f, s') ->
+               let d = B.concat ps
+                   l = fromIntegral (B.length d)
+                   wrong = [ "slice at " ++ show o ++ " not the original" | d /= B.take (B.length d) (B.drop (fromIntegral o) original) ]
+                           ++ [ "slice at " ++ show o ++ " owes acknowledged octets" | any (`elem` acked) [o .. o + l - 1] ]
+                           ++ [ "fin not at the end" | f, o + l /= fromIntegral total ]
+               in (s', frames ++ [(o, l, f)], done', acked, wrong ++ bad)
+             Nothing -> (s, frames, done', acked, bad)
+           _ -> (s, frames, done', acked, bad)
+         (sEnd, framesEnd, doneEnd, _, problems) = foldl step' (s1, frames0, [], [], []) ops
+         -- every frame neither lost nor acknowledged is lost, then what is
+         -- owed resent and acknowledged until done: an owed range dropped
+         -- would leave the part never done
+         lostAll = foldl (\s (o, l, f) -> sendLost o l f s) sEnd [ fr | (j, fr) <- zip [0 ..] framesEnd, j `notElem` doneEnd ]
+         drain s n = case sendSlice room s of
+           Just (o, ps, f, s') | n > (0 :: Int) -> drain (snd (sendAcked o (fromIntegral (sum (map B.length ps))) f s')) (n - 1)
+           _ -> s
+         final = drain lostAll 100000
+     in counterexample (unlines problems) (null problems)
+        .&&. counterexample "done at the end" (sendDone final && not (sendResending final))
+  where
+    genOp n = oneof [LoseFrame <$> choose (0, n), AckFrame <$> choose (0, n), Slice <$> choose (0, 500)]
+    splitPlaces [] _ = []
+    splitPlaces (k : ks) b = B.take k b : splitPlaces ks (B.drop k b)
+
+resendFin :: Property
+resendFin =
+  let (_, _, s1) = sendTake 100 (sendAppend [B.replicate 10 1] True (newSend 1000))
+      lostAll = sendLost 0 10 True s1
+      -- the octets acknowledged, the fin's frame not
+      octetsOnly = sendLost 0 10 True (snd (sendAcked 0 5 False (snd (sendAcked 5 5 False s1))))
+      finAcked = sendLost 0 10 True (snd (sendAcked 0 10 True s1))
+      -- lost, then acknowledged late
+      lostThenAcked = snd (sendAcked 0 10 True (sendLost 0 10 True s1))
+  in conjoin
+       [ fmap (\(o, ps, f, _) -> (o, B.concat ps, f)) (sendSlice 100 lostAll) === Just (0, B.replicate 10 1, True)
+       , counterexample "the fin alone" (fmap (\(o, ps, f, _) -> (o, B.concat ps, f)) (sendSlice 100 octetsOnly) === Just (10, B.empty, True))
+       , counterexample "acknowledged: nothing" (isJust (sendSlice 100 finAcked) === False .&&. sendResending finAcked === False)
+       , counterexample "lost, then acknowledged: nothing" (sendResending lostThenAcked === False) ]
+
+resendResetRestart :: Property
+resendResetRestart =
+  let (_, _, s1) = sendTake 100 (sendAppend [B.replicate 10 1, B.replicate 5 2] False (newSend 1000))
+      reset = sendLost 0 15 False (sendReset 3 s1)
+      -- owed again, then reset: nothing owed
+      owedThenReset = sendReset 3 (sendLost 0 15 False s1)
+      restarted = sendRestart (sendAppend [B.replicate 3 3] False s1)
+      (ps, _, _) = sendTake 100 restarted
+  in conjoin
+       [ counterexample "reset" (sendResending reset === False .&&. isJust (sendSlice 100 reset) === False)
+       , counterexample "owed, then reset" (sendResending owedThenReset === False .&&. sendWants owedThenReset === False)
+       , counterexample "restart" (sendNext restarted === 0 .&&. B.concat ps === B.replicate 10 1 <> B.replicate 5 2 <> B.replicate 3 3) ]

@@ -142,7 +142,7 @@ apply w ev = case ev of
   Send k el padded size carries ->
     let sp0 = S.spaceIn k (wSpaces w)
         pn = S.nextPacketNumber sp0
-        sp1 = S.packetSentCarrying (now' w) el Nothing size [ CarriedMaxData | carries ] sp0
+        sp1 = S.packetSentCarrying (now' w) el Nothing size [ CarriedMaxData 0 | carries ] sp0
         sp2 = if padded then S.packetPadded pn size sp1 else sp1
         inFlight = el || padded
         w1 = w { wSpaces = S.withSpace k sp2 (wSpaces w)

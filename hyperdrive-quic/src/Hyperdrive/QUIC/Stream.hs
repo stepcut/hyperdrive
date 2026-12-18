@@ -43,6 +43,11 @@ module Hyperdrive.QUIC.Stream
   , sendAppend
   , sendTake
   , sendAcked
+  , sendLost
+  , sendSlice
+  , sendResending
+  , sendResendFrom
+  , sendRestart
   , sendHeld
   , sendInFlight
   , sendNext
@@ -54,6 +59,7 @@ module Hyperdrive.QUIC.Stream
   , sendPeerLimit
   , sendRaiseLimit
   , sendBlocked
+  , sendStillBlocked
   , sendReset
   , sendStop
   , sendResetCode
@@ -354,11 +360,14 @@ data Send = Send
   , sStopped  :: !Bool                    -- ^ reset at the peer's STOP_SENDING
   , sBlockedAt :: !(Maybe Word64)         -- ^ the limit a STREAM_DATA_BLOCKED was last owed at
   , sPriority :: !Priority                -- ^ the application's (RFC 9218), for the schedule
+  , sLost     :: !(M.Map Word64 Word64)   -- ^ sent in packets declared lost, not since acknowledged, owed
+                                          --   again: start to end, apart and not touching (step 4, part 4b)
+  , sFinLost  :: !Bool                    -- ^ the fin went in a packet declared lost, not since acknowledged
   } deriving (Eq, Show)
 
 -- | A sending part, given the peer's limit on it.
 newSend :: Word64 -> Send
-newSend limit = Send 0 Seq.empty 0 Seq.empty 0 False False False M.empty limit Nothing False False Nothing defaultPriority
+newSend limit = Send 0 Seq.empty 0 Seq.empty 0 False False False M.empty limit Nothing False False Nothing defaultPriority M.empty False
 
 -- | The application's octets, and whether they end the stream.
 sendAppend :: [ByteString] -> Bool -> Send -> Send
@@ -404,7 +413,7 @@ sendFin = sFin
 -- | Whether the stream has something to send that its own limit
 -- allows: new octets, or the fin after the last of them.
 sendWants :: Send -> Bool
-sendWants s = sendAvailable s > 0 || sQueued s == 0 && sendFinPending s
+sendWants s = sendResending s || sendAvailable s > 0 || sQueued s == 0 && sendFinPending s
 
 -- | Up to @n@ new octets, within the peer's limit, as pieces, from
 -- 'sendNext' on; with the fin if they are the last and the application
@@ -453,7 +462,68 @@ sendAcked off len fin s0
            _ -> (0, s { sRanges = ranges })
   where
     end = off + len
-    s = if fin then s0 { sFinAcked = True } else s0
+    -- a range acknowledged is no longer owed again, though its packet
+    -- was declared lost (RFC 9000 Section 13.3)
+    s1 = s0 { sLost = removeRange off end (sLost s0) }
+    s = if fin then s1 { sFinAcked = True, sFinLost = False } else s1
+
+-- | A range that went in a packet declared lost: owed again, but for
+-- what has been acknowledged since (a late ACK of another packet that
+-- carried it), and with its fin unless that was acknowledged. Nothing
+-- once the part is reset: a reset sends no more data (RFC 9000 Section
+-- 3.3), and its RESET_STREAM is owed again instead.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # Data sent in CRYPTO frames is retransmitted according to the rules
+-- # in [QUIC-RECOVERY], until all data has been acknowledged.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # Application data sent in STREAM frames is retransmitted in new STREAM
+-- # frames unless the endpoint has sent a RESET_STREAM for that stream.
+sendLost :: Word64 -> Word64 -> Bool -> Send -> Send
+sendLost off len fin s
+  | isJust (sReset s) = s
+  | otherwise =
+      let owed = [ r | r@(a, b) <- gaps (max off (sAcked s)) (off + len) (sRanges s), b > a ]
+      in s { sLost = foldl' (\m (a, b) -> addRange a b m) (sLost s) owed
+           , sFinLost = sFinLost s || (fin && not (sFinAcked s)) }
+
+-- | Whether something declared lost is owed again.
+sendResending :: Send -> Bool
+sendResending s = not (M.null (sLost s)) || sFinLost s
+
+-- | Where what is owed again starts, if anything is.
+sendResendFrom :: Send -> Maybe Word64
+sendResendFrom s = case M.lookupMin (sLost s) of
+  Just (a, _) -> Just a
+  Nothing -> if sFinLost s then Just (sNext s) else Nothing
+
+-- | Up to @n@ octets owed again, the lowest first, from the octets kept:
+-- their offset, the pieces, and the fin if they end the stream and it
+-- was lost. Nothing if nothing is owed again, or no octet fits and no
+-- fin is owed at its end.
+sendSlice :: Int -> Send -> Maybe (Word64, [ByteString], Bool, Send)
+sendSlice n s = case M.lookupMin (sLost s) of
+  Just (a, b) ->
+    let k = fromIntegral (min (fromIntegral (max 0 n)) (b - a)) :: Int
+        end = a + fromIntegral k
+        fin = sFinLost s && end == sNext s
+        pieces = sliceFlight (fromIntegral (a - sAcked s)) k (sFlight s)
+    in if k == 0 && not fin then Nothing
+       else Just (a, pieces, fin, s { sLost = removeRange a end (sLost s), sFinLost = sFinLost s && not fin })
+  Nothing
+    | sFinLost s -> Just (sNext s, [], True, s { sFinLost = False })
+    | otherwise -> Nothing
+
+-- | Everything from offset 0 again, none of it acknowledged: a client's
+-- Initial CRYPTO after a Retry, the same ClientHello ("A client MUST use
+-- the same cryptographic handshake message it included in this packet",
+-- RFC 9000 Section 17.2.5.3).
+sendRestart :: Send -> Send
+sendRestart s =
+  let pending = sFlight s Seq.>< sQueue s
+  in s { sAcked = 0, sFlight = Seq.empty, sNext = 0, sQueue = pending, sQueued = sum (fmap B.length pending)
+       , sFinSent = False, sFinAcked = False, sRanges = M.empty, sLost = M.empty, sFinLost = False }
 
 -- | Every octet and the fin acknowledged: the sending part's "Data
 -- Recvd", terminal (3c frees a stream by it).
@@ -491,6 +561,12 @@ sendBlocked s
   | sQueued s > 0, sendAvailable s == 0, sBlockedAt s /= Just (sLimit s) = Just s { sBlockedAt = Just (sLimit s) }
   | otherwise = Nothing
 
+-- | Still blocked at the limit a STREAM_DATA_BLOCKED was sent at:
+-- octets queued, none of them allowed, and no raise since (step 4, part
+-- 4b: one lost is sent again only then). A reset part has nothing queued.
+sendStillBlocked :: Send -> Bool
+sendStillBlocked s = sQueued s > 0 && sendAvailable s == 0 && sBlockedAt s == Just (sLimit s)
+
 -- | Our RESET_STREAM (R10): the octets queued and in flight and the
 -- ranges dropped, nothing more to send but the reset; the code kept,
 -- and 'sendNext' as the final size.
@@ -500,7 +576,8 @@ sendBlocked s
 -- # STREAM_DATA_BLOCKED frame for a stream in the "Reset Sent" state or
 -- # any terminal state -- that is, after sending a RESET_STREAM frame.
 sendReset :: Word64 -> Send -> Send
-sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code }
+sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
+                     , sLost = M.empty, sFinLost = False }
 
 -- | Reset at the peer's STOP_SENDING, with its code (R4).
 sendStop :: Word64 -> Send -> Send
@@ -546,6 +623,40 @@ addRange a b m =
       hi' = maybe hi (max hi . snd) (M.lookupMax inside)
       m' = foldr M.delete m (M.keys inside)
   in M.insert lo hi' m'
+
+-- a range out of the set: what it covers removed, the ranges it cuts
+-- kept on either side (the set's ranges are apart, so only the last
+-- starting below it can reach into it)
+removeRange :: Word64 -> Word64 -> M.Map Word64 Word64 -> M.Map Word64 Word64
+removeRange a b m
+  | b <= a = m
+  | otherwise =
+      let (below, rest) = M.spanAntitone (< a) m
+          (inside, after) = M.spanAntitone (< b) rest
+          (below', cutBelow) = case M.lookupMax below of
+            Just (lo, hi) | hi > a -> (M.delete lo below, (lo, a) : [ (b, hi) | hi > b ])
+            _ -> (below, [])
+          cutInside = case M.lookupMax inside of
+            Just (_, hi) | hi > b -> [(b, hi)]
+            _ -> []
+      in M.unions [below', after, M.fromList (cutBelow ++ cutInside)]
+
+-- the parts of [a, b) no range of the set covers, in order
+gaps :: Word64 -> Word64 -> M.Map Word64 Word64 -> [(Word64, Word64)]
+gaps a b m = go a [ r | r@(lo, hi) <- M.toList m, hi > a, lo < b ]
+  where
+    go x [] = [ (x, b) | x < b ]
+    go x ((lo, hi) : rest) = [ (x, lo) | lo > x ] ++ go (max x hi) rest
+
+-- k octets of the chunks, from the i-th on
+sliceFlight :: Int -> Int -> Seq ByteString -> [ByteString]
+sliceFlight i k q
+  | k <= 0 = []
+  | otherwise = case Seq.viewl q of
+      EmptyL -> []
+      b :< rest
+        | i >= B.length b -> sliceFlight (i - B.length b) k rest
+        | otherwise -> let piece = B.take k (B.drop i b) in piece : sliceFlight 0 (k - B.length piece) rest
 
 -- the first k octets of the chunks dropped
 dropFront :: Int -> Seq ByteString -> Seq ByteString

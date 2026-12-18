@@ -14,6 +14,7 @@ import Data.Word (Word64, Word8)
 import Hyperdrive.Priority (Priority, mkPriority)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types hiding (StopSending)
+import qualified Hyperdrive.QUIC.Stream as St
 import qualified Hyperdrive.QUIC.Connection.Types as T
 import Hyperdrive.QUIC.Error
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames, encodeStreamLast, maxStreamCount)
@@ -139,6 +140,20 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "an input or frame for a freed stream is ignored, both roles; an ACK of its packets too (R1, F5)" (once lifeGone)
     , testProperty "MAX_STREAMS: one a kind a packet at the newest limit; the limit checked as sent; the 2^60 cap; the client role (F1)" (once lifeMaxStreams)
     , testProperty "rapid reset: no slot back without a release and an ACK; unidirectional churn bounded by its limit (F10); its packets, in flight, all tracked (step 4, R C4)" (once lifeRapidReset)
+    ]
+  , testGroup "retransmission (step 4, part 4b)"
+    [ testProperty "a stream's lost ranges sent again, the same octets at the same offsets, before its new data" (once lostStream)
+    , testProperty "a range acknowledged late in the same ACK is not sent again; nor once reset" (once lostStreamAcked)
+    , testProperty "MAX_DATA and MAX_STREAM_DATA lost: sent again at the newest limit; MAX_STREAM_DATA not once the final size is known" (once lostCredit)
+    , testProperty "RESET_STREAM lost: sent again until acknowledged" (once lostReset)
+    , testProperty "STOP_SENDING lost: sent again, unless the peer's RESET_STREAM came" (once lostStop)
+    , testProperty "HANDSHAKE_DONE lost: sent again until acknowledged" (once lostDone)
+    , testProperty "DATA_BLOCKED and STREAM_DATA_BLOCKED lost: sent again while still blocked at the limit" (once lostBlocked)
+    , testProperty "STREAMS_BLOCKED lost: sent again while still blocked; MAX_STREAMS lost: the newest sent again" (once lostStreams)
+    , testProperty "CRYPTO lost: sent again at its offsets, but for what was acknowledged" (once lostCrypto)
+    , testProperty "lost on the loss timer, not an ACK: sent again" (once lostOnTimer)
+    , testProperty "a RESET_STREAM acknowledged before the packet that sent it again is lost: not owed again" (once lostResetAfterAck)
+    , testProperty "a fin alone lost, after its octets were acknowledged: the fin again, alone (Fable's review of 4b-i, G5)" (once lostFin)
     ]
   ]
 
@@ -766,7 +781,8 @@ retryActed =
        , connPeerId c === retryId
        , connOriginalDcid c === original
        , connOurId c === clientScid
-       , fmap fst (S.cryptoNextFrame 1000 (connSpace InitialSpace c)) === Just (Crypto 0 hello)
+       , counterexample "the whole ClientHello owed again from offset 0"
+           (fmap (\s -> let (ps, _, _) = St.sendTake 1000 s in (St.sendNext s, B.concat ps)) (connCrypto InitialSpace c) === Just (0, hello))
        , property (InitialSpace `notElem` connDiscarded c) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.2
@@ -1079,7 +1095,11 @@ clientLimits f = encodeTransportParameters (f tp) []
 -- validated by a Handshake packet, with the client's streams 0 and 4
 -- open.
 serving :: (TransportParameters -> TransportParameters) -> Conn
-serving f = fst (feed [ opened HandshakeSpace 0 [Ping]
+serving = fst . servingWith
+
+-- | 'serving', with what its steps sent.
+servingWith :: (TransportParameters -> TransportParameters) -> (Conn, [Output])
+servingWith f = (feed [ opened HandshakeSpace 0 [Ping]
                       , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
                             , TlsDone hq (clientLimits f) ]
                       , oneRtt 1 [Stream 0 0 "GET" True, Stream 4 0 "GET" True] ] serverHs)
@@ -1193,8 +1213,8 @@ sendAcknowledged =
       (_, o5) = feed [ackOf 5 pns] c4
       firstTen = sum [ B.length d | (n, _, fs) <- oneRttSent o1, n `elem` take 10 rest, Stream 0 _ d _ <- fs ]
       -- the last first: the first ten are among the 1300 declared lost,
-      -- past the newest 256 kept, so their late ACK frees nothing (until
-      -- part 4b resends them)
+      -- past the newest 256 kept, so their late ACK frees nothing; their
+      -- octets are owed again (part 4b)
       (evicted, _) = feed [ackOf 2 [lastOne]] c
       (_, late) = feed [ackOf 3 (take 10 pns)] evicted
   in conjoin
@@ -2417,3 +2437,255 @@ ctlClientPadding =
        other -> counterexample (show [ (s, map (map frameName) f) | (s, f) <- other ]) False
   where
     frameName f = takeWhile (/= ' ') (show f)
+
+------------------------------------------------------------------------
+-- Retransmission (step 4, part 4b)
+
+-- | A time this long after 't0'.
+atMs :: Word64 -> Time
+atMs ms = addDuration t0 (milliseconds ms)
+
+feedAt :: Time -> [Input] -> Conn -> (Conn, [Output])
+feedAt t ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t i c in (c', outs ++ o)) (c0, []) ins
+
+-- | Every 1-RTT packet sent so far declared lost: a PING at 1 s, and at
+-- 1.01 s an ACK of it alone, a 10 ms sample, so everything sent at 't0'
+-- is past the time threshold (RFC 9002 Section 6.1.2); the ACK's packet
+-- carries the frames given after it. The connection after, with what
+-- both steps sent (a loss timer set by an earlier ACK fires in the
+-- PING's), and what the PING's step sent.
+loseAll :: [Frame] -> [Input] -> Conn -> ((Conn, [Output]), [Output])
+loseAll = loseAllFrom 0 900
+
+-- | 'loseAll' from a time this long after 't0', the peer's ACK in a packet
+-- of this number.
+loseAllFrom :: Word64 -> Word64 -> [Frame] -> [Input] -> Conn -> ((Conn, [Output]), [Output])
+loseAllFrom base pn more after c =
+  let (c1, o1) = feedAt (atMs (base + 1000)) [Probe] c
+      ping = maximum [ n | (n, _, fs) <- oneRttSent o1, Ping `elem` fs ]
+      (c2, o2) = feedAt (atMs (base + 1010)) (oneRtt pn (ackFrameOf [ping] : more) : after) c1
+  in ((c2, o1 ++ o2), o1)
+
+-- | What a step sent of a stream, by offset.
+streamOctets :: Word64 -> [Output] -> M.Map Word64 ByteString
+streamOctets sid outs = M.fromList [ (off, d) | Stream s off d _ <- sentFrames outs, s == sid ]
+
+lostStream :: Property
+lostStream =
+  let (c1, o1) = feed [StreamSend (StreamId 0) [octets 3000] False] (serving id)
+      ((_, o2), _) = loseAll [] [StreamSend (StreamId 0) ["new"] False] c1
+      -- the ACK's step: what was lost, then the new octets, in order
+      offsets = [ off | Stream 0 off _ _ <- sentFrames o2 ]
+  in conjoin
+       [ counterexample "the same octets again" (B.concat (M.elems (streamOctets 0 o2)) === octets 3000 <> "new")
+       , counterexample "contiguous from 0, as first sent" (M.keys (streamOctets 0 o1) /= [] .&&. take 1 offsets === [0])
+       , counterexample ("lost first, then new: " ++ show offsets) (offsets === filter (< 3000) offsets ++ [3000]) ]
+
+lostStreamAcked :: Property
+lostStreamAcked =
+  let (c1, o1) = feed [StreamSend (StreamId 0) [octets 3000] False] (serving id)
+      firstPkt = minimum (packetsOf 0 o1)
+      firstEnd = maximum [ off + fromIntegral (B.length d) | (n, _, fs) <- oneRttSent o1, n == firstPkt, Stream 0 off d _ <- fs ]
+      -- the second ACK frame acknowledges the first packet late
+      ((_, o2), _) = loseAll [ackFrameOf [firstPkt]] [] c1
+      (r1, _) = feed [StreamReset (StreamId 0) 7] c1
+      ((_, o3), _) = loseAll [] [] r1
+  in conjoin
+       [ counterexample "the late-acknowledged range not sent again"
+           (take 1 (M.keys (streamOctets 0 o2)) === [firstEnd] .&&. B.concat (M.elems (streamOctets 0 o2)) === B.drop (fromIntegral firstEnd) (octets 3000))
+       , counterexample "reset: no data again, the RESET_STREAM" (M.null (streamOctets 0 o3) .&&. [ () | ResetStream 0 7 _ <- sentFrames o3 ] === [()]) ]
+
+lostCredit :: Property
+lostCredit =
+  let half = 524288
+      (c, _) = feed (packets [[Stream 0 0 (B.replicate half 1) False]]) serverDone
+      (c2, o2) = feed [StreamConsumed (StreamId 0) half] c
+      limits outs = [ f | f <- sentFrames outs, isLimit f ]
+      isLimit f = case f of
+        MaxData _ -> True
+        MaxStreamData _ _ -> True
+        _ -> False
+      ((_, resent), _) = loseAll [] [] c2
+      -- raised resent, both packets lost: once, at the newest limit
+      (c3, o3) = feed [oneRtt 2 [Stream 0 (fromIntegral half) (B.replicate half 1) False], DatagramArrived path 1200, StreamConsumed (StreamId 0) half] c2
+      ((_, newer), _) = loseAll [] [] c3
+      -- the newer acknowledged, then the older lost: nothing owed (RFC
+      -- 9000 Section 13.3: only when the most recently sent is lost)
+      (n4, o4) = feed [ackOf 3 [ n | (n, _, fs) <- oneRttSent o3, any isLimit fs ]] c3
+      ((_, older), _) = loseAll [] [] n4
+      -- the fin arrived: the final size known, MAX_STREAM_DATA not resent
+      (c4, _) = feed [oneRtt 2 [Stream 0 (fromIntegral half) "x" True]] c2
+      ((_, ended), _) = loseAll [] [] c4
+  in conjoin
+       [ counterexample "sent at first" (limits o2 === [MaxData (fromIntegral half + 1048576), MaxStreamData 0 (fromIntegral half + 1048576)])
+       , counterexample "lost: resent" (limits resent === limits o2)
+       , counterexample "raised again" (limits o3 === [MaxData (2 * fromIntegral half + 1048576), MaxStreamData 0 (2 * fromIntegral half + 1048576)])
+       , counterexample "both lost: once, at the newest limit" (limits newer === limits o3)
+       , counterexample "the older lost after the newer was acknowledged: nothing" (limits o4 === [] .&&. limits older === [])
+       , counterexample "the final size known: MAX_DATA only" (limits ended === [MaxData (fromIntegral half + 1048576)]) ]
+
+lostReset :: Property
+lostReset =
+  let (r1, o1) = feed [StreamSend (StreamId 0) ["abc"] False, StreamReset (StreamId 0) 7] (serving id)
+      resets outs = [ () | ResetStream 0 7 3 <- sentFrames outs ]
+      ((_, resent), _) = loseAll [] [] r1
+      -- the reset acknowledged late in the same ACK
+      ((_, acked), _) = loseAll [ackFrameOf (resetPackets 0 o1)] [] r1
+  in conjoin [ resets o1 === [()], counterexample "lost: resent" (resets resent === [()])
+             , counterexample "acknowledged: not resent" (resets acked === []) ]
+
+lostStop :: Property
+lostStop =
+  let (r1, _) = feed [oneRtt 2 [Stream 8 0 "abc" False]] (serving id)
+      (r2, o2) = feed [T.StopSending (StreamId 8) 5] r1
+      stops outs = [ () | StopSending 8 5 <- sentFrames outs ]
+      ((_, resent), _) = loseAll [] [] r2
+      -- the peer's reset before the loss is known: not resent
+      (r3, _) = feed [oneRtt 3 [ResetStream 8 0 10]] r2
+      ((_, reset), _) = loseAll [] [] r3
+      -- everything arrived: not again (Fable's review of 4b-i, G1)
+      (r4, _) = feed [oneRtt 3 [Stream 8 3 "de" True]] r2
+      ((_, complete), _) = loseAll [] [] r4
+      -- owed again, then acknowledged late in the same ACK (G2)
+      stopPkts = [ n | (n, _, fs) <- oneRttSent o2, StopSending 8 5 `elem` fs ]
+      ((_, ackedLate), _) = loseAll [ackFrameOf stopPkts] [] r2
+  in conjoin [ stops o2 === [()], counterexample "lost: resent" (stops resent === [()])
+             , counterexample "the peer reset: not resent" (stops reset === [])
+             , counterexample "everything arrived: not resent" (stops complete === [])
+             , counterexample "acknowledged late: not resent" (stops ackedLate === []) ]
+
+lostDone :: Property
+lostDone =
+  let (s0, outs) = servingWith id
+      dones o = [ () | HandshakeDone <- sentFrames o ]
+      sentIn = [ n | (n, _, fs) <- oneRttSent outs, HandshakeDone `elem` fs ]
+      ((_, resent), _) = loseAll [] [] s0
+      -- acknowledged late in the same ACK
+      ((_, acked), _) = loseAll [ackFrameOf sentIn] [] s0
+  in conjoin [ counterexample "sent by the fixture" (length sentIn === 1)
+             , counterexample "lost: resent" (dones resent === [()])
+             , counterexample "acknowledged: not resent" (dones acked === []) ]
+
+lostBlocked :: Property
+lostBlocked =
+  let lim = serving (\tp -> tp { tpInitialMaxStreamDataBidiLocal = 3000, tpInitialMaxData = 10000 })
+      (b1, o1) = feed [StreamSend (StreamId 0) [octets 3000] False, StreamSend (StreamId 0) ["x"] False] lim
+      streamBlocked outs = [ v | StreamDataBlocked 0 v <- sentFrames outs ]
+      ((_, resent), _) = loseAll [] [] b1
+      (b2, _) = feed [oneRtt 2 [MaxStreamData 0 3001]] b1
+      ((_, raised), _) = loseAll [] [] b2
+      -- reset: a STREAM_DATA_BLOCKED is never sent for it (RFC 9000
+      -- Section 3.3; Fable's review of 4b-i, G4)
+      (b3, _) = feed [StreamReset (StreamId 0) 7] b1
+      ((_, afterReset), _) = loseAll [] [] b3
+      cr = serving (\tp -> tp { tpInitialMaxData = 5000 })
+      (d1, d1o) = feed [StreamSend (StreamId 0) [octets 6000] False] cr
+      dataBlocked outs = [ v | DataBlocked v <- sentFrames outs ]
+      ((_, dAgain), _) = loseAll [] [] d1
+      (d2, _) = feed [oneRtt 2 [MaxData 7000]] d1
+      ((_, dRaised), _) = loseAll [] [] d2
+  in conjoin
+       [ streamBlocked o1 === [3000], counterexample "lost: resent" (streamBlocked resent === [3000])
+       , counterexample "raised: not resent" (streamBlocked raised === [])
+       , counterexample "reset: not resent" (streamBlocked afterReset === [])
+       , dataBlocked d1o === [5000], counterexample "DATA_BLOCKED lost: resent" (dataBlocked dAgain === [5000])
+       , counterexample "DATA_BLOCKED, raised: not resent" (dataBlocked dRaised === []) ]
+
+lostStreams :: Property
+lostStreams =
+  let (c1, o1) = feed [StreamSend (StreamId 3) ["a"] True] (servingUni 0 id)
+      ((_, resent), _) = loseAll [] [] c1
+      (c2, _) = feed [oneRtt 2 [MaxStreams Unidirectional 1]] c1
+      ((_, raised), _) = loseAll [] [] c2
+      s = serving id
+      (a1, oa1) = feed (answer 0 ++ answer 4 ++ [StreamRelease (StreamId 0), StreamRelease (StreamId 4)]) s
+      (a2, oa2) = feed [ackOf 2 (packetsOf 0 oa1 ++ packetsOf 4 oa1)] a1
+      ((_, msAgain), _) = loseAll [] [] a2
+      msPkts = [ n | (n, _, fs) <- oneRttSent oa2, not (null [ () | MaxStreams {} <- fs ]) ]
+      ((_, msAckedLate), _) = loseAll [ackFrameOf msPkts] [] a2
+  in conjoin
+       [ streamsBlockedSent o1 === [(Unidirectional, 0)]
+       , counterexample "STREAMS_BLOCKED lost: resent" (streamsBlockedSent resent === [(Unidirectional, 0)])
+       , counterexample "raised: not resent" ([ () | (Unidirectional, 0) <- streamsBlockedSent raised ] === [])
+       , maxStreamsSent oa2 === [(Bidirectional, bidiLimit + 2)]
+       , counterexample "MAX_STREAMS lost: the newest again" (maxStreamsSent msAgain === [(Bidirectional, bidiLimit + 2)])
+       , counterexample "MAX_STREAMS acknowledged late: not again (Fable's review of 4b-i, G3)" (maxStreamsSent msAckedLate === []) ]
+
+-- | The server's Handshake CRYPTO in packets of its own; at 1 s a PING
+-- at the Handshake level, at 1.01 s the client's ACK of it alone: what
+-- was sent at 't0' is lost, its octets sent again; a second ACK frame
+-- acknowledging the middle packet late keeps that one's octets out.
+lostCrypto :: Property
+lostCrypto =
+  let flight = B.pack (take 3000 (cycle [1 .. 251]))
+      (c1, o1) = feed [opened HandshakeSpace 0 [Ping], Tls [TlsSend HandshakeSpace flight]] serverHs
+      sentHs outs = [ (outNumber p, fs) | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, outKey p == KeyId 4
+                                        , Right fs <- [decodeFrames Handshake (outPayload p)] ]
+      cryptoOf outs = M.fromList [ (o, d) | (_, fs) <- sentHs outs, Crypto o d <- fs ]
+      pkts = [ n | (n, fs) <- sentHs o1, not (null [ () | Crypto {} <- fs ]) ]
+      middle = pkts !! 1
+      middleRange = [ (o, o + fromIntegral (B.length d)) | (n, fs) <- sentHs o1, n == middle, Crypto o d <- fs ]
+      lose more c =
+        let (k1, p1) = feedAt (atMs 1000) [Probe] c
+            ping = maximum [ n | (n, fs) <- sentHs p1, Ping `elem` fs ]
+        in snd (feedAt (atMs 1010) [opened HandshakeSpace 1 (ackFrameOf [ping] : more)] k1)
+      resentAll = lose [] c1
+      -- the ACK's packet with the client's CRYPTO, which asks TLS, so
+      -- nothing is sent until TLS's answer with new octets: what was
+      -- lost, then the new, in one packet (G8)
+      withNew = let (k1, p1) = feedAt (atMs 1000) [Probe] c1
+                    ping = maximum [ n | (n, fs) <- sentHs p1, Ping `elem` fs ]
+                in snd (feedAt (atMs 1010) [opened HandshakeSpace 1 [ackFrameOf [ping], Crypto 0 "fin"], Tls [TlsSend HandshakeSpace "more"]] k1)
+      ended = fst (feedAt (atMs 100000) [Timeout] (fst (feed [Shutdown 0 B.empty] c1)))
+      resentSome = lose [ackFrameOf [middle]] c1
+      covers (a, b) m = or [ o < b && o + fromIntegral (B.length d) > a | (o, d) <- M.toList m ]
+  in conjoin
+       [ counterexample "three packets of CRYPTO" (length pkts >= 3)
+       , counterexample "all of it again" (B.concat (M.elems (cryptoOf resentAll)) === flight)
+       , counterexample "but the acknowledged middle" (not (any (`covers` cryptoOf resentSome) middleRange) .&&. not (M.null (cryptoOf resentSome)))
+       , counterexample "lost and new in one packet" (any (\(_, fs) -> length [ () | Crypto {} <- fs ] >= 2) (sentHs withNew)
+                                                       .&&. B.concat (M.elems (cryptoOf withNew)) === flight <> "more")
+       , counterexample "the discarded Initial level's octets gone (Fable's review of 4b-i, C3)" (isJust (connCrypto InitialSpace c1) === False)
+       , counterexample "ended: every level's octets gone (C2)" (connState ended === Ended .&&. map (\l -> isJust (connCrypto l ended)) [InitialSpace, HandshakeSpace, ApplicationSpace] === [False, False, False]) ]
+
+-- | Two packets of stream data at 't0'; at 5 ms an ACK of the second: the
+-- first is not lost by the packet threshold, nor yet by time (9/8 of
+-- the 5 ms sample), so the loss timer is set; at its time the first is
+-- lost (RFC 9002 Section 6.1.2), and its octets go in that step.
+lostOnTimer :: Property
+lostOnTimer =
+  let (c1, o1) = feed [StreamSend (StreamId 0) [octets 2000] False] (serving id)
+      pns = packetsOf 0 o1
+      (c2, o2) = feedAt (atMs 5) [ackOf 2 [last pns]] c1
+      firstOctets = M.toList (M.filter (const True) (streamOctets 0 [ o | o <- o1 ]))
+      t = case [ d | Deadline d <- o2 ] of
+        [] -> atMs 1000
+        ds -> last ds
+      (_, o3) = feedAt t [Timeout] c2
+  in conjoin
+       [ counterexample "two packets" (length pns === 2)
+       , counterexample "not lost on the ACK" (M.null (streamOctets 0 o2))
+       , counterexample "the timer within 10 ms" (t <= atMs 10)
+       , counterexample "lost on the timer: its octets again" (take 1 (M.keys (streamOctets 0 o3)) === take 1 (map fst firstOctets)) ]
+
+-- | A RESET_STREAM's packet lost, the reset sent again; then the first
+-- packet acknowledged late (the stream in "Reset Recvd"); then the
+-- second lost: nothing owed.
+lostResetAfterAck :: Property
+lostResetAfterAck =
+  let (r1, o1) = feed [StreamSend (StreamId 0) ["abc"] False, StreamReset (StreamId 0) 7] (serving id)
+      ((r2, o2), _) = loseAll [] [] r1
+      resets outs = [ () | ResetStream 0 7 3 <- sentFrames outs ]
+      (r3, _) = feedAt (atMs 1020) [oneRtt 901 [ackFrameOf (resetPackets 0 o1)]] r2
+      ((_, o4), _) = loseAllFrom 1020 902 [] [] r3
+  in conjoin [ counterexample "sent again" (resets o2 === [()])
+             , counterexample "acknowledged, then its copy lost: not again" (resets o4 === []) ]
+
+lostFin :: Property
+lostFin =
+  let (c1, o1) = feed [StreamSend (StreamId 0) ["abc"] False] (serving id)
+      (c2, _) = feed [ackOf 2 (packetsOf 0 o1)] c1
+      (c3, o3) = feed [StreamSend (StreamId 0) [] True] c2
+      ((_, o4), _) = loseAll [] [] c3
+      fins outs = [ (off, d, f) | Stream 0 off d f <- sentFrames outs ]
+  in conjoin [ fins o3 === [(3, "", True)], counterexample "the fin again, alone" (fins o4 === [(3, "", True)]) ]

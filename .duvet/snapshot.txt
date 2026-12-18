@@ -1663,19 +1663,45 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    from the receiver.
 
   SECTION: [Retransmission of Information](#section-13.3)
+    TEXT[implementation]: Instead, the information that might be carried in frames is
+    TEXT[implementation]:    sent again in new frames as needed.
+    TEXT[implementation]: Data sent in CRYPTO frames is retransmitted according to the rules
+    TEXT[implementation]:       in [QUIC-RECOVERY], until all data has been acknowledged.
+    TEXT[implementation]: Application data sent in STREAM frames is retransmitted in new
+    TEXT[implementation]:       STREAM frames unless the endpoint has sent a RESET_STREAM for that
+    TEXT[implementation]:       stream.
+    TEXT[implementation]: Cancellation of stream transmission, as carried in a RESET_STREAM
+    TEXT[implementation]:       frame, is sent until acknowledged or until all stream data is
+    TEXT[implementation]:       acknowledged by the peer
     TEXT[!MUST]:       The content of a RESET_STREAM frame MUST NOT change when it is
     TEXT[!MUST]:       sent again.
     TEXT[implementation,test]:    *  Connection close signals, including packets that contain
     TEXT[implementation,test]:       CONNECTION_CLOSE frames, are not sent again when packet loss is
     TEXT[implementation,test]:       detected.
-    TEXT[!SHOULD]: An endpoint SHOULD stop sending
-    TEXT[!SHOULD]:       MAX_STREAM_DATA frames when the receiving part of the stream
-    TEXT[!SHOULD]:       enters a "Size Known" or "Reset Recvd" state.
-    TEXT[!MUST]:    *  The HANDSHAKE_DONE frame MUST be retransmitted until it is
-    TEXT[!MUST]:       acknowledged.
-    TEXT[!SHOULD]:    Endpoints SHOULD prioritize retransmission of data over sending new
-    TEXT[!SHOULD]:    data, unless priorities specified by the application indicate
-    TEXT[!SHOULD]:    otherwise; see Section 2.3.
+    TEXT[implementation]:       An updated value is sent in a MAX_DATA frame if the packet
+    TEXT[implementation]:       containing the most recently sent MAX_DATA frame is declared lost
+    TEXT[implementation]:       or when the endpoint decides to update the limit.
+    TEXT[implementation]: The current maximum stream data offset is sent in MAX_STREAM_DATA
+    TEXT[implementation]:       frames.
+    TEXT[implementation]: Like MAX_DATA, an updated value is sent when the packet
+    TEXT[implementation]:       containing the most recent MAX_STREAM_DATA frame for a stream is
+    TEXT[implementation]:       lost or when the limit is updated, with care taken to prevent the
+    TEXT[implementation]:       frame from being sent too often.
+    TEXT[!SHOULD,implementation]: An endpoint SHOULD stop sending
+    TEXT[!SHOULD,implementation]:       MAX_STREAM_DATA frames when the receiving part of the stream
+    TEXT[!SHOULD,implementation]:       enters a "Size Known" or "Reset Recvd" state.
+    TEXT[implementation]: Like MAX_DATA, an updated value is sent when a packet
+    TEXT[implementation]:       containing the most recent MAX_STREAMS for a stream type frame is
+    TEXT[implementation]:       declared lost or when the limit is updated, with care taken to
+    TEXT[implementation]:       prevent the frame from being sent too often.
+    TEXT[implementation]: Blocked signals are carried in DATA_BLOCKED, STREAM_DATA_BLOCKED,
+    TEXT[implementation]:       and STREAMS_BLOCKED frames.
+    TEXT[!MUST]:    *
+    TEXT[!MUST,implementation]: The HANDSHAKE_DONE frame MUST be retransmitted until it is
+    TEXT[!MUST,implementation]:       acknowledged.
+    TEXT[!SHOULD,implementation]:    Endpoints SHOULD prioritize retransmission of data over sending new
+    TEXT[!SHOULD,implementation]:    data, unless priorities specified by the application indicate
+    TEXT[!SHOULD,implementation]:    otherwise; see Section 2.3.
     TEXT[!MUST]: A receiver MUST accept packets containing an
     TEXT[!MUST]:    outdated frame, such as a MAX_DATA frame carrying a smaller maximum
     TEXT[!MUST]:    data value than one found in an older packet.

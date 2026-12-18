@@ -9968,3 +9968,95 @@ re-anchored (the wire check in `linkProblems`, the feeder's after its
 rewrite); the shell's mutant 74 still survives, as before step 4.
 Repeated runs: the core's random comparison 500 more times with the
 outstanding numbers in its view, all passed.
+
+### As built: part 4b-i, retransmission from state (2026-12-17)
+
+4b is built in two commits, as 4a was: **4b-i** (this) CRYPTO as a
+`Stream.Send` per level and every `Carried` kind owed again from state
+when its packet is lost; **4b-ii** probe content, the early resend on a
+duplicate Initial, and `Probe n`/`ProbeAcked n`.
+
+**CRYPTO as a `Stream.Send` per level** (F29): `cCrypto` in the
+connection (not in `Space`: `Stream` imports `Space`), TLS's octets
+appended, taken by `cryptoFrames` (what was lost first, then new, as
+many frames as fit), acknowledged by `sendAcked` through
+`CarriedCrypto offset length` in the level's space, dropped with the
+level. Its limit is 2^62 - 1, the largest offset a frame can carry
+(`maxBound` overflowed `sendAvailable`'s Int and sent nothing). A Retry
+restarts the Initial level's part at offset 0 (`sendRestart`: what was
+sent and what was queued, nothing having been acknowledged), replacing
+`cClientHello`, `cryptoQueue`, `cryptoResend`, `cryptoNextFrame` and
+`cryptoUnsent`. `connCrypto` reads a level's part, for the tests.
+
+**`Stream.Send` gains what is owed again:** `sLost`, ranges sent in
+packets declared lost and not acknowledged since, and `sFinLost`.
+`sendLost` adds a range less what is acknowledged (`gaps` over
+`sRanges` and below `sAcked`), nothing once reset; `sendAcked` removes
+what it acknowledges (a late ACK, RFC 9000 Section 13.3); `sendSlice`
+cuts the lowest owed range from the octets kept, with the fin only at
+the stream's end; `sendWants` counts it; a reset drops it.
+
+**Records owed again** (`lostRecords`, from an ACK's losses and the loss
+timer's `LossFired`, after what the same ACK acknowledged): a stream's
+range or fin while not reset, back into the schedule; CRYPTO; RESET_STREAM
+until "Reset Recvd"; STOP_SENDING unless the peer reset the stream or
+everything arrived; MAX_DATA and MAX_STREAM_DATA only if the lost one
+was the latest sent (the records now carry the limit: RFC 9000 Section
+13.3's "if the packet containing the most recently sent MAX_DATA frame
+is declared lost"), MAX_STREAM_DATA not once the final size is known;
+the newest MAX_STREAMS of a kind (`cStreamsAgain`); a BLOCKED frame
+while still blocked at the same limit (`sendStillBlocked`); HANDSHAKE_DONE
+until acknowledged (`cDoneAcked`). A record owed again and then
+acknowledged late is owed no more (RESET_STREAM, STOP_SENDING,
+MAX_STREAMS, HANDSHAKE_DONE). In `streamFrames` a stream's lost ranges
+go before its new data, without the connection's credit (counted when
+first sent); across streams the scheduler decides.
+
+**Tests:** `StreamTests` "resent": a model of frames lost (each at most
+once) and acknowledged in any order, every slice the original octets at
+its offset owing nothing acknowledged, and in the end only what is owed
+resent and acknowledged until done; the fin; a reset and a restart.
+`ConnectionTests` "retransmission": every 1-RTT packet lost by time
+(`loseAll`: a PING at 1 s, its ACK alone at 1.01 s), each kind owed
+again from state and not when the state has moved on; CRYPTO at the
+Handshake level, less a packet acknowledged late; a loss on the loss
+timer. Shell tests (`RecoveryShellTests`, with the oracle beside each
+shell): the handshake with any one of its first 12 datagrams lost, both
+confirm; a transfer with every fifth datagram lost, every octet echoed
+once and in order. The harness's `Flush` gained `fDrop`. The reordering
+tests' spurious losses now resend, the oracle agreeing.
+
+**Mutants:** 32 new, all caught after closing gaps the first run found
+(CRYPTO lost and acknowledged at the core level, the loss timer, a
+resend model that had re-lost every frame at its end, a `loseAll` whose
+PING step's outputs were thrown away); 17 re-anchored, two retired as
+duplicates of new ones. The equivalent `isNothing (sReset s)` in
+`sendStillBlocked` was removed.
+
+**Fable's review of the build** (`~/src/quic-survey/fable-step4b-i-review.md`:
+one error, five concerns, nine gaps), and what was done:
+- E1, fixed: the resend branch of `streamFrames` sent a fin alone
+  whatever the room (`sendSlice` gives one for any room, and the floor's
+  guard passed once nothing more was owed), so a 1-RTT packet could
+  overrun its room by a few octets, past 1200 or a server's allowance.
+  No resend now without room for the frame. Its mutant survives: the
+  case needs a lost fin alone owed while a 1-RTT packet has less room
+  than a STREAM frame's header (coalesced behind a resent Handshake
+  flight), which no test builds; noted for 4d's lossy link.
+- C1, fixed: the BLOCKED records carry the limit they were sent at, and
+  one lost is owed again only if that is still the limit and the latest
+  sent (as MAX_DATA's). C2, fixed: an ended connection drops its CRYPTO
+  (`end`, as the spaces). C3: a discarded level's CRYPTO dropped, now
+  tested. C4, C5 (the floor judged on what is still owed; CRYPTO's
+  fixed 8-octet offset in its overhead): noted, harmless.
+- G1 to G5, G8, G9, tested, each with a mutant: STOP_SENDING lost after
+  everything arrived, and owed again then acknowledged late; MAX_STREAMS
+  likewise; STREAM_DATA_BLOCKED lost after a reset (never sent for a
+  reset part, RFC 9000 Section 3.3); a fin alone lost; lost and new
+  CRYPTO in one packet; the newest MAX_STREAMS no longer owed once sent.
+  G6 (Initial CRYPTO under the amplification limit) and G7 (the floor's
+  two directions): the shell tests' lost handshake datagrams reach the
+  first; the second is with E1's survivor.
+- Its S1, for 4b-ii: `lostRecords` on the oldest packet in flight for
+  probe content, `sendLost 0 sendNext` for the early CRYPTO resend, and
+  `cPing` from a Bool to the probe's number.

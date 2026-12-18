@@ -14,6 +14,7 @@ import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..))
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import Hyperdrive.QUIC.Space (SentPacket(..), SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
+import qualified Hyperdrive.QUIC.Stream as St
 import qualified Data.Map.Strict as M
 import SendScenario
 import Hyperdrive.QUIC.Time
@@ -439,7 +440,7 @@ prop_invariants = forAllShrink scenario shrinkList' $ \evs ->
       -- the amplification limit held something back: a step ended with
       -- CRYPTO still queued and less than a datagram of allowance left
       blocked = or [ not (connValidated (rAfter rec)) && 3 * connReceived (rAfter rec) - connSent (rAfter rec) < 1200
-                     && any (\l -> S.cryptoUnsent (connSpace l (rAfter rec)) > 0) [InitialSpace, HandshakeSpace]
+                     && any (\l -> maybe False St.sendWants (connCrypto l (rAfter rec))) [InitialSpace, HandshakeSpace]
                    | rec <- recs ]
       coalesced = any (\d -> length (readDatagramTypes d) > 1) [ d | rec <- recs, d <- transmitted (rOuts rec) ]
       readDatagramTypes (OutDatagram ps) = ps

@@ -69,12 +69,21 @@ in the shell (`withStepObserver`, decided by the user) and compared
 after every core step, in every harness test and every aioquic run;
 with Fable's review (`fable-step4a-iii-review.md`), it also checks what
 A does: the probes go, keys are discarded when RFC 9001 says, the
-Deadline wakes the shell in time. See each part's "As built". Next is
-4b (retransmission).
+Deadline wakes the shell in time. **Part 4b-i is built** (2026-12-18):
+retransmission from state (RFC 9000 Section 13.3): CRYPTO as a
+`Stream.Send` per level (`cCrypto`), a lost packet's records owed again
+from what is current (only the newest MAX_DATA, MAX_STREAM_DATA,
+MAX_STREAMS and BLOCKED frames, each record carrying its value), lost
+stream ranges sent before new data without spending credit, and a late
+ACK clearing what was owed again. Fable reviewed the build
+(`fable-step4b-i-review.md`); all taken, its E1 guard's mutant survives
+(left for 4d's lossy link). The full core mutant run, 543 of 543 caught.
+See each part's "As built". Next is 4b-ii (probe content, the early
+resend on a duplicate Initial, `Probe n`/`ProbeAcked n`).
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 4: loss recovery,** as planned, in parts committed one by
-   one: 4a-i, 4a-ii and 4a-iii (done), 4b (retransmission; CRYPTO as a `Stream.Send` per level), 4c
+   one: 4a-i, 4a-ii, 4a-iii and 4b-i (done), 4b-ii (probe content), 4c
    (NewReno, pacing, the count backstop, `rAdvertised`), 4d (the
    harness's lossy link on an event queue), 4e (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,

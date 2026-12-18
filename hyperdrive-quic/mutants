@@ -536,13 +536,15 @@ why: data held out of order when keys change is PROTOCOL_VIOLATION (RFC 9001 Sec
 - | not (M.null (spCryptoPieces sp)) = Left CryptoUnconsumed
 + | False = Left CryptoUnconsumed
 
-why: no frame without room for data
-- | B.null (spCryptoOut sp) || room <= 0 = Nothing
-+ | B.null (spCryptoOut sp) || room < 0 = Nothing
+file: src/Hyperdrive/QUIC/Connection.hs
 
-why: each frame's offset follows the last
-- , sp { spCryptoOut = later, spCryptoOutOffset = spCryptoOutOffset sp + fromIntegral (B.length now') } )
-+ , sp { spCryptoOut = later, spCryptoOutOffset = spCryptoOutOffset sp } )
+why: no CRYPTO frame without data (step 4, part 4b: re-anchored from Space's queue)
+- Just (off, pieces, s') | not (null pieces) ->
++ Just (off, pieces, s') ->
+
+why: each CRYPTO frame's offset is where its new octets start (re-anchored, 4b)
+- Nothing | n > 0 -> let (pieces, _, s') = St.sendTake n s in Just (St.sendNext s, pieces, s')
++ Nothing | n > 0 -> let (pieces, _, s') = St.sendTake n s in Just (0, pieces, s')
 
 file: src/Hyperdrive/QUIC/Keys.hs
 
@@ -870,14 +872,6 @@ why: datagram octets are counted for the amplification limit (RFC 9000 Section 8
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
-why: after a Retry the ClientHello goes again from offset 0 (RFC 9000 Section 17.2.5.3)
-- , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (S.forgetSent (spaceOf InitialSpace c'))) (cSpaces c')
-+ , cSpaces = S.withSpace InitialSpace (S.forgetSent (spaceOf InitialSpace c')) (cSpaces c')
-
-why: a client keeps the ClientHello it sent, for a Retry (review E5)
-- in if cRole c' == Client && lvl == InitialSpace then c'' { cClientHello = cClientHello c'' <> d } else c''
-+ in c''
-
 why: a step that asks TLS sends nothing (review E4)
 - when (cState c1 < Closing && not (any asksTls outs) && (not (receiving input) || cProbes c1 == 0)) (send now)
 + when (cState c1 < Closing && (not (receiving input) || cProbes c1 == 0)) (send now)
@@ -967,8 +961,8 @@ why: HANDSHAKE_DONE goes once
 + , cSendDone = cSendDone c'
 
 why: a CRYPTO frame's own octets come out of the room (review S1)
-- let overhead = 1 + 8 + 2
-+ let overhead = 0
+- overhead = 1 + 8 + 2
++ overhead = 0
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -1093,8 +1087,8 @@ why: the end comes at, not after, its time
 + st | st == Closing || st == Draining, Just e <- cEnd c, now > e ->
 
 why: the end is once: the connection is then Ended
-- c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing }
-+ c' { cKeys = keys', cBuffered = [] }
+- c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty }
++ c' { cKeys = keys', cBuffered = [], cCrypto = M.empty }
 
 why: TLS is not acted on while closing
 - when (cState c < Closing) $ case ev of
@@ -1539,8 +1533,8 @@ why: acknowledged packets compared with the current read keys, not the carrying 
 + , Just _ <- carrying, let g = K.generationOf K.Current (cKeys c), any
 
 why: sent packets record generation 0 (part 6)
-- (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp')
-+ (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just 0 else Nothing) size carried sp')
+- (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp)
++ (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just 0 else Nothing) size carried sp)
 
 file: src/Hyperdrive/QUIC/Connection/Types.hs
 
@@ -1663,8 +1657,8 @@ why: a raised MAX_STREAM_DATA never sent
 + , cStreamDataDue = cStreamDataDue c' })
 
 why: MAX_DATA sent again in every packet once raised
-- S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
-+ S.CarriedMaxData -> c { cFlowAdvertised = cFlowLimit c }
+- S.CarriedMaxData _ -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
++ S.CarriedMaxData _ -> c { cFlowAdvertised = cFlowLimit c }
 
 # Step 3, part 3a: Fable's review (fable-step3a-impl-review.md)
 
@@ -1755,8 +1749,8 @@ why: acknowledged octets never freed from the octets kept
 + in (freed, s { sAcked = b, sRanges = M.delete a ranges })
 
 why: the fin's acknowledgement dropped: never done
-- s = if fin then s0 { sFinAcked = True } else s0
-+ s = s0
+- s = if fin then s1 { sFinAcked = True, sFinLost = False } else s1
++ s = s1
 
 why: done with octets unacknowledged
 - sendDone s = sFinAcked s && sAcked s == sNext s
@@ -1767,8 +1761,8 @@ why: done without the fin's acknowledgement
 + sendDone s = sAcked s == sNext s
 
 why: the fin wanted while octets wait for the peer's limit
-- sendWants s = sendAvailable s > 0 || sQueued s == 0 && sendFinPending s
-+ sendWants s = sendAvailable s > 0 || sendFinPending s
+- sendWants s = sendResending s || sendAvailable s > 0 || sQueued s == 0 && sendFinPending s
++ sendWants s = sendResending s || sendAvailable s > 0 || sendFinPending s
 
 file: src/Hyperdrive/QUIC/Frame.hs
 
@@ -1859,8 +1853,8 @@ why: a stream answered stays waiting, and every later ACK answers it again (R12)
 + c' = c
 
 why: acknowledgements not given to the streams
-- in Right (streamsAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
-+ in Right (c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }, [])
+- (c1, outs) = streamsAcked lvl acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
++ (c1, outs) = (c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }, [])
 
 why: the connection's limit ignored (RFC 9000 Section 4.1)
 - could = min (St.sendAvailable s) credit
@@ -1939,12 +1933,12 @@ why: ACKs after a reset free the prefix (F2)
 + | False = (0, s0)
 
 why: the flight kept at a reset (F2)
-- sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code }
-+ sendReset code s = s { sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code }
+- sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
++ sendReset code s = s { sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
 
 why: the queue kept at a reset: sent after it once admitted or raised
-- sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code }
-+ sendReset code s = s { sFlight = Seq.empty, sRanges = M.empty, sReset = Just code }
+- sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
++ sendReset code s = s { sFlight = Seq.empty, sRanges = M.empty, sReset = Just code
 
 why: STREAM_DATA_BLOCKED again at the same limit (R16)
 - | sQueued s > 0, sendAvailable s == 0, sBlockedAt s /= Just (sLimit s) = Just s { sBlockedAt = Just (sLimit s) }
@@ -2217,8 +2211,8 @@ why: DATA_BLOCKED with credit left
 + cSentData c <= cSendLimit c && cDataBlockedAt c /= Just (cSendLimit c)
 
 why: a MAX_STREAM_DATA sent again in every packet
-- S.CarriedMaxStreamData s -> c { cStreamDataDue = Set.delete s (cStreamDataDue c) }
-+ S.CarriedMaxStreamData s -> c
+- S.CarriedMaxStreamData s _ -> c { cStreamDataDue = Set.delete s (cStreamDataDue c) }
++ S.CarriedMaxStreamData s _ -> c
 
 # Part 3b-ii, after review: the owed STOP_SENDING, and the checks not listed
 
@@ -2259,8 +2253,8 @@ why: an owed STOP_SENDING sent after all the data arrived
 + , cStopDue = cStopDue c }
 
 why: STREAMS_BLOCKED carries the count of streams wanted, not the limit
-- ++ [ (S.CarriedStreamsBlocked k, encodeFrame (F.StreamsBlocked k limit))
-+ ++ [ (S.CarriedStreamsBlocked k, encodeFrame (F.StreamsBlocked k (byKind k (cOurNext c))))
+- ++ [ (S.CarriedStreamsBlocked k limit, encodeFrame (F.StreamsBlocked k limit))
++ ++ [ (S.CarriedStreamsBlocked k limit, encodeFrame (F.StreamsBlocked k (byKind k (cOurNext c))))
 
 why: the bidirectional limit not told at the handshake
 - emit (PeerStreamLimit Bidirectional (tpInitialMaxStreamsBidi tp))
@@ -2315,8 +2309,8 @@ why: a stop taken for a release
 + recvReleased = rStopped
 
 why: the fin's acknowledgement not kept, so a stream is never done (3b-i's deferred mutant)
-- s = if fin then s0 { sFinAcked = True } else s0
-+ s = s0
+- s = if fin then s1 { sFinAcked = True, sFinLost = False } else s1
++ s = s1
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -2461,11 +2455,11 @@ why: the ACK of a RESET_STREAM alone never frees
 + touched = Set.fromList [ sid | S.CarriedStream sid _ _ _ <- ranges ]
 
 why: a RESET_STREAM's ACK does not reach "Reset Recvd" (3b-ii's deferred mutant)
-- (c { cSends = M.insert sid (St.sendResetAcked s) (cSends c) }, fr)
-+ (c { cSends = M.insert sid s (cSends c) }, fr)
+- (c { cSends = M.insert sid (St.sendResetAcked s) (cSends c), cResetDue = Set.delete sid (cResetDue c) }, fr)
++ (c { cSends = M.insert sid s (cSends c), cResetDue = Set.delete sid (cResetDue c) }, fr)
 
 why: MAX_STREAMS never sent
-- | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, n > byKind k (cPeerLimit c) ]
+- | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, n > byKind k (cPeerLimit c) || byKind k (cStreamsAgain c) ]
 + | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, False ]
 
 # Part 3d-ii: the connection's data judged against the MAX_DATA sent
@@ -2477,8 +2471,8 @@ why: the peer's data is judged against the MAX_DATA sent, not one raised in the 
 + | total > cFlowLimit c = Left (Fail flowControlError (Just ft) "past the connection's data limit")
 
 why: a MAX_DATA sent raises the limit the peer's data is judged against
-- S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
-+ S.CarriedMaxData -> c { cMaxDataDue = False }
+- S.CarriedMaxData _ -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
++ S.CarriedMaxData _ -> c { cMaxDataDue = False }
 
 # Fable's audit of part 3d, L1: a frame past a final size and a window
 # is the window's FLOW_CONTROL_ERROR (R6)
@@ -2800,8 +2794,8 @@ why: discarding keys resets loss recovery's timer (A.11)
 + modify (\c' -> c' { cRecovery = cRecovery c'
 
 why: a late ACK acts on what the lost packet carried (RFC 9000 Section 13.3)
-- in Right (streamsAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
-+ in Right (streamsAcked newly c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c })
+- (c1, outs) = streamsAcked lvl acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
++ (c1, outs) = streamsAcked lvl newly c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
 
 why: a padded packet's record is padded (R C5)
 - when padded $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
@@ -2950,8 +2944,8 @@ why: the Retry's round trip replaces the initial RTT (decided by the user, R E1)
 + ts -> csInitialRtt (cSettings c)
 
 why: a Retry forgets the Initial packets' records (RFC 9002 Section 6.3)
-- , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (S.forgetSent (spaceOf InitialSpace c'))) (cSpaces c')
-+ , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (spaceOf InitialSpace c')) (cSpaces c')
+- , cSpaces = S.withSpace InitialSpace (S.forgetSent (spaceOf InitialSpace c')) (cSpaces c')
++ , cSpaces = S.withSpace InitialSpace (spaceOf InitialSpace c') (cSpaces c')
 
 why: a replayed packet arrived when it arrived (decided 2026-12-17)
 - PacketOpenedAt arrival path op payload -> packetIn arrival path op payload
@@ -3000,3 +2994,171 @@ file: src/Hyperdrive/QUIC/Connection.hs
 why: a probe's room counts the PING's octet and 4 of frame room, or a PTO is armed under the limit whose probe cannot be built (G3)
 - in B.length (packetHeader c lvl False pnLen pn (pnLen + 2)) + 1 + 4 + tagLength
 + in B.length (packetHeader c lvl False pnLen pn (pnLen + 2)) + tagLength
+
+# Step 4, part 4b-i: retransmission
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: a part with something owed again wants to send, and stays in the schedule
+- sendWants s = sendResending s || sendAvailable s > 0 || sQueued s == 0 && sendFinPending s
++ sendWants s = sendAvailable s > 0 || sQueued s == 0 && sendFinPending s
+
+why: a range acknowledged is no longer owed again, though its packet was declared lost (RFC 9000 Section 13.3)
+- s1 = s0 { sLost = removeRange off end (sLost s0) }
++ s1 = s0
+
+why: the fin acknowledged is no longer owed again
+- s = if fin then s1 { sFinAcked = True, sFinLost = False } else s1
++ s = if fin then s1 { sFinAcked = True } else s1
+
+why: nothing of a reset part is owed again (RFC 9000 Section 13.3)
+- | isJust (sReset s) = s
++ | False = s
+
+why: what was acknowledged since is not owed again
+- let owed = [ r | r@(a, b) <- gaps (max off (sAcked s)) (off + len) (sRanges s), b > a ]
++ let owed = [ r | r@(a, b) <- [(max off (sAcked s), off + len)], b > a ]
+
+why: an acknowledged fin is not owed again
+- , sFinLost = sFinLost s || (fin && not (sFinAcked s)) }
++ , sFinLost = sFinLost s || fin }
+
+why: the fin goes again only with the stream's last octet
+- fin = sFinLost s && end == sNext s
++ fin = sFinLost s
+
+why: a slice is cut at its offset from the octets kept
+- pieces = sliceFlight (fromIntegral (a - sAcked s)) k (sFlight s)
++ pieces = sliceFlight 0 k (sFlight s)
+
+why: a Retry's restart sends the whole ClientHello again, what was sent too (RFC 9000 Section 17.2.5.3)
+- let pending = sFlight s Seq.>< sQueue s
++ let pending = sQueue s
+
+why: a reset drops what was owed again
+-                      , sLost = M.empty, sFinLost = False }
++                      , sFinLost = False }
+
+why: a range removed keeps what lies below it
+- Just (lo, hi) | hi > a -> (M.delete lo below, (lo, a) : [ (b, hi) | hi > b ])
++ Just (lo, hi) | hi > a -> (M.delete lo below, [ (b, hi) | hi > b ])
+
+why: a range removed keeps what lies above it
+- Just (_, hi) | hi > b -> [(b, hi)]
++ Just (_, hi) | hi > b -> []
+
+why: the gaps between acknowledged ranges, each owed
+- go x ((lo, hi) : rest) = [ (x, lo) | lo > x ] ++ go (max x hi) rest
++ go x ((_, hi) : rest) = go (max x hi) rest
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: CRYPTO lost is owed again (RFC 9000 Section 13.3)
+- S.CarriedCrypto off len -> c { cCrypto = M.adjust (St.sendLost off len False) lvl (cCrypto c) }
++ S.CarriedCrypto _ _ -> c
+
+why: a stream with a range owed again goes back into the schedule
+- , cSchedule = if St.sendResending s' && not (heldBack c sid) then Sch.insert sid (St.sendPriority s') (cSchedule c) else cSchedule c }
++ , cSchedule = cSchedule c }
+
+why: a RESET_STREAM acknowledged is not owed again
+- S.CarriedReset sid | Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue = Set.insert sid (cResetDue c) }
++ S.CarriedReset sid | Just _ <- M.lookup sid (cSends c) -> c { cResetDue = Set.insert sid (cResetDue c) }
+
+why: STOP_SENDING is not owed again once the peer reset the stream (RFC 9000 Section 3.5)
+- S.CarriedStopSending sid code | Just r <- M.lookup sid (cStreams c), not (St.recvResetByPeer r), not (St.recvComplete r) ->
++ S.CarriedStopSending sid code | Just r <- M.lookup sid (cStreams c), not (St.recvComplete r) ->
+
+why: MAX_DATA is owed again only when the most recently sent is lost (RFC 9000 Section 13.3)
+- S.CarriedMaxData v | v == cFlowAdvertised c -> c { cMaxDataDue = True }
++ S.CarriedMaxData _ -> c { cMaxDataDue = True }
+
+why: MAX_STREAM_DATA is not owed again once the final size is known (RFC 9000 Section 13.3)
+- S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), isNothing (St.recvFinal r), v == St.recvLimit r ->
++ S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), v == St.recvLimit r ->
+
+why: the newest MAX_STREAMS lost is owed again
+- S.CarriedMaxStreams sk n | n == byKind sk (cPeerLimit c) -> c { cStreamsAgain = setKind sk True (cStreamsAgain c) }
++ S.CarriedMaxStreams sk n | False, n == byKind sk (cPeerLimit c) -> c { cStreamsAgain = setKind sk True (cStreamsAgain c) }
+
+why: DATA_BLOCKED lost is owed again while still blocked at the limit
+- S.CarriedDataBlocked v | v == cSendLimit c, cDataBlockedAt c == Just v -> c { cDataBlockedAt = Nothing }
++ S.CarriedDataBlocked v | False, v == cSendLimit c, cDataBlockedAt c == Just v -> c { cDataBlockedAt = Nothing }
+
+why: STREAM_DATA_BLOCKED is owed again only while still blocked at the limit
+- S.CarriedStreamDataBlocked sid v | Just s <- M.lookup sid (cSends c), St.sendStillBlocked s, St.sendPeerLimit s == v ->
++ S.CarriedStreamDataBlocked sid v | Just s <- M.lookup sid (cSends c), St.sendPeerLimit s == v ->
+
+why: STREAMS_BLOCKED lost is owed again while still blocked
+- c { cStreamsBlockedAt = setKind sk Nothing (cStreamsBlockedAt c) }
++ c
+
+why: HANDSHAKE_DONE is sent again until acknowledged (RFC 9000 Section 13.3)
+- S.CarriedHandshakeDone | not (cDoneAcked c) -> c { cSendDone = True }
++ S.CarriedHandshakeDone | False -> c { cSendDone = True }
+
+why: CRYPTO acknowledged is freed and not owed again
+- S.CarriedCrypto off len -> (c { cCrypto = M.adjust (snd . St.sendAcked off len False) lvl (cCrypto c) }, fr)
++ S.CarriedCrypto _ _ -> (c, fr)
+
+why: HANDSHAKE_DONE acknowledged is not sent again
+- S.CarriedHandshakeDone -> (c { cDoneAcked = True, cSendDone = False }, fr)
++ S.CarriedHandshakeDone -> (c, fr)
+
+why: a RESET_STREAM owed again and then acknowledged late is owed no more
+- (c { cSends = M.insert sid (St.sendResetAcked s) (cSends c), cResetDue = Set.delete sid (cResetDue c) }, fr)
++ (c { cSends = M.insert sid (St.sendResetAcked s) (cSends c) }, fr)
+
+why: losses on the timer are owed again
+- R.LossFired lvl lost -> modify (lostRecords lvl lost)
++ R.LossFired _ _ -> pure ()
+
+why: losses on an ACK are owed again
+- in Right (lostRecords lvl lost c1, outs)
++ in Right (c1, outs)
+
+why: the newest MAX_STREAMS owed again goes
+- | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, n > byKind k (cPeerLimit c) || byKind k (cStreamsAgain c) ]
++ | k <- [Bidirectional, Unidirectional], let n = peerLimitNewest c k, n > byKind k (cPeerLimit c) ]
+
+why: a Retry sends the whole ClientHello again from offset 0
+- , cCrypto = M.adjust St.sendRestart InitialSpace (cCrypto c')
++ , cCrypto = cCrypto c'
+
+why: a stream's lost ranges go before its new data, without credit
+- Just s | Just off <- St.sendResendFrom s ->
++ Just s | False, Just off <- St.sendResendFrom s ->
+
+# Step 4, part 4b-i: Fable's review of the build
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: an ended connection holds no CRYPTO (C2, as the spaces, space-leak review L-6)
+- c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty }
++ c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing }
+
+why: a discarded level's CRYPTO is dropped (C3)
+- modify (\c' -> setSpace lvl (S.newSpace lvl) c' { cKeys = keys', cDiscarded = lvl : cDiscarded c', cCrypto = M.delete lvl (cCrypto c') })
++ modify (\c' -> setSpace lvl (S.newSpace lvl) c' { cKeys = keys', cDiscarded = lvl : cDiscarded c' })
+
+why: STOP_SENDING is not owed again once everything arrived (G1)
+- S.CarriedStopSending sid code | Just r <- M.lookup sid (cStreams c), not (St.recvResetByPeer r), not (St.recvComplete r) ->
++ S.CarriedStopSending sid code | Just r <- M.lookup sid (cStreams c), not (St.recvResetByPeer r) ->
+
+why: STOP_SENDING owed again and then acknowledged late is owed no more (G2)
+- S.CarriedStopSending sid code | M.lookup sid (cStopDue c) == Just code -> (c { cStopDue = M.delete sid (cStopDue c) }, fr)
++ S.CarriedStopSending sid code | False, M.lookup sid (cStopDue c) == Just code -> (c { cStopDue = M.delete sid (cStopDue c) }, fr)
+
+why: MAX_STREAMS owed again and then acknowledged late is owed no more (G3)
+- S.CarriedMaxStreams sk n | n == byKind sk (cPeerLimit c) -> (c { cStreamsAgain = setKind sk False (cStreamsAgain c) }, fr)
++ S.CarriedMaxStreams sk n | False, n == byKind sk (cPeerLimit c) -> (c { cStreamsAgain = setKind sk False (cStreamsAgain c) }, fr)
+
+why: the newest MAX_STREAMS owed again, once sent, is owed no more (G9)
+- S.CarriedMaxStreams sk n -> c { cPeerLimit = setKind sk n (cPeerLimit c), cStreamsAgain = setKind sk False (cStreamsAgain c) }
++ S.CarriedMaxStreams sk n -> c { cPeerLimit = setKind sk n (cPeerLimit c) }
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: a reset part is never blocked: no STREAM_DATA_BLOCKED for it (RFC 9000 Section 3.3; G4)
+- sendStillBlocked s = sQueued s > 0 && sendAvailable s == 0 && sBlockedAt s == Just (sLimit s)
++ sendStillBlocked s = sendAvailable s == 0 && sBlockedAt s == Just (sLimit s)

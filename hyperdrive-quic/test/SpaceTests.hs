@@ -53,7 +53,6 @@ spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
     , testProperty "each piece is a copy, holding none of its packet (space-leak review L-4)" (once cryptoCopied)
     , testProperty "data at a closed level past what was received is PROTOCOL_VIOLATION" (once cryptoClosed)
     , testProperty "closing a level with data not delivered is PROTOCOL_VIOLATION" (once cryptoUnconsumed)
-    , testProperty "data to send is cut into frames at increasing offsets" prop_cryptoSend
     ]
   ]
 
@@ -256,11 +255,11 @@ sentInOrder = conjoin
 -- # network reordering.
 lostKept :: Property
 lostKept =
-  let carrying n = [ CarriedMaxData | even n ]
+  let carrying n = [ CarriedMaxData 0 | even n ]
       sent = foldl (\sp n -> packetSentCarrying t0 True Nothing 100 (carrying n) sp) (newSpace ApplicationSpace) [0 .. 9 :: Word64]
       lost = declareLost (ms 1) [0 .. 5] sent
       acked = acknowledge 9 [(0, 9)] lost
-      many = foldl (\sp _ -> packetSentCarrying t0 True Nothing 100 [CarriedMaxData] sp) (newSpace ApplicationSpace) [0 .. 299 :: Word64]
+      many = foldl (\sp _ -> packetSentCarrying t0 True Nothing 100 [CarriedMaxData 0] sp) (newSpace ApplicationSpace) [0 .. 299 :: Word64]
       bare = declareLost (ms 1) [2] (sendN 3)
   in conjoin
        [ map sentNumber (lostPackets lost) === [0, 2, 4]
@@ -412,19 +411,6 @@ cryptoUnconsumed =
   in conjoin
        [ fmap (const ()) (cryptoClose sp) === Left CryptoUnconsumed
        , fmap (const ()) (cryptoClose (newSpace HandshakeSpace)) === Right () ]
-
-prop_cryptoSend :: Property
-prop_cryptoSend = forAll (listOf (B.pack <$> listOf arbitrary)) $ \chunks -> forAll (choose (1, 50)) $ \room ->
-  let sp = foldl' (flip cryptoQueue) (newSpace InitialSpace) chunks
-      frames = drain sp
-      drain s = maybe [] (\(f, s') -> f : drain s') (cryptoNextFrame room s)
-      offsets = scanl (+) 0 [ fromIntegral (B.length d) | Crypto _ d <- frames ]
-  in conjoin
-       [ B.concat [ d | Crypto _ d <- frames ] === B.concat chunks
-       , [ o | Crypto o _ <- frames ] === init offsets
-       , counterexample "no frame over the room" (all (\f -> case f of Crypto _ d -> B.length d <= room && not (B.null d); _ -> False) frames)
-       , cryptoNextFrame 0 (cryptoQueue (B.pack [1]) sp) === Nothing
-       , cryptoUnsent (cryptoQueue (B.pack [1, 2]) sp) === B.length (B.concat chunks) + 2 ]
 
 unwrap :: Show e => Either e a -> a
 unwrap = either (error . show) id

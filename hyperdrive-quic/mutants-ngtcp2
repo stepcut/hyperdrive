@@ -34,8 +34,8 @@ why: a peer's unidirectional stream gives back all its credit at its end (Fable'
 + Right (creditBack (St.gotCredit got) (sizeKnown sid r'' pieces), outs ++ delivered)
 
 why: a MAX_DATA sent raises the limit the peer's data is judged against
-- S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
-+ S.CarriedMaxData -> c { cMaxDataDue = False, cFlowAdvertised = cFlowAdvertised c }
+- S.CarriedMaxData _ -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
++ S.CarriedMaxData _ -> c { cMaxDataDue = False, cFlowAdvertised = cFlowAdvertised c }
 
 file: src/Hyperdrive/QUIC/Stream.hs
 

@@ -56,10 +56,6 @@ module Hyperdrive.QUIC.Space
   , CryptoError(..)
   , cryptoReceived
   , cryptoClose
-  , cryptoQueue
-  , cryptoResend
-  , cryptoNextFrame
-  , cryptoUnsent
   , cryptoHeld
     -- * Reassembly, shared with streams
   , uncovered
@@ -101,14 +97,12 @@ data Space = Space
     -- CRYPTO
   , spCryptoIn        :: !Word64                     -- ^ delivered to TLS up to here
   , spCryptoPieces    :: !(M.Map Word64 ByteString)  -- ^ out of order, by offset
-  , spCryptoOut       :: !ByteString                 -- ^ from TLS, not yet sent
-  , spCryptoOutOffset :: !Word64                     -- ^ the offset of its first octet
   , spCryptoClosed    :: !Bool                       -- ^ TLS has moved past this level
   } deriving (Eq, Show)
 
 newSpace :: SpaceKind -> Space
 newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Set.empty Nothing M.empty 0 0 M.empty Nothing (0, 64)
-                      0 M.empty B.empty 0 False
+                      0 M.empty False
 
 -- | The three spaces of a connection.
 data Spaces = Spaces
@@ -283,13 +277,14 @@ data Carried
   = CarriedStream !Word64 !Word64 !Word64 !Bool   -- ^ stream, offset, length, fin
   | CarriedReset !Word64                          -- ^ RESET_STREAM, its stream
   | CarriedStopSending !Word64 !Word64            -- ^ STOP_SENDING, its stream and code
-  | CarriedMaxData
-  | CarriedMaxStreamData !Word64
-  | CarriedDataBlocked
-  | CarriedStreamDataBlocked !Word64
-  | CarriedStreamsBlocked !StreamKind
+  | CarriedMaxData !Word64                         -- ^ MAX_DATA, the limit it carried (4b)
+  | CarriedMaxStreamData !Word64 !Word64           -- ^ MAX_STREAM_DATA, its stream and the limit it carried (4b)
+  | CarriedDataBlocked !Word64                     -- ^ DATA_BLOCKED, the limit it carried (4b)
+  | CarriedStreamDataBlocked !Word64 !Word64       -- ^ STREAM_DATA_BLOCKED, its stream and the limit it carried (4b)
+  | CarriedStreamsBlocked !StreamKind !Word64      -- ^ STREAMS_BLOCKED, its kind and the limit it carried (4b)
   | CarriedMaxStreams !StreamKind !Word64          -- ^ MAX_STREAMS, its kind and the limit it carried (3c)
   | CarriedHandshakeDone
+  | CarriedCrypto !Word64 !Word64                 -- ^ CRYPTO at the space's level, its offset and length (step 4, part 4b)
   deriving (Eq, Show)
 
 nextPacketNumber :: Space -> Word64
@@ -625,25 +620,4 @@ cryptoClose sp
   | not (M.null (spCryptoPieces sp)) = Left CryptoUnconsumed
   | otherwise = Right sp { spCryptoClosed = True }
 
--- | Queues handshake octets from TLS to send.
-cryptoQueue :: ByteString -> Space -> Space
-cryptoQueue d sp = sp { spCryptoOut = spCryptoOut sp <> d }
 
--- | A client's ClientHello again from offset 0, after a Retry: "A client
--- MUST use the same cryptographic handshake message it included in this
--- packet" (RFC 9000 Section 17.2.5.3). Packet numbers go on.
-cryptoResend :: ByteString -> Space -> Space
-cryptoResend d sp = sp { spCryptoOut = d, spCryptoOutOffset = 0 }
-
--- | The next CRYPTO frame to send, of at most the given payload length,
--- if any data waits.
-cryptoNextFrame :: Int -> Space -> Maybe (Frame, Space)
-cryptoNextFrame room sp
-  | B.null (spCryptoOut sp) || room <= 0 = Nothing
-  | otherwise =
-      let (now', later) = B.splitAt room (spCryptoOut sp)
-      in Just ( Crypto (spCryptoOutOffset sp) now'
-              , sp { spCryptoOut = later, spCryptoOutOffset = spCryptoOutOffset sp + fromIntegral (B.length now') } )
-
-cryptoUnsent :: Space -> Int
-cryptoUnsent = B.length . spCryptoOut

@@ -543,11 +543,12 @@ data Flush = Flush
   , fOrder :: [(End, ByteString)] -> [(End, ByteString)]  -- ^ what is in flight, in the order delivered
   , fDup   :: Int -> Bool                     -- ^ the nth delivery made twice
   , fLate  :: Int                             -- ^ how many deliveries later the copy comes
+  , fDrop  :: Int -> Bool                     -- ^ the nth delivery lost: never delivered (step 4, part 4b)
   }
 
--- | No application, 300 deliveries, in order, none twice.
+-- | No application, 300 deliveries, in order, none twice, none lost.
 defaultFlush :: Flush
-defaultFlush = Flush (\_ _ -> pure []) 300 id (const False) 0
+defaultFlush = Flush (\_ _ -> pure []) 300 id (const False) 0 (const False)
 
 -- | Delivers what is in flight, in the order asked, each side's
 -- application answering every entry's outputs; when nothing is in
@@ -577,7 +578,7 @@ flushWith f l = go 0 []
               inputOuts l e Timeout >>= answer e
               go (n + 1) []
     one (k, late) (e, d) = do
-      deliverOuts l e d >>= answer e
+      if fDrop f k then pure () else deliverOuts l e d >>= answer e
       let (due, waiting) = partition (\(t, _, _) -> t <= k) (late ++ [ (k + fLate f, e, d) | fDup f k ])
       mapM_ (\(_, e', d') -> deliverOuts l e' d' >>= answer e') due
       pure (k + 1, waiting)

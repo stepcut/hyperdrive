@@ -299,8 +299,8 @@ why: a RESET_STREAM's final size is where our STREAM frames reached: only the wi
 + ++ [ (S.CarriedReset s, encodeFrame (F.ResetStream s code (St.sendNext p + 1)))
 
 why: a STREAMS_BLOCKED carries the limit we are blocked at (fixes review, mutants)
-- ++ [ (S.CarriedStreamsBlocked k, encodeFrame (F.StreamsBlocked k limit))
-+ ++ [ (S.CarriedStreamsBlocked k, encodeFrame (F.StreamsBlocked k (byKind k (cOurNext c))))
+- ++ [ (S.CarriedStreamsBlocked k limit, encodeFrame (F.StreamsBlocked k limit))
++ ++ [ (S.CarriedStreamsBlocked k limit, encodeFrame (F.StreamsBlocked k (byKind k (cOurNext c))))
 
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Space.hs
 

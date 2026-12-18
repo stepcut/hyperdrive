@@ -15,6 +15,7 @@ import Data.Word (Word64)
 import App
 import Harness
 import Data.Maybe (fromMaybe)
+import Hyperdrive.QUIC.Connection (connState)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
@@ -32,6 +33,8 @@ recoveryShellTests = testGroup "RFC 9002 Appendix A beside each shell (step 4, p
   , testProperty "the client's first Initial held: its PTO fires, every step compared, no difference" (once heldInitial)
   , testProperty "the client's PTO due as the server's flight arrives: fired in the datagram's step, its probes owed to the Timeout, compared throughout" (once dueOnArrival)
   , testProperty "the server's first flight unanswered: its PTO probes Initial and Handshake, compared throughout" (once serverUnanswered)
+  , testProperty "the handshake with any one of its first 12 datagrams lost: both confirm, every step compared (part 4b)" (once handshakeLosses)
+  , testProperty "a transfer with every fifth datagram lost: every octet echoed once and in order, every step compared (part 4b)" (once transferLosses)
   , testProperty "a Timeout the connection did not take as A would: the difference reported, then nothing more compared" (once differenceFound)
   ]
 
@@ -149,3 +152,42 @@ serverUnanswered = ioProperty $ do
   pure $ counterexample (unlines ps ++ show cs ++ show levels) $
     null ps .&&. counterexample "both levels probed" (InitialSpace `elem` levels && HandshakeSpace `elem` levels)
     .&&. conjoin [ counterexample (show e) (e /= TheServer || cFired c > 0) | (e, c) <- cs ]
+
+-- | Each of the first 12 deliveries lost in turn (the handshake's
+-- datagrams, both ways): what it carried is sent again from the loss
+-- the peer's ACKs or a PTO reveals (step 4, part 4b), and both sides
+-- confirm.
+handshakeLosses :: Property
+handshakeLosses = ioProperty $ do
+  results <- forM [0 .. 11] $ \k -> do
+    l <- start defaultSetup
+    flushWith defaultFlush { fDrop = (== k), fBound = 2000 } l
+    states <- (,) <$> (connState <$> connOf l TheServer) <*> (connState <$> connOf l TheClient)
+    (cs, ps) <- countsOf l
+    _ <- shutdown l
+    pure (counterexample ("delivery " ++ show k ++ " lost: " ++ show states ++ "\n" ++ unlines ps ++ show cs)
+            (states === (Confirmed, Confirmed) .&&. null ps))
+  pure (conjoin results)
+
+-- | The client's streams echoed with every fifth delivery lost.
+transferLosses :: Property
+transferLosses = ioProperty $ do
+  l <- start defaultSetup
+  sa <- newIORef (newApp Server Echo 16384)
+  ca <- newIORef (newApp Client Echo 16384)
+  let apps = M.fromList [(TheServer, sa), (TheClient, ca)]
+      app e outs = atomicModifyIORef' (apps M.! e) (step (Outputs outs))
+      f = defaultFlush { fApp = app, fBound = 50000, fDrop = \n -> n `mod` 5 == 4 }
+      sent = [ (4 * i, 30000 + 1000 * fromIntegral i) | i <- [0 .. 3 :: Word64] ]
+  flushWith f l
+  forM_ sent $ \(sid, n) ->
+    atomicModifyIORef' ca (step (Command (Put (StreamId sid) (B.pack (take n (cycle [fromIntegral sid .. 250]))) True))) >>= feedInputs f l TheClient
+  flushWith f l
+  client <- readIORef ca
+  (cs, ps) <- countsOf l
+  _ <- shutdown l
+  let echoed = [ (sid, fmap (\lg -> (slReceived lg, slFin lg)) (streamLog (StreamId sid) client)) | (sid, _) <- sent ]
+      expected = [ (sid, Just (B.pack (take n (cycle [fromIntegral sid .. 250])), True)) | (sid, n) <- sent ]
+  pure $ counterexample (unlines ps ++ show cs) $
+    null ps .&&. counterexample "echoes" (echoed === expected)
+    .&&. conjoin [ counterexample (show e) (cLost c > 0) | (e, c) <- cs ]
