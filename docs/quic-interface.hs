@@ -163,7 +163,7 @@ data NewConn = NewConn
   , ncRetryScid    :: Maybe ConnectionId          -- retry_source_connection_id, after a Retry
   , ncClientScid   :: ConnectionId
   , ncValidated    :: Bool                        -- the address came with a valid Retry token
-  , ncEntropy      :: ByteString                  -- the first entropy (skipped packet numbers, ...); not built yet
+  , ncEntropy      :: ByteString                  -- the first entropy (skipped packet numbers, ...); built in 4a-ii
   } deriving (Show)
 
 -- | A client connection, for tests (step 2, part 3).
@@ -213,11 +213,17 @@ admitPacket = undefined
 planOpen :: Conn -> Packet -> Word8 -> Word64 -> Int -> OpenPlan
 planOpen = undefined
 
--- | The shell tops the core's entropy up to this many octets before a
--- step, so no step waits for randomness. Tests feed a fixed sequence.
--- Not built yet: step 2 needs no randomness in the core.
+-- | The shell tops the core's entropy up by this many octets before a
+-- step ('addEntropy'), so no step waits for randomness. Tests feed a
+-- fixed sequence. Built in step 4, part 4a-ii.
 entropyWanted :: Conn -> Int
 entropyWanted = undefined
+
+-- | Random octets for the core, before a step and not as a step's input:
+-- a step of its own would run the timers and send before the input it
+-- was for (4a-ii).
+addEntropy :: ByteString -> Conn -> Conn
+addEntropy = undefined
 
 ------------------------------------------------------------------------
 -- The connection's shell (hyperdrive-quic-shell: IO over AWS-LC)
@@ -296,7 +302,6 @@ data Input
   | KeysDerived KeyId KeyId                      -- old, next: the answer to `DeriveNextKeys`
   -- Timers and randomness
   | Timeout
-  | Entropy ByteString
   -- From the endpoint
   | LocalIds [(ConnectionId, ResetToken)]        -- more of our IDs, already routed (answers `WantIds`)
   -- From HTTP/3 (or the test-only HTTP/0.9 responder)

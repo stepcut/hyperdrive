@@ -57,13 +57,19 @@ event for event), lost records in `spLost`, in-flight bookkeeping, the
 PTO from the estimate everywhere; RFC 9002 Appendix A as an oracle in
 the core's tests (`RecoveryModel.hs`, `RecoveryTests.hs`). Fable reviewed
 the build (`~/src/quic-survey/fable-step4a-i-review.md`); its C1, C2 and
-G1 were fixed. See the part's "As built" for every departure and every
-test the PTO moved. Next is 4a-ii.
+G1 were fixed. **Part 4a-ii is built** (2026-12-17): skipped packet
+numbers from the shell's entropy (AWS-LC's `RAND_bytes`; the harness's
+seeded), a PING after 19 ACK-only packets, Retry's reset with its round
+trip (floored at 10 ms) as the initial RTT, replayed packets' arrival
+time; and, from the interop runs, a PTO's probes owed while a datagram
+is taken in wait for the Timeout after the entry. Fable reviewed it
+(`fable-step4a-ii-review.md`, with a "C1 follow-up"). See each part's
+"As built". Next is 4a-iii (the oracle beside each shell; the review's
+list for it is in its file).
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 4: loss recovery,** as planned, in parts committed one by
-   one: 4a-i (done), 4a-ii (skipped packet numbers with `Entropy`, the
-   PING once a round trip, Retry), 4a-iii (the model beside each shell),
+   one: 4a-i and 4a-ii (done), 4a-iii (the model beside each shell),
    4b (retransmission; CRYPTO as a `Stream.Send` per level), 4c
    (NewReno, pacing, the count backstop, `rAdvertised`), 4d (the
    harness's lossy link on an event queue), 4e (path MTU's core half).

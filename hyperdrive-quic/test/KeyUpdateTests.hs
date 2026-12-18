@@ -32,6 +32,7 @@ keyUpdateTests = testGroup "key update (part 6)"
     , testProperty "no acknowledgement in the phase: no update, closed with AEAD_LIMIT_REACHED at seven eighths" (once noAckCloses)
     , testProperty "not before confirmation: a complete client closes at seven eighths" (once notBeforeConfirmed)
     , testProperty "the peer's first packet in the new phase: the previous keys freed three PTOs later" (once oursCompleted)
+    , testProperty "the previous keys' end is the Deadline when it is the earliest timer" (once previousKeysDeadline)
     , testProperty "the wait counts from the generation's first acknowledgement, not its latest (review of the build, 1)" (once waitFromFirst)
     , testProperty "the previous keys' timer is armed by the update, not by later packets (review of the build, 5)" (once timerByUpdate)
     , testProperty "a side that only acknowledges: past three quarters its ACKs carry a PING, and it updates" (once onlyAcks)
@@ -116,7 +117,7 @@ settings conf integ = defaultConnSettings
 -- gone), 1-RTT 5 (read) and 6 (write), their next generations derived.
 serverWith :: ConnSettings -> (Conn, [Output])
 serverWith st =
-  let c0 = fst (newConn st t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing peerScid True False))
+  let c0 = fst (newConn st t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing peerScid True False B.empty))
   in feedAt t0 [ Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
                      , TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3) ]
                , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 peerScid) (encodeFrames [Ping])
@@ -134,7 +135,7 @@ clientComplete st = fst (feedAt t0
   , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
   , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
         , TlsDone hq (peerParams Server) ] ]
-  (either error fst (newClient st t0 (ClientStart path original peerScid "localhost" False))))
+  (either error fst (newClient st t0 (ClientStart path original peerScid "localhost" False B.empty))))
 
 clientConfirmed :: ConnSettings -> Conn
 clientConfirmed st = fst (feedAt t0 [peer 0 Current [HandshakeDone]] (clientComplete st))
@@ -341,6 +342,19 @@ oursCompleted =
        , counterexample "no timer past the old keys' end" (fmap (<= at (t1 + threePto)) (lastDeadline o1) === Just True)
        , discarded early === []
        , discarded due === [KeyId 5] ]
+
+-- | Everything we sent acknowledged at 10 ms, so no PTO; the peer's
+-- first packet in the new phase at 20 ms holds only an ACK, so no ACK is
+-- owed: the previous keys' end, three PTOs on, is the Deadline (pinned
+-- exactly again after step 4 put the probes' PTO ahead of it in
+-- 'oursCompleted').
+previousKeysDeadline :: Property
+previousKeysDeadline =
+  let s = acked 8
+      top = maximum (0 : [ pn | (pn, _, _) <- sent1Rtt (snd (serverWith (settings 8 1000))) ])
+      (_, i) = keyed s 1 True [ackOf 0 top]
+      (_, outs) = feedAt (at 20) [i] s
+  in lastDeadline outs === Just (at (20 + threePto))
 
 -- | Acknowledged at 10 ms, and again at 60 ms (a packet sent at 50 ms):
 -- the update comes three PTOs after the first. One probe short of three
@@ -564,7 +578,7 @@ integrityCounting =
       (s1, _) = feedAt (at 10) (replicate 3 undecryptable ++ replicate 5 (PacketDropped NoKeysYet)) s
       -- handshaking, limit 1: two Initials that fail
       h = fst (feedAt t0 [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
-                 (fst (newConn (settings 1000 1) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing peerScid True False))))
+                 (fst (newConn (settings 1000 1) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing peerScid True False B.empty))))
       bad = PacketUndecryptable path (Opening InitialSpace 1 Current 0xc0 peerScid)
       (h1, _) = feedAt (at 10) [bad] h
       (h2, ho) = feedAt (at 20) [bad] h1

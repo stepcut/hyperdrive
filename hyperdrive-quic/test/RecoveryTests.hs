@@ -33,6 +33,22 @@ recoveryTests = testGroup "loss recovery (step 4, part 4a)"
   [ testGroup "against RFC 9002 Appendix A"
     [ testProperty "random sends, ACKs, timeouts, datagrams, discards: the same state after every event" prop_model
     ]
+  , testGroup "part 4a-ii"
+    [ testProperty "a skip drawn from the first entropy, in [0, 64), the next in [64, 128); the entropy asked for again" (once skipDrawn)
+    , testProperty "no entropy, no skip; entropy late: the skip drawn from the next number on; skipping off: none, none asked for" (once skipEntropy)
+    , testProperty "an ACK of a skipped number is a PROTOCOL_VIOLATION (RFC 9000 Section 21.4)" (once ackOfSkipped)
+    , testProperty "a skipped number an ACK passes is forgotten; one ACKed later then acknowledges nothing" (once skipPassed)
+    , testProperty "skips count in the packet threshold (A.10)" (once skipThreshold)
+    , testProperty "after 19 ACK-only 1-RTT packets, the next carries a PING; the count starts again" (once pingAfterAcks)
+    , testProperty "Retry: loss recovery reset, the Initial records forgotten, the Retry's round trip the initial RTT (RFC 9002 Section 6.3)" (once retryReset)
+    , testProperty "a replayed packet: its ACK's sample from its arrival; our ACK's delay counts the wait for keys (RFC 9000 Section 13.2.5)" (once replayedArrival)
+    , testProperty "a skip is taken with the packet that follows it, stamped then: still refused after an idle gap (Fable's review, E1)" (once skipWhenSent)
+    , testProperty "a replayed ACK of a packet sent after its arrival gives no sample (Fable's review, C2)" (once noSampleFromFuture)
+    , testProperty "a skip drawn after its whole range was passed is drawn from the next number on (Fable's review, G1)" (once skipAfterRange)
+    , testProperty "Retry: the round trip from the first Initial, not the latest; probes owed dropped (Fable's review, G3)" (once retryFirstInitial)
+    , testProperty "probes go only in a Timeout step: a Finished in the datagram confirms first, and no Handshake probe goes" (once noProbeBeforeConfirmation)
+    , testProperty "probes owed make the Deadline now, though the re-armed timer is later" (once probesDeadlineNow)
+    ]
   , testGroup "the connection"
     [ testProperty "a server at the amplification limit arms no PTO; a datagram unblocks it, and a passed timer fires in that step (A.6)" (once ampBlocked)
     , testProperty "a client with nothing ack-eliciting in flight, unvalidated: the anti-deadlock probe, Handshake with its keys, else a padded Initial" (once antiDeadlock)
@@ -63,6 +79,8 @@ data Event
   | Confirm
   | HandshakeKeys
   | Arrive Int                          -- ^ a datagram of this size: three times as much allowance
+  | Skip                                -- ^ the next 1-RTT packet number skipped (4a-ii)
+  | RetryIn                             -- ^ a client's Retry: A.4 again, with its round trip (4a-ii)
   deriving (Show)
 
 data World = World
@@ -74,6 +92,7 @@ data World = World
   , wHsKeys     :: Bool
   , wHsAcked    :: Bool
   , wDiscarded  :: [SpaceKind]
+  , wRetried    :: Bool
   , wSpaces     :: S.Spaces
   , wRec        :: R.Recovery
   , wModel      :: M.Model
@@ -206,6 +225,20 @@ apply w ev = case ev of
                 , wModel = M.onPacketNumberSpaceDiscarded (env w1) (toInteger (wNow w1)) (toSpace k) (wModel w1) }
   Confirm -> Right w { wConfirmed = True }
   HandshakeKeys -> Right w { wHsKeys = True }
+  Skip -> Right w { wSpaces = S.withSpace ApplicationSpace (S.skipNumber (now' w) (S.spaceIn ApplicationSpace (wSpaces w))) (wSpaces w) }
+  -- the round trip from the first Initial, as the model has it, or the
+  -- initial RTT
+  RetryIn ->
+    let m = wModel w
+        firstSent = [ M.time_sent p | p <- Map.elems (Map.findWithDefault Map.empty M.Initial (M.sent_packets m)) ]
+        rtt = case firstSent of
+          [] -> M.smoothed_rtt m
+          ts -> max (dur R.retryRttFloor) (toInteger (wNow w) - minimum ts)
+        initial = S.spaceIn InitialSpace (wSpaces w)
+    in Right w { wRetried = True
+               , wSpaces = S.withSpace InitialSpace (S.forgetSent initial) (wSpaces w)
+               , wRec = R.newRecovery (Duration (fromInteger rtt))
+               , wModel = M.initialize rtt }
   Arrive n ->
     let w1 = w { wAllowance = wAllowance w + 3 * n }
         (fired, sps, r) = R.onDatagramReceived (ctx w1) (now' w1) (wSpaces w1) (wRec w1)
@@ -226,6 +259,9 @@ eventLabels w w' ev =
   [ "lost on an ACK" | AckOf {} <- [ev], M.bytes_in_flight (wModel w') < M.bytes_in_flight (wModel w) - acked ]
   ++ [ l | isFire, Just l <- [fired] ]
   ++ [ "a server held by the limit" | M.atAmplificationLimit (wModel w') ]
+  ++ [ "a Retry" | RetryIn <- [ev] ]
+  ++ [ "a loss across a skip" | AckOf ApplicationSpace pns _ <- [ev], s' <- S.skippedNumbers (S.spaceIn ApplicationSpace (wSpaces w))
+                              , s' < maximum pns, M.bytes_in_flight (wModel w') < M.bytes_in_flight (wModel w) - acked ]
   ++ [ "a second RTT sample" | Just _ <- [M.first_rtt_sample (wModel w)], M.smoothed_rtt (wModel w') /= M.smoothed_rtt (wModel w) ]
   where
     -- the octets the ACK newly acknowledged, so what else left flight was lost
@@ -270,6 +306,11 @@ genEvent w = frequency $
   ++ [ (1, pure Confirm) | not (wConfirmed w) ]
   ++ [ (1, pure HandshakeKeys) | not (wHsKeys w) ]
   ++ [ (2, Arrive <$> elements [50, 400, 1200]) ]
+  ++ [ (1, pure Skip) | ApplicationSpace `elem` open ]
+  -- as a client takes one: before anything of the server's, once
+  ++ [ (4, pure RetryIn) | not (wServer w), not (wRetried w), not (wHsKeys w), null (wDiscarded w)
+                       , all (\k -> S.largestAcked (S.spaceIn k (wSpaces w)) == Nothing) kinds
+                       , all (\k -> S.nextPacketNumber (S.spaceIn k (wSpaces w)) == 0) [HandshakeSpace, ApplicationSpace] ]
   where
     open = [ k | k <- kinds, k `notElem` wDiscarded w ]
     sentIn = [ k | k <- open, S.nextPacketNumber (S.spaceIn k (wSpaces w)) > 0 ]
@@ -283,8 +324,11 @@ genEvent w = frequency $
       k <- elements sentIn
       let next = S.nextPacketNumber (S.spaceIn k (wSpaces w))
       n <- choose (1, 6)
-      pns <- vectorOf n (choose (if next > 12 then next - 12 else 0, next - 1))
-      AckOf k pns <$> elements [0, 1000000, 10000000, 30000000]
+      -- a peer acknowledges no number we skipped (that is 'ackOfSkipped')
+      let skipped = S.skippedNumbers (S.spaceIn k (wSpaces w))
+          candidates = [ pn | pn <- [if next > 12 then next - 12 else 0 .. next - 1], pn `notElem` skipped ]
+      pns <- if null candidates then pure [] else vectorOf n (elements candidates)
+      if null pns then pure (Wait 0) else AckOf k pns <$> elements [0, 1000000, 10000000, 30000000]
 
 -- | A world: a server or a client, the initial RTT, a server's address
 -- validated or not.
@@ -295,7 +339,7 @@ genWorld = do
   initial <- elements [1000000, 10000000, 333000000]
   let start = 1000000000
   pure World { wNow = start, wServer = server, wValidated = validated, wAllowance = 3600, wConfirmed = False
-             , wHsKeys = False, wHsAcked = False, wDiscarded = [], wSpaces = S.newSpaces
+             , wHsKeys = False, wHsAcked = False, wDiscarded = [], wRetried = False, wSpaces = S.newSpaces
              , wRec = R.newRecovery (Duration initial), wModel = M.initialize (toInteger initial) }
 
 -- | Each scenario must reach what it is for: every kind of firing, and
@@ -317,7 +361,7 @@ prop_model = checkCoverage $ forAllBlind genWorld $ \w0 -> forAll (choose (1, 12
           | otherwise -> go (n - 1) w' past' (seen ++ eventLabels w w' ev)
     covering seen p = foldr (\(pct, l) -> cover pct (l `elem` seen) l) p
       [ (20, "lost on an ACK"), (10, "lost on the timer"), (20, "a PTO probe"), (5, "an anti-deadlock probe")
-      , (5, "a server held by the limit"), (20, "a second RTT sample") ]
+      , (5, "a server held by the limit"), (20, "a second RTT sample"), (5, "a Retry"), (5, "a loss across a skip") ]
 
 ------------------------------------------------------------------------
 -- The connection
@@ -351,12 +395,16 @@ settings = defaultConnSettings { csHandshakeTimeout = Nothing }
 -- | A server, its client's address validated or not, Initial keys 1 and
 -- 2, Handshake 3 and 4, a ClientHello in a 1200-octet datagram taken.
 serverAt :: Bool -> Conn
-serverAt valid = fst (feedAt t0
+serverAt = serverAtWith settings B.empty
+
+-- | 'serverAt' with settings and first entropy given.
+serverAtWith :: ConnSettings -> ByteString -> Bool -> Conn
+serverAtWith st entropy valid = fst (feedAt t0
   [ Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
         , TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3) ]
   , DatagramArrived path 1200
   , fromClient InitialSpace 0 [Crypto 0 "hello"] ]
-  (fst (newConn settings t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid valid False))))
+  (fst (newConn st t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid valid False entropy))))
 
 fromClient :: Level -> Word64 -> [Frame] -> Input
 fromClient lvl pn fs = PacketOpened path (Opening lvl pn Current firstOctet clientScid) (encodeFrames fs)
@@ -372,7 +420,7 @@ fromServer lvl pn fs = PacketOpened path (Opening lvl pn Current (if lvl == Init
 clientSent :: Conn
 clientSent = fst (feedAt t0 [ Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
                                   , TlsSend InitialSpace (B.replicate 300 1) ] ]
-                    (either error fst (newClient settings t0 (ClientStart path original clientScid "localhost" False))))
+                    (either error fst (newClient settings t0 (ClientStart path original clientScid "localhost" False B.empty))))
 
 -- | Every packet sent: its level (by its write key: 2, 4, 6), its
 -- frames without padding, and its datagram's size.
@@ -422,10 +470,14 @@ timer = R.lossTimer . connRecovery
 ampBlocked :: Property
 ampBlocked =
   let (c1, o1) = feedAt t0 [Tls [TlsSend InitialSpace (B.replicate 3000 1)]] (serverAt False)
-      (c2, o2) = feedAt (at 2000) [DatagramArrived path 1200] c1
+      -- the datagram, and its one packet, dropped: the timer fires in the
+      -- DatagramArrived step, the probes are owed, the Deadline is now,
+      -- and they go in the Timeout that follows
+      (c1', arrived) = feedAt (at 2000) [DatagramArrived path 1200, PacketDropped NoKeysYet] c1
+      (c2, o2) = feedAt (at 2000) [Timeout] c1'
       probes = sentOf o2
       -- 1500 octets of allowance: one probe of 1200, not a second
-      (_, oneProbe) = feedAt (at 2000) [DatagramArrived path 500] c1
+      (_, oneProbe) = feedAt (at 2000) [DatagramArrived path 500, PacketDropped NoKeysYet, Timeout] c1
       -- an Initial and Handshake CRYPTO: under 1200 octets left, too
       -- few for the probe of the PTO's space, the Initial (R G9)
       (part, _) = feedAt t0 [Tls [TlsSend InitialSpace "sh", TlsSend HandshakeSpace (B.replicate 2500 2)]] (serverAt False)
@@ -437,6 +489,8 @@ ampBlocked =
        , counterexample "fired in the datagram's step: two ack-eliciting Initials of 1200"
            (map (\(l, fs, n) -> (l, elicits fs, n)) probes === replicate 2 (InitialSpace, True, 1200))
        , R.ptoCount (connRecovery c2) === 1
+       , counterexample "not before the Timeout; the Deadline now or passed"
+           (sentOf arrived === [] .&&. fmap (<= at 2000) (take 1 (reverse [ t | Deadline t <- arrived ])) === [True])
        , counterexample "1500 octets: one probe" (map (\(l, fs, n) -> (l, elicits fs, n)) (sentOf oneProbe) === [(InitialSpace, True, 1200)])
        , counterexample ("under 1200 left: " ++ show (connSent part))
            (connSent part > 2400 .&&. connSent part <= 3000 .&&. timer part === Nothing .&&. R.amplificationBlocked (connRecovery part) === True) ]
@@ -595,10 +649,14 @@ offWhenClosing =
 -- | A confirmed server, with the client's parameters given; 1-RTT keys
 -- 5 and 6, its HANDSHAKE_DONE sent.
 serverConfirmed :: ByteString -> Conn
-serverConfirmed params = fst (feedAt t0
+serverConfirmed = serverConfirmedWith settings B.empty
+
+-- | 'serverConfirmed' with settings and first entropy given.
+serverConfirmedWith :: ConnSettings -> ByteString -> ByteString -> Conn
+serverConfirmedWith st entropy params = fst (feedAt t0
   [ fromClient HandshakeSpace 0 [Ping]
   , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
-        , TlsDone "hq-interop" params ] ] (serverAt True))
+        , TlsDone "hq-interop" params ] ] (serverAtWith st entropy True))
 
 -- | Five or more packets of stream data; the fifth acknowledged at 10
 -- ms, so the first is declared lost (packet threshold) and the RTT is
@@ -662,15 +720,18 @@ noTimerThunk = ioProperty $ do
   paths <- thunkPaths r
   pure (connState c === Draining .&&. R.ptoCount (connRecovery c) === 1 .&&. paths === [])
 
--- | The validated server's PTO fires in the step that brings 2000 more
--- octets of Initial CRYPTO: they fill the first datagram, so the
--- Handshake probe would be crowded out of the first datagram. A lower
--- level leaves room for the higher levels' probes, so both probe
--- datagrams carry a Handshake probe.
+-- | An unvalidated server's Initial and Handshake CRYPTO in flight, and
+-- 3000 more octets of Initial CRYPTO held by the amplification limit;
+-- a datagram unblocks it 2 s later, past its PTO, and the probes go in
+-- the Timeout that follows with the held octets owed. They would fill
+-- the first datagram, crowding out the Handshake probe: a lower level
+-- leaves room for the higher levels' probes, so both probe datagrams
+-- carry a Handshake probe (Fable's review of 4a-i, C2).
 probesCrowded :: Property
 probesCrowded =
-  let (c1, _) = feedAt t0 [Tls [TlsSend InitialSpace "sh", TlsSend HandshakeSpace (B.replicate 500 2)]] (serverAt True)
-      (_, o2) = feedAt (at 999) [Tls [TlsSend InitialSpace (B.replicate 2000 1)]] c1
+  let (c0, _) = feedAt t0 [Tls [TlsSend InitialSpace "sh", TlsSend HandshakeSpace (B.replicate 500 2)]] (serverAt False)
+      (c1, _) = feedAt t0 [Tls [TlsSend InitialSpace (B.replicate 5000 1)]] c0
+      (_, o2) = feedAt (at 2000) [DatagramArrived path 1200, PacketDropped NoKeysYet, Timeout] c1
       perDatagram = [ [ (lvl, any S.isAckEliciting fs) | p <- ps, let lvl = levelOf (outKey p), Right fs <- [decodeFrames (typeOf lvl) (outPayload p)] ]
                     | OutDatagram ps <- datagramsOf o2 ]
       levelOf k = case k of
@@ -705,3 +766,258 @@ ackDelayWired =
        [ R.smoothedRtt (connRecovery s2) === milliseconds 10
        , R.latestRtt (connRecovery s4) === milliseconds 40
        , R.smoothedRtt (connRecovery s4) === Duration 11250000 ]
+
+------------------------------------------------------------------------
+-- Part 4a-ii
+
+-- | The client's parameters, nothing more.
+plainParams :: ByteString
+plainParams = encodeTransportParameters defaultTransportParameters { tpInitialSourceConnectionId = Just (bytesOf clientScid) } []
+
+-- | 64 random bits, as the core reads them: big-endian.
+bits64 :: Word64 -> ByteString
+bits64 w = B.pack [ fromIntegral (w `div` (256 ^ k)) | k <- [7, 6 .. 0 :: Int] ]
+
+-- | The 1-RTT packet numbers sent.
+oneRttNumbers :: [Output] -> [Word64]
+oneRttNumbers outs = [ outNumber p | OutDatagram ps <- datagramsOf outs, p <- ps, outKey p == KeyId 6 ]
+
+appSpace :: Conn -> S.Space
+appSpace = S.spaceIn ApplicationSpace . connSpaces
+
+-- | A confirmed server whose first entropy draws 202 and 453: in [0,
+-- 64) that is 10, in [64, 128) 64 + 5, so it skips 10, then 69.
+skipping :: Conn
+skipping = serverConfirmedWith settings (bits64 202 <> bits64 453) plainParams
+
+-- | Fifteen PINGs from 'skipping': packet numbers 1 to 16 but 10.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-21.4
+-- # An endpoint MAY skip packet numbers when sending
+-- # packets to detect this behavior.
+skipDrawn :: Property
+skipDrawn =
+  let (c, outs) = feedAt (at 1) (replicate 15 Probe) skipping
+  in conjoin
+       [ counterexample "the first skip drawn at once" (S.nextSkip (appSpace skipping) === Just 10)
+       , counterexample "8 octets left of 16: 8 asked for" (entropyWanted skipping === 8)
+       , oneRttNumbers outs === [1 .. 9] ++ [11 .. 16]
+       , S.skippedNumbers (appSpace c) === [10]
+       , counterexample "the next in [64, 128)" (S.nextSkip (appSpace c) === Just 69)
+       , counterexample "both draws used: 16 octets asked for" (entropyWanted c === 16) ]
+
+-- | Without entropy nothing is skipped in 70 packets; 8 octets given at
+-- packet 20 draw from 20 on (the range [0, 64) from there); with
+-- skipping off, entropy is neither used nor asked for.
+skipEntropy :: Property
+skipEntropy =
+  let bare = serverConfirmed plainParams
+      (c1, o1) = feedAt (at 1) (replicate 19 Probe) bare
+      (c2, o2) = feedAt (at 2) (replicate 50 Probe) (addEntropy (bits64 91) c1)
+      off = serverConfirmedWith settings { csSkipPacketNumbers = False } (bits64 10) plainParams
+      (c3, o3) = feedAt (at 1) (replicate 15 Probe) off
+  in conjoin
+       [ counterexample "none drawn" (S.nextSkip (appSpace bare) === Nothing .&&. entropyWanted bare === 16)
+       , oneRttNumbers o1 === [1 .. 19]
+       , counterexample "drawn from 20 on: 20 + 91 mod 44" (S.skippedNumbers (appSpace c2) === [23])
+       , oneRttNumbers o2 === [20 .. 22] ++ [24 .. 70]
+       , counterexample "skipping off" (oneRttNumbers o3 === [1 .. 15] .&&. S.skippedNumbers (appSpace c3) === [] .&&. entropyWanted c3 === 0)
+       , counterexample "c1 untouched" (S.skippedNumbers (appSpace c1) === []) ]
+
+-- | Every CONNECTION_CLOSE frame we sealed: its code and frame type.
+closesOf :: [Output] -> [(Word64, Maybe Word64)]
+closesOf outs = [ (e, ft) | SealClose (OutDatagram ps) <- outs, p <- ps, Right fs <- [decodeFrames OneRtt (outPayload p)], ConnectionClose e ft _ <- fs ]
+
+-- | An ACK range over the skipped 10 closes the connection.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.1
+-- # An endpoint SHOULD treat receipt of an acknowledgment for a packet it
+-- # did not send as a connection error of type PROTOCOL_VIOLATION, if it
+-- # is able to detect the condition.
+ackOfSkipped :: Property
+ackOfSkipped =
+  let (c, _) = feedAt (at 1) (replicate 15 Probe) skipping
+      (c1, o1) = feedAt (at 2) [fromClient ApplicationSpace 1 [Ack 11 0 [(9, 11)] Nothing]] c
+      (_, ok) = feedAt (at 2) [fromClient ApplicationSpace 1 [Ack 11 0 [(11, 11), (1, 9)] Nothing]] c
+  in conjoin
+       [ closesOf o1 === [(0x0a, Just 0x02)], connState c1 === Closing
+       , counterexample "around it: fine" (closesOf ok === []) ]
+
+-- | An ACK of 11 and 12 passes 10: it is forgotten, and a later ACK of
+-- 10 acknowledges nothing and closes nothing (safe while nothing undoes
+-- a congestion response, step 4 R C7).
+skipPassed :: Property
+skipPassed =
+  let (c, _) = feedAt (at 1) (replicate 15 Probe) skipping
+      (c1, _) = feedAt (at 2) [fromClient ApplicationSpace 1 [Ack 12 0 [(11, 12)] Nothing]] c
+      (c2, o2) = feedAt (at 3) [fromClient ApplicationSpace 2 [Ack 10 0 [(10, 10)] Nothing]] c1
+      -- unacknowledged, a skipped number is kept for its lifetime only
+      sp = appSpace c
+      -- an ACK below it does not pass it (Fable's review, G2)
+      (below, _) = feedAt (at 2) [fromClient ApplicationSpace 1 [Ack 9 0 [(1, 9)] Nothing]] c
+  in conjoin
+       [ counterexample "below it: kept" (S.skippedNumbers (appSpace below) === [10])
+       , S.skippedNumbers (appSpace c1) === []
+       , closesOf o2 === [], connState c2 === Confirmed
+       , counterexample "its lifetime: 1 ms skipped, gone at 1 + 100"
+           (S.skippedNumbers (S.pruneLost (at 100) (milliseconds 100) sp) === [10]
+            .&&. S.skippedNumbers (S.pruneLost (at 101) (milliseconds 100) sp) === []) ]
+
+-- | Packet numbers, not packets sent, count: 9, 11, 12 sent around the
+-- skipped 10, an ACK of 12 declares 9 lost (12 >= 9 + 3), not 11.
+skipThreshold :: Property
+skipThreshold =
+  let (c, _) = feedAt (at 1) (replicate 15 Probe) skipping
+      (c1, _) = feedAt (at 2) [fromClient ApplicationSpace 1 [Ack 12 0 [(12, 12)] Nothing]] c
+      left = map S.sentNumber (S.sentUpTo 12 (appSpace c1))
+  in counterexample (show left) (9 `notElem` left .&&. 11 `elem` left .&&. 8 `notElem` left)
+
+-- | The client's PINGs two at a time, so each pair is acknowledged at
+-- once, alone: the 20th ACK carries a PING, the 21st does not.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.4
+-- # In such a case, a receiver could
+-- # send a PING or other small ack-eliciting frame occasionally, such as
+-- # once per round trip, to elicit an ACK from the peer.
+pingAfterAcks :: Property
+pingAfterAcks =
+  let s0 = serverConfirmed plainParams
+      pair k = [fromClient ApplicationSpace (2 * k) [Ping], fromClient ApplicationSpace (2 * k + 1) [Ping]]
+      sentFor k c = let (c', outs) = feedAt (at 1) (pair k) c in (c', [ fs | (ApplicationSpace, fs, _) <- sentOf outs ])
+      go _ [] = []
+      go c (k : ks) = let (c', fss) = sentFor k c in fss : go c' ks
+      perPair = go s0 [1 .. 21]
+      shape fss = [ (any isAck fs, Ping `elem` fs) | fs <- fss ]
+      isAck f = case f of
+        Ack {} -> True
+        _ -> False
+  in counterexample (show (map shape perPair)) $ conjoin
+       [ take 19 (map shape perPair) === replicate 19 [(True, False)]
+       , perPair !! 19 `seq` shape (perPair !! 19) === [(True, True)]
+       , shape (perPair !! 20) === [(True, False)] ]
+
+-- | A client's ClientHello at 0 ms, a Retry at 50 ms: the records
+-- forgotten, the PTO count and timer reset, and 50 ms the initial RTT
+-- (not a sample: no first sample, min_rtt unset); the ClientHello again
+-- with the new keys, its timer from the new estimate: 50 + 4 x 25 ms.
+retryReset :: Property
+retryReset =
+  let (fast, _) = feedAt (at 2) [RetryReceived (cid 0x44) "token"] clientSent
+      (fastKeyed, _) = feedAt (at 2) [Tls [TlsKeys InitialSpace Read (KeyId 7), TlsKeys InitialSpace Write (KeyId 8)]] fast
+      (c1, _) = feedAt (at 50) [RetryReceived (cid 0x44) "token"] clientSent
+      (c2, _) = feedAt (at 50) [Tls [TlsKeys InitialSpace Read (KeyId 7), TlsKeys InitialSpace Write (KeyId 8)]] c1
+      r = connRecovery c2
+      initialIn c = S.spaceIn InitialSpace (connSpaces c)
+  in conjoin
+       [ counterexample "the old Initial forgotten" (S.bytesInFlight (initialIn c1) === 0 .&&. timer c1 === Nothing)
+       , R.smoothedRtt r === milliseconds 50, R.rttVar r === milliseconds 25
+       , R.firstRttSample r === Nothing, R.ptoCount r === 0
+       , counterexample "the ClientHello again" (S.bytesInFlight (initialIn c2) === 1200)
+       , fmap fst (timer c2) === Just (at (50 + 150))
+         -- a Retry 2 ms after the ClientHello: the floor's 10 ms
+       , counterexample "floored at 10 ms" (R.smoothedRtt (connRecovery fast) === milliseconds 10 .&&. R.rttVar (connRecovery fast) === milliseconds 5
+                                            .&&. fmap fst (timer fastKeyed) === Just (at (2 + 30))) ]
+
+-- | Our PING at 0 ms; the client's packet with its ACK and a PING arrived
+-- at 10 ms but is replayed at 50 ms: the sample is 10 ms; our ACK of
+-- its PING, sent at once (its 20 ms timer passed), reports the 40 ms
+-- waited (40000 us at exponent 3: 5000).
+replayedArrival :: Property
+replayedArrival =
+  let (s1, o1) = feedAt t0 [Probe] (serverConfirmed plainParams)
+      p1 = maximum (oneRttNumbers o1)
+      replay = PacketOpenedAt (at 10) path (Opening ApplicationSpace 1 Current 0x40 clientScid)
+                 (encodeFrames [Ack p1 0 [(p1, p1)] Nothing, Ping])
+      (s2, o2) = feedAt (at 50) [replay] s1
+  in conjoin
+       [ R.latestRtt (connRecovery s2) === milliseconds 10
+       , [ d | (ApplicationSpace, fs, _) <- sentOf o2, Ack _ d _ _ <- fs ] === [5000] ]
+
+-- | Nine PINGs take numbers 1 to 9; 10 is due but no packet has been
+-- built, so nothing is skipped yet. Ten seconds later (past three PTOs,
+-- 3 x 1024 ms) the next packet skips it, stamped then, and an ACK over
+-- it a millisecond later is still refused. Taken on a look that built
+-- nothing, it would have been stamped at 1 ms and forgotten by then.
+skipWhenSent :: Property
+skipWhenSent =
+  let (c1, _) = feedAt (at 1) (replicate 9 Probe) skipping
+      (c2, o2) = feedAt (at 10000) [Probe] c1
+      (_, o3) = feedAt (at 10001) [fromClient ApplicationSpace 1 [Ack 11 0 [(9, 11)] Nothing]] c2
+  in conjoin
+       [ counterexample "not skipped before a packet follows" (S.skippedNumbers (appSpace c1) === [])
+       , counterexample "skipped with the packet" (10 `notElem` oneRttNumbers o2 .&&. S.skippedNumbers (appSpace c2) === [10])
+       , closesOf o3 === [(0x0a, Just 0x02)] ]
+
+-- | Our PING at 20 ms; a replayed packet that arrived at 10 ms
+-- acknowledges it: a peer acknowledging what it cannot have received.
+-- No sample (a 0 one would pin min_rtt at 0).
+noSampleFromFuture :: Property
+noSampleFromFuture =
+  let (s1, o1) = feedAt (at 20) [Probe] (serverConfirmed plainParams)
+      p1 = maximum (oneRttNumbers o1)
+      replay = PacketOpenedAt (at 10) path (Opening ApplicationSpace 1 Current 0x40 clientScid)
+                 (encodeFrames [Ack p1 0 [(p1, p1)] Nothing])
+      (s2, _) = feedAt (at 30) [replay] s1
+  in R.firstRttSample (connRecovery s2) === Nothing
+
+-- | A space that has sent 300 packets, its first skip range [0, 64)
+-- never drawn: the skip is drawn in [256, 512), from 300 on.
+skipAfterRange :: Property
+skipAfterRange =
+  let sp = iterate (S.packetSent t0 True Nothing 50) (S.newSpace ApplicationSpace) !! 300
+  in conjoin
+       [ S.nextSkip (S.scheduleSkip 0 sp) === Just 300
+       , S.nextSkip (S.scheduleSkip 1000 sp) === Just (300 + 1000 `mod` 212) ]
+
+-- | A client with a 10 ms initial RTT: its ClientHello at 0 ms, its two
+-- PTO probes at 30 ms; a Retry at 50 ms: 50 ms, from the first. Another
+-- whose Retry comes at 100 ms, the step its second PTO (90 ms) fires
+-- in: the probes owed go with the Retry, and the new keys send only the
+-- ClientHello.
+retryFirstInitial :: Property
+retryFirstInitial =
+  let st = settings { csInitialRtt = milliseconds 10 }
+      sent = fst (feedAt t0 [ Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
+                                  , TlsSend InitialSpace (B.replicate 300 1) ] ]
+                    (either error fst (newClient st t0 (ClientStart path original clientScid "localhost" False B.empty))))
+      (probed, op) = feedAt (at 30) [Timeout] sent
+      (r1, _) = feedAt (at 50) [RetryReceived (cid 0x44) "token"] probed
+      (r2, _) = feedAt (at 100) [RetryReceived (cid 0x44) "token"] probed
+      (_, o3) = feedAt (at 100) [Tls [TlsKeys InitialSpace Read (KeyId 7), TlsKeys InitialSpace Write (KeyId 8)]] r2
+  in conjoin
+       [ counterexample "two probes at 30 ms" (length (datagramsOf op) === 2)
+       , R.smoothedRtt (connRecovery r1) === milliseconds 50
+       , counterexample "only the ClientHello" (length (datagramsOf o3) === 1) ]
+
+-- | A validated server with Handshake data in flight, its PTO passed;
+-- the client's Finished arrives in a datagram: the PTO fires in the
+-- DatagramArrived step, but the confirmation the Finished brings
+-- discards the Handshake keys before any probe is sent, so none is
+-- (found by the interop runs: a Handshake probe sealed with keys
+-- discarded in the same entry).
+noProbeBeforeConfirmation :: Property
+noProbeBeforeConfirmation =
+  let (c1, _) = feedAt t0 [Tls [TlsSend HandshakeSpace (B.replicate 500 2)]] (serverAt True)
+      (c2, o2) = feedAt (at 2000)
+        [ DatagramArrived path 1200
+        , fromClient HandshakeSpace 0 [Crypto 0 "finished"]
+        , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+              , TlsDone "hq-interop" plainParams ]
+        , Timeout ] c1
+  in conjoin
+       [ connState c2 === Confirmed
+       , counterexample "no Handshake packet sent" ([ () | (HandshakeSpace, _, _) <- sentOf o2 ] === []) ]
+
+-- | A validated server's Initial and Handshake CRYPTO sent at 0 ms; a
+-- datagram at 1000 ms, just past the 999 ms PTO: it fires there, and
+-- the timer is re-armed at 2 x 999 ms from the sends, in the future.
+-- The probes owed make the Deadline now, and go in the Timeout then.
+probesDeadlineNow :: Property
+probesDeadlineNow =
+  let (c1, _) = feedAt t0 [Tls [TlsSend InitialSpace "sh", TlsSend HandshakeSpace (B.replicate 500 2)]] (serverAt True)
+      (c2, o2) = feedAt (at 1000) [DatagramArrived path 1200, PacketDropped NoKeysYet] c1
+      (_, o3) = feedAt (at 1000) [Timeout] c2
+  in conjoin
+       [ fmap fst (timer c2) === Just (at 1998)
+       , take 1 (reverse [ t | Deadline t <- o2 ]) === [at 1000]
+       , counterexample "the probes in the Timeout" (length (datagramsOf o3) === 2) ]

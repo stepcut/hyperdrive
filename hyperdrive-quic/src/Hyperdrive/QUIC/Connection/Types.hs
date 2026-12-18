@@ -93,6 +93,8 @@ data ConnSettings = ConnSettings
                                                 --   AES-GCM's, for every suite; an update starts at 3/4 (part 6)
   , csIntegrityLimit :: !Word64                 -- ^ packets that may fail to open in a connection: 2^36,
                                                 --   ChaCha20-Poly1305's, for every suite; one more closes
+  , csSkipPacketNumbers :: !Bool                -- ^ for tests only: False skips no packet number, whatever the
+                                                --   entropy (step 4, part 4a-ii)
   } deriving (Eq, Show)
 
 -- | Q9's and Q13's values where the core has them, a server's. The
@@ -131,7 +133,8 @@ defaultConnSettings = ConnSettings
   , csInitialRtt = milliseconds 333
   , csHandshakeTimeout = Just (milliseconds 10000)
   , csConfidentialityLimit = 2 ^ (23 :: Int)
-  , csIntegrityLimit = 2 ^ (36 :: Int) }
+  , csIntegrityLimit = 2 ^ (36 :: Int)
+  , csSkipPacketNumbers = True }
 
 -- | A server connection, from the endpoint's acceptance.
 data NewConn = NewConn
@@ -142,6 +145,8 @@ data NewConn = NewConn
   , ncClientScid   :: !ConnectionId
   , ncValidated    :: !Bool                        -- ^ the address came with a valid Retry token
   , ncSpin         :: !Bool                        -- ^ the spin bit, random: see 'clSpin'
+  , ncEntropy      :: !ByteString                  -- ^ the first random octets, for skipped packet numbers
+                                                   --   (step 4, part 4a-ii); then 'addEntropy' as 'entropyWanted' asks
   } deriving (Eq, Show)
 
 -- | A client connection (for tests).
@@ -153,6 +158,7 @@ data ClientStart = ClientStart
   , clSpin       :: !Bool           -- ^ the spin bit of every 1-RTT packet: random, drawn by the
                                     --   caller for the connection ID (the spin bit disabled, RFC 9000
                                     --   Section 17.4)
+  , clEntropy    :: !ByteString     -- ^ as 'ncEntropy'
   } deriving (Eq, Show)
 
 ------------------------------------------------------------------------
@@ -240,6 +246,9 @@ newtype StreamId = StreamId Word64
 data Input
   = DatagramArrived !PathInfo !Int                    -- ^ its size, before anything else
   | PacketOpened !PathInfo !Opening !ByteString       -- ^ the plaintext frames
+  | PacketOpenedAt !Time !PathInfo !Opening !ByteString
+                                                      -- ^ a buffered packet, replayed: its arrival time, for its
+                                                      --   ACK's RTT sample and the delay our ACK reports (4a-ii)
   | PacketUndecryptable !PathInfo !Opening
   | PacketDropped !DropReason                         -- ^ counted
   | PacketBuffered !PathInfo !Time !ByteString        -- ^ a 1-RTT packet's octets, still protected, and when it arrived

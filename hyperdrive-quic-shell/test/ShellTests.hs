@@ -9,19 +9,22 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Unsafe as BU
 import Data.Char (isHexDigit, isSpace)
-import Data.List (isInfixOf, isPrefixOf)
+import Control.Monad (replicateM_)
+import Data.List (isInfixOf, isPrefixOf, sort)
 import Data.Maybe (fromJust)
 import Data.Word (Word64, Word8)
 import Foreign.ForeignPtr (mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
-import Hyperdrive.QUIC.Connection (connKeys, connReceived)
+import Hyperdrive.QUIC.Connection (connKeys, connReceived, connRecovery)
+import qualified Hyperdrive.QUIC.Recovery as R
 import Hyperdrive.QUIC.Connection.Types
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Error (TransportError(..), cryptoError)
 import Hyperdrive.QUIC.Frame (Frame(ConnectionClose, Ping), encodeFrames)
 import Hyperdrive.QUIC.Packet (Discard(FixedBitZero), Packet(..), PacketType(Initial), Parsed(..), longHeader, parseDatagram, retryPacket, retryPseudoPacket)
 import Hyperdrive.QUIC.Shell
+import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Time
 import Harness
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, openInPlace, retryIntegrityTag)
@@ -34,7 +37,8 @@ import Test.Tasty.QuickCheck (testProperty)
 shellTests :: String -> TestTree
 shellTests rfc = testGroup "Shell (step 2, parts 3.3b and 3.3c)"
   [ testGroup "RFC 9001 Appendix A, through the shell's unmask and seal"
-    [ testProperty "A.2: the client Initial" (once (a2 rfc))
+    [ testProperty "skipped packet numbers between two shells, from seeded entropy: gaps each way, none acknowledged (step 4, part 4a-ii)" (once skips)
+    , testProperty "A.2: the client Initial" (once (a2 rfc))
     , testProperty "A.3: the server Initial" (once (a3 rfc))
     , testProperty "A.5: ChaCha20-Poly1305, a short header" (once (a5 rfc))
     ]
@@ -174,7 +178,7 @@ acceptFirst sc now dgram = case parseDatagram 8 dgram of
   (_, Parsed p) : _ -> newServer sc now NewConn
     { ncPath = path, ncOurId = (ourId, ResetToken (B.replicate 16 0x55))
     , ncOriginalDcid = ConnectionId (packetDcid p), ncRetryScid = Nothing
-    , ncClientScid = ConnectionId (packetScid p), ncValidated = False, ncSpin = False }
+    , ncClientScid = ConnectionId (packetScid p), ncValidated = False, ncSpin = False, ncEntropy = B.empty }
   other -> fail ("the client's first datagram: " ++ show (take 1 other))
 
 clientStart :: ClientStart
@@ -214,7 +218,7 @@ retries :: Property
 retries = ioProperty $ do
   cc <- clientConfig
   Right (sh, (first : _, _)) <- newClient cc t0 clientStart
-  let ClientStart _ (ConnectionId odcid) (ConnectionId scid) _ _ = clientStart
+  let ClientStart _ (ConnectionId odcid) (ConnectionId scid) _ _ _ = clientStart
       newScid = B.replicate 8 0x44
       token = "a token from the server"
       retryFor dcid = do
@@ -227,6 +231,7 @@ retries = ioProperty $ do
   (_, o1) <- receive sh t0 clientPath wrongId
   (_, o2) <- receive sh t0 clientPath badTag
   (sent, o3) <- receive sh t0 clientPath good
+  c <- shellConn sh
   let tokenOf d = case parseDatagram 8 d of
         (_, Parsed p) : _ -> Just (packetToken p, packetDcid p)
         _ -> Nothing
@@ -235,6 +240,9 @@ retries = ioProperty $ do
     .&&. dropsOf o3 === []
     .&&. counterexample "the first Initial had no token" (tokenOf (snd first) === Just ("", odcid))
     .&&. counterexample "the next carries the token, to the Retry's ID" (map (tokenOf . snd) sent === [Just (token, newScid)])
+    -- a Retry at once (0 ns): the floor's 10 ms, so the PTO is as it was
+    -- (Fable's review of 4a-ii, C1)
+    .&&. counterexample "the initial RTT floored" (R.smoothedRtt (connRecovery c) === R.retryRttFloor)
 
 -- = https://www.rfc-editor.org/rfc/rfc9001#section-5.4.2
 -- # An endpoint MUST discard packets that are not long enough to contain
@@ -245,7 +253,7 @@ tooShort = ioProperty $ do
   Right (sh, _) <- newClient cc t0 clientStart
   -- a short header to our ID, 19 octets from where the packet number
   -- would start
-  let ClientStart _ _ (ConnectionId scid) _ _ = clientStart
+  let ClientStart _ _ (ConnectionId scid) _ _ _ = clientStart
       dgram = B.cons 0x40 scid <> B.replicate 19 0
   (_, outs) <- receive sh t0 clientPath dgram
   c <- shellConn sh
@@ -277,7 +285,7 @@ otherVersion :: Property
 otherVersion = ioProperty $ do
   cc <- clientConfig
   Right (sh, _) <- newClient cc t0 clientStart
-  let ClientStart _ _ (ConnectionId scid) _ _ = clientStart
+  let ClientStart _ _ (ConnectionId scid) _ _ _ = clientStart
       dgram = B.pack [0xc0, 0x6b, 0x33, 0x43, 0xcf, 8] <> scid <> B.pack [8] <> B.replicate 8 0x11 <> B.replicate 50 0
   (sent, outs) <- receive sh t0 clientPath dgram
   c <- shellConn sh
@@ -295,7 +303,7 @@ shortInitial = ioProperty $ do
   cc <- clientConfig
   Right (_, ((_, first) : _, _)) <- newClient cc t0 clientStart
   (sh, _) <- acceptFirst sc t0 first
-  let ClientStart _ (ConnectionId odcid) (ConnectionId scid) _ _ = clientStart
+  let ClientStart _ (ConnectionId odcid) (ConnectionId scid) _ _ _ = clientStart
       ConnectionId sid = ourId
       payload = encodeFrames [Ping] <> B.replicate 40 0
       header = longHeader Initial odcid scid B.empty 2 1 (B.length payload + 16)
@@ -308,3 +316,24 @@ shortInitial = ioProperty $ do
     dropsOf outs === [ShortInitialDatagram]
     .&&. connReceived c === B.length dgram
     .&&. sent === []
+
+-- | With the harness's seeded entropy, 100 PINGs each way: each side's
+-- 1-RTT packet numbers leave gaps (its skips: one in [0, 64), one in
+-- [64, 128), ...), and the link stays clean, so the peer acknowledged
+-- none of them (an ACK of one would close the connection).
+skips :: Property
+skips = ioProperty $ do
+  l <- start defaultSetup
+  flush l
+  replicateM_ 100 $ do
+    inputAt l TheServer Probe
+    inputAt l TheClient Probe
+    flush l
+  rs <- records l
+  ok <- linkOk l
+  let pns e = sort [ n | r <- rs, rFrom r == e, Pkt ApplicationSpace (Just n) _ <- rPkts r ]
+      gaps xs = [ a + 1 | (a, b) <- zip xs (drop 1 xs), b > a + 1 ]
+  pure $ conjoin
+    [ counterexample ("the server's skips: " ++ show (gaps (pns TheServer))) (length (gaps (pns TheServer)) >= 2)
+    , counterexample ("the client's skips: " ++ show (gaps (pns TheClient))) (length (gaps (pns TheClient)) >= 2)
+    , ok ]

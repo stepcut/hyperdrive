@@ -141,7 +141,7 @@ serverSpinning :: Word64 -> Bool -> Bool -> Conn
 serverSpinning idle valid spin =
   fst (feed [Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
                  , TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3) ]]
-            (fst (newConn (settings idle) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid valid spin))))
+            (fst (newConn (settings idle) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid valid spin B.empty))))
 
 settings :: Word64 -> ConnSettings
 settings idle = defaultConnSettings { csParameters = defaultTransportParameters { tpMaxIdleTimeout = idle } }
@@ -174,7 +174,7 @@ client = clientSpinning False
 
 clientSpinning :: Bool -> Conn
 clientSpinning spin = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
-                   (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost" spin))))
+                   (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost" spin B.empty))))
 
 -- | A client with TLS complete, not yet confirmed.
 clientComplete :: Conn
@@ -296,7 +296,7 @@ longPhrase =
       early = fst (feed [Tls [TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)]] serverHs)
       (_, unconfirmed) = feed [Shutdown 0x100 long] early
       converted = ConnectionClose 0x0c (Just 0) B.empty
-      fresh = fst (newConn (settings 0) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False))
+      fresh = fst (newConn (settings 0) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False B.empty))
       (_, noKeys) = feed [Shutdown 0x100 long] fresh
   in conjoin
        [ sealed confirmed === [(KeyId 6, [ConnectionClose 0x100 Nothing cut])]
@@ -376,7 +376,7 @@ granularity :: Property
 granularity =
   let s = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
                     (fst (newConn defaultConnSettings { csInitialRtt = Duration 0 } t0
-                                  (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False))))
+                                  (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False B.empty))))
   in [ t | ClosingUntil t <- snd (feed [Shutdown 0 B.empty] s) ] === [at 3]
 
 closeOnce :: Property
@@ -502,7 +502,7 @@ serverDrainsEarly :: Property
 serverDrainsEarly =
   let -- Initial keys only, so CRYPTO at the Initial level is TLS's to read
       initialOnly = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
-                              (fst (newConn (settings 30000) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid False False))))
+                              (fst (newConn (settings 30000) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid False False B.empty))))
       (c, outs) = feed [opened InitialSpace 0 [Crypto 0 "x", ConnectionClose 0x0a (Just 0) "no"]] initialOnly
       -- and the same CRYPTO alone is given to TLS: the close is what
       -- stops it above
@@ -615,7 +615,7 @@ notProcessed =
 idleHandshake :: Property
 idleHandshake =
   let c0 = either error fst (newClient defaultConnSettings { csParameters = defaultTransportParameters { tpMaxIdleTimeout = 4000 } }
-                                       t0 (ClientStart path original clientScid "localhost" False))
+                                       t0 (ClientStart path original clientScid "localhost" False B.empty))
       (c, outs) = feedAt (at 10) [Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
                                      , TlsSend InitialSpace (B.replicate 300 1) ]] c0
       (c', outs') = feedAt (at 4010) [Timeout] c
@@ -747,7 +747,7 @@ handshakeClientEnded =
 -- | Created at t0, its first step at 0.5 s: still ended at 10 s.
 handshakeCreation :: Property
 handshakeCreation =
-  let c0 = fst (newConn (settings 30000) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False))
+  let c0 = fst (newConn (settings 30000) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False B.empty))
       (s, _) = feedAt (at 500) [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]] c0
       (still, _) = feedAt (at 9999) [Timeout] s
       (c, outs) = feedAt (at 10000) [Timeout] s
@@ -779,7 +779,7 @@ handshakeEarlier = conjoin
 handshakeSettings :: Property
 handshakeSettings =
   let none = (settings 30000) { csHandshakeTimeout = Nothing }
-      start st = fst (newConn st t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False))
+      start st = fst (newConn st t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False B.empty))
       (c, _) = feedAt (at 10000) [Timeout] (start none)
       (_, idle) = feedAt (at 30000) [Timeout] (start none)
       (_, now) = feedAt t0 [Timeout] (start (settings 30000) { csHandshakeTimeout = Just (milliseconds 0) })

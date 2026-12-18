@@ -405,8 +405,8 @@ why: the sample is 16 octets, 4 past the packet number's start (RFC 9001 Section
 file: src/Hyperdrive/QUIC/Space.hs
 
 why: the largest acknowledged grows with each ACK
-- , spLargestAcked = largest' } )
-+ , spLargestAcked = spLargestAcked sp } )
+- , spLargestAcked = largest'
++ , spLargestAcked = spLargestAcked sp
 
 why: the largest acknowledged only grows: an ACK of lower packets leaves it
 - largest' = Just $! maybe largest (max largest) (spLargestAcked sp)
@@ -477,8 +477,8 @@ why: an ACK of the largest packet sent is fine; one above it is not
 + _ | largest > spNext sp -> Left (AcknowledgedUnsent largest)
 
 why: a range includes its lowest packet number
-- let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (< lo)
-+ let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (<= lo)
+- inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (< lo)
++ inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (<= lo)
 
 why: acknowledged packets are forgotten, so a second ACK does not return them
 - , sp { spSent = spSent sp `M.difference` acked
@@ -871,16 +871,16 @@ why: datagram octets are counted for the amplification limit (RFC 9000 Section 8
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: after a Retry the ClientHello goes again from offset 0 (RFC 9000 Section 17.2.5.3)
-- , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (spaceOf InitialSpace c')) (cSpaces c') }
-+ }
+- , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (S.forgetSent (spaceOf InitialSpace c'))) (cSpaces c')
++ , cSpaces = S.withSpace InitialSpace (S.forgetSent (spaceOf InitialSpace c')) (cSpaces c')
 
 why: a client keeps the ClientHello it sent, for a Retry (review E5)
 - in if cRole c' == Client && lvl == InitialSpace then c'' { cClientHello = cClientHello c'' <> d } else c''
 + in c''
 
 why: a step that asks TLS sends nothing (review E4)
-- when (cState c1 < Closing && not (any asksTls outs)) (send now)
-+ when (cState c1 < Closing) (send now)
+- when (cState c1 < Closing && not (any asksTls outs) && (not (receiving input) || cProbes c1 == 0)) (send now)
++ when (cState c1 < Closing && (not (receiving input) || cProbes c1 == 0)) (send now)
 
 why: the 1-RTT ACK timer is announced
 - S.AckAt t | t > now, ApplicationSpace `notElem` cDiscarded c -> Just t
@@ -1387,8 +1387,8 @@ why: a packet in the step at the deadline processed (the timers are checked firs
 +       if False then when (isPacket input) (emit (Dropped AfterClose)) else do
 
 why: the Deadline output without the handshake's deadline (part 5)
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c)]
-+ | otherwise = [ackAt, idleAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c)]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
++ | otherwise = [ackAt, idleAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
 
 why: a client's CONNECTION_CLOSE in an Initial dropped as forgeable (part 5, question 4: acted on, as every surveyed server does)
 -       Left (PeerClosed reason) -> enterDraining reason
@@ -1503,8 +1503,8 @@ why: a second update does not re-arm the previous keys' timer (part 6 review 7)
 + , cPreviousUntil = Just (fromMaybe (addDuration now (threePto c')) (cPreviousUntil c'))
 
 why: the previous keys' timer not in the Deadline (part 6)
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c)]
-+ | otherwise = [ackAt, idleAt c, handshakeAt c, fst <$> R.lossTimer (cRecovery c)]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
++ | otherwise = [ackAt, idleAt c, handshakeAt c, fst <$> R.lossTimer (cRecovery c), probesAt]
 
 why: the peer's update leaves the acknowledgement of our previous generation standing (part 6)
 - , cPhaseAcked = if K.writeGeneration keys' /= K.writeGeneration (cKeys c') then Nothing else cPhaseAcked c' }
@@ -1549,8 +1549,8 @@ why: the confidentiality limit by default AES-GCM's 2^23 (RFC 9001 Section 6.6; 
 + , csConfidentialityLimit = 2 ^ (24 :: Int)
 
 why: the integrity limit by default ChaCha20-Poly1305's 2^36 (RFC 9001 Section 6.6; part 6 question 1)
-- , csIntegrityLimit = 2 ^ (36 :: Int) }
-+ , csIntegrityLimit = 2 ^ (52 :: Int) }
+- , csIntegrityLimit = 2 ^ (36 :: Int)
++ , csIntegrityLimit = 2 ^ (52 :: Int)
 
 # Step 3, part 3a: receiving on streams (StreamTests, ConnectionTests' "streams: receiving")
 
@@ -2540,12 +2540,12 @@ why: an ACK that newly acknowledges nothing does nothing more (A.7)
 + if False then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r) else do
 
 why: a sample only when the largest acknowledged is newly acknowledged (RFC 9002 Section 5.1)
-- p : _ | sentNumber p == largest, any sentAckEliciting newly -> updateRtt ctx now (since now (sentAt p)) delay r
-+ p : _ | any sentAckEliciting newly -> updateRtt ctx now (since now (sentAt p)) delay r
+- p : _ | sentNumber p == largest, any sentAckEliciting newly, sentAt p <= now
++ p : _ | any sentAckEliciting newly, sentAt p <= now
 
 why: a sample only when a newly acknowledged packet was ack-eliciting (RFC 9002 Section 5.1)
-- p : _ | sentNumber p == largest, any sentAckEliciting newly -> updateRtt ctx now (since now (sentAt p)) delay r
-+ p : _ | sentNumber p == largest -> updateRtt ctx now (since now (sentAt p)) delay r
+- p : _ | sentNumber p == largest, any sentAckEliciting newly, sentAt p <= now
++ p : _ | sentNumber p == largest, sentAt p <= now
 
 why: a client unsure of its validation keeps its PTO backoff (RFC 9002 Section 6.2.1)
 - r3 = if ctxPeerValidated ctx then r2 { rPtoCount = 0 } else r2
@@ -2746,8 +2746,8 @@ why: a lost ack-eliciting packet is no longer ack-eliciting in flight
 + , spElicitingInFlight = spElicitingInFlight sp }
 
 why: a lost record's lifetime ends exactly at its end
-- pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life > now) (spLost sp) }
-+ pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life >= now) (spLost sp) }
+- pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life > now) (spLost sp)
++ pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life >= now) (spLost sp)
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -2776,8 +2776,8 @@ why: an Initial probe is padded to 1200 (RFC 9000 Section 14.1)
 + | lvl == InitialSpace = 600
 
 why: loss detection's timer fires
-- | st < Closing -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
-+ | False -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
+- | st < Closing, cProbes c == 0 -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
++ | False, cProbes c == 0 -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
 
 why: two probe datagrams on a PTO (RFC 9002 Section 6.2.4)
 - R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = lvls })
@@ -2792,8 +2792,8 @@ why: a datagram can unblock a server (A.6)
 + when False $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
 
 why: loss detection's timer is among the deadlines
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c)]
-+ | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
++ | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, probesAt]
 
 why: discarding keys resets loss recovery's timer (A.11)
 - modify (\c' -> c' { cRecovery = R.onSpaceDiscarded (recoveryContext c') (cNow c') lvl (cSpaces c') (cRecovery c')
@@ -2816,16 +2816,16 @@ why: a probe's packet is ack-eliciting (RFC 9002 Section 6.2.4)
 + probePing = B.empty
 
 why: a server's Initial probe only when it can be padded (RFC 9000 Section 14.1)
-- probe = probing && cryptoAllowed
-+ probe = probing
+- probe = (probing && cryptoAllowed) || (lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
++ probe = probing || (lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
 
 why: the ACK Delay is scaled by the peer's ack_delay_exponent (RFC 9000 Section 19.3)
 - scale = maybe 3 tpAckDelayExponent (cPeerParams c0)
 + scale = maybe 3 (const 3) (cPeerParams c0)
 
 why: the ACK Delay reaches the RTT estimate (RFC 9002 Section 5.3)
-- in case R.onAckReceived (recoveryContext c0) (cNow c0) lvl largest (R.decodeAckDelay scale delay) ranges
-+ in case R.onAckReceived (recoveryContext c0) (cNow c0) lvl largest (Duration 0) ranges
+- in case R.onAckReceived (recoveryContext c0) arrival lvl largest (R.decodeAckDelay scale delay) ranges
++ in case R.onAckReceived (recoveryContext c0) arrival lvl largest (Duration 0) ranges
 
 why: a probe at a lower level leaves room for the higher levels' (Fable's review of 4a-i, C2)
 - let reserve = sum [ probeSize c' l | l <- probe, l > lvl, isJust (K.writeKey l (cKeys c')), l `notElem` cDiscarded c' ]
@@ -2836,3 +2836,159 @@ file: src/Hyperdrive/QUIC/Recovery.hs
 why: the timer's time is forced, or it holds the connection while draining (Fable's review of 4a-i, C1)
 - armed t m = t `seq` m `seq` r { rTimer = Just (t, m), rBlocked = False }
 + armed t m = m `seq` r { rTimer = Just (t, m), rBlocked = False }
+
+# Step 4, part 4a-ii: skipped numbers, the PING with ACKs, Retry, replays (2026-12-17)
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: the number due is skipped, not the one after (RFC 9000 Section 21.4)
+- skipDue sp = maybe False (<= spNext sp) (spSkipAt sp)
++ skipDue sp = maybe False (< spNext sp) (spSkipAt sp)
+
+why: a skipped number is remembered, or its ACK goes unnoticed
+- in pn `seq` sp { spNext = pn + 1, spSkipped = M.insert pn now (spSkipped sp), spSkipAt = Nothing
++ in pn `seq` sp { spNext = pn + 1, spSkipped = spSkipped sp, spSkipAt = Nothing
+
+why: each skip draws the next from the next range, exponentially rarer (quinn's spacing)
+- , spSkipRange = (hi, if hi > maxBound `div` 2 then maxBound else 2 * hi) }
++ , spSkipRange = spSkipRange sp }
+
+why: a skip drawn late is drawn from the next number on
+- lo' = max lo (spNext sp)
++ lo' = lo
+
+why: a skip is drawn within its range
+- at = lo' + r `mod` max 1 (hi - lo')
++ at = lo' + r
+
+why: an ACK of a skipped number is refused (RFC 9000 Section 21.4)
+- _ | (pn, _) : _ <- [ k | r <- ranges, k <- M.toList (inRange r (spSkipped sp)) ] -> Left (AcknowledgedSkipped pn)
++ _ | False, (pn, _) : _ <- [ k | r <- ranges, k <- M.toList (inRange r (spSkipped sp)) ] -> Left (AcknowledgedSkipped pn)
+
+why: a skipped number an ACK passes is forgotten (step 4, R C7)
+- , spSkipped = M.dropWhileAntitone (< largest) (spSkipped sp) } )
++ , spSkipped = spSkipped sp } )
+
+why: a skipped number is kept for its lifetime only
+- , spSkipped = M.filter (\t -> addDuration t life > now) (spSkipped sp) }
++ , spSkipped = spSkipped sp }
+
+why: a Retry forgets the bytes in flight with the records (RFC 9002 Section 6.3)
+- forgetSent sp = sp { spSent = M.empty, spLost = M.empty, spForgettable = Set.empty, spInFlight = 0, spElicitingInFlight = 0 }
++ forgetSent sp = sp { spSent = M.empty, spLost = M.empty, spForgettable = Set.empty, spElicitingInFlight = 0 }
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: no skip drawn from fewer than 64 bits (F11)
+- | B.length (cEntropy c) < 8 = c
++ | B.length (cEntropy c) < 0 = c
+
+why: skipping can be turned off for tests
+- | not (csSkipPacketNumbers (cSettings c)) = c
++ | False = c
+
+why: the entropy asked for is what is missing, not the whole
+- | csSkipPacketNumbers (cSettings c) && cState c < Closing = max 0 (entropyKept - B.length (cEntropy c))
++ | csSkipPacketNumbers (cSettings c) && cState c < Closing = entropyKept
+
+why: none asked for with skipping off
+- | csSkipPacketNumbers (cSettings c) && cState c < Closing = max 0 (entropyKept - B.length (cEntropy c))
++ | cState c < Closing = max 0 (entropyKept - B.length (cEntropy c))
+
+why: the number due is skipped when a 1-RTT packet is numbered
+- skipping = lvl == ApplicationSpace && S.skipDue sp0
++ skipping = False
+
+why: the next skip is drawn once one is taken
+- when skipping (modify drawSkip)
++ when False (modify drawSkip)
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: no RTT sample from a packet sent after the ACK arrived (Fable's review of 4a-ii, C2)
+- p : _ | sentNumber p == largest, any sentAckEliciting newly, sentAt p <= now
++ p : _ | sentNumber p == largest, any sentAckEliciting newly
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: a skip drawn after its range is passed is drawn in the first range not passed
+- (lo, hi) = case dropWhile (\(_, h) -> h <= spNext sp && h < maxBound) ranges of
++ (lo, hi) = case ranges of
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: entropy given is used at once for the skip
+- addEntropy bs c = drawSkip c { cEntropy = cEntropy c <> B.copy bs }
++ addEntropy bs c = c { cEntropy = cEntropy c <> B.copy bs }
+
+why: the 20th ACK-only packet carries a PING, not the 21st (decided 2026-12-17)
+- probe = (probing && cryptoAllowed) || (lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
++ probe = (probing && cryptoAllowed) || (lvl == ApplicationSpace && cAckOnlyRun c > maxAckOnly && ackDue now c lvl)
+
+why: quic-go's 19
+- maxAckOnly = 19
++ maxAckOnly = 20
+
+why: the count starts again after an ack-eliciting packet
+- , cAckOnlyRun = if lvl /= ApplicationSpace then cAckOnlyRun c' else if eliciting then 0 else cAckOnlyRun c' + 1
++ , cAckOnlyRun = if lvl /= ApplicationSpace then cAckOnlyRun c' else cAckOnlyRun c' + 1
+
+why: a Retry resets loss recovery (RFC 9002 Section 6.3)
+- , cRecovery = R.newRecovery rtt, cProbes = 0, cProbeSpaces = [] }
++ , cRecovery = cRecovery c', cProbes = 0, cProbeSpaces = [] }
+
+why: the round trip is from the first Initial, not the latest (RFC 9002 Section 6.3)
+- ts -> max R.retryRttFloor (since (cNow c) (minimum ts))
++ ts -> max R.retryRttFloor (since (cNow c) (maximum ts))
+
+why: probes owed are dropped with the Retry
+- , cRecovery = R.newRecovery rtt, cProbes = 0, cProbeSpaces = [] }
++ , cRecovery = R.newRecovery rtt, cProbeSpaces = [] }
+
+why: the Retry's round trip replaces the initial RTT (decided by the user, R E1)
+- ts -> max R.retryRttFloor (since (cNow c) (minimum ts))
++ ts -> csInitialRtt (cSettings c)
+
+why: a Retry forgets the Initial packets' records (RFC 9002 Section 6.3)
+- , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (S.forgetSent (spaceOf InitialSpace c'))) (cSpaces c')
++ , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (spaceOf InitialSpace c')) (cSpaces c')
+
+why: a replayed packet arrived when it arrived (decided 2026-12-17)
+- PacketOpenedAt arrival path op payload -> packetIn arrival path op payload
++ PacketOpenedAt _ path op payload -> packetIn now path op payload
+
+why: our ACK's delay counts the wait for keys (RFC 9000 Section 13.2.5)
+- case S.receivePacket arrival (opNumber op) (any S.isAckEliciting frames) (spaceOf lvl c) of
++ case S.receivePacket now (opNumber op) (any S.isAckEliciting frames) (spaceOf lvl c) of
+
+why: an ACK's RTT sample is from when it arrived (F16)
+- in case R.onAckReceived (recoveryContext c0) arrival lvl largest
++ in case R.onAckReceived (recoveryContext c0) (cNow c0) lvl largest
+
+why: while a datagram is taken in, probes owed wait for the Timeout (found by the interop runs)
+- when (cState c1 < Closing && not (any asksTls outs) && (not (receiving input) || cProbes c1 == 0)) (send now)
++ when (cState c1 < Closing && not (any asksTls outs)) (send now)
+
+why: other inputs send the probes owed at once
+- when (cState c1 < Closing && not (any asksTls outs) && (not (receiving input) || cProbes c1 == 0)) (send now)
++ when (cState c1 < Closing && not (any asksTls outs) && cProbes c1 == 0) (send now)
+
+why: probes owed make the Deadline now
+- probesAt = if cProbes c > 0 then Just now else Nothing
++ probesAt = Nothing
+
+why: a PTO whose probes are owed does not fire again
+- | st < Closing, cProbes c == 0 -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
++ | st < Closing -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: the Retry's round trip is floored (decided by the user, C1)
+- ts -> max R.retryRttFloor (since (cNow c) (minimum ts))
++ ts -> since (cNow c) (minimum ts)
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: the floor is 10 ms (decided by the user, C1)
+- retryRttFloor = milliseconds 10
++ retryRttFloor = milliseconds 1

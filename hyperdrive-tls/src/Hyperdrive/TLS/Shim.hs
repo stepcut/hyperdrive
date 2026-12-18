@@ -59,6 +59,7 @@ module Hyperdrive.TLS.Shim
   , quicProtectHeader
   , quicInitialSecrets
   , quicRetryTag
+  , randBytes
   , quicKeysSecret
   , quicKeysExport
   ) where
@@ -172,6 +173,11 @@ foreign import capi unsafe "hd_quic.h hd_quic_initial_secrets"
   quicInitialSecrets :: Ptr Word8 -> CSize -> Ptr Word8 -> Ptr Word8 -> IO CInt
 foreign import capi unsafe "hd_quic.h hd_quic_retry_tag"
   quicRetryTag :: Ptr Word8 -> CSize -> Ptr Word8 -> IO CInt
+
+-- | AWS-LC's generator: random octets, for the QUIC core's entropy (step
+-- 4, part 4a-ii). Returns 1; AWS-LC aborts rather than fail.
+foreign import capi unsafe "openssl/rand.h RAND_bytes"
+  randBytes :: Ptr Word8 -> CSize -> IO CInt
 foreign import capi unsafe "hd_quic.h hd_quic_keys_secret"
   quicKeysSecret :: Ptr PacketKeys -> Ptr Word8 -> IO CSize
 foreign import capi unsafe "hd_quic.h hd_quic_keys_export"

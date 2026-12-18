@@ -167,7 +167,7 @@ token :: ResetToken
 token = ResetToken (B.replicate 16 0x55)
 
 newConnInfo :: NewConn
-newConnInfo = NewConn path (ours, token) original Nothing clientScid False False
+newConnInfo = NewConn path (ours, token) original Nothing clientScid False False B.empty
 
 feed :: [Input] -> Conn -> (Conn, [Output])
 feed ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t0 i c in (c', outs ++ o)) (c0, []) ins
@@ -183,7 +183,7 @@ serverHs = fst (feed [Tls [TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys Hands
 
 client :: Conn
 client = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
-                   (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost" False))))
+                   (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost" False B.empty))))
 
 packet :: PacketType -> ConnectionId -> ConnectionId -> ByteString -> Packet
 packet ty dcid scid tok = Packet ty (bytesOf dcid) (if ty == OneRtt then B.empty else bytesOf scid) tok 0 0
@@ -247,11 +247,11 @@ serverStart = conjoin
 -- # This Destination Connection ID MUST be at least 8 bytes in length.
 clientStart :: Property
 clientStart = conjoin
-  [ fmap snd (newClient defaultConnSettings t0 (ClientStart path original clientScid "x" False))
+  [ fmap snd (newClient defaultConnSettings t0 (ClientStart path original clientScid "x" False B.empty))
       === Right [InitialKeys original, TlsProvide InitialSpace B.empty]
-  , either (const True) (const False) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 7 1)) clientScid "x" False))
+  , either (const True) (const False) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 7 1)) clientScid "x" False B.empty))
       === True
-  , either (const False) (const True) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 8 1)) clientScid "x" False))
+  , either (const False) (const True) (newClient defaultConnSettings t0 (ClientStart path (ConnectionId (B.replicate 8 1)) clientScid "x" False B.empty))
       === True ]
 
 -- | The core's defaults, each written out: a change to one is a change
@@ -271,7 +271,8 @@ settingsDefaults = defaultConnSettings === ConnSettings
   , csInitialRtt = milliseconds 333                                          -- RFC 9002 Section 6.2.2
   , csHandshakeTimeout = Just (milliseconds 10000)                           -- T4, part 5
   , csConfidentialityLimit = 8388608                                         -- 2^23: RFC 9001 Section 6.6, AES-GCM
-  , csIntegrityLimit = 68719476736 }                                         -- 2^36: ChaCha20-Poly1305
+  , csIntegrityLimit = 68719476736                                           -- 2^36: ChaCha20-Poly1305
+  , csSkipPacketNumbers = True }                                             -- step 4, part 4a-ii
 
 ourParameters :: Property
 ourParameters =
@@ -1389,7 +1390,7 @@ clientOf settings f = feed
   , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
         , TlsDone hq (serverLimits f) ] ]
   (fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
-             (either error fst (newClient settings t0 (ClientStart path original clientScid "localhost" False)))))
+             (either error fst (newClient settings t0 (ClientStart path original clientScid "localhost" False B.empty)))))
 
 clientWith :: (TransportParameters -> TransportParameters) -> Conn
 clientWith = fst . clientOf defaultConnSettings

@@ -27,6 +27,7 @@ module Hyperdrive.QUIC.Shell
   ( -- * Configuration
     ShellConfig
   , newShellConfig
+  , withEntropySource
     -- * Connections
   , Shell
   , Sent
@@ -56,7 +57,7 @@ import qualified Data.ByteString.Internal as BI
 import qualified Data.ByteString.Unsafe as BU
 import Data.IORef
 import qualified Data.IntMap.Strict as IM
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64, Word8)
 import Foreign.ForeignPtr (ForeignPtr, mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Marshal.Alloc (allocaBytes)
@@ -86,12 +87,19 @@ import qualified Hyperdrive.TLS.QUIC as Q
 data ShellConfig = ShellConfig
   { scTls      :: !Config
   , scSettings :: !ConnSettings
+  , scEntropy  :: !(Int -> IO ByteString)   -- ^ random octets for the core ('entropyWanted'): AWS-LC's
+                                            --   generator; the tests give a seeded sequence (4a-ii)
   }
 
 -- | QUIC over TLS 1.3 only, with the core's ALPN list.
 newShellConfig :: ConfigSettings -> ConnSettings -> IO (Either TLSError ShellConfig)
-newShellConfig tcs cs = fmap (\c -> ShellConfig c cs) <$>
+newShellConfig tcs cs = fmap (\c -> ShellConfig c cs Q.randomBytes) <$>
   T.newConfig tcs { csQuic = True, csVersions = (TLS13, TLS13), csALPN = csAlpn cs }
+
+-- | The configuration with another source of random octets: for tests,
+-- which give a seeded sequence.
+withEntropySource :: (Int -> IO ByteString) -> ShellConfig -> ShellConfig
+withEntropySource f sc = sc { scEntropy = f }
 
 ------------------------------------------------------------------------
 -- State
@@ -114,6 +122,7 @@ data St = St
   , stOutputs   :: ![Output]                   -- ^ for the caller, newest first
   , stWiped     :: !(Maybe Bool)               -- ^ whether TLS's secrets were all wiped when it was freed
   , stClose     :: !(Maybe ByteString)         -- ^ our CONNECTION_CLOSE, sealed once, sent on each 'SendClose'
+  , stEntropy   :: !(Int -> IO ByteString)     -- ^ the configuration's 'scEntropy'
   }
 
 -- | What an entry point gives back: the datagrams to send, in order,
@@ -138,13 +147,13 @@ recvStart, sendStart :: Int
 recvStart = 1500
 sendStart = 1500
 
-newSt :: Conn -> Session -> IO St
-newSt c s = do
+newSt :: (Int -> IO ByteString) -> Conn -> Session -> IO St
+newSt entropy c s = do
   r <- mallocForeignPtrBytes recvStart
   w <- mallocForeignPtrBytes sendStart
   pure St { stConn = c, stTls = Just s, stTlsDone = False, stKeys = IM.empty, stNextKey = 1
           , stRecv = r, stRecvCap = recvStart, stSend = w, stSendCap = sendStart
-          , stReplays = [], stOut = [], stOutputs = [], stWiped = Nothing, stClose = Nothing }
+          , stReplays = [], stOut = [], stOutputs = [], stWiped = Nothing, stClose = Nothing, stEntropy = entropy }
 
 ------------------------------------------------------------------------
 -- Entry points
@@ -154,7 +163,7 @@ newServer :: ShellConfig -> Time -> NewConn -> IO (Shell, Sent)
 newServer sc now nc = do
   let (c, outs) = C.newConn (scSettings sc) now nc
   sess <- T.newSession (scTls sc) Nothing 65536
-  start sess c now outs
+  start (scEntropy sc) sess c now outs
 
 -- | A client connection (for tests), with the server's name for SNI.
 newClient :: ShellConfig -> Time -> ClientStart -> IO (Either String (Shell, Sent))
@@ -162,20 +171,20 @@ newClient sc now cs = case C.newClient (scSettings sc) now cs of
   Left e -> pure (Left e)
   Right (c, outs) -> do
     sess <- T.newSession (scTls sc) (Just (clServerName cs)) 65536
-    Right <$> start sess c now outs
+    Right <$> start (scEntropy sc) sess c now outs
 
 -- our transport parameters go to TLS before its first step (part 3
 -- review G2)
-start :: Session -> Conn -> Time -> [Output] -> IO (Shell, Sent)
-start sess c now outs = do
+start :: (Int -> IO ByteString) -> Session -> Conn -> Time -> [Output] -> IO (Shell, Sent)
+start entropy sess c now outs = do
   T.quicSetTransportParams sess (C.ourTransportParameters c) >>= either (bug . ("transport parameters: " ++) . show) pure
-  sh <- Shell <$> (newSt c sess >>= newIORef)
-  sent <- entry sh (handle now outs)
+  sh <- Shell <$> (newSt entropy c sess >>= newIORef)
+  sent <- entry sh now (handle now outs)
   pure (sh, sent)
 
 -- | A datagram received on the connection's path.
 receive :: Shell -> Time -> PathInfo -> ByteString -> IO Sent
-receive sh now path dgram = entry sh $ \st -> do
+receive sh now path dgram = entry sh now $ \st -> do
   st1 <- stepCore now (DatagramArrived path (B.length dgram)) st
   st2 <- intoBuffer dgram st1
   withForeignPtr (stRecv st2) $ \buf -> do
@@ -192,7 +201,7 @@ receive sh now path dgram = entry sh $ \st -> do
 
 -- | Any other input: 'Timeout', 'Shutdown'.
 input :: Shell -> Time -> Input -> IO Sent
-input sh now i = entry sh (stepCore now i)
+input sh now i = entry sh now (stepCore now i)
 
 -- | Frees TLS and every key still held. The shell must not be used after.
 closeShell :: Shell -> IO ()
@@ -201,12 +210,22 @@ closeShell (Shell ref) = readIORef ref >>= freeAll >>= writeIORef ref
 -- the state threaded through one call; replays drained at the end;
 -- on an exception, TLS and every key freed before it goes on (part 3.3
 -- review S4)
-entry :: Shell -> (St -> IO St) -> IO Sent
-entry (Shell ref) act = do
+--
+-- The core's entropy is topped up first, so no step waits for it (step
+-- 4, part 4a-ii).
+entry :: Shell -> Time -> (St -> IO St) -> IO Sent
+entry (Shell ref) now act = do
   st0 <- readIORef ref
-  st1 <- (act st0 { stOut = [], stOutputs = [] } >>= drainReplays) `onException` (freeAll st0 >>= writeIORef ref)
+  st1 <- (topUp now st0 { stOut = [], stOutputs = [] } >>= act >>= drainReplays now) `onException` (freeAll st0 >>= writeIORef ref)
   writeIORef ref st1
   pure (reverse (stOut st1), reverse (stOutputs st1))
+
+-- | The random octets the core asks for, given before the step (not as
+-- a step: see 'C.addEntropy').
+topUp :: Time -> St -> IO St
+topUp _ st = case C.entropyWanted (stConn st) of
+  n | n > 0 -> stEntropy st n >>= \bs -> pure st { stConn = C.addEntropy bs (stConn st) }
+  _ -> pure st
 
 freeAll :: St -> IO St
 freeAll st = do
@@ -392,17 +411,18 @@ walk now path buf bs firstDcid = go
       VersionNegotiationReceived -> stepCore now (PacketDropped UnknownVersion) st
       Parsed p
         | packetType p == Retry -> retryPacket now buf bs i p st
-        | otherwise -> admitted now path buf (B.length bs) i firstDcid p st
+        | otherwise -> admitted now Nothing path buf (B.length bs) i firstDcid p st
 
--- | One packet, admitted by the core or not, then opened.
-admitted :: Time -> PathInfo -> Ptr Word8 -> Int -> Int -> ByteString -> Packet -> St -> IO St
-admitted now path buf size i firstDcid p st =
+-- | One packet, admitted by the core or not, then opened; a buffered
+-- one replayed with its arrival time (step 4, part 4a-ii).
+admitted :: Time -> Maybe Time -> PathInfo -> Ptr Word8 -> Int -> Int -> ByteString -> Packet -> St -> IO St
+admitted now arrival path buf size i firstDcid p st =
   case C.admitPacket (stConn st) size firstDcid p of
     Refuse r -> stepCore now (PacketDropped r) st
     -- a copy, still protected, taken before anything is unmasked
     Buffer -> do
       copy <- B.packCStringLen (castPtr (buf `plusPtr` i), packetEnd p - i)
-      stepCore now (PacketBuffered path now copy) st
+      stepCore now (PacketBuffered path (fromMaybe now arrival) copy) st
     Unmask k -> do
       maskKeys <- keyOf k st
       let len = packetEnd p - i
@@ -423,7 +443,8 @@ admitted now path buf size i firstDcid p st =
                 -- copies of what the core keeps (review C2)
                 plain <- B.packCStringLen (castPtr (buf `plusPtr` (i + hdrLen)), n)
                 let ConnectionId scid = opScid op
-                stepCore now (PacketOpened path op { opScid = ConnectionId (B.copy scid) } plain) st
+                    op' = op { opScid = ConnectionId (B.copy scid) }
+                stepCore now (maybe (PacketOpened path op' plain) (\t -> PacketOpenedAt t path op' plain) arrival) st
 
 -- | A Retry: for us (part 3.3 review G3), its integrity tag right (RFC
 -- 9001 Section 5.8), then to the core, which decides whether to act on
@@ -448,9 +469,10 @@ retryPacket now _ bs i p st = do
 
 -- | Buffered 1-RTT packets, once the datagram that freed them is done:
 -- each copied into the receive buffer, as a datagram of its own but
--- not counted again (part 3 review C1), at the time it arrived.
-drainReplays :: St -> IO St
-drainReplays st = case stReplays st of
+-- not counted again (part 3 review C1), stepped now with the time it
+-- arrived (step 4, part 4a-ii).
+drainReplays :: Time -> St -> IO St
+drainReplays now st = case stReplays st of
   [] -> pure st
   ((path, t, bs) : rest) -> do
     st1 <- intoBuffer bs st { stReplays = rest }
@@ -458,9 +480,9 @@ drainReplays st = case stReplays st of
       view <- BU.unsafePackCStringLen (castPtr buf, B.length bs)
       let shortLen = let ConnectionId ours = C.connOurId (stConn st1) in B.length ours
       case parsePacket shortLen view 0 of
-        Parsed p -> admitted t path buf (B.length bs) 0 (packetDcid p) p st1
+        Parsed p -> admitted now (Just t) path buf (B.length bs) 0 (packetDcid p) p st1
         _ -> bug "a buffered packet no longer parses"
-    drainReplays st2
+    drainReplays now st2
 
 ------------------------------------------------------------------------
 -- Header protection and sealing, alone (tested against RFC 9001

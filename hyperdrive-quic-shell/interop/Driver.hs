@@ -432,7 +432,7 @@ runServerWith opts name sc startIt stop = do
     (sh, sent) <- newServer sc now NewConn
       { ncPath = path, ncOurId = (ConnectionId ours, ResetToken token)
       , ncOriginalDcid = ConnectionId (packetDcid p0), ncRetryScid = Nothing
-      , ncClientScid = ConnectionId (packetScid p0), ncValidated = False, ncSpin = spin }
+      , ncClientScid = ConnectionId (packetScid p0), ncValidated = False, ncSpin = spin, ncEntropy = B.empty }
     writeIORef (rShell r) (Just sh)
     entryPoint r now sent)
 
@@ -454,7 +454,7 @@ runClientWith opts name cc startIt stop = do
   spin <- randomBit
   writeIORef (rInitial r) . Just =<< initialKeys dcid
   now <- now'
-  res <- newClient cc now (ClientStart path (ConnectionId dcid) (ConnectionId scid) "localhost" spin)
+  res <- newClient cc now (ClientStart path (ConnectionId dcid) (ConnectionId scid) "localhost" spin B.empty)
   case res of
     Left e -> fail e
     Right (sh, sent) -> do

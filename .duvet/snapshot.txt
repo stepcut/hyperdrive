@@ -1633,12 +1633,17 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    A receiver SHOULD include an ACK Range containing the largest
     TEXT[!SHOULD]:    received packet number in every ACK frame.
 
+  SECTION: [Limiting Ranges by Tracking ACK Frames](#section-13.2.4)
+    TEXT[implementation,test]: In such a case, a receiver could
+    TEXT[implementation,test]:    send a PING or other small ack-eliciting frame occasionally, such as
+    TEXT[implementation,test]:    once per round trip, to elicit an ACK from the peer.
+
   SECTION: [Measuring and Reporting Host Delay](#section-13.2.5)
     TEXT[!MUST]: An endpoint MUST NOT include delays that it
     TEXT[!MUST]:    does not control when populating the ACK Delay field in an ACK frame.
-    TEXT[!SHOULD]:    However, endpoints SHOULD include buffering delays caused by
-    TEXT[!SHOULD]:    unavailability of decryption keys, since these delays can be large
-    TEXT[!SHOULD]:    and are likely to be non-repeating.
+    TEXT[!SHOULD,implementation]:    However, endpoints SHOULD include buffering delays caused by
+    TEXT[!SHOULD,implementation]:    unavailability of decryption keys, since these delays can be large
+    TEXT[!SHOULD,implementation]:    and are likely to be non-repeating.
     TEXT[!SHOULD]:    When the measured acknowledgment delay is larger than its
     TEXT[!SHOULD]:    max_ack_delay, an endpoint SHOULD report the measured delay.
 
@@ -2227,8 +2232,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    usage and lifetime of address validation tokens; see Section 8.1.3.
 
   SECTION: [Optimistic ACK Attack](#section-21.4)
-    TEXT[!MAY]: An endpoint MAY skip packet numbers when sending
-    TEXT[!MAY]:    packets to detect this behavior.
+    TEXT[!MAY,implementation,test]: An endpoint MAY skip packet numbers when sending
+    TEXT[!MAY,implementation,test]:    packets to detect this behavior.
+    TEXT[implementation]: An endpoint can then immediately
+    TEXT[implementation]:    close the connection with a connection error of type
+    TEXT[implementation]:    PROTOCOL_VIOLATION; see Section 10.2.
 
   SECTION: [Request Forgery Attacks](#section-21.5)
     TEXT[!SHOULD]: QUIC
@@ -2999,11 +3007,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MAY]:    MAY mark any packets still in flight as lost.
 
   SECTION: [Handling Retry Packets](#section-6.3)
-    TEXT[!MAY,exception]:    The client MAY compute an RTT estimate to the server as the time
-    TEXT[!MAY,exception]:    period from when the first Initial packet was sent to when a Retry or
-    TEXT[!MAY,exception]:    a Version Negotiation packet is received.
-    TEXT[!MAY,exception]: The client MAY use this
-    TEXT[!MAY,exception]:    value in place of its default for the initial RTT estimate.
+    TEXT[implementation]:    Clients that receive a Retry packet reset congestion control and loss
+    TEXT[implementation]:    recovery state, including resetting any pending timers.
+    TEXT[!MAY,implementation,exception]:    The client MAY compute an RTT estimate to the server as the time
+    TEXT[!MAY,implementation,exception]:    period from when the first Initial packet was sent to when a Retry or
+    TEXT[!MAY,implementation,exception]:    a Version Negotiation packet is received.
+    TEXT[!MAY,implementation,exception]: The client MAY use this
+    TEXT[!MAY,implementation,exception]:    value in place of its default for the initial RTT estimate.
 
   SECTION: [Discarding Keys and Packet State](#section-6.4)
     TEXT[!MUST,implementation]: The sender MUST discard all recovery state

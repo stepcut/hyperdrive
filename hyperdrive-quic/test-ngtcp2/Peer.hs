@@ -148,7 +148,7 @@ ourServerWith tp =
   let ours = ConnectionId (B.replicate 8 0x11)
       peer = ConnectionId (B.replicate 8 0x33)
       st = defaultConnSettings { csHandshakeTimeout = Nothing, csParameters = tp (csParameters defaultConnSettings) }
-      c0 = fst (newConn st (Time t0ns) (NewConn path (ours, ResetToken (B.replicate 16 0x55)) (ConnectionId (B.replicate 8 0x22)) Nothing peer True False))
+      c0 = fst (newConn st (Time t0ns) (NewConn path (ours, ResetToken (B.replicate 16 0x55)) (ConnectionId (B.replicate 8 0x22)) Nothing peer True False B.empty))
       params = encodeTransportParameters defaultTransportParameters { tpInitialSourceConnectionId = Just (B.replicate 8 0x33) } []
       (c, outs) = foldl' (\(cn, acc) i -> let (cn', o) = feed (Time t0ns) i cn in (cn', acc ++ o)) (c0, [])
         [ Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)

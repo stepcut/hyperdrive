@@ -42,6 +42,13 @@ module Hyperdrive.QUIC.Space
   , pruneLost
   , lostPackets
   , maxLost
+  , forgetSent
+    -- * Skipped packet numbers
+  , skipDue
+  , skipNumber
+  , scheduleSkip
+  , skippedNumbers
+  , nextSkip
     -- * CRYPTO
   , maxForgettable
   , maxCryptoBuffer
@@ -87,6 +94,10 @@ data Space = Space
   , spLost            :: !(M.Map Word64 (Time, SentPacket)) -- ^ declared lost, with when: kept for a late ACK, at most 'maxLost'
   , spInFlight        :: !Int                              -- ^ the octets of the sent packets in flight
   , spElicitingInFlight :: !Int                            -- ^ how many of those are ack-eliciting
+  , spSkipped         :: !(M.Map Word64 Time)              -- ^ numbers skipped, with when: until an ACK passes them
+                                                           --   or their lifetime ends
+  , spSkipAt          :: !(Maybe Word64)                   -- ^ the next number to skip, once entropy has drawn it
+  , spSkipRange       :: !(Word64, Word64)                 -- ^ where the next is drawn: [0, 64), then [64, 128), ...
     -- CRYPTO
   , spCryptoIn        :: !Word64                     -- ^ delivered to TLS up to here
   , spCryptoPieces    :: !(M.Map Word64 ByteString)  -- ^ out of order, by offset
@@ -96,7 +107,8 @@ data Space = Space
   } deriving (Eq, Show)
 
 newSpace :: SpaceKind -> Space
-newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Set.empty Nothing M.empty 0 0 0 M.empty B.empty 0 False
+newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Set.empty Nothing M.empty 0 0 M.empty Nothing (0, 64)
+                      0 M.empty B.empty 0 False
 
 -- | The three spaces of a connection.
 data Spaces = Spaces
@@ -340,7 +352,9 @@ packetPadded pn size sp = case M.lookup pn (spSent sp) of
           , spForgettable = Set.delete pn (spForgettable sp)
           , spInFlight = spInFlight sp - before + size }
 
-data AckError = AcknowledgedUnsent !Word64
+data AckError
+  = AcknowledgedUnsent !Word64
+  | AcknowledgedSkipped !Word64   -- ^ a number skipped (step 4, part 4a-ii)
   deriving (Eq, Show)
 
 -- | What an ACK newly acknowledged: packets still tracked as sent
@@ -361,9 +375,13 @@ acknowledge :: Word64 -> [AckRange] -> Space -> Either AckError (Acked, Space)
 acknowledge largest ranges sp = case ranges of
   _ | largest >= spNext sp -> Left (AcknowledgedUnsent largest)
   (_, hi) : _ | hi >= spNext sp -> Left (AcknowledgedUnsent hi)
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-21.4
+  -- # An endpoint can then immediately
+  -- # close the connection with a connection error of type
+  -- # PROTOCOL_VIOLATION; see Section 10.2.
+  _ | (pn, _) : _ <- [ k | r <- ranges, k <- M.toList (inRange r (spSkipped sp)) ] -> Left (AcknowledgedSkipped pn)
   _ ->
-    let inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (< lo)
-        acked = M.unions [ inRange r (spSent sp) | r <- ranges ]
+    let acked = M.unions [ inRange r (spSent sp) | r <- ranges ]
         late = M.unions [ inRange r (spLost sp) | r <- ranges ]
         ackedOut = [ p | p <- M.elems acked, sentInFlight p ]
         -- the number itself, not a thunk holding the packets just
@@ -375,7 +393,14 @@ acknowledge largest ranges sp = case ranges of
                   , spForgettable = foldr Set.delete (spForgettable sp) [ sentNumber p | p <- M.elems acked, not (sentInFlight p) ]
                   , spInFlight = spInFlight sp - sum (map sentSize ackedOut)
                   , spElicitingInFlight = spElicitingInFlight sp - length (filter sentAckEliciting ackedOut)
-                  , spLargestAcked = largest' } )
+                  , spLargestAcked = largest'
+                    -- a skipped number an ACK passes is forgotten: safe while
+                    -- nothing undoes a congestion response (step 4, R C7)
+                  , spSkipped = M.dropWhileAntitone (< largest) (spSkipped sp) } )
+
+-- | The packets or numbers of a map within an ACK range.
+inRange :: (Word64, Word64) -> M.Map Word64 a -> M.Map Word64 a
+inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (< lo)
 
 -- | 'acknowledge', by the ranges alone, giving the packets still tracked
 -- as sent.
@@ -421,10 +446,62 @@ declareLost now pns sp =
         , spInFlight = spInFlight sp - sum (map sentSize lostOut)
         , spElicitingInFlight = spElicitingInFlight sp - length (filter sentAckEliciting lostOut) }
 
--- | Lost packets' records past their lifetime forgotten: kept until
--- that long after they were declared lost.
+-- | Lost packets' records and skipped numbers past their lifetime
+-- forgotten: kept until that long after they were declared lost or
+-- skipped.
 pruneLost :: Time -> Duration -> Space -> Space
-pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life > now) (spLost sp) }
+pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life > now) (spLost sp)
+                           , spSkipped = M.filter (\t -> addDuration t life > now) (spSkipped sp) }
+
+-- | Every sent packet's record forgotten, the packet numbers going on: a
+-- client's Initial space after a Retry (RFC 9002 Section 6.3).
+forgetSent :: Space -> Space
+forgetSent sp = sp { spSent = M.empty, spLost = M.empty, spForgettable = Set.empty, spInFlight = 0, spElicitingInFlight = 0 }
+
+------------------------------------------------------------------------
+-- Skipped packet numbers (step 4, part 4a-ii)
+
+-- | Whether the next packet number is the one to skip.
+skipDue :: Space -> Bool
+skipDue sp = maybe False (<= spNext sp) (spSkipAt sp)
+
+-- | The next packet number skipped at a time, and remembered; the next
+-- skip is drawn from the next range, once there is entropy.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-21.4
+-- # An endpoint MAY skip packet numbers when sending
+-- # packets to detect this behavior.
+skipNumber :: Time -> Space -> Space
+skipNumber now sp =
+  let pn = spNext sp
+      (_, hi) = spSkipRange sp
+  in pn `seq` sp { spNext = pn + 1, spSkipped = M.insert pn now (spSkipped sp), spSkipAt = Nothing
+                 , spSkipRange = (hi, if hi > maxBound `div` 2 then maxBound else 2 * hi) }
+
+-- | The next number to skip, drawn from 64 random bits, if none is
+-- drawn yet: uniformly in its range (quinn's spacing: [0, 64), then
+-- [64, 128), [128, 256), ...), or, if the numbers sent have passed it,
+-- in the first range not passed, from the next number on.
+scheduleSkip :: Word64 -> Space -> Space
+scheduleSkip r sp = case spSkipAt sp of
+  Just _ -> sp
+  Nothing ->
+    let ranges = iterate (\(_, h) -> (h, if h > maxBound `div` 2 then maxBound else 2 * h)) (spSkipRange sp)
+        -- the ranges end at maxBound, so one is not passed
+        (lo, hi) = case dropWhile (\(_, h) -> h <= spNext sp && h < maxBound) ranges of
+          first : _ -> first
+          [] -> spSkipRange sp
+        lo' = max lo (spNext sp)
+        at = lo' + r `mod` max 1 (hi - lo')
+    in at `seq` sp { spSkipAt = Just at, spSkipRange = (lo, hi) }
+
+-- | The numbers skipped and still remembered, lowest first.
+skippedNumbers :: Space -> [Word64]
+skippedNumbers = M.keys . spSkipped
+
+-- | The next number to skip, if drawn.
+nextSkip :: Space -> Maybe Word64
+nextSkip = spSkipAt
 
 -- | The records kept of lost packets, lowest first.
 lostPackets :: Space -> [SentPacket]

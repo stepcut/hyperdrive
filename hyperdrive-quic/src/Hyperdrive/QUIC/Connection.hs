@@ -39,6 +39,8 @@ module Hyperdrive.QUIC.Connection
   , connRecovery
   , connSpaces
   , connIdleAt
+  , entropyWanted
+  , addEntropy
   , takeFitting
   ) where
 
@@ -80,6 +82,8 @@ data Conn = Conn
   , cHandshakeAcked :: !Bool                 -- ^ a Handshake ACK received: at a client, the server has validated us
   , cProbes        :: !Int                   -- ^ probe datagrams owed after a PTO
   , cProbeSpaces   :: ![Level]               -- ^ the levels each carries a probe at
+  , cEntropy       :: !ByteString            -- ^ random octets from the shell, not yet used (4a-ii)
+  , cAckOnlyRun    :: !Int                   -- ^ 1-RTT packets of ACKs without anything ack-eliciting, in a row
   , cKeys          :: !Keys
   , cDiscarded     :: ![Level]               -- ^ levels whose keys are gone (RFC 9001 Section 4.9)
   , cOurId         :: !ConnectionId          -- ^ our Source Connection ID
@@ -177,11 +181,11 @@ held (S g) = S $ \c -> let (a, c', o) = g c in ((a, o []), c', id)
 ------------------------------------------------------------------------
 -- Starting
 
-blank :: Role -> ConnSettings -> Time -> PathInfo -> ConnectionId -> ConnectionId -> ConnectionId -> Bool -> Conn
-blank role settings now path ours peer original spin = Conn
+blank :: Role -> ConnSettings -> Time -> PathInfo -> ConnectionId -> ConnectionId -> ConnectionId -> Bool -> ByteString -> Conn
+blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   { cRole = role, cSettings = settings, cState = Handshaking, cPath = path
   , cSpaces = S.newSpaces, cRecovery = R.newRecovery (csInitialRtt settings), cHandshakeAcked = False
-  , cProbes = 0, cProbeSpaces = [], cKeys = K.noKeys, cDiscarded = []
+  , cProbes = 0, cProbeSpaces = [], cEntropy = B.copy entropy, cAckOnlyRun = 0, cKeys = K.noKeys, cDiscarded = []
   , cOurId = ours, cPeerId = peer, cOriginalDcid = original, cRetryScid = Nothing
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
   , cClientHello = B.empty, cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
@@ -205,7 +209,7 @@ blank role settings now path ours peer original spin = Conn
 newConn :: ConnSettings -> Time -> NewConn -> (Conn, [Output])
 newConn settings now nc =
   let (ours, token) = ncOurId nc
-      c = (blank Server settings now (ncPath nc) ours (ncClientScid nc) (ncOriginalDcid nc) (ncSpin nc))
+      c = (blank Server settings now (ncPath nc) ours (ncClientScid nc) (ncOriginalDcid nc) (ncSpin nc) (ncEntropy nc))
             { cRetryScid = ncRetryScid nc, cResetToken = Just token
             , cPeerKnown = True, cValidated = ncValidated nc }
   in (c, [InitialKeys (maybe (ncOriginalDcid nc) id (ncRetryScid nc))])
@@ -219,7 +223,7 @@ newClient :: ConnSettings -> Time -> ClientStart -> Either String (Conn, [Output
 newClient settings now cs
   | let ConnectionId d = clDcid cs, B.length d < 8 = Left "a Destination Connection ID under 8 octets"
   | otherwise = Right
-      ( blank Client settings now (clPath cs) (clScid cs) (clDcid cs) (clDcid cs) (clSpin cs)
+      ( blank Client settings now (clPath cs) (clScid cs) (clDcid cs) (clDcid cs) (clSpin cs) (clEntropy cs)
       , [InitialKeys (clDcid cs), TlsProvide InitialSpace B.empty] )
 
 -- | Our transport parameters, for the shell to give TLS before the
@@ -342,7 +346,16 @@ step now input c
         c1 <- get
         -- closing sends only its close, from the packet path (part 4
         -- review E4); draining sends nothing
-        when (cState c1 < Closing && not (any asksTls outs)) (send now)
+        -- a PTO's probes owed while a datagram is taken in wait for the
+        -- Timeout that follows the shell's entry (the Deadline is then
+        -- now, 'deadline'): after every packet of the datagram, its ACKs
+        -- and any confirmation that discards a level's keys (found by the
+        -- interop runs: a Handshake probe sealed after the client's
+        -- Initial ACK, then the keys discarded by the Finished behind it
+        -- in the same datagram). Everything waits with them, or what else
+        -- is owed would take the room the probes need first. Other inputs
+        -- send them at once.
+        when (cState c1 < Closing && not (any asksTls outs) && (not (receiving input) || cProbes c1 == 0)) (send now)
         -- after the Transmit, whose packets were sealed with the keys
         -- the close discards (part 6, review 5)
         c2 <- get
@@ -351,6 +364,19 @@ step now input c
         unless (cState c3 == Ended) (deadline now)
     isPacket i = case i of
       PacketOpened {} -> True
+      PacketOpenedAt {} -> True
+      _ -> False
+    -- the inputs of a datagram taken in, and the answers they ask for
+    receiving i = case i of
+      DatagramArrived {} -> True
+      PacketOpened {} -> True
+      PacketOpenedAt {} -> True
+      PacketUndecryptable {} -> True
+      PacketDropped {} -> True
+      PacketBuffered {} -> True
+      RetryReceived {} -> True
+      Tls {} -> True
+      KeysDerived {} -> True
       _ -> False
     -- the step that takes TLS's answer sends instead: keys are installed
     -- and discarded there, so no packet is sealed with a key that goes
@@ -368,12 +394,12 @@ input' now input = case input of
     -- now if it has passed (RFC 9002 A.6, step 4 F8b)
     st <- cState <$> get
     when (st < Closing) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
-  PacketOpened path op payload -> do
-    st <- cState <$> get
-    case st of
-      Closing -> closingPacket op payload
-      Draining -> emit (Dropped AfterClose)
-      _ -> opened now path op payload
+  PacketOpened path op payload -> packetIn now path op payload
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.5
+  -- # However, endpoints SHOULD include buffering
+  -- # delays caused by unavailability of decryption keys, since these delays
+  -- # can be large and are likely to be non-repeating.
+  PacketOpenedAt arrival path op payload -> packetIn arrival path op payload
   PacketUndecryptable _ _ -> do
     modify (\c -> c { cKeys = K.failedDecryption (cKeys c) })
     emit (Dropped Undecryptable)
@@ -440,6 +466,18 @@ input' now input = case input of
   StreamPriority (StreamId sid) p -> unlessClosing (streamPriority sid p)
   StreamRelease (StreamId sid) -> unlessClosing (streamRelease sid)
   Shutdown code phrase -> unlessClosing (withCode code (enterClosing (ApplicationCode code) phrase))
+
+-- | A packet opened, which arrived at the time given: the step's, or a
+-- replayed one's own (step 4, part 4a-ii; decided 2026-12-17). The
+-- arrival is when it was received for its acknowledgement's timing and
+-- for its own ACK's RTT sample (F16); the rest is at the step's time.
+packetIn :: Time -> PathInfo -> Opening -> ByteString -> S ()
+packetIn arrival path op payload = do
+  st <- cState <$> get
+  case st of
+    Closing -> closingPacket op payload
+    Draining -> emit (Dropped AfterClose)
+    _ -> opened arrival path op payload
 
 -- | The application's inputs once closing are ignored before any misuse
 -- is looked for: they can cross our close, and the connection is closed
@@ -869,13 +907,15 @@ recoveryContext c = R.Context
   , R.ctxCanProbe = \lvl -> allowance c >= probeSize c lvl }
 
 -- | The room a probe at a level needs: an Initial padded to 1200, else
--- a header, a PING, padding for the header protection sample and the
--- tag (step 4, R G9).
+-- what 'packet' needs to build one: a header, the PING's octet it keeps,
+-- the 4 octets of frame room it asks for at least, and the tag (step 4,
+-- R G9; short of it, a probe the lower levels left room for could not
+-- be built).
 probeSize :: Conn -> Level -> Int
 probeSize c lvl
   | lvl == InitialSpace = maxDatagram
   | otherwise = let (pn, pnLen) = numbered (spaceOf lvl c)
-                in B.length (packetHeader c lvl False pnLen pn (4 + tagLength)) + max 1 (4 - pnLen) + tagLength
+                in B.length (packetHeader c lvl False pnLen pn (pnLen + 2)) + 1 + 4 + tagLength
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2
 -- # These states SHOULD persist for at least three
@@ -959,7 +999,11 @@ expire now = do
        -- # *  Connection close signals, including packets that contain
        -- #    CONNECTION_CLOSE frames, are not sent again when packet loss is
        -- #    detected.
-       | st < Closing -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
+       --
+       -- Not while a PTO's probes are still owed (they wait for a
+       -- Timeout step): the timer, re-armed from the old send times,
+       -- would fire again for the same probes.
+       | st < Closing, cProbes c == 0 -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
        | otherwise -> pure ()
 
 -- | One of loss recovery's events that can fire its timer: losses are
@@ -1176,7 +1220,9 @@ deadline now = do
         _ -> Nothing
       timers
         | cState c >= Closing = [cEnd c]
-        | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c)]
+        | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
+      -- probes owed go at the next Timeout, at once
+      probesAt = if cProbes c > 0 then Just now else Nothing
   case [ t | Just t <- timers ] of
     [] -> pure ()
     ts -> emit (Deadline (minimum ts))
@@ -1206,6 +1252,48 @@ discardLevel lvl = do
     mapM_ keyAction actions
 
 ------------------------------------------------------------------------
+-- Randomness and skipped packet numbers (step 4, part 4a-ii)
+
+-- | How many random octets the core would like: the shell tops it up
+-- with 'addEntropy' before a step. A hint: the core never waits, and
+-- without them it skips no packet number. Each skip draws 8 octets, and
+-- skips grow exponentially rarer, so after the first few this is
+-- almost always 0.
+entropyWanted :: Conn -> Int
+entropyWanted c
+  | csSkipPacketNumbers (cSettings c) && cState c < Closing = max 0 (entropyKept - B.length (cEntropy c))
+  | otherwise = 0
+
+-- | Random octets for the core, given before a step, not as a step's
+-- input: a step of its own would run the timers and send, before the
+-- input it was for (found with 4a-ii's interop run 7b, where a PTO's
+-- probes went ahead of the close the next input asked for).
+addEntropy :: ByteString -> Conn -> Conn
+addEntropy bs c = drawSkip c { cEntropy = cEntropy c <> B.copy bs }
+
+-- | The octets of entropy kept at hand: two draws.
+entropyKept :: Int
+entropyKept = 16
+
+-- | The next packet number to skip, drawn if none is and there is
+-- entropy; with none, nothing is skipped until it comes (F11). In the
+-- application space only, where costly transfers happen (as quinn).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-21.4
+-- # An endpoint MAY skip packet numbers when sending
+-- # packets to detect this behavior.
+drawSkip :: Conn -> Conn
+drawSkip c
+  | not (csSkipPacketNumbers (cSettings c)) = c
+  | isJust (S.nextSkip sp) = c
+  | B.length (cEntropy c) < 8 = c
+  | otherwise =
+      let (bits, rest) = B.splitAt 8 (cEntropy c)
+          r = B.foldl' (\acc w -> acc `shiftL` 8 + fromIntegral w) 0 bits
+      in setSpace ApplicationSpace (S.scheduleSkip r sp) c { cEntropy = rest }
+  where sp = spaceOf ApplicationSpace c
+
+------------------------------------------------------------------------
 -- A packet opened
 
 -- | Why the processing of a packet stopped.
@@ -1214,11 +1302,12 @@ data Stop
   | PeerClosed !CloseReason
 
 opened :: Time -> PathInfo -> Opening -> ByteString -> S ()
-opened now _ op payload = do
+opened arrival _ op payload = do
   c <- get
   let lvl = opLevel op
+      now = cNow c
   if lvl `elem` cDiscarded c then emit (Dropped KeysDiscarded) else
-    case received now op payload c of
+    case received now arrival op payload c of
       Left (PeerClosed reason) -> enterDraining reason
       Left (Fail code ft why)
         -- an Initial is not authenticated: dropped, so a forged one cannot
@@ -1243,8 +1332,8 @@ opened now _ op payload = do
 
 -- | The packet's whole effect, or why it stops; Nothing for a duplicate.
 -- Pure, so a dropped Initial leaves nothing behind.
-received :: Time -> Opening -> ByteString -> Conn -> Either Stop (Maybe (Conn, [Output]))
-received now op payload c = do
+received :: Time -> Time -> Opening -> ByteString -> Conn -> Either Stop (Maybe (Conn, [Output]))
+received now arrival op payload c = do
   let lvl = opLevel op
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2
   -- # An endpoint MUST treat receipt of a packet that has a non-zero value
@@ -1253,7 +1342,7 @@ received now op payload c = do
   unless (reservedBitsClear (opFirst op)) $ Left (Fail protocolViolation Nothing "reserved bits set")
   frames <- either (\e -> Left (Fail (frameErrorCode e) (Just (frameErrorType e)) (frameErrorReason e))) Right
               (decodeFrames (packetTypeOf lvl) payload)
-  case S.receivePacket now (opNumber op) (any S.isAckEliciting frames) (spaceOf lvl c) of
+  case S.receivePacket arrival (opNumber op) (any S.isAckEliciting frames) (spaceOf lvl c) of
     Duplicate -> Right Nothing
     Fresh sp -> do
       -- the generation that sealed it, from the keys before 'opened'
@@ -1265,7 +1354,7 @@ received now op payload c = do
               else Right (c, [])
       let (c2, outs0) = c1
           c3 = setSpace lvl sp (firstServerInitial lvl c2)
-      (c4, outs) <- foldFrames lvl carrying frames c3
+      (c4, outs) <- foldFrames arrival lvl carrying frames c3
       Right (Just (c4, outs0 ++ outs))
   where
     toOutput a = case a of
@@ -1299,20 +1388,21 @@ received now op payload c = do
 
 -- | The frames in order; for 1-RTT, with the generation of the keys
 -- that sealed their packet.
-foldFrames :: Level -> Maybe Word64 -> [Frame] -> Conn -> Either Stop (Conn, [Output])
-foldFrames lvl carrying = go []
+foldFrames :: Time -> Level -> Maybe Word64 -> [Frame] -> Conn -> Either Stop (Conn, [Output])
+foldFrames arrival lvl carrying = go []
   where
     go acc [] c = Right (c, reverse acc)
-    go acc (f : fs) c = frame lvl carrying f c >>= \(c', outs) -> go (reverse outs ++ acc) fs c'
+    go acc (f : fs) c = frame arrival lvl carrying f c >>= \(c', outs) -> go (reverse outs ++ acc) fs c'
 
-frame :: Level -> Maybe Word64 -> Frame -> Conn -> Either Stop (Conn, [Output])
-frame lvl carrying f c = case f of
+-- | A frame of a packet that arrived at the time given.
+frame :: Time -> Level -> Maybe Word64 -> Frame -> Conn -> Either Stop (Conn, [Output])
+frame arrival lvl carrying f c = case f of
   F.Padding _ -> Right (c, [])
   F.Ping -> Right (c, [])
   F.Ack largest delay ranges _ ->
     let c0 = if lvl == HandshakeSpace then c { cHandshakeAcked = True } else c
         scale = maybe 3 tpAckDelayExponent (cPeerParams c0)
-    in case R.onAckReceived (recoveryContext c0) (cNow c0) lvl largest (R.decodeAckDelay scale delay) ranges
+    in case R.onAckReceived (recoveryContext c0) arrival lvl largest (R.decodeAckDelay scale delay) ranges
               (lostLifetime c0) (cSpaces c0) (cRecovery c0) of
     -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.1
     -- # An endpoint SHOULD treat receipt of an acknowledgment for a packet it
@@ -1855,10 +1945,34 @@ retry scid token = do
         -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.3
         -- # A client MUST NOT reset the packet number for any packet number space
         -- # after processing a Retry packet.
+        --
+        -- Loss recovery starts again (step 4, part 4a-ii): the Initial
+        -- packets' records forgotten, the timer and PTO count reset, and
+        -- the round trip from the first Initial to the Retry in place of
+        -- the initial RTT: A.4 again with it, not a sample, so min_rtt
+        -- and the first sample stay unset (decided by the user, R E1).
+        --
+        -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.3
+        -- # Clients that receive a Retry packet reset congestion control and loss
+        -- # recovery state, including resetting any pending timers.
+        --
+        -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.3
+        -- # The client MAY compute an RTT estimate to the server as the time
+        -- # period from when the first Initial packet was sent to when a Retry or
+        -- # a Version Negotiation packet is received.  The client MAY use this
+        -- # value in place of its default for the initial RTT estimate.
         let (keys', actions) = K.discardLevel InitialSpace (cKeys c)
+            initial = spaceOf InitialSpace c
+            -- nothing of the Initial space is acknowledged or lost before
+            -- a Retry (one after a server's packet is dropped)
+            sentTimes = map S.sentAt (S.sentUpTo maxBound initial)
+            rtt = case sentTimes of
+              [] -> csInitialRtt (cSettings c)
+              ts -> max R.retryRttFloor (since (cNow c) (minimum ts))
         modify $ \c' -> c'
           { cKeys = keys', cPeerId = scid, cRetryScid = Just scid, cToken = token, cRetrySeen = True
-          , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (spaceOf InitialSpace c')) (cSpaces c') }
+          , cSpaces = S.withSpace InitialSpace (S.cryptoResend (cClientHello c') (S.forgetSent (spaceOf InitialSpace c'))) (cSpaces c')
+          , cRecovery = R.newRecovery rtt, cProbes = 0, cProbeSpaces = [] }
         mapM_ keyAction actions
         emit (InitialKeys scid)
 
@@ -2021,7 +2135,14 @@ packet :: Time -> Level -> Int -> Bool -> Bool -> S (Maybe Built)
 packet now lvl room cryptoAllowed probing = do
   (allowed, needPing) <- if lvl == ApplicationSpace then confidentiality now else pure (True, False)
   c <- get
-  let sp = spaceOf lvl c
+  -- the number due to be skipped is skipped as this packet is numbered,
+  -- stamped with its time, and only if the packet is built (Fable's
+  -- review of 4a-ii, E1: skipped on a look that builds nothing, a
+  -- number was stamped too early and could outlive its lifetime before
+  -- the packet after it was sent); the next is drawn then
+  let sp0 = spaceOf lvl c
+      skipping = lvl == ApplicationSpace && S.skipDue sp0
+      sp = if skipping then S.skipNumber now sp0 else sp0
   case K.writeKey lvl (cKeys c) of
     Nothing -> pure Nothing
     Just (key, phase)
@@ -2035,7 +2156,17 @@ packet now lvl room cryptoAllowed probing = do
               --
               -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.4
               -- # All probe packets sent on a PTO MUST be ack-eliciting.
-              probe = probing && cryptoAllowed
+              --
+              -- After 'maxAckOnly' 1-RTT packets of ACKs alone, the
+              -- next is made ack-eliciting the same way (decided
+              -- 2026-12-17: a count, not a time, which two idle peers
+              -- would answer each other with without end)
+              --
+              -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.4
+              -- # In such a case, a receiver could
+              -- # send a PING or other small ack-eliciting frame occasionally, such as
+              -- # once per round trip, to elicit an ACK from the peer.
+              probe = (probing && cryptoAllowed) || (lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
               -- room for frames: the header (its Length takes two
               -- octets) and the tag
               frameRoom = room - B.length (header (pnLen + 2)) - tagLength - (if probe then 1 else 0)
@@ -2094,9 +2225,16 @@ packet now lvl room cryptoAllowed probing = do
                           ((if lvl == ApplicationSpace then K.sealed else id) (cKeys c'))
               , cSendDone = cSendDone c' && not done
               , cPing = cPing c' && not ping
+              , cAckOnlyRun = if lvl /= ApplicationSpace then cAckOnlyRun c' else if eliciting then 0 else cAckOnlyRun c' + 1
               , cSends = cSends cStream, cSchedule = cSchedule cStream, cSentData = cSentData cStream
               , cStreamBlockedDue = cStreamBlockedDue cStream } sentControl
+            when skipping (modify drawSkip)
             pure (Just (Built lvl key pn pnLen header payload eliciting))
+
+-- | The 1-RTT packets of ACKs alone in a row after which the next is
+-- made ack-eliciting: quic-go's 19 (quiche's 24).
+maxAckOnly :: Int
+maxAckOnly = 19
 
 -- | The control frames owed, each with what the packet records of it
 -- (R13's control half): MAX_DATA and each stream's MAX_STREAM_DATA at

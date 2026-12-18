@@ -9559,6 +9559,24 @@ After Fable's re-review, the user accepted its seven recommendations
 7. 4e's probes at the smaller of the list's size and the peer's
    max_udp_payload_size.
 
+### Decided by the user for 4a-ii (2026-12-17)
+
+1. **The PING with ACKs goes after a count, not a time:** after 19
+   ACK-only 1-RTT packets in a row, the next carries a PING (quic-go's
+   19; quiche's 24). The plan's "once a round trip" is RFC 9000 Section
+   13.2.4's example, and timed that way two otherwise idle endpoints
+   would PING each other without end (each PING draws an ACK, which
+   carries a PING of its own), and the idle timeout would never come.
+   A count cannot: one PING draws one ACK.
+2. **The shell's entropy is AWS-LC's `RAND_bytes`,** bound in
+   hyperdrive-tls, with a hook in the shell's configuration so the test
+   harness feeds a fixed, seeded sequence.
+3. **Replayed buffered packets** (4a-i's "left for later") are fixed
+   here: the step runs at the current time, and the packet carries its
+   arrival time, for its ACK's RTT sample (F16) and for the ACK Delay we
+   report (RFC 9000 Section 13.2.5: "endpoints SHOULD include buffering
+   delays caused by unavailability of decryption keys").
+
 ### As built: part 4a-i, RTT, loss detection and the PTO (2026-12-17)
 
 Built to the plan above, with the departures below. The core's suite
@@ -9686,3 +9704,135 @@ their arrival time, so what that step sends is stamped in the past and
 its losses may be declared early by time (4a-ii, with Retry); the
 anti-deadlock and probe content are pinned here, their retransmitted
 content is 4b's.
+
+### As built: part 4a-ii, skipped numbers, the PING with ACKs, Retry, replays (2026-12-17)
+
+Built to the plan and the three decisions above. The core's suite (310
+tests), the shells' (48), the ngtcp2 differential and the interop suite
+(23) pass.
+
+**Skipped packet numbers** (`Space.hs`, `drawSkip` in
+`Connection.hs`): in the application space, quinn's spacing (the first
+skip drawn in [0, 64), then [64, 128), [128, 256), ...), each drawn
+from 64 bits of entropy when there are 8 octets at hand; with none,
+nothing is skipped until they come (F11). A skip drawn late, after the
+numbers sent have passed its range, is drawn from the next number on,
+in the first range not passed. The number due is skipped as the
+1-RTT packet after it is built, and stamped with its time (not on a
+look that builds nothing: Fable's E1 below). Every skipped number is remembered until an ACK
+passes it or its lifetime (the lost records', 3 x the PTO with
+max_ack_delay) ends; an ACK range over one is PROTOCOL_VIOLATION (the
+error is `AcknowledgedSkipped`). Skips count in the packet threshold,
+as A.10's numbers do. `csSkipPacketNumbers` (default on) turns it off
+for tests.
+
+**Entropy:** `ncEntropy` and `clEntropy` give the first octets;
+`entropyWanted` says how many more the core would like (16 kept, two
+draws); the shell gives them with **`addEntropy`, a pure function, not
+the `Entropy` input the interface had.** As an input, the top-up was a
+step of its own before the step it was for, which ran the timers and
+sent: interop run 7b's client, created 36 ms before the driver's first
+turn with a 30 ms PTO, sent its two probes before the close that turn
+asked for, where before the close came first (the close's own step
+fired the PTO and then sent nothing but the close). `docs/quic-interface.hs`
+follows. The shell's source is AWS-LC's `RAND_bytes`
+(`Hyperdrive.TLS.QUIC.randomBytes`); the harness gives SplitMix64
+sequences from `suSeed` (the server's, and the next for the client),
+through `withEntropySource`.
+
+**The PING with ACKs:** after 19 1-RTT packets of ACKs alone, the next
+packet with an ACK is made ack-eliciting the way a probe is (a PING if
+nothing owed is ack-eliciting, its octet kept); the count starts again
+at any ack-eliciting 1-RTT packet.
+
+**Retry:** the Initial space's records forgotten (`forgetSent`; packet
+numbers go on), recovery started again with the round trip from the
+earliest Initial sent to the Retry as its initial RTT (`newRecovery`:
+not a sample), the probes owed dropped. The timer is set again by the
+ClientHello sent once the new Initial keys come.
+
+**Replays:** `PacketOpenedAt` carries a replayed packet's arrival time;
+the shell steps it at the current time. The arrival is the packet's
+receipt for the ACK it owes (so our ACK Delay counts the wait for
+keys) and for its own ACK's RTT sample and loss detection; the rest of
+the step (the idle timer, key update's timers, sending) is at the
+step's time.
+
+**Tests:** in `RecoveryTests`, "part 4a-ii": the draws and their
+ranges, late entropy, skipping off, an ACK of a skipped number, one
+passed and forgotten, its lifetime, skips in the packet threshold, the
+PING after 19, Retry's reset, a replayed packet's sample and our ACK
+Delay; the oracle gained a skip and a Retry (A.4 again with the
+Retry's round trip), with coverage required for both. In the shells,
+`skips`: 100 PINGs each way with seeded entropy, gaps in each side's
+1-RTT numbers, the link clean.
+
+**Fable's review of the build** (`~/src/quic-survey/fable-step4a-ii-review.md`:
+one error, six concerns, six gaps, six suggestions), and what was done:
+- E1, fixed: the skip was taken on every look at the application space,
+  before its key was checked and before a packet was known to be built,
+  so on the send loop's last, empty look; stamped then, a skip followed
+  by an idle gap longer than its lifetime was forgotten before the
+  packet after it went, and an ACK over it accepted. Now taken in the
+  commit of the packet after it (`skipWhenSent`).
+- C2, fixed: an ACK in a replayed packet of a packet sent after the
+  replayed packet arrived (only a peer acknowledging what it cannot
+  have received) gives no RTT sample: `since` would give 0 and pin
+  min_rtt there (`noSampleFromFuture`).
+- C3, fixed: Retry's RTT read lost records that cannot exist before a
+  Retry.
+- G1 to G3, tested: a skip drawn after its whole range was passed, an
+  ACK below a skip keeping it, the Retry's round trip from the first
+  Initial and the probes owed dropped with it; each with a mutant.
+- C1, decided by the user on Fable's follow-up (2026-12-17): the
+  Retry's round trip stays the initial RTT (a replacement, not a
+  sample), floored at 10 ms: `rtt = max retryRttFloor (now - first
+  Initial sent)`. Of eleven stacks only neqo (no floor) and quic-go (5
+  ms, only before a PTO) take the MAY, both as a first sample; the
+  others keep their initial RTT. A LAN Retry (0.3 ms) would give a 1.3
+  ms PTO, under a loaded server's signing, and spurious Initial probes
+  on nearly every such handshake; 10 ms gives a PTO of 30 ms or more,
+  is the harness's initial RTT (a Retry changes no wait there), and no
+  cap is needed (a slow path overestimates until the first sample).
+- C4 (a skip of 0 at the ClientHello's time) went with E1; C5 (one
+  top-up an entry, not per replay) and C6 (no shell mutant on the
+  replay's arrival, which the harness's clock cannot tell from the
+  step's) are noted. Its list for 4a-iii is kept for that part.
+
+**Found by the interop runs after the review:** about one run in ten,
+our server's Handshake packet could not be read back by the driver.
+TLS's signing took some 26 ms inside the entry that took the
+ClientHello, whose packets are all stamped with the entry's time, so
+the 30 ms PTO had nearly passed when the flight left; the client's
+next datagram found it passed, and the probe went in the step of that
+datagram's Initial ACK, sealed with the Handshake keys that the
+Finished behind it then discarded. Holding the probes back from a
+DatagramArrived step alone did not cure it. Now **probes owed while a
+datagram is taken in wait for the Timeout that follows the entry**:
+on the receive path (a datagram, its packets, a Retry, and the TLS and
+key answers they ask for) a PTO that fires leaves its probes owed,
+nothing is sent, and the Deadline is now; other inputs send them at
+once, as before. Everything waits with them, or what else is owed
+takes their room (the unblocked allowance went to held Initial CRYPTO,
+and no probe was left room). A PTO whose probes are owed does not fire
+again (the timer, re-armed from the old sends, is often already past).
+`probeSize` now covers what `packet` needs to build a probe (the
+header, the PING's octet, 4 octets of frame room and the tag): short of
+it, the room a lower level left for a higher level's probe was too
+small to build one. Twenty interop runs then all passed.
+
+**C1, built:** `retryRttFloor`, 10 ms, applied in `retry` and by the
+oracle's Retry; `retryReset` pins a 2 ms Retry at 10 ms, and the shells'
+`retries` the floor at the harness's 0 ns.
+
+**Also:** `previousKeysDeadline` pins the previous keys' end as the
+Deadline when it is the earliest timer: 4a-i loosened `oursCompleted`'s
+check, and the part 6 mutant that drops it from the Deadline survived
+until then. The shell's mutant on copying the plaintext out of the
+receive buffer survives, but survived already before step 4 (checked at
+30e3975): the core copies what it keeps, so the shell's copy is no
+longer observable; left for the next audit.
+
+**Mutants:** 35 new, all caught (appended to `hyperdrive-quic/mutants`), one in the shell's
+`mutants` (the top-up), three of the shell's re-anchored on `admitted`'s
+new argument.

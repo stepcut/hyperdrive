@@ -19,6 +19,7 @@ module Hyperdrive.TLS.QUIC
   , protectHeader
   , initialSecrets
   , retryIntegrityTag
+  , randomBytes
   , adoptPacketKeys
   , freePacketKeys
     -- * For tests
@@ -154,6 +155,15 @@ retryIntegrityTag :: ByteString -> IO ByteString
 retryIntegrityTag pseudo = withBuf 16 $ \t -> BU.unsafeUseAsCStringLen pseudo $ \(p, n) -> do
   _ <- Shim.quicRetryTag (castPtr p) (fromIntegral n) t
   B.packCStringLen (castPtr t, 16)
+
+-- | Random octets from AWS-LC's generator.
+randomBytes :: Int -> IO ByteString
+randomBytes n
+  | n <= 0 = pure B.empty
+  | otherwise = withBuf n $ \p -> do
+      r <- Shim.randBytes p (fromIntegral n)
+      when (r /= 1) (ioError (userError "RAND_bytes failed"))
+      B.packCStringLen (castPtr p, n)
 
 -- | For tests: the secret the keys came from.
 packetKeysSecret :: PacketKeys -> IO ByteString

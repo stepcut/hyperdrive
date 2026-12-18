@@ -79,7 +79,7 @@ module Harness
   ) where
 
 import Control.Monad (foldM, forM, forM_, unless, when)
-import Data.Bits (shiftR, testBit)
+import Data.Bits (shiftR, testBit, xor)
 import Data.Foldable (toList)
 import qualified Data.Sequence as Seq
 import Data.ByteString (ByteString)
@@ -140,6 +140,7 @@ data Setup = Setup
   , suIdle         :: (Word64, Word64)     -- ^ the server's and the client's max_idle_timeout, ms; 0 is none
   , suHandshake    :: Maybe Duration       -- ^ the server's handshake deadline; none by default
   , suLimit        :: Maybe Word64         -- ^ both sides' confidentiality limit; the default's 2^23 if none
+  , suSeed         :: Word64               -- ^ the seed of the server's entropy; the client's is the next
   , suParams       :: (Maybe TransportParameters, Maybe TransportParameters)
                                            -- ^ the server's and the client's, in place of the default (the
                                            --   max_idle_timeout still 'suIdle''s)
@@ -150,21 +151,38 @@ defaultSetup = Setup
   { suCert = "ec", suServerGroups = "X25519", suClientGroups = "X25519", suSuites = Nothing
   , suCap = Nothing, suClientAlpn = Nothing
   , suServerId = B.replicate 8 0x11, suClientScid = B.replicate 8 0x33, suClientDcid = B.replicate 8 0x22
-  , suIdle = (0, 0), suHandshake = Nothing, suLimit = Nothing, suParams = (Nothing, Nothing) }
+  , suIdle = (0, 0), suHandshake = Nothing, suLimit = Nothing, suSeed = 1, suParams = (Nothing, Nothing) }
 
 serverConfigFor :: Setup -> IO ShellConfig
 serverConfigFor su = do
   cert <- load (suCert su ++ ".pem")
   key <- load (suCert su ++ ".key")
-  either (fail . show) pure =<< newShellConfig
+  entropy <- seeded (suSeed su)
+  fmap (withEntropySource entropy) . either (fail . show) pure =<< newShellConfig
     (defaultConfigSettings T.Server)
       { csCertificate = Just (cert, key), csGroups = Just (suServerGroups su), csCiphersuites = suSuites su }
     (limited su (idleOf (fst (suParams su)) (fst (suIdle su)))) { csFlightCap = suCap su, csHandshakeTimeout = suHandshake su }
 
 clientConfigFor :: Setup -> IO ShellConfig
-clientConfigFor su = either (fail . show) pure =<< newShellConfig
+clientConfigFor su = do
+ entropy <- seeded (suSeed su + 1)
+ fmap (withEntropySource entropy) . either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just (suClientGroups su) }
   (limited su (idleOf (snd (suParams su)) (snd (suIdle su)))) { csAlpn = fromMaybe (csAlpn defaultConnSettings) (suClientAlpn su) }
+
+-- | A fixed sequence of random octets from a seed (SplitMix64), so a run
+-- skips the same packet numbers each time (step 4, part 4a-ii; decided
+-- 2026-12-17).
+seeded :: Word64 -> IO (Int -> IO ByteString)
+seeded seed = do
+  ref <- newIORef seed
+  pure $ \n -> do
+    ws <- mapM (const (atomicModifyIORef' ref (\x -> let x' = x + 0x9e3779b97f4a7c15 in (x', mix x')))) [1 .. (n + 7) `div` 8]
+    pure (B.take n (B.pack [ fromIntegral (w `shiftR` (8 * k)) | w <- ws, k <- [0 .. 7] ]))
+  where
+    mix z0 = let z1 = (z0 `xor` (z0 `shiftR` 30)) * 0xbf58476d1ce4e5b9
+                 z2 = (z1 `xor` (z1 `shiftR` 27)) * 0x94d049bb133111eb
+             in z2 `xor` (z2 `shiftR` 31)
 
 limited :: Setup -> ConnSettings -> ConnSettings
 limited su st = maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)
@@ -184,7 +202,7 @@ idleOf :: Maybe TransportParameters -> Word64 -> ConnSettings
 idleOf params ms = testSettings { csParameters = (fromMaybe (csParameters testSettings) params) { tpMaxIdleTimeout = ms } }
 
 clientStartFor :: Setup -> ClientStart
-clientStartFor su = ClientStart clientPath (ConnectionId (suClientDcid su)) (ConnectionId (suClientScid su)) "localhost" False
+clientStartFor su = ClientStart clientPath (ConnectionId (suClientDcid su)) (ConnectionId (suClientScid su)) "localhost" False B.empty
 
 -- | A server for a client's Initial, as the endpoint would make it (step
 -- 3's): the original Destination Connection ID, and after a Retry the
@@ -195,7 +213,7 @@ serverFor sc su now dgram odcid retryScid = case parseDatagram 8 dgram of
   (_, Parsed p) : _ -> fst <$> newServer sc now NewConn
     { ncPath = path, ncOurId = (ConnectionId (suServerId su), ResetToken (B.replicate 16 0x55))
     , ncOriginalDcid = ConnectionId odcid, ncRetryScid = ConnectionId <$> retryScid
-    , ncClientScid = ConnectionId (packetScid p), ncValidated = retryScid /= Nothing, ncSpin = False }
+    , ncClientScid = ConnectionId (packetScid p), ncValidated = retryScid /= Nothing, ncSpin = False, ncEntropy = B.empty }
   bad -> fail ("the client's datagram: " ++ show (take 1 bad))
 
 dropsOf :: [Output] -> [DropReason]

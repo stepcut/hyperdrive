@@ -35,8 +35,8 @@ why: the plaintext is the payload without its tag
 + plain <- B.packCStringLen (castPtr (buf `plusPtr` (i + hdrLen)), n + 16)
 
 why: the peer's connection ID is copied out of the receive buffer, which the next datagram overwrites (part 3.3 review C2)
-- stepCore now (PacketOpened path op { opScid = ConnectionId (B.copy scid) } plain) st
-+ stepCore now (PacketOpened path op { opScid = ConnectionId scid } plain) st
+- op' = op { opScid = ConnectionId (B.copy scid) }
++ op' = op { opScid = ConnectionId scid }
 
 why: a Retry must be for us (RFC 9000 Section 5.2.1; part 3.3 review G3)
 - if packetDcid p /= ours then stepCore now (PacketDropped WrongConnectionId) st else do
@@ -52,7 +52,7 @@ why: a packet too short to sample is its own drop, not a failed decryption (deci
 
 why: a step's Transmit is sealed before its Replay is performed, so packet numbers leave in order (part 3.3 review C1)
 - Replay ps -> pure st { stReplays = stReplays st ++ ps }
-+ Replay ps -> drainReplays st { stReplays = stReplays st ++ ps }
++ Replay ps -> drainReplays now st { stReplays = stReplays st ++ ps }
 
 why: after TLS completes, its CRYPTO is read by the post-handshake call, which refuses a KeyUpdate (part 3.3 review G1)
 - | stTlsDone st -> T.quicPostHandshake s >>= pure . fmap (const Nothing)
@@ -75,8 +75,8 @@ why: the plaintext is copied out of the receive buffer, which the next datagram 
 + plain <- BU.unsafePackCStringLen (castPtr (buf `plusPtr` (i + hdrLen)), n)
 
 why: the core is given the datagram's size, for a server's short Initial (RFC 9000 Section 14.1)
-- | otherwise -> admitted now path buf (B.length bs) i firstDcid p st
-+ | otherwise -> admitted now path buf 1200 i firstDcid p st
+- | otherwise -> admitted now Nothing path buf (B.length bs) i firstDcid p st
++ | otherwise -> admitted now Nothing path buf 1200 i firstDcid p st
 
 # Part 4: the close, sealed once and sent as the core asks
 
@@ -113,8 +113,8 @@ why: discarded keys are freed now, not by the collector (part 3.3 review C4; SH-
 file: src/Hyperdrive/QUIC/Shell.hs
 
 why: the peer's Source Connection ID is copied out of the receive buffer, which is reused (coverage audit, lower-priority QUIC)
-- stepCore now (PacketOpened path op { opScid = ConnectionId (B.copy scid) } plain) st
-+ stepCore now (PacketOpened path op { opScid = ConnectionId scid } plain) st
+- op' = op { opScid = ConnectionId (B.copy scid) }
++ op' = op { opScid = ConnectionId scid }
 
 why: a Retry's Source Connection ID is copied out of the receive buffer
 - else stepCore now (RetryReceived (ConnectionId (B.copy (packetScid p))) (B.copy (packetToken p))) st
@@ -315,3 +315,9 @@ file: test/Harness.hs
 why: a raise below the sender's last for the same limit is flagged (L4)
 - lowered before v what w = note w [ what ++ " at " ++ show v ++ ", below the " ++ show b ++ " sent before" | Just b <- [before], v < b ]
 + lowered before v what w = note w [ what ++ " at " ++ show v ++ ", below the " ++ show b ++ " sent before" | Just b <- [before], False ]
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: the core's entropy is topped up before each step, or nothing is skipped (step 4, part 4a-ii)
+- n | n > 0 -> stEntropy st n >>= \bs -> pure st { stConn = C.addEntropy bs (stConn st) }
++ n | False, n > 0 -> stEntropy st n >>= \bs -> pure st { stConn = C.addEntropy bs (stConn st) }

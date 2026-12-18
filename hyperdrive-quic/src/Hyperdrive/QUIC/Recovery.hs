@@ -42,6 +42,7 @@ module Hyperdrive.QUIC.Recovery
     -- * Constants
   , packetThreshold
   , granularity
+  , retryRttFloor
   ) where
 
 import Data.Word (Word64)
@@ -131,6 +132,13 @@ packetThreshold = 3
 granularity :: Duration
 granularity = milliseconds 1
 
+-- | The least initial RTT a Retry's round trip gives (decided by the
+-- user on Fable's review of 4a-ii, C1): a LAN Retry of 0.3 ms would give
+-- a PTO under a loaded server's signing, and Initial probes on nearly
+-- every such handshake; 10 ms gives a PTO of 30 ms or more.
+retryRttFloor :: Duration
+retryRttFloor = milliseconds 10
+
 -- | kTimeThreshold, 9/8, applied to a duration.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.1.2
@@ -181,8 +189,13 @@ onAckReceived ctx now k largest delay ranges life sps r = do
   (acked, sp1) <- S.acknowledge largest ranges (S.pruneLost now life (S.spaceIn k sps))
   let newly = ackedSent acked
   if null newly then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r) else do
+    -- no sample from an ACK of a packet sent after the ACK arrived: only a
+    -- replayed packet's arrival can be earlier than a send, and only a
+    -- peer acknowledging what it cannot have received makes one; 'since'
+    -- would give 0 and pin min_rtt there (Fable's review of 4a-ii, C2)
     let r1 = case newly of
-          p : _ | sentNumber p == largest, any sentAckEliciting newly -> updateRtt ctx now (since now (sentAt p)) delay r
+          p : _ | sentNumber p == largest, any sentAckEliciting newly, sentAt p <= now
+                -> updateRtt ctx now (since now (sentAt p)) delay r
           _ -> r
         (lost, sp2, r2) = detectLost now k sp1 r1
         r3 = if ctxPeerValidated ctx then r2 { rPtoCount = 0 } else r2
