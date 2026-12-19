@@ -1381,8 +1381,8 @@ why: a packet in the step at the deadline processed (the timers are checked firs
 +       if False then when (isPacket input) (emit (Dropped AfterClose)) else do
 
 why: the Deadline output without the handshake's deadline (part 5)
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
-+ | otherwise = [ackAt, idleAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
++ | otherwise = [ackAt, idleAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
 
 why: a client's CONNECTION_CLOSE in an Initial dropped as forgeable (part 5, question 4: acted on, as every surveyed server does)
 -       Left (PeerClosed reason) -> enterDraining reason
@@ -1497,8 +1497,8 @@ why: a second update does not re-arm the previous keys' timer (part 6 review 7)
 + , cPreviousUntil = Just (fromMaybe (addDuration now (threePto c')) (cPreviousUntil c'))
 
 why: the previous keys' timer not in the Deadline (part 6)
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
-+ | otherwise = [ackAt, idleAt c, handshakeAt c, fst <$> R.lossTimer (cRecovery c), probesAt]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
++ | otherwise = [ackAt, idleAt c, handshakeAt c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
 
 why: the peer's update leaves the acknowledgement of our previous generation standing (part 6)
 - , cPhaseAcked = if K.writeGeneration keys' /= K.writeGeneration (cKeys c') then Nothing else cPhaseAcked c' }
@@ -2786,8 +2786,8 @@ why: a datagram can unblock a server (A.6)
 + when False $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
 
 why: loss detection's timer is among the deadlines
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
-+ | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, probesAt]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
++ | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, probesAt, cPaceAt c]
 
 why: discarding keys resets loss recovery's timer (A.11)
 - modify (\c' -> c' { cRecovery = R.onSpaceDiscarded (recoveryContext c') (cNow c') lvl (cSpaces c') (cRecovery c')
@@ -3394,12 +3394,12 @@ why: a whole datagram must fit the window, with the RFC's equality admitted (qui
 + windowRoom c = inFlightAll c + maxDatagram < CC.ccWindow (R.congestion (cRecovery c))
 
 why: a probe datagram is not held by the window (Section 7.5)
-- elicitOk = not (null probe) || windowRoom c
-+ elicitOk = windowRoom c
+- elicitOk = not (null probe) || (windowRoom c && paceRoom c)
++ elicitOk = windowRoom c && paceRoom c
 
 why: the window holds ack-eliciting content
-- elicitOk = not (null probe) || windowRoom c
-+ elicitOk = True
+- elicitOk = not (null probe) || (windowRoom c && paceRoom c)
++ elicitOk = not (null probe) || paceRoom c
 
 why: a send held by the window says so: the verdict depends on it
 - | not (windowRoom c) = Window
@@ -3456,3 +3456,125 @@ why: the window counts every space's bytes in flight (C3)
 why: a send stopped by the amplification allowance says so (G1)
 - | allowance c < maxDatagram = Allowance
 + | False = Allowance
+
+# Step 4, part 4c-ii: the pacer and the burst limit
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: pacing from a smoothed RTT of 1 ms, not above it (decided)
+- pacingOn setting r = setting && rSmoothed r >= milliseconds 1
++ pacingOn setting r = setting && rSmoothed r > milliseconds 1
+
+why: pacing off when the setting says so (Q19)
+- pacingOn setting r = setting && rSmoothed r >= milliseconds 1
++ pacingOn setting r = rSmoothed r >= milliseconds 1
+
+why: the bucket at least the initial window (RFC 9002 Section 7.7's SHOULD)
+- in fromInteger (max (toInteger (CC.initialWindow mds)) (min (toInteger (256 * mds)) twoMs))
++ in fromInteger (min (toInteger (256 * mds)) twoMs)
+
+why: the bucket at most 256 datagrams (R S2)
+- in fromInteger (max (toInteger (CC.initialWindow mds)) (min (toInteger (256 * mds)) twoMs))
++ in fromInteger (max (toInteger (CC.initialWindow mds)) twoMs)
+
+why: the bucket is 2 ms at the rate
+- else 5 * toInteger (CC.ccWindow cc) * 2000000 `div` (4 * toInteger srtt)
++ else 5 * toInteger (CC.ccWindow cc) * 1000000 `div` (4 * toInteger srtt)
+
+why: the rate is 1.25 x window / smoothed_rtt
+- in fromInteger (min (toInteger cap) (toInteger (rTokens r) + elapsed * 5 * w `div` (4 * toInteger srtt)))
++ in fromInteger (min (toInteger cap) (toInteger (rTokens r) + elapsed * w `div` toInteger srtt))
+
+why: the tokens are capped at the capacity
+- in fromInteger (min (toInteger cap) (toInteger (rTokens r) + elapsed * 5 * w `div` (4 * toInteger srtt)))
++ in fromInteger (toInteger (rTokens r) + elapsed * 5 * w `div` (4 * toInteger srtt))
+
+why: the bucket starts full
+- Nothing -> cap
++ Nothing -> 0
+
+why: a datagram spends its tokens
+- pacerSpend n r = r { rTokens = max 0 (rTokens r - n) }
++ pacerSpend _ r = r
+
+why: the wait is at least 1 ms (quic-go's floor; quinn's 2 ms)
+- in addDuration now (max granularity (Duration (clamp wait)))
++ in addDuration now (Duration (clamp wait))
+
+why: the wait is for the bucket's capacity, not a datagram's tokens
+- need = max 0 (toInteger cap - toInteger (rTokens r))
++ need = max 0 (1200 - toInteger (rTokens r))
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: the pacer and the burst limit hold ack-eliciting content
+- elicitOk = not (null probe) || (windowRoom c && paceRoom c)
++ elicitOk = not (null probe) || windowRoom c
+
+why: an ack-eliciting datagram spends the pacer's tokens and counts in the burst; a probe does neither (decided)
+- when (null probe && any bEliciting built) $ modify $ \c' ->
++ when (any bEliciting built) $ modify $ \c' ->
+
+why: a datagram of ACKs alone is not paced (RFC 9002 Section 7.7)
+- when (null probe && any bEliciting built) $ modify $ \c' ->
++ when (null probe) $ modify $ \c' ->
+
+why: each send starts its burst again
+- modify (\c' -> c' { cRecovery = R.pacerRefill now (cRecovery c'), cBurstSent = 0 })
++ modify (\c' -> c' { cRecovery = R.pacerRefill now (cRecovery c') })
+
+why: each send refills the pacer
+- modify (\c' -> c' { cRecovery = R.pacerRefill now (cRecovery c'), cBurstSent = 0 })
++ modify (\c' -> c' { cBurstSent = 0 })
+
+why: the burst limit is the initial window, or a test's larger one
+- burstLimit c = max (CC.initialWindow maxDatagram) (CC.ccWindow (congestionFor (cSettings c)))
++ burstLimit c = CC.initialWindow maxDatagram
+
+why: a whole datagram's tokens
+- | pacing c = R.pacerTokens (cRecovery c) >= maxDatagram
++ | pacing c = R.pacerTokens (cRecovery c) > 0
+
+why: a whole datagram within the burst
+- | otherwise = cBurstSent c + maxDatagram <= burstLimit c
++ | otherwise = cBurstSent c <= burstLimit c
+
+why: a send held by the pacer or the burst limit says which
+- | not (paceRoom c) = if pacing c then Pacer else Burst
++ | not (paceRoom c) = Drained
+
+why: held by the pacer, the Deadline when the bucket holds a burst
+- Pacer -> Just (R.pacerReadyAt now (max maxDatagram (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
++ Pacer -> Nothing
+
+why: held by the burst limit, the Deadline 1 ms on
+- Burst -> Just (addDuration now R.granularity)
++ Burst -> Nothing
+
+why: the pacer's Deadline among the timers
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
++ | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
+
+why: the verdict reaches loss recovery: held by the pacer is not application-limited (4c-i's dropped mutant, now decisive)
+- , R.ctxSendStop = cSendStop c
++ , R.ctxSendStop = Drained
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: the wait rounds up, or the bucket is a few octets short when it ends (Fable's review of 4c-ii, G2)
+- wait = if w <= 0 then 0 else (need * 4 * toInteger srtt + 5 * w - 1) `div` (5 * w)
++ wait = if w <= 0 then 0 else need * 4 * toInteger srtt `div` (5 * w)
+
+why: the wait is for the window's room when it is less than the capacity (C1)
+- let cap = min want (pacerCapacity r)
++ let cap = pacerCapacity r
+
+why: the clock going backwards refills nothing (G6)
+- elapsed = min full (max 0 (toInteger t1 - toInteger t0))
++ elapsed = min full (toInteger t1 - toInteger t0)
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: the pacer's wait is bounded by the window's room (C1)
+- Pacer -> Just (R.pacerReadyAt now (max maxDatagram (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
++ Pacer -> Just (R.pacerReadyAt now (R.pacerCapacity (cRecovery c)) (cRecovery c))

@@ -3162,15 +3162,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MUST,implementation]:    [RFC5681].
 
   SECTION: [Pacing](#section-7.7)
-    TEXT[!SHOULD]:    A sender SHOULD pace sending of all in-flight packets based on input
-    TEXT[!SHOULD]:    from the congestion controller.
-    TEXT[!MUST]: Senders MUST either use pacing or limit such bursts.
-    TEXT[!SHOULD]:    Senders SHOULD limit bursts to the initial congestion window; see
-    TEXT[!SHOULD]:    Section 7.2.
-    TEXT[!MAY]: A sender with knowledge that the network path to the
-    TEXT[!MAY]:    receiver can absorb larger bursts MAY use a higher limit.
-    TEXT[!SHOULD]: To avoid delaying their delivery to the peer, packets
-    TEXT[!SHOULD]:    containing only ACK frames SHOULD therefore not be paced.
+    TEXT[!SHOULD,implementation]:    A sender SHOULD pace sending of all in-flight packets based on input
+    TEXT[!SHOULD,implementation]:    from the congestion controller.
+    TEXT[!MUST,implementation]: Senders MUST either use pacing or limit such bursts.
+    TEXT[!SHOULD,implementation]:    Senders SHOULD limit bursts to the initial congestion window; see
+    TEXT[!SHOULD,implementation]:    Section 7.2.
+    TEXT[!MAY,implementation]: A sender with knowledge that the network path to the
+    TEXT[!MAY,implementation]:    receiver can absorb larger bursts MAY use a higher limit.
+    TEXT[!SHOULD,implementation]: To avoid delaying their delivery to the peer, packets
+    TEXT[!SHOULD,implementation]:    containing only ACK frames SHOULD therefore not be paced.
 
   SECTION: [Underutilizing the Congestion Window](#section-7.8)
     TEXT[implementation]:    When bytes in flight is smaller than the congestion window and

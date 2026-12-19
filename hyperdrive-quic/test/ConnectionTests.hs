@@ -178,6 +178,16 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "under the hold, CRYPTO waits, and the key update's PING is not added to an ACK (Fable's review of 4c-i, C3)" (once heldCryptoPing)
     , testProperty "the window counts every space's bytes in flight: an Initial and Handshake flight held at three datagrams (C3)" (once windowAcrossSpaces)
     , testProperty "a send stopped by the amplification allowance says so (G1)" (once stopAllowance)
+    ]
+  , testGroup "the pacer and the burst limit (step 4, part 4c-ii)"
+    [ testProperty "paced: a burst, then held, the Deadline when the bucket refills, the next burst then" (once pacerHolds)
+    , testProperty "pacing off: at most the initial window a step once the window has grown, the rest 1 ms on" (once (burstLimit defaultConnSettings { csPacing = False }))
+    , testProperty "a smoothed RTT under 1 ms turns pacing off: the burst limit (Fable's review of 4c-ii, G3)" (once (burstLimit defaultConnSettings))
+    , testProperty "held by the pacer: ACKs go, a probe goes; nothing owed, no pacer Deadline" (once pacerNotHeld)
+    , testProperty "held by the pacer is not application-limited: the window grows" (once pacerGrows)
+    , testProperty "neither ACKs alone nor a probe spend the pacer's tokens" (once pacerNotSpent)
+    , testProperty "the pacer's wait bounded by the window's room when it is under the capacity (Fable's review, C1)" (once pacerRoomWait)
+    , testProperty "rAdvertised under a pacer hold (F30)" (once advertisedPaced)
     , testProperty "a duplicate client Initial: the server's Initial and Handshake CRYPTO at once, once a connection" (once earlyResend)
     , testProperty "Probe n: ProbeAcked n once; its PING sent again with the number when lost" (once probeNumbered)
     , testProperty "Probe n's PING in a level discarded: owed again at the next level" (once probeDiscarded)
@@ -310,6 +320,7 @@ settingsDefaults = defaultConnSettings === ConnSettings
   , csAckDelay = milliseconds 20                                             -- Q11
   , csAmplification = 3                                                      -- RFC 9000 Section 8.1
   , csFlightCap = Nothing
+  , csPacing = True
   , csInitialWindow = Nothing
   , csInitialRtt = milliseconds 333                                          -- RFC 9002 Section 6.2.2
   , csHandshakeTimeout = Just (milliseconds 10000)                           -- T4, part 5
@@ -1133,11 +1144,12 @@ servingWith f = (feed [ opened HandshakeSpace 0 [Ping]
                       , oneRtt 1 [Stream 0 0 "GET" True, Stream 4 0 "GET" True] ] serverHs)
 
 -- | 'serving' with the congestion window set aside (a 64 MiB initial
--- window, 'csInitialWindow'): for the tests of streams' room, which send
+-- window, 'csInitialWindow', and no pacing, so the burst limit is that
+-- window too, part 4c-ii): for the tests of streams' room, which send
 -- megabytes without an ACK, where any ACK would free the room they
 -- examine (step 4, part 4c).
 servingUnwindowed :: (TransportParameters -> TransportParameters) -> Conn
-servingUnwindowed = fst . servingWindow (64 * 1048576)
+servingUnwindowed = fst . servingSettings defaultConnSettings { csInitialWindow = Just (64 * 1048576), csPacing = False }
 
 -- | 'servingWith' with an initial congestion window of the octets given
 -- ('csInitialWindow').
@@ -3157,3 +3169,125 @@ stopAllowance :: Property
 stopAllowance =
   let (c1, _) = feed [StreamSend (StreamId 0) [octets 10000] False] (servingUnvalidated id)
   in connSendStop c1 === Allowance
+
+------------------------------------------------------------------------
+-- Step 4, part 4c-ii: the pacer and the burst limit
+
+-- | 'serving' with a window of 1,000,000 and no RTT sample (an ACK at
+-- 't0' would give a 0 ns one and turn pacing off): paced from the
+-- initial 333 ms, a bucket of 12,000 (the initial window, more than 2 ms
+-- at the rate), refilled at 1.25 x 1,000,000 / 333 ms.
+pacedServer :: (Conn, [Output])
+pacedServer = servingWindow 1000000 id
+
+deadlinesOf :: [Output] -> [Time]
+deadlinesOf outs = [ t | Deadline t <- outs ]
+
+pacerHolds :: Property
+pacerHolds =
+  let (c1, _) = pacedServer
+      (c2, o2) = feed [StreamSend (StreamId 0) [octets 100000] False] c1
+      readyAt = R.pacerReadyAt t0 (R.pacerCapacity (connRecovery c2)) (connRecovery c2)
+      (c3, o3) = feedAt readyAt [Timeout] c2
+  in conjoin
+       -- the handshake's datagram spent some of the bucket's 12,000
+       [ counterexample "a burst: the bucket's 12,000, less the handshake's datagram" (length (dataPacketsOf o2) === 9)
+       , counterexample "held by the pacer" (connSendStop c2 === Pacer)
+       , counterexample ("the Deadline when the bucket refills: " ++ show (readyAt, deadlinesOf o2))
+           (take 1 (reverse (deadlinesOf o2)) === [readyAt] .&&. readyAt > addDuration t0 (milliseconds 1))
+       , counterexample "the next burst then" (length (dataPacketsOf o3) >= 9 .&&. connSendStop c3 === Pacer) ]
+
+-- | Under the settings given; with pacing on, the 0 ns sample of the
+-- handshake's ACK at 't0' turns it off.
+burstLimit :: ConnSettings -> Property
+burstLimit st =
+  let (c0, o0) = servingSettings st id
+      (c1, _) = feed [ackOf 2 [ n | (n, _, _) <- oneRttSent o0 ]] c0
+      (c2, o2) = feed [StreamSend (StreamId 0) [octets 60000] False] c1
+      -- held by the window at ten; their ACK takes it to 24,000
+      (c3, o3) = feed [ackOf 3 (dataPacketsOf o2)] c2
+      (c4, o4) = feedAt (addDuration t0 (milliseconds 1)) [Timeout] c3
+  in conjoin
+       [ counterexample "ten, at the window" (length (dataPacketsOf o2) === 10 .&&. connSendStop c2 === Window)
+       , counterexample "the window grown" (CC.ccWindow (R.congestion (connRecovery c3)) === 24000)
+       , counterexample "ten again, at the burst limit" (length (dataPacketsOf o3) === 10 .&&. connSendStop c3 === Burst)
+       , counterexample "the Deadline 1 ms on" (take 1 (reverse (deadlinesOf o3)) === [addDuration t0 (milliseconds 1)])
+       , counterexample "the rest of the window then" (length (dataPacketsOf o4) === 10 .&&. connSendStop c4 === Window) ]
+
+pacerNotHeld :: Property
+pacerNotHeld =
+  let (c1, _) = pacedServer
+      (c2, _) = feed [StreamSend (StreamId 0) [octets 100000] False] c1
+      (_, oAck) = feed [oneRtt 3 [Ping], oneRtt 4 [Ping]] c2
+      (_, oProbe) = feedAt (atMs 1500) [Timeout] c2
+      (_, o0) = pacedServer
+      (cx, ox) = feed [StreamSend (StreamId 0) ["x"] False] c1
+      (cIdle, oIdle) = feed [ackOf 3 [ n | (n, _, _) <- oneRttSent (o0 ++ ox) ]] cx
+  in conjoin
+       [ counterexample "an ACK went" (not (null [ () | (_, _, fs) <- oneRttSent oAck, Ack {} <- fs ]))
+       , counterexample "a probe went" (any (\(_, _, fs) -> any S.isAckEliciting fs) (oneRttSent oProbe))
+       , counterexample ("nothing owed: drained, no pacer's Deadline: " ++ show (connSendStop cIdle, deadlinesOf oIdle))
+           (connSendStop cIdle === Drained .&&. all (> addDuration t0 (milliseconds 1)) (deadlinesOf oIdle)) ]
+
+pacerGrows :: Property
+pacerGrows =
+  let (c1, o0) = pacedServer
+      (c2, o2) = feed [StreamSend (StreamId 0) [octets 100000] False] c1
+      w2 = CC.ccWindow (R.congestion (connRecovery c2))
+      acked = [ n | (n, _, _) <- oneRttSent (o0 ++ o2) ]
+      (c3, _) = feed [ackOf 3 acked] c2
+      sizes = sum [ S.sentSize p | p <- S.sentUpTo maxBound (connSpace ApplicationSpace c2) ]
+  in counterexample "slow start, a bucket acknowledged with a bucket of a million in flight, paced: not limited"
+       (CC.ccWindow (R.congestion (connRecovery c3)) === w2 + sizes)
+
+advertisedPaced :: Property
+advertisedPaced =
+  let st = defaultConnSettings { csInitialWindow = Just 1000000
+                               , csParameters = (csParameters defaultConnSettings) { tpInitialMaxStreamDataBidiRemote = 4000 } }
+      (c1, _) = servingSettings st id
+      (c2, _) = feed [StreamSend (StreamId 4) [octets 100000] False] c1
+      (c3, o3) = feed [oneRtt 3 [Stream 8 0 (octets 4000) False], StreamConsumed (StreamId 8) 4000] c2
+      (_, o4) = feed [oneRtt 4 [Stream 8 4000 "x" False]] c3
+  in conjoin
+       [ counterexample "held by the pacer" (connSendStop c2 === Pacer)
+       , counterexample "the raise held" (null [ () | MaxStreamData 8 _ <- sentFrames o3 ])
+       , counterexample "past the limit sent" (fmap fst (closeOf o4) === Just flowControlError) ]
+
+-- | A paced server: ACK-only datagrams spend no tokens (RFC 9002
+-- Section 7.7: "packets containing only ACK frames SHOULD therefore not
+-- be paced"); nor does a probe (decided), its bucket full after it.
+pacerNotSpent :: Property
+pacerNotSpent =
+  let (c1, _) = pacedServer
+      tokens c = R.pacerTokens (connRecovery c)
+      (c2, o2) = feed [ oneRtt n [Ping] | n <- [3 .. 102] ] c1
+      ackOnly = [ () | (_, _, fs) <- oneRttSent o2, not (any S.isAckEliciting fs) ]
+      elicitingOctets outs = sum [ datagramSize d | Transmit _ ds <- outs, d@(OutDatagram ps) <- ds
+                                                  , any (\p -> either (const False) (any S.isAckEliciting) (decodeFrames OneRtt (outPayload p))) ps ]
+      (cx, _) = feed [StreamSend (StreamId 0) ["x"] False] c1
+      (cp, op) = feedAt (atMs 1500) [Timeout] cx
+  in conjoin
+       [ counterexample "ACKs alone went" (length ackOnly >= 40)
+       -- the PING after every 19 makes one ack-eliciting: only those spend
+       , counterexample "their tokens unspent" (tokens c2 === tokens c1 - elicitingOctets o2)
+       , counterexample "a probe went" (any (\(_, _, fs) -> any S.isAckEliciting fs) (oneRttSent op))
+       , counterexample "the bucket full after it" (tokens cp === R.pacerCapacity (connRecovery cp)) ]
+
+-- | A window of 20,000 and a bucket of 12,000: after the burst about
+-- 9,000 of window are left, and the pacer waits for those, not the
+-- bucket's whole 12,000.
+pacerRoomWait :: Property
+pacerRoomWait =
+  let (c1, _) = servingWindow 20000 id
+      -- at 25 ms, so the owed ACK goes in this step and its timer is not
+      -- the earliest
+      now = atMs 25
+      (c2, o2) = feedAt now [StreamSend (StreamId 0) [octets 100000] False] c1
+      r = connRecovery c2
+      room = CC.ccWindow (R.congestion r) - sum [ S.bytesInFlight (connSpace l c2) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
+      want = R.pacerReadyAt now room r
+      whole = R.pacerReadyAt now (R.pacerCapacity r) r
+  in conjoin
+       [ counterexample "held by the pacer, the window's room under the bucket" (connSendStop c2 === Pacer .&&. room < R.pacerCapacity r .&&. room >= 1200)
+       , counterexample ("the Deadline for the room: " ++ show (want, whole, deadlinesOf o2))
+           (take 1 (reverse (deadlinesOf o2)) === [want] .&&. want < whole) ]

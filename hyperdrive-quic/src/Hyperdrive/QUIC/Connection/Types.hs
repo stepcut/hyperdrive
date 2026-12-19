@@ -84,6 +84,8 @@ data ConnSettings = ConnSettings
   , csAckDelay        :: !Duration              -- ^ the 1-RTT ACK timer (Q11: 20 ms)
   , csAmplification   :: !Int                   -- ^ before validation, at most this times what was received (3)
   , csFlightCap       :: !(Maybe Int)           -- ^ for tests only: a lower cap on unvalidated sending
+  , csPacing          :: !Bool                  -- ^ pace ack-eliciting packets (RFC 9002 Section 7.7; Q19 compares on and
+                                                --   off); off, or below 1 ms of smoothed RTT, bursts are limited (4c-ii)
   , csInitialWindow   :: !(Maybe Int)           -- ^ for tests only: an initial congestion window in octets in place of
                                                 --   RFC 9002's, so a test of streams' room can set the window aside (4c)
   , csInitialRtt      :: !Duration              -- ^ the RTT before any sample (RFC 9002 Section 6.2.2: 333 ms);
@@ -132,6 +134,7 @@ defaultConnSettings = ConnSettings
   , csAckDelay = milliseconds 20
   , csAmplification = 3
   , csFlightCap = Nothing
+  , csPacing = True
   , csInitialWindow = Nothing
   , csInitialRtt = milliseconds 333
   , csHandshakeTimeout = Just (milliseconds 10000)

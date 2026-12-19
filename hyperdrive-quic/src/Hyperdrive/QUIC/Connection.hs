@@ -120,6 +120,8 @@ data Conn = Conn
   , cEarlyResent   :: !Bool                  -- ^ a server's early resend on a duplicate Initial was made (4b-ii)
   , cConfirmedAt   :: !(Maybe Time)          -- ^ when the handshake was confirmed (4c: persistent congestion's gate)
   , cSendStop      :: !SendStop              -- ^ why the last send stopped (4c: the application-limited verdict)
+  , cBurstSent     :: !Int                   -- ^ ack-eliciting octets sent in this send, for the burst limit (4c-ii)
+  , cPaceAt        :: !(Maybe Time)          -- ^ when the pacer or the burst limit lets the next datagram go (4c-ii)
   , cNow           :: !Time                  -- ^ the step's time
   , cIdleFrom      :: !Time                  -- ^ when the idle timer last restarted (RFC 9000 Section 10.1)
   , cStarted       :: !Time                  -- ^ the connection's creation: the handshake's deadline counts from it (part 5)
@@ -207,6 +209,7 @@ blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   , cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
   , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cDoneAcked = False, cGotDone = False, cPing = []
   , cPingsOut = Set.empty, cEarlyResent = False, cConfirmedAt = Nothing, cSendStop = Drained
+  , cBurstSent = 0, cPaceAt = Nothing
   , cNow = now, cIdleFrom = now, cStarted = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
   , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0
   , cPreviousUntil = Nothing, cPhaseAcked = Nothing, cLimitClose = False
@@ -1241,7 +1244,7 @@ deadline now = do
         _ -> Nothing
       timers
         | cState c >= Closing = [cEnd c]
-        | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
+        | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
       -- probes owed go at the next Timeout, at once
       probesAt = if cProbes c > 0 then Just now else Nothing
   case [ t | Just t <- timers ] of
@@ -2159,10 +2162,13 @@ send now = do
   -- its first Handshake packet) come after the Transmit, which may
   -- still hold an Initial packet sealed with them (part 3.3c review C1)
   -- the probes take records only from packets sent before this
+  -- the pacer's tokens refilled to now, the burst count started again
+  -- (part 4c-ii)
+  modify (\c' -> c' { cRecovery = R.pacerRefill now (cRecovery c'), cBurstSent = 0 })
   c0 <- get
   let before = M.fromList [ (l, S.nextPacketNumber (spaceOf l c0)) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
   (sent, keyActions) <- held (datagrams before [])
-  modify (\c' -> c' { cSendStop = sendStop c' })
+  modify (\c' -> let st = sendStop c' in c' { cSendStop = st, cPaceAt = paceAt now st c' })
   c <- get
   unless (null sent) $ emit (Transmit (cPath c) sent)
   mapM_ emit keyActions
@@ -2230,10 +2236,47 @@ sendStop c
   | not owes = Drained
   | allowance c < maxDatagram = Allowance
   | not (windowRoom c) = Window
+  | not (paceRoom c) = if pacing c then Pacer else Burst
   | otherwise = Drained
   where
     owes = or [ owesEliciting l c | l <- [InitialSpace, HandshakeSpace, ApplicationSpace]
                                   , isJust (K.writeKey l (cKeys c)), l `notElem` cDiscarded c ]
+
+-- | Pacing is on: the setting, and a smoothed RTT of 1 ms or more.
+pacing :: Conn -> Bool
+pacing c = R.pacingOn (csPacing (cSettings c)) (cRecovery c)
+
+-- | The burst limit with pacing off: the initial window's octets, or a
+-- test's larger one ('csInitialWindow').
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.7
+-- # Senders MUST either use pacing or limit such bursts.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.7
+-- # Senders SHOULD limit bursts to the initial congestion window; see
+-- # Section 7.2.
+burstLimit :: Conn -> Int
+burstLimit c = max (CC.initialWindow maxDatagram) (CC.ccWindow (congestionFor (cSettings c)))
+
+-- | Whether the pacer, or with pacing off the burst limit, lets another
+-- ack-eliciting datagram go: a whole datagram's tokens (a smaller
+-- datagram waits for them too: a choice, as quinn's whole segment), or
+-- room in this send's burst.
+paceRoom :: Conn -> Bool
+paceRoom c
+  | pacing c = R.pacerTokens (cRecovery c) >= maxDatagram
+  | otherwise = cBurstSent c + maxDatagram <= burstLimit c
+
+-- | When a send held by the pacer or the burst limit is to go on: the
+-- bucket holding a burst or the window's room if less (at least a
+-- datagram), at least 1 ms on; 1 ms on for the burst limit; nothing
+-- otherwise (a send held by the window waits for an ACK), so an idle
+-- connection does not wake (G4).
+paceAt :: Time -> SendStop -> Conn -> Maybe Time
+paceAt now st c = case st of
+  Pacer -> Just (R.pacerReadyAt now (max maxDatagram (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
+  Burst -> Just (addDuration now R.granularity)
+  _ -> Nothing
 
 -- | Whether an ACK is due now at a level.
 ackDue :: Time -> Conn -> Level -> Bool
@@ -2257,7 +2300,7 @@ datagram now before probe = do
       -- the window admits ack-eliciting content or not, once a
       -- datagram, its coalesced packets sharing the admission; a probe
       -- datagram is not held (docs/quic-design.md, "Plan: part 4c")
-      elicitOk = not (null probe) || windowRoom c
+      elicitOk = not (null probe) || (windowRoom c && paceRoom c)
   packets <- fill elicitOk budget initialCrypto [InitialSpace, HandshakeSpace, ApplicationSpace]
   if null packets then pure Nothing else do
     let built = pad (cRole c) packets
@@ -2269,6 +2312,15 @@ datagram now before probe = do
     let lastB = last built
         padded = builtSize lastB /= builtSize (last packets)
     when padded $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
+    -- an ack-eliciting datagram spends the pacer's tokens and counts in
+    -- the burst; a probe's and one of ACKs alone do neither (decided)
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9002#section-7.7
+    -- # To avoid delaying their delivery to the peer, packets
+    -- # containing only ACK frames SHOULD therefore not be paced.
+    when (null probe && any bEliciting built) $ modify $ \c' ->
+      c' { cRecovery = if pacing c' then R.pacerSpend (datagramSize dg) (cRecovery c') else cRecovery c'
+         , cBurstSent = cBurstSent c' + datagramSize dg }
     forM_ built $ \b -> modify $ \c' ->
       let inFlight = bEliciting b || (padded && bNumber b == bNumber lastB && bLevel b == bLevel lastB)
       in c' { cRecovery = R.onPacketSent (recoveryContext c') now (bLevel b) (bEliciting b) inFlight (cSpaces c') (cRecovery c') }

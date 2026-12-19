@@ -391,8 +391,8 @@ why: a client's peer has validated it on a Handshake ACK only, not an Initial AC
 + let c0 = if True then c { cHandshakeAcked = True } else c
 
 why: the Deadline includes loss recovery's timer (G4)
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
-+ | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, probesAt]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
++ | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, probesAt, cPaceAt c]
 
 why: the probes owed are counted down as they go, or the timer is held for ever (C3)
 - when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' - 1 else 0 })

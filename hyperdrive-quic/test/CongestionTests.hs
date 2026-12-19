@@ -39,6 +39,12 @@ congestionTests = testGroup "congestion control (step 4, part 4c-i)"
     , testProperty "only ack-eliciting packets are its ends" (once elicitingEnds)
     , testProperty "after it, the next sample is a first: min_rtt, smoothed_rtt and rttvar from it (s2n-quic's restart)" (once restartSample)
     ]
+  , testGroup "the pacer (step 4, part 4c-ii)"
+    [ testProperty "the capacity: 2 ms at 1.25 x window / smoothed_rtt, at least the initial window, at most 256 datagrams" (once capacity)
+    , testProperty "the refill: full at first, at the rate, capped at the capacity; no overflow" (once refill)
+    , testProperty "the wait: until the bucket holds its capacity, never under 1 ms" (once readyAt)
+    , testProperty "pacing on from a smoothed RTT of 1 ms, with the setting" (once pacingOn)
+    ]
   ]
 
 ------------------------------------------------------------------------
@@ -250,3 +256,61 @@ restartSample =
          conjoin [ property (established r)
                  , (R.minRtt r', R.smoothedRtt r', R.rttVar r') === (milliseconds 50, milliseconds 50, milliseconds 25)
                  , R.firstRttSample r' === Just (Time (t0 + ms 4050)) ]
+
+------------------------------------------------------------------------
+-- The pacer
+
+-- | A Recovery whose smoothed RTT is the one given (its initial RTT,
+-- before a sample) and whose window is the octets given.
+paced :: Duration -> Int -> R.Recovery
+paced srtt w = R.newRecovery srtt (CC.newReno mds) { ccWindow = w }
+
+capacity :: Property
+capacity = conjoin
+  [ counterexample "the initial window, the floor" (R.pacerCapacity (paced (Duration 6250000) 12000) === 12000)
+  , counterexample "2 ms at the rate" (R.pacerCapacity (paced (milliseconds 50) 1000000) === 50000)
+  , counterexample "256 datagrams, the ceiling" (R.pacerCapacity (paced (milliseconds 1) 100000000) === 256 * mds) ]
+
+refill :: Property
+refill =
+  let r0 = R.pacerRefill (at 0) (paced (milliseconds 50) 1000000)
+      spent = R.pacerSpend 50000 r0
+      -- the rate: 1.25 x 1,000,000 / 50 ms, 25 octets a microsecond
+      r1 = R.pacerRefill (at 1) spent
+      r2 = R.pacerRefill (at 1000000000) spent
+      -- partly spent, then a long gap: capped at the capacity, not the
+      -- tokens left plus a full refill
+      r3 = R.pacerRefill (at 1000000000) (R.pacerSpend 10000 r0)
+      -- the clock going backwards refills nothing (G6)
+      back = R.pacerRefill (at 0) (R.pacerSpend 10000 (R.pacerRefill (at 5) r0))
+  in conjoin
+       [ counterexample "full at first" (R.pacerTokens r0 === 50000)
+       , counterexample "spent" (R.pacerTokens spent === 0)
+       , counterexample "a millisecond's tokens" (R.pacerTokens r1 === 25000)
+       , counterexample "capped, and no overflow over a long gap" (R.pacerTokens r2 === 50000)
+       , counterexample "capped when partly spent" (R.pacerTokens r3 === 50000)
+       , counterexample "time going backwards: nothing" (R.pacerTokens back === 40000) ]
+
+readyAt :: Property
+readyAt =
+  let r0 = R.pacerRefill (at 0) (paced (milliseconds 50) 1000000)
+      empty = R.pacerSpend 50000 r0
+      nearly = R.pacerSpend 10 r0
+  in conjoin
+       [ counterexample "the capacity's time: 2 ms" (R.pacerReadyAt (at 0) 1000000 empty === at 2)
+       , counterexample "a few octets short: 1 ms, the floor" (R.pacerReadyAt (at 0) 1000000 nearly === at 1)
+       -- 1.25 x 1,000,000 / 50 ms is 25 octets a microsecond: 30,000
+       -- octets of window's room take 1.2 ms
+       , counterexample "the window's room, less than the capacity"
+           (R.pacerReadyAt (at 0) 30000 empty === addDuration (at 0) (Duration 1200000))
+       -- at 3,000,000 a window, 75 octets a microsecond: 100,000 octets take
+       -- 1,333,333.3 ns, rounded up (Fable's review of 4c-ii, G2)
+       , counterexample "rounded up"
+           (R.pacerReadyAt (at 0) 100000 (R.pacerSpend 150000 (R.pacerRefill (at 0) (paced (milliseconds 50) 3000000)))
+              === addDuration (at 0) (Duration 1333334)) ]
+
+pacingOn :: Property
+pacingOn = conjoin
+  [ R.pacingOn True (paced (milliseconds 1) 12000) === True
+  , R.pacingOn True (paced (Duration 999999) 12000) === False
+  , R.pacingOn False (paced (milliseconds 50) 12000) === False ]

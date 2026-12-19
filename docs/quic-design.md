@@ -10657,3 +10657,99 @@ no error, three concerns, four gaps, six suggestions), and what was done:
 
 After: core 368, shell 55, interop 23 (three runs), ngtcp2 30 + 2,
 duvet; 6 more mutants (the review's), all caught.
+
+### As built: part 4c-ii, the pacer and the burst limit (2026-12-19)
+
+**The pacer** in `Recovery` (`rTokens`, `rRefilled`; `pacingOn`,
+`pacerCapacity`, `pacerRefill`, `pacerSpend`, `pacerReadyAt`), in
+Integer arithmetic clamped back to `Int` (G9): rate 1.25 x window /
+smoothed_rtt; capacity 2 ms at the rate, at least RFC 9002's initial
+window, at most 256 datagrams; full at the first refill; refilled at
+the start of every `send`, the elapsed time capped at a full refill's
+before multiplying, the tokens capped at the capacity of the window
+then. On with `csPacing` (default on) and a smoothed RTT of 1 ms or
+more; the initial RTT counts before a sample, so a connection is paced
+from its first send.
+
+**The brake** grows from the window to `windowRoom c && paceRoom c`:
+with pacing a whole datagram's tokens, without it room for a whole
+datagram in this send's burst (`cBurstSent`). An ack-eliciting
+datagram, not a probe's, spends its octets of both; ACK-only datagrams
+and probes are neither held nor counted (decided). `sendStop` gains
+`Pacer` and `Burst` after `Window`; `cPaceAt` is the pacer's time
+(`pacerReadyAt`: until the bucket holds its capacity, at least 1 ms) or,
+for the burst limit, 1 ms on, and only those two stops set it, so an
+idle connection does not wake (G4); `deadline` takes it with the other
+timers. A send stopped by the window sets no pacer time: it waits for an
+ACK.
+
+**Two choices the plan left open, recorded:**
+- **The burst limit's size** is the larger of RFC 9002's initial
+  window and a test's `csInitialWindow`, so `servingUnwindowed` (64 MiB,
+  and now `csPacing = False`: its initial RTT of 333 ms would pace it at
+  256 datagrams a step) still sends megabytes in a step, while a
+  connection whose window has grown is held to 12,000 octets a step.
+- **The pacer waits for its capacity or the window's room, whichever is
+  less** (at least a datagram's): the plan's "what is owed" without a
+  scan of every stream, since the window would not let more go. First
+  built as the capacity alone, as quinn; Fable's review (C1) showed that
+  delays datagrams the window admits, in the first round trip (26 ms
+  against 17.5 ms in its example) and after a reduction below the
+  initial window.
+- **A whole datagram's tokens**, whatever the datagram's size (a short
+  tail waits for 1,200): as quinn's whole segment (Fable's review, C2).
+
+**Tests:** `CongestionTests` "the pacer": the capacity's floor, rate
+and ceiling; the refill full at first, at the rate, capped, no overflow
+over a long gap; the wait of the capacity's time and its 1 ms floor;
+pacing on from 1 ms and with the setting. `ConnectionTests` "the pacer
+and the burst limit": a burst (nine datagrams, the handshake's having
+spent some of the 12,000), held at `Pacer`, the `Deadline` at the
+bucket's refill and more than 1 ms on, the next burst then; with pacing
+off and the window grown to 24,000, ten datagrams at `Burst`, the
+`Deadline` 1 ms on, the window's rest then, and the same with pacing on
+but a 0 ns sample turning it off; ACKs go under the pacer's hold, a
+probe goes at its PTO (1.5 s, past the hold: the window's test pins
+that probes pass a hold), and with nothing owed no `Deadline` within
+1 ms; held by the pacer is not application-limited (the window grows by
+the octets acknowledged); neither ACKs alone nor a probe spend tokens;
+the wait bounded by the window's room; `rAdvertised` under a pacer hold
+(F30's second hold).
+Nothing in the shell or interop suites moved: they are paced before
+their first sample (from the harness's 10 ms initial RTT and the
+interop driver's 100 ms, a bucket of the initial window, which the
+window binds first), and after it their loopback RTTs are under 1 ms,
+where the burst limit's `Deadline` is overtaken by the next ACK, as the
+plan said.
+
+**Mutants:** 24 new ("Step 4, part 4c-ii"), all caught after the first
+run's three survivors (the tokens' cap, reached only from a partly
+spent bucket; ACK-only datagrams and a probe spending tokens, now
+`pacerNotSpent`); among them 4c-i's dropped `ctxSendStop` mutant, now
+decisive (`pacerGrows`). 6 re-anchored (the `deadline` list and the
+brake), all caught.
+
+**Suites:** core 378, shell 55, interop 23 (three runs in a row), the
+ngtcp2 differential 30 + 2, duvet.
+
+**Fable's review of the build** (`~/src/quic-survey/fable-step4c-ii-review.md`:
+no error, two concerns, six gaps, six suggestions), and what was done:
+- C1, changed: the pacer's wait bounded by the window's room (above),
+  tested at the connection (`pacerRoomWait`) and in `Recovery`; two
+  mutants. C2: recorded above.
+- G2, tested: the wait's rounding up, with a rate whose quotient is not
+  whole; a mutant. G3, tested: a sub-millisecond sample turns pacing off
+  at the connection (`burstLimit` with pacing on). G4: the note above
+  corrected (the probe is not under the hold). G5: the ACK-only SHOULD
+  cited where it is kept. G6, tested: the clock going backwards refills
+  nothing; a mutant.
+- Owed, recorded: G1, the plan's shell scenario with the peer's ACK
+  withheld (the burst limit binding beside a shell): the core tests pin
+  it, and 4d's event queue, with delay, is where the shells reach it.
+- S1: the MAY cited at the 256-datagram ceiling, the SHOULD at the burst
+  limit. S2 (an equivalent `burstLimit` mutant), S3 (`pacerSpend`'s
+  floor unreachable): noted. S4: the note says a window stop sets no
+  pacer time. S6: the plan's "lesser of" sentence is what is built now.
+
+After: core 380, shell 55, interop 23 (three runs), ngtcp2 30 + 2,
+duvet; 5 more mutants (one re-anchored), all caught.

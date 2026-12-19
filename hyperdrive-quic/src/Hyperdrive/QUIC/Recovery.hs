@@ -46,6 +46,13 @@ module Hyperdrive.QUIC.Recovery
   , decodeAckDelay
   , congestion
   , applicationLimited
+    -- * The pacer (part 4c-ii)
+  , pacingOn
+  , pacerCapacity
+  , pacerRefill
+  , pacerSpend
+  , pacerTokens
+  , pacerReadyAt
     -- * Constants
   , packetThreshold
   , granularity
@@ -90,6 +97,8 @@ data Recovery = Recovery
   , rTimer         :: !(Maybe (Time, TimerMode))   -- ^ the loss detection timer
   , rBlocked       :: !Bool                        -- ^ the last setting found a server at the amplification limit (A.6)
   , rCongestion    :: !Congestion                  -- ^ the window (part 4c)
+  , rTokens        :: !Int                         -- ^ the pacer's tokens, octets (part 4c-ii)
+  , rRefilled      :: !(Maybe Time)                -- ^ when they were last refilled; Nothing: full at the next refill
   } deriving (Eq, Show)
 
 -- | What the timer does when it fires: declare losses in a space, or
@@ -112,7 +121,7 @@ newRecovery (Duration initial) cc = Recovery
   { rLatest = Duration 0, rSmoothed = Duration initial, rVar = Duration (initial `div` 2), rMin = Duration 0
   , rFirst = Nothing, rPtoCount = 0, rLossTime = PerSpace Nothing Nothing Nothing
   , rLastEliciting = PerSpace Nothing Nothing Nothing, rTimer = Nothing, rBlocked = False
-  , rCongestion = cc }
+  , rCongestion = cc, rTokens = 0, rRefilled = Nothing }
 
 -- | What the connection knows that the timer depends on.
 data Context = Context
@@ -446,6 +455,75 @@ persistent ctx lost r = case (rFirst r, ctxConfirmed ctx) of
 -- # declaring an RTO after two TLPs.
 persistentThreshold :: Integer
 persistentThreshold = 3
+
+------------------------------------------------------------------------
+-- The pacer (part 4c-ii)
+
+-- | Pacing is on, with the setting, from a smoothed RTT of 1 ms (decided:
+-- msquic's, s2n-quic's and picoquic's rule; the initial RTT before a
+-- sample). Off, bursts are limited instead (the connection's).
+pacingOn :: Bool -> Recovery -> Bool
+pacingOn setting r = setting && rSmoothed r >= milliseconds 1
+
+-- | The bucket's capacity: 2 ms at the rate 1.25 x window / smoothed_rtt,
+-- at least the initial window's octets, at most 256 datagrams (F7, R S2).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.7
+-- # A sender with knowledge that the network path to the
+-- # receiver can absorb larger bursts MAY use a higher limit.
+pacerCapacity :: Recovery -> Int
+pacerCapacity r =
+  let cc = rCongestion r
+      mds = CC.ccMds cc
+      Duration srtt = rSmoothed r
+      twoMs = if srtt == 0 then toInteger (256 * mds)
+              else 5 * toInteger (CC.ccWindow cc) * 2000000 `div` (4 * toInteger srtt)
+  in fromInteger (max (toInteger (CC.initialWindow mds)) (min (toInteger (256 * mds)) twoMs))
+
+-- | The tokens refilled to now: the time since the last refill at the
+-- rate, the elapsed time capped at a full refill's before multiplying,
+-- the tokens capped at the capacity (which falls with the window); full
+-- at the first refill (quinn's token bucket, in Integer, so nothing
+-- overflows: G9).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.7
+-- # A sender SHOULD pace sending of all in-flight packets based on input
+-- # from the congestion controller.
+pacerRefill :: Time -> Recovery -> Recovery
+pacerRefill now r =
+  let cap = pacerCapacity r
+      Duration srtt = rSmoothed r
+      w = toInteger (CC.ccWindow (rCongestion r))
+      tokens = case rRefilled r of
+        Nothing -> cap
+        Just (Time t0) | Time t1 <- now, srtt > 0, w > 0 ->
+          let full = toInteger cap * 4 * toInteger srtt `div` (5 * w) + 1
+              elapsed = min full (max 0 (toInteger t1 - toInteger t0))
+          in fromInteger (min (toInteger cap) (toInteger (rTokens r) + elapsed * 5 * w `div` (4 * toInteger srtt)))
+        Just _ -> min cap (rTokens r)
+  in tokens `seq` r { rTokens = tokens, rRefilled = Just now }
+
+-- | An ack-eliciting datagram of this size sent: its tokens spent.
+pacerSpend :: Int -> Recovery -> Recovery
+pacerSpend n r = r { rTokens = max 0 (rTokens r - n) }
+
+pacerTokens :: Recovery -> Int
+pacerTokens = rTokens
+
+-- | When the bucket next holds the octets given, or its capacity if
+-- less, never earlier than 1 ms from now (quinn waits for the capacity,
+-- its 2 ms because "framework timers might have 1ms precision"; quic-go's
+-- floor is 1 ms). The caller gives the window's room: a burst need not
+-- wait for tokens the window would not let it spend (Fable's review of
+-- 4c-ii, C1).
+pacerReadyAt :: Time -> Int -> Recovery -> Time
+pacerReadyAt now want r =
+  let cap = min want (pacerCapacity r)
+      Duration srtt = rSmoothed r
+      w = toInteger (CC.ccWindow (rCongestion r))
+      need = max 0 (toInteger cap - toInteger (rTokens r))
+      wait = if w <= 0 then 0 else (need * 4 * toInteger srtt + 5 * w - 1) `div` (5 * w)
+  in addDuration now (max granularity (Duration (clamp wait)))
 
 ------------------------------------------------------------------------
 -- The timer (A.8)
