@@ -553,7 +553,7 @@ appAfterConfirmed =
         , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
         , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
               , TlsDone "hq-interop" serverParams ] ] clientSent)
-      (c1, o1) = feedAt t0 [Probe] complete
+      (c1, o1) = feedAt t0 [(Probe 0)] complete
       (c2, _) = feedAt (at 20) [PacketOpened path (Opening ApplicationSpace 0 Current 0x40 ours) (encodeFrames [HandshakeDone])] c1
       pingPn = maximum [ outNumber p | OutDatagram ps <- datagramsOf o1, p <- ps, outKey p == KeyId 6 ]
       (c3, _) = feedAt (at 25) [PacketOpened path (Opening ApplicationSpace 1 Current 0x40 ours) (encodeFrames [Ack pingPn 0 [(pingPn, pingPn)] Nothing])] c2
@@ -710,8 +710,11 @@ probesCrowded =
         InitialSpace -> Initial
         HandshakeSpace -> Handshake
         ApplicationSpace -> OneRtt
+  -- the two probes, and after them, from 4b-ii, the rest of the
+  -- Handshake octets they took (each probe's Handshake packet only the
+  -- room left for it)
   in counterexample (show perDatagram) $
-       length [ () | d <- perDatagram, (HandshakeSpace, True) `elem` d ] === 2
+       length perDatagram >= 2 .&&. all (\d -> (HandshakeSpace, True) `elem` d) (take 2 perDatagram)
 
 -- | A confirmed server whose client sends ack_delay_exponent 0: a PING at
 -- 0 ms acknowledged at 10 ms (the first sample, 10 ms), another at 100 ms
@@ -724,10 +727,10 @@ ackDelayWired =
         { tpInitialSourceConnectionId = Just (bytesOf clientScid), tpAckDelayExponent = 0 } []
       s0 = serverConfirmed params
       pingOf outs = maximum [ outNumber p | OutDatagram ps <- datagramsOf outs, p <- ps, outKey p == KeyId 6 ]
-      (s1, o1) = feedAt t0 [Probe] s0
+      (s1, o1) = feedAt t0 [(Probe 0)] s0
       p1 = pingOf o1
       (s2, _) = feedAt (at 10) [fromClient ApplicationSpace 1 [Ack p1 0 [(p1, p1)] Nothing]] s1
-      (s3, o3) = feedAt (at 100) [Probe] s2
+      (s3, o3) = feedAt (at 100) [(Probe 0)] s2
       p2 = pingOf o3
       (s4, _) = feedAt (at 140) [fromClient ApplicationSpace 2 [Ack p2 20000 [(p2, p2)] Nothing]] s3
   in conjoin
@@ -765,7 +768,7 @@ skipping = serverConfirmedWith settings (bits64 202 <> bits64 453) plainParams
 -- # packets to detect this behavior.
 skipDrawn :: Property
 skipDrawn =
-  let (c, outs) = feedAt (at 1) (replicate 15 Probe) skipping
+  let (c, outs) = feedAt (at 1) (replicate 15 (Probe 0)) skipping
   in conjoin
        [ counterexample "the first skip drawn at once" (S.nextSkip (appSpace skipping) === Just 10)
        , counterexample "8 octets left of 16: 8 asked for" (entropyWanted skipping === 8)
@@ -780,10 +783,10 @@ skipDrawn =
 skipEntropy :: Property
 skipEntropy =
   let bare = serverConfirmed plainParams
-      (c1, o1) = feedAt (at 1) (replicate 19 Probe) bare
-      (c2, o2) = feedAt (at 2) (replicate 50 Probe) (addEntropy (bits64 91) c1)
+      (c1, o1) = feedAt (at 1) (replicate 19 (Probe 0)) bare
+      (c2, o2) = feedAt (at 2) (replicate 50 (Probe 0)) (addEntropy (bits64 91) c1)
       off = serverConfirmedWith settings { csSkipPacketNumbers = False } (bits64 10) plainParams
-      (c3, o3) = feedAt (at 1) (replicate 15 Probe) off
+      (c3, o3) = feedAt (at 1) (replicate 15 (Probe 0)) off
   in conjoin
        [ counterexample "none drawn" (S.nextSkip (appSpace bare) === Nothing .&&. entropyWanted bare === 16)
        , oneRttNumbers o1 === [1 .. 19]
@@ -804,7 +807,7 @@ closesOf outs = [ (e, ft) | SealClose (OutDatagram ps) <- outs, p <- ps, Right f
 -- # is able to detect the condition.
 ackOfSkipped :: Property
 ackOfSkipped =
-  let (c, _) = feedAt (at 1) (replicate 15 Probe) skipping
+  let (c, _) = feedAt (at 1) (replicate 15 (Probe 0)) skipping
       (c1, o1) = feedAt (at 2) [fromClient ApplicationSpace 1 [Ack 11 0 [(9, 11)] Nothing]] c
       (_, ok) = feedAt (at 2) [fromClient ApplicationSpace 1 [Ack 11 0 [(11, 11), (1, 9)] Nothing]] c
   in conjoin
@@ -816,7 +819,7 @@ ackOfSkipped =
 -- a congestion response, step 4 R C7).
 skipPassed :: Property
 skipPassed =
-  let (c, _) = feedAt (at 1) (replicate 15 Probe) skipping
+  let (c, _) = feedAt (at 1) (replicate 15 (Probe 0)) skipping
       (c1, _) = feedAt (at 2) [fromClient ApplicationSpace 1 [Ack 12 0 [(11, 12)] Nothing]] c
       (c2, o2) = feedAt (at 3) [fromClient ApplicationSpace 2 [Ack 10 0 [(10, 10)] Nothing]] c1
       -- unacknowledged, a skipped number is kept for its lifetime only
@@ -835,7 +838,7 @@ skipPassed =
 -- skipped 10, an ACK of 12 declares 9 lost (12 >= 9 + 3), not 11.
 skipThreshold :: Property
 skipThreshold =
-  let (c, _) = feedAt (at 1) (replicate 15 Probe) skipping
+  let (c, _) = feedAt (at 1) (replicate 15 (Probe 0)) skipping
       (c1, _) = feedAt (at 2) [fromClient ApplicationSpace 1 [Ack 12 0 [(12, 12)] Nothing]] c
       left = map S.sentNumber (S.sentUpTo 12 (appSpace c1))
   in counterexample (show left) (9 `notElem` left .&&. 11 `elem` left .&&. 8 `notElem` left)
@@ -892,7 +895,7 @@ retryReset =
 -- waited (40000 us at exponent 3: 5000).
 replayedArrival :: Property
 replayedArrival =
-  let (s1, o1) = feedAt t0 [Probe] (serverConfirmed plainParams)
+  let (s1, o1) = feedAt t0 [(Probe 0)] (serverConfirmed plainParams)
       p1 = maximum (oneRttNumbers o1)
       replay = PacketOpenedAt (at 10) path (Opening ApplicationSpace 1 Current 0x40 clientScid)
                  (encodeFrames [Ack p1 0 [(p1, p1)] Nothing, Ping])
@@ -908,8 +911,8 @@ replayedArrival =
 -- nothing, it would have been stamped at 1 ms and forgotten by then.
 skipWhenSent :: Property
 skipWhenSent =
-  let (c1, _) = feedAt (at 1) (replicate 9 Probe) skipping
-      (c2, o2) = feedAt (at 10000) [Probe] c1
+  let (c1, _) = feedAt (at 1) (replicate 9 (Probe 0)) skipping
+      (c2, o2) = feedAt (at 10000) [(Probe 0)] c1
       (_, o3) = feedAt (at 10001) [fromClient ApplicationSpace 1 [Ack 11 0 [(9, 11)] Nothing]] c2
   in conjoin
        [ counterexample "not skipped before a packet follows" (S.skippedNumbers (appSpace c1) === [])
@@ -921,7 +924,7 @@ skipWhenSent =
 -- No sample (a 0 one would pin min_rtt at 0).
 noSampleFromFuture :: Property
 noSampleFromFuture =
-  let (s1, o1) = feedAt (at 20) [Probe] (serverConfirmed plainParams)
+  let (s1, o1) = feedAt (at 20) [(Probe 0)] (serverConfirmed plainParams)
       p1 = maximum (oneRttNumbers o1)
       replay = PacketOpenedAt (at 10) path (Opening ApplicationSpace 1 Current 0x40 clientScid)
                  (encodeFrames [Ack p1 0 [(p1, p1)] Nothing])

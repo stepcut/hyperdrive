@@ -3000,11 +3000,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MUST,implementation,test,exception]:    bytes.
 
   SECTION: [Speeding up Handshake Completion](#section-6.2.3)
-    TEXT[!MAY]:    To speed up handshake completion under these conditions, an endpoint
-    TEXT[!MAY]:    MAY, for a limited number of times per connection, send a packet
-    TEXT[!MAY]:    containing unacknowledged CRYPTO data earlier than the PTO expiry,
-    TEXT[!MAY]:    subject to the address validation limits in Section 8.1 of
-    TEXT[!MAY]:    [QUIC-TRANSPORT].
+    TEXT[!MAY,implementation]:    To speed up handshake completion under these conditions, an endpoint
+    TEXT[!MAY,implementation]:    MAY, for a limited number of times per connection, send a packet
+    TEXT[!MAY,implementation]:    containing unacknowledged CRYPTO data earlier than the PTO expiry,
+    TEXT[!MAY,implementation]:    subject to the address validation limits in Section 8.1 of
+    TEXT[!MAY,implementation]:    [QUIC-TRANSPORT].
+    TEXT[implementation]:   Doing so at most once for each connection is
+    TEXT[implementation]:    adequate to quickly recover from a single packet loss.
 
   SECTION: [Sending Probe Packets](#section-6.2.4)
     TEXT[!MUST,implementation,test]:    When a PTO timer expires, a sender MUST send at least one ack-
@@ -3019,10 +3021,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!SHOULD]:    timer expired, the sender SHOULD send ack-eliciting packets from
     TEXT[!SHOULD]:    other packet number spaces with in-flight data, coalescing packets if
     TEXT[!SHOULD]:    possible.
-    TEXT[!SHOULD]:    An endpoint SHOULD include new data in packets that are sent on PTO
-    TEXT[!SHOULD]:    expiration.
-    TEXT[!MAY]: Previously sent data MAY be sent if no new data can be
-    TEXT[!MAY]:    sent.
+    TEXT[!SHOULD,implementation]:    An endpoint SHOULD include new data in packets that are sent on PTO
+    TEXT[!SHOULD,implementation]:    expiration.
+    TEXT[!MAY,implementation]: Previously sent data MAY be sent if no new data can be
+    TEXT[!MAY,implementation]:    sent.
     TEXT[!MAY]: Implementations MAY use alternative strategies for determining
     TEXT[!MAY]:    the content of probe packets, including sending new or retransmitted
     TEXT[!MAY]:    data based on the application's priorities.

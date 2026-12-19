@@ -78,12 +78,23 @@ stream ranges sent before new data without spending credit, and a late
 ACK clearing what was owed again. Fable reviewed the build
 (`fable-step4b-i-review.md`); all taken, its E1 guard's mutant survives
 (left for 4d's lossy link). The full core mutant run, 543 of 543 caught.
-See each part's "As built". Next is 4b-ii (probe content, the early
-resend on a duplicate Initial, `Probe n`/`ProbeAcked n`).
+**Part 4b-ii is built** (2026-12-18): a probe's content (new data,
+else the oldest packet's records, taken and marked so its loss owes
+nothing more, else a PING), the server's early resend on a duplicate
+client Initial (once a connection, the oldest packet a level, as
+ngtcp2 and haproxy, decided by the user after a survey), and `Probe n`/`ProbeAcked n`
+(`CarriedPing n`, answered once by a newly acknowledged packet). The
+interop driver's initial RTT is now 100 ms (decided by the user: aioquic
+answers its first ClientHello slowly, and a probe carrying the
+ClientHello made it declare loss). Fable reviewed the build
+(`fable-step4b-ii-review.md`): no error; C1, C2, C4 fixed, C3 by the
+survey. See each
+part's "As built". Next is 4c (NewReno, pacing, the count backstop,
+`rAdvertised`).
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 4: loss recovery,** as planned, in parts committed one by
-   one: 4a-i, 4a-ii, 4a-iii and 4b-i (done), 4b-ii (probe content), 4c
+   one: 4a-i, 4a-ii, 4a-iii, 4b-i and 4b-ii (done), 4c
    (NewReno, pacing, the count backstop, `rAdvertised`), 4d (the
    harness's lossy link on an event queue), 4e (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,

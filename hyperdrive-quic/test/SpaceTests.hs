@@ -240,7 +240,7 @@ sentInOrder = conjoin
   [ nextPacketNumber (newSpace HandshakeSpace) === 0
   , nextPacketNumber (sendN 3) === 3
   , fmap fst (ackReceived [(0, 2)] (packetSent (ms 7) False (Just 3) 40 (sendN 2)))
-      === Right [SentPacket 2 (ms 7) False (Just 3) [] 40 False, SentPacket 1 t0 True Nothing [] 50 True, SentPacket 0 t0 True Nothing [] 50 True] ]
+      === Right [SentPacket 2 (ms 7) False (Just 3) [] 40 False False, SentPacket 1 t0 True Nothing [] 50 True False, SentPacket 0 t0 True Nothing [] 50 True False] ]
 
 -- | Step 4 (R E2, F1, F5): packets declared lost leave flight; those
 -- that carried something are kept, the newest 256, until their lifetime

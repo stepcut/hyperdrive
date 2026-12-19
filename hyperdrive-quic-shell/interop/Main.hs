@@ -621,7 +621,7 @@ ourUpdates = do
               else do
                 now <- getMonotonicTimeNSec
                 before <- readIORef lastProbe
-                when (now - before >= 50000000) $ writeIORef lastProbe now >> inputNow r Probe
+                when (now - before >= 50000000) $ writeIORef lastProbe now >> inputNow r (Probe 0)
           _ -> pure ()
         closed r
   (r, peer) <- runClient "key-update-client" cc

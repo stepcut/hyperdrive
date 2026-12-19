@@ -326,8 +326,8 @@ skips = ioProperty $ do
   l <- start defaultSetup
   flush l
   replicateM_ 100 $ do
-    inputAt l TheServer Probe
-    inputAt l TheClient Probe
+    inputAt l TheServer (Probe 0)
+    inputAt l TheClient (Probe 0)
     flush l
   rs <- records l
   ok <- linkOk l

@@ -318,12 +318,13 @@ data Input
   | StopSending StreamId ErrorCode               -- the application reads no more: credit back, the frame
                                                  -- unless all arrived or the peer reset (R2, part 3b-ii)
   | StreamPriority StreamId Priority             -- RFC 9218 (Q17); ignored for a stream not open (R18)
-  | Probe
-      -- the application's PING: one ack-eliciting packet at the highest
-      -- level with keys (as quinn's `ping`), not loss recovery's probe.
-      -- Step 4 gives it an argument and the answer `ProbeAcked`, for
-      -- GOAWAY's round trip (Q17); nothing can know a packet was
-      -- acknowledged before loss recovery
+  | Probe Word64
+      -- the application's PING, with a number: one ack-eliciting packet
+      -- at the highest level with keys (as quinn's `ping`), not loss
+      -- recovery's probe; answered by `ProbeAcked` with the number, at
+      -- the first acknowledgement of a PING carrying it, for GOAWAY's
+      -- round trip (Q17); its PING sent again while its packets are lost
+      -- (step 4, part 4b-ii)
   -- From the driver
   | Sent PathId Int                              -- datagrams of the last Transmit written; the rest count as lost
   | SendFailed PathId SendError
@@ -387,6 +388,7 @@ data Output
       -- send waiting for room answered; a send or reset after it is
       -- ignored (R4, part 3b-ii)
   | PeerStreamLimit StreamKind Word64            -- streams of a kind we may open: at `TlsDone`, on each raise (R3)
+  | ProbeAcked Word64                            -- a `Probe`'s PING acknowledged: its number, once (step 4, part 4b-ii)
   | ProtocolMisuse Misuse                        -- the application's bug; the connection closes (R12, part 3b-i)
   -- Counted drops inside the connection (third review, part of CONCERN 16)
   | Dropped DropReason

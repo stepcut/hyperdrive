@@ -233,10 +233,16 @@ streamParams md w = q13
   { tpInitialMaxData = md, tpInitialMaxStreamDataBidiLocal = w
   , tpInitialMaxStreamDataBidiRemote = w, tpInitialMaxStreamDataUni = w }
 
--- | The parameters, and a 10 ms initial RTT, so that closing and
--- draining last 90-165 ms (part 4 review G8).
+-- | The parameters, and a 100 ms initial RTT. Closing and draining run
+-- on the estimate, which a run's first sample sets (part 4 review G8
+-- chose 10 ms when they ran on the initial RTT). Below 100 ms our
+-- client's handshake PTO (three times it) could fire before aioquic,
+-- slow to answer its first ClientHello, had answered: from part 4b-ii
+-- the probe carries the ClientHello again, and aioquic, seeing CRYPTO it
+-- had, declares its own first flight lost (RFC 9002 Section 6.2.3),
+-- which fails the run's loss witness (decided by the user, 2026-12-18).
 interopSettings :: TransportParameters -> ConnSettings
-interopSettings tp = defaultConnSettings { csParameters = tp, csInitialRtt = milliseconds 10 }
+interopSettings tp = defaultConnSettings { csParameters = tp, csInitialRtt = milliseconds 100 }
 
 ------------------------------------------------------------------------
 -- A run

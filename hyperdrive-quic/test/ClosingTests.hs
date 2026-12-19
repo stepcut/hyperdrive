@@ -93,7 +93,7 @@ spinBit = conjoin [ counterexample (show (side, spin)) (check side spin) | side 
     peer pn bit = PacketOpened path (Opening ApplicationSpace pn Current (if bit then 0x60 else 0x40) clientScid) (encodeFrames [Ping])
     check side spin =
       let (c, before) = if side == "server" then confirmedSpinning 0 0 spin else (clientCompleteSpinning spin, [])
-          (_, after) = feed [peer 0 True, peer 1 False, peer 2 True, Probe] c
+          (_, after) = feed [peer 0 True, peer 1 False, peer 2 True, (Probe 0)] c
           bits = [ testBit (B.head (outHeader p)) 5
                  | Transmit _ ds <- before ++ after, OutDatagram ps <- ds, p <- ps
                  , not (testBit (B.head (outHeader p)) 7) ]
@@ -423,10 +423,10 @@ undecryptable =
 onlyClose :: Property
 onlyClose =
   let -- a 1-RTT ACK is owed, due at +20 ms, and a PING asked for
-      (s, _) = feed [opened ApplicationSpace 0 [Ping], Probe] serverDone
+      (s, _) = feed [opened ApplicationSpace 0 [Ping], (Probe 0)] serverDone
       (c, outs) = feed [Shutdown 0 B.empty] s
       (c', outs') = feedAt (at 20) [Timeout] c
-      (_, outs'') = feedAt (at 21) (datagram ApplicationSpace 1 [Ping] ++ [Probe]) c'
+      (_, outs'') = feedAt (at 21) (datagram ApplicationSpace 1 [Ping] ++ [(Probe 0)]) c'
   in conjoin
        [ transmits (outs ++ outs' ++ outs'') === 0
        , lastDeadline outs === Just (at threePtoConfirmed) ]
@@ -471,7 +471,7 @@ closingToDraining =
 draining :: Property
 draining =
   let (c, outs) = feed (datagram ApplicationSpace 0 [ConnectionClose 0x100 Nothing "bye"]) serverDone
-      (c', outs') = feed (datagram ApplicationSpace 1 [Ping] ++ [Probe, Shutdown 0 B.empty, Timeout]) c
+      (c', outs') = feed (datagram ApplicationSpace 1 [Ping] ++ [(Probe 0), Shutdown 0 B.empty, Timeout]) c
       (_, end') = feedAt (at threePtoConfirmed) [Timeout] c'
   in conjoin
        [ connState c === Draining
@@ -577,8 +577,8 @@ restarts :: Property
 restarts =
   let s = serverDoneWith 5000 0
       (s1, _) = feedAt (at 100) [opened ApplicationSpace 0 [Ack 0 0 [(0, 0)] Nothing]] s
-      (s2, _) = feedAt (at 200) [Probe] s1
-      (s3, o3) = feedAt (at 300) [Probe] s2
+      (s2, _) = feedAt (at 200) [(Probe 0)] s1
+      (s3, o3) = feedAt (at 300) [(Probe 0)] s2
       (dup, _) = feedAt (at 400) [opened ApplicationSpace 0 [Ping]] s1
   in conjoin
        [ counterexample "a packet processed" (connIdleAt s1 === Just (at 5100))

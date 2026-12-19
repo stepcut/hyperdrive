@@ -112,7 +112,7 @@ import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
 import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
 import qualified Hyperdrive.TLS as T
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, openInPlace)
-import RecoveryFeed (Feed, feedObserver, feedProblems, newFeed)
+import RecoveryFeed (Feed, feedObserver, feedProblems, newFeed, sealedThenDiscarded)
 import Test.QuickCheck
 
 ------------------------------------------------------------------------
@@ -301,6 +301,8 @@ data Link = Link
   , lWriteGen  :: IORef (M.Map End Word64)              -- ^ each side's 1-RTT write generation after its last entry (part 6)
   , lDelivered :: IORef [(End, ByteString)]             -- ^ newest first: each datagram delivered, and to whom
   , lFeeds     :: IORef [(End, Feed)]                   -- ^ the models beside the sides ('watch')
+  , lKeyGone   :: IORef (Set.Set (ByteString, Int))     -- ^ packets, by datagram and place, sealed with a key the same
+                                                        --   entry discarded: not read back (step 4, part 4b-ii)
   }
 
 shellOf :: Link -> End -> Shell
@@ -327,13 +329,16 @@ newLink now initialId server client firstSent = do
   sk <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM ss
   l <- Link server client <$> newIORef now <*> newIORef Seq.empty <*> newIORef M.empty <*> newIORef []
          <*> newIORef [] <*> newIORef 0 <*> newIORef M.empty <*> newIORef [] <*> newIORef []
-         <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty <*> newIORef [] <*> newIORef []
+         <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty
   record l TheClient firstSent
   pure l
 
 -- | A side's model, whose differences 'linkProblems' reports.
+-- What the feed saw of sealing and discarding before it watched (the
+-- entries 'newLink' recorded) is forgotten (Fable's review of the 4b-ii
+-- fixes, S2).
 watch :: Link -> End -> Feed -> IO ()
-watch l e feed = modifyIORef (lFeeds l) ((e, feed) :)
+watch l e feed = sealedThenDiscarded feed >> modifyIORef (lFeeds l) ((e, feed) :)
 
 -- | The models watching the sides.
 feedsOf :: Link -> IO [(End, Feed)]
@@ -380,11 +385,16 @@ record l e (dgrams, outs) = do
   let gen = K.writeGeneration (connKeys c)
   modifyIORef (lWriteGen l) (M.insert e gen)
   seenCurrent <- newIORef False
+  -- a key discarded after something was sent, in the order of the
+  -- entry's steps, from the model watching the side (Fable's review of
+  -- 4b-ii, C4); with none watching, no packet is excused
+  feeds <- readIORef (lFeeds l)
+  discardAfterSend <- or <$> mapM sealedThenDiscarded [ fd | (e', fd) <- feeds, e' == e ]
   forM_ dgrams $ \(_, d) -> do
     pkts <- if Just d == sealedBytes then closeBack l e
             else do
               when closedBefore $ problem l (show e ++ " sent something other than its close after closing")
-              readBack l e c d (gen /= before) seenCurrent
+              readBack l e c d (gen /= before) seenCurrent discardAfterSend
     modifyIORef (lRecs l) (Rec e now n d pkts :)
     modifyIORef' (lQueue l) (Seq.|> (other e, d))
   -- only a change is kept, forced, so no entry holds its 'Conn' (Fable's
@@ -404,10 +414,10 @@ record l e (dgrams, outs) = do
 -- before any read with the new key, is read with the generation before:
 -- the receiver's current read key, if that is the generation (Fable's
 -- review of the build, finding 3).
-readBack :: Link -> End -> Conn -> ByteString -> Bool -> IORef Bool -> IO [Pkt]
-readBack l e c d updated seenCurrent = do
+readBack :: Link -> End -> Conn -> ByteString -> Bool -> IORef Bool -> Bool -> IO [Pkt]
+readBack l e c d updated seenCurrent discardAfterSend = do
   let ConnectionId peer = connPeerId c
-  forM (parseDatagram (B.length peer) d) $ \(i, parsed) -> case parsed of
+  forM (zip [0 :: Int ..] (parseDatagram (B.length peer) d)) $ \(place, (i, parsed)) -> case parsed of
     Parsed p | Just lvl <- levelOf (packetType p) -> do
       keys <- case lvl of
         InitialSpace -> pure (Just (if e == TheClient then fst (lInitial l) else snd (lInitial l)))
@@ -420,7 +430,22 @@ readBack l e c d updated seenCurrent = do
         let pk = connKeys peerConn
         if K.readGeneration pk + 1 /= K.writeGeneration (connKeys c) then pure Nothing
         else maybe (pure Nothing) (keyFor (shellOf l (other e))) (K.currentRead pk)
+      -- the level's keys discarded by this entry, after it sealed the
+      -- packet: one shell call takes a step per packet received, and
+      -- one that sends can come before the one that discards (a server
+      -- answering a client's Initial before the Finished coalesced
+      -- after it): the level discarded in this entry, after a Transmit.
+      -- The shell freed the key, so the packet is not read back here;
+      -- the step observer reads its frames before they are sealed
+      -- (RecoveryFeed)
+      discards <- readIORef (lDiscards l)
+      let before = case [ ls | (_, e', ls) <- discards, e' == e ] of
+            ls : _ -> ls
+            [] -> []
       case keys of
+        Nothing | discardAfterSend, lvl `elem` connDiscarded c, lvl `notElem` before -> do
+          modifyIORef (lKeyGone l) (Set.insert (d, place))
+          pure (Pkt lvl Nothing Nothing)
         Nothing -> pure (Pkt lvl Nothing Nothing)
         Just ks -> do
           largest <- M.lookup (e, lvl) <$> readIORef (lLargest l)
@@ -621,9 +646,11 @@ linkProblems l = do
   recs <- records l
   found <- reverse <$> readIORef (lProblems l)
   discards <- readIORef (lDiscards l)
+  gone <- readIORef (lKeyGone l)
   let firsts = M.fromListWith min [ ((e, lvl), n) | (n, e, ls) <- discards, lvl <- ls ]
       firstDiscard e lvl = M.lookup (e, lvl) firsts
-      skipped = [ "a packet not read back: " ++ show (rFrom r, pkLevel p) | r <- recs, p <- rPkts r, isNothing (pkFrames p) ]
+      skipped = [ "a packet not read back: " ++ show (rFrom r, pkLevel p) | r <- recs, (i, p) <- zip [0 ..] (rPkts r), isNothing (pkFrames p)
+                , not (Set.member (rBytes r, i) gone) ]
       short = [ show (rFrom r) ++ " sent an Initial in " ++ show (B.length (rBytes r)) ++ " octets"
               | r <- recs, B.length (rBytes r) < 1200
               , let initials = [ p | p <- rPkts r, pkLevel p == InitialSpace ]

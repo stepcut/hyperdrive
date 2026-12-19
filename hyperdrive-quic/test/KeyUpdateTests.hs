@@ -17,7 +17,7 @@ import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..))
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..))
-import Hyperdrive.QUIC.Space (SpaceKind(..))
+import Hyperdrive.QUIC.Space (SpaceKind(..), isAckEliciting)
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters
 import Test.QuickCheck
@@ -205,7 +205,7 @@ keyUpdate = let TransportError e = keyUpdateError in e
 
 -- | Probes, each one packet with a PING.
 probes :: Int -> [Input]
-probes n = replicate n Probe
+probes n = replicate n (Probe 0)
 
 -- | A server whose packets so far are acknowledged at 10 ms, so the
 -- current phase has an acknowledgement then.
@@ -366,7 +366,7 @@ previousKeysDeadline =
 waitFromFirst :: Property
 waitFromFirst =
   let s = acked 8
-      (s1, o1) = feedAt (at 50) [Probe] s
+      (s1, o1) = feedAt (at 50) [(Probe 0)] s
       pn = maximum [ x | (x, _, _) <- sent1Rtt o1 ]
       (s2, _) = feedAt (at 60) [peer 1 Current [ackOf pn pn]] s1
       n = K.sealedInPhase (connKeys s2)
@@ -419,7 +419,7 @@ onlyAcks =
        , connState c === Confirmed ]
   where
     pingsIn outs = [ outNumber p | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps
-                                 , Right fs <- [decodeFrames OneRtt (outPayload p)], Ping `elem` fs ]
+                                 , Right fs <- [decodeFrames OneRtt (outPayload p)], any isAckEliciting fs ]
 
 -- | After our update, the peer answers, acknowledging only a packet
 -- under the old key: nothing of generation 1 is acknowledged, so no

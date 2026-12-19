@@ -43,6 +43,8 @@ module Hyperdrive.QUIC.Space
   , lostPackets
   , maxLost
   , forgetSent
+  , sentPackets
+  , takeOldest
     -- * Skipped packet numbers
   , skipDue
   , skipNumber
@@ -55,6 +57,7 @@ module Hyperdrive.QUIC.Space
   , maxCryptoPieces
   , CryptoError(..)
   , cryptoReceived
+  , cryptoDelivered
   , cryptoClose
   , cryptoHeld
     -- * Reassembly, shared with streams
@@ -257,6 +260,8 @@ data SentPacket = SentPacket
   , sentCarried     :: ![Carried]      -- ^ what it carried that is acknowledged, or, from step 4, resent
   , sentSize        :: !Int            -- ^ its octets, sealed (RFC 9002 A.1.1's sent_bytes)
   , sentInFlight    :: !Bool           -- ^ ack-eliciting, or padded: it counts toward bytes in flight (RFC 9002 Section 2)
+  , sentTaken       :: !Bool           -- ^ its records already owed again, for a probe or the early resend: its loss
+                                       --   owes nothing more (step 4, part 4b-ii)
   } deriving (Eq, Show)
 
 -- | What a packet carried, kept for its acknowledgement and, from step
@@ -285,6 +290,7 @@ data Carried
   | CarriedMaxStreams !StreamKind !Word64          -- ^ MAX_STREAMS, its kind and the limit it carried (3c)
   | CarriedHandshakeDone
   | CarriedCrypto !Word64 !Word64                 -- ^ CRYPTO at the space's level, its offset and length (step 4, part 4b)
+  | CarriedPing !Word64                           -- ^ the application's PING, its number ('Probe', part 4b-ii)
   deriving (Eq, Show)
 
 nextPacketNumber :: Space -> Word64
@@ -321,7 +327,7 @@ packetSent now eliciting gen size = packetSentCarrying now eliciting gen size []
 packetSentCarrying :: Time -> Bool -> Maybe Word64 -> Int -> [Carried] -> Space -> Space
 packetSentCarrying now eliciting gen size carried sp =
   let pn = spNext sp
-      sent = M.insert pn (SentPacket pn now eliciting gen carried size eliciting) (spSent sp)
+      sent = M.insert pn (SentPacket pn now eliciting gen carried size eliciting False) (spSent sp)
       counted = if eliciting then sp { spInFlight = spInFlight sp + size, spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
   in pn `seq` forgettable (if eliciting then Nothing else Just pn) counted { spNext = pn + 1, spSent = sent }
 
@@ -453,6 +459,29 @@ pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life > 
 forgetSent :: Space -> Space
 forgetSent sp = sp { spSent = M.empty, spLost = M.empty, spForgettable = Set.empty, spInFlight = 0, spElicitingInFlight = 0 }
 
+-- | The packets sent and neither acknowledged nor declared lost, oldest
+-- first.
+sentPackets :: Space -> [SentPacket]
+sentPackets = M.elems . spSent
+
+-- | Whether a packet's records may be taken: in flight, ack-eliciting,
+-- carrying something, and not taken already.
+takeable :: SentPacket -> Bool
+takeable p = sentInFlight p && sentAckEliciting p && not (sentTaken p) && not (null (sentCarried p))
+
+-- | The oldest packet in flight below a number whose records may be
+-- taken, marked taken: its records are owed again by the caller, for a
+-- probe's content (RFC 9002 Section 6.2.4: "Previously sent data MAY be
+-- sent if no new data can be sent"), and owed nothing more if it is
+-- declared lost; an acknowledgement still acts on them (step 4, part
+-- 4b-ii). The number is where the sending began, so that a probe never
+-- takes another probe's packet, a third copy of the same records.
+takeOldest :: Word64 -> Space -> Maybe (SentPacket, Space)
+takeOldest below sp = case filter takeable (M.elems (fst (M.split below (spSent sp)))) of
+  p : _ -> Just (p, sp { spSent = M.insert (sentNumber p) p { sentTaken = True } (spSent sp) })
+  [] -> Nothing
+
+
 ------------------------------------------------------------------------
 -- Skipped packet numbers (step 4, part 4a-ii)
 
@@ -564,6 +593,10 @@ cryptoReceived off d sp
         in if B.null usable then drain at ps' acc
            else drain (at + fromIntegral (B.length usable)) ps' (usable : acc)
       _ -> (acc, ps, at)
+
+-- | How far the CRYPTO data received at a level has been delivered.
+cryptoDelivered :: Space -> Word64
+cryptoDelivered = spCryptoIn
 
 -- | The parts of data at an offset that no piece held covers, each at
 -- its own offset. What is held stays as it is: the first copy of an

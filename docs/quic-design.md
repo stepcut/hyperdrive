@@ -10060,3 +10060,148 @@ one error, five concerns, nine gaps), and what was done:
 - Its S1, for 4b-ii: `lostRecords` on the oldest packet in flight for
   probe content, `sendLost 0 sendNext` for the early CRYPTO resend, and
   `cPing` from a Bool to the probe's number.
+
+### As built: part 4b-ii, probe content, the early resend, `Probe n` (2026-12-18)
+
+**Probe content** (RFC 9002 Section 6.2.4): before each probe datagram,
+at each level probed, `probeContent`: if something ack-eliciting is
+owed and could be sent (`owesEliciting`: CRYPTO; at the application
+level HANDSHAKE_DONE, a `Probe`'s PING, a control frame, stream data the
+limits allow), that is the content, new data first; else the records
+of the oldest packet in flight are taken (`S.takeOldest`) and owed
+again through `recordsAgain` (`lostRecords`' rules, from the state
+now); else, as before, a PING. A packet taken is marked (`sentTaken`):
+its loss then owes nothing more (`lostRecords` skips it), so a probe's
+records are not sent a third time; its acknowledgement still acts on
+them. Each probe takes the next packet, of those sent before the
+sending began (`takeOldest` is given each level's next number at the
+start of `send`): never another probe's packet (Fable's S1 had
+`lostRecords` on the oldest packet; marking it is what keeps a later
+loss from owing it again).
+
+**The early resend** (RFC 9002 Section 6.2.3), once a connection
+(`cEarlyResent`, spent only when something was taken): a server, at
+the first client Initial whose CRYPTO is
+non-empty and all already received (`S.cryptoDelivered`; past a gap is
+out of order, not a duplicate), takes the oldest packet in flight at the
+Initial level and at the Handshake level (`S.takeOldest`); their CRYPTO
+goes at once, the first datagram rebuilt, within the allowance as
+anything sent (first built as every packet in flight; changed after
+Fable's C3 and a survey, below). Not at a client (Section 6.2.3's
+client case, Handshake or 1-RTT packets before Handshake keys, is not
+taken).
+
+**`Probe n` and `ProbeAcked n`** (F34, R G7): `cPing` is the numbers
+owed, `cPingsOut` those not yet answered. Each `Probe n` is a PING; the
+packet records `CarriedPing n` for each number it carries. The first
+newly acknowledged packet carrying an outstanding number answers it
+(`ProbeAcked n`, once: a later one gives nothing, and a packet declared
+lost and acknowledged late answers nothing, its PING having been owed
+again); a lost one is owed again while the number is
+outstanding; so are those in a level discarded (`discardLevel`) and in
+a client's Initial forgotten at a Retry (`pingsAgain`). A number reused
+while outstanding is answered once. The shell passes `ProbeAcked` to
+the application. `docs/quic-interface.hs` has both.
+
+**Found on the way:**
+- The interop runs (14 and 16, our client): aioquic takes over 30 ms to
+  answer its first ClientHello, so our client's handshake PTO (30 ms
+  from the 10 ms initial RTT) fired, and its probes now carried the
+  ClientHello; aioquic, seeing CRYPTO it had, resent its flight and
+  declared it lost (its early resend, each duplicate), which fails the
+  loss witness. Each of our two probes had carried it, the second taking
+  the first probe's packet: hence the bound above. The interop driver's
+  initial RTT is now 100 ms (decided by the user): after a run's first
+  sample it no longer matters.
+- In the harness, one shell call takes a step per packet received, and
+  a server can send a Handshake packet in the step for a client's
+  Initial and discard its Handshake keys in the step for the Finished
+  coalesced behind it: the shell frees the key, so `readBack` cannot
+  open the packet. It is now counted (`lKeyGone`) and not a "packet not
+  read back" problem when the model watching the side saw, in the
+  entry's steps, a key discarded at or after a step that sent
+  (`sealedThenDiscarded`); the step observer still reads its frames
+  before they are sealed.
+- Tests that assumed a probe is a PING alone: `lostCrypto` (the PTO's
+  probes at 1 s take the first two packets' octets; the late ACK is now
+  of the last packet), `probesCrowded` (the probes' taken Handshake
+  octets go after them), `onlyAcks` (its peer acknowledges every
+  ack-eliciting packet, not only those with a PING), the random send
+  scenarios' CRYPTO invariant (each piece TLS's octets at its offset,
+  together a prefix: a probe sends octets again).
+
+**Tests:** `ConnectionTests` "probes, the early resend and Probe n":
+the probes take the oldest packets' records in order, and with the
+originals lost each octet is sent twice in all, none three times; a
+taken packet whose records were acknowledged gives a PING; one packet
+to take, the second probe a PING; new data at the PTO is the first
+probe's content; the early resend of both levels, not again at a second
+duplicate, not for an Initial without CRYPTO, an empty CRYPTO frame, a
+client, or CRYPTO past a gap (which keeps the once); `ProbeAcked` once,
+the PING sent again when lost and not once answered; a PING owed again
+after a level's discard and after a Retry. 17 new mutants at first, all caught
+(one dropped: the Initial padding guard on taking. Not strictly
+equivalent, as Fable's C5 notes: the second probe datagram can find the
+allowance under 1200 after the first, and then taking marks an Initial
+packet whose records are owed in state anyway, sent when the allowance
+allows; nothing observable differs); 4 re-anchored, caught.
+
+**Fable's review of the build** (`~/src/quic-survey/fable-step4b-ii-review.md`:
+no error, six concerns, eight gaps, five suggestions), and what was done:
+- C1, fixed: a reused number could be answered by a late ACK of a packet
+  sent before the reuse; only a newly acknowledged packet answers now
+  (tested: Probe 7 again before the original's late ACK; a mutant).
+- C2, fixed: the once was spent when nothing was in flight; now only on
+  a resend (tested: an Initial flight acknowledged, a duplicate, then
+  Handshake CRYPTO resent at the next; a mutant).
+- C3, changed after a survey (`~/src/quic-survey/notes/step4b-ii-early-resend-survey.md`)
+  and decided by the user: the early resend took every packet in flight
+  at both levels, as neqo and aioquic (both by reusing a resend-all
+  routine; kazu-quic too, at every duplicate). ngtcp2 and haproxy resend
+  the oldest packet a level, rebuilding the first datagram; picoquic the
+  oldest Initial packet; quinn, quiche, msquic, quic-go, lsquic and
+  s2n-quic nothing early. Now the oldest a level: the Handshake octets
+  ride in the Initial's padding, and the whole certificate flight no
+  longer spends the allowance the duplicate earned and the next probe
+  needs; the rest follows the client's ACK. (The Handshake octets ride
+  in the padding as far as they fit; the rest of that packet's octets
+  go in a second datagram.) Tested (only the oldest
+  Handshake packet's octets; the other original, lost, sent again, the
+  taken one not) and a mutant. Our client does not react to Handshake
+  or 1-RTT packets before its keys (neqo, aioquic, kazu-quic do): left.
+- C4, fixed: the harness exemption now needs a discard after a send in
+  the entry's steps (from the step observer), not only a level
+  discarded during the entry.
+- C5: the note above. C6 (`Probe n` accepted while closing): harmless,
+  nothing is sent.
+- G1, G2, tested with mutants: a packet the early resend took owes
+  nothing more when lost; a PING-only packet is not taken ahead of a later
+  one with records. G3 to G8 (owesEliciting's HANDSHAKE_DONE and control
+  disjuncts, `Probe n` at the Handshake level and a server's discard,
+  the early resend's remainder under the allowance, a coalesced
+  two-level take, copies lost with originals acknowledged late, the
+  interop runs no longer reaching a handshake PTO): noted; 4d's lossy
+  link and its random seeds are where most are reached.
+- S3 (`cPing` as a set) not taken: it holds the numbers owed, a few.
+
+**Fable's review of the fixes** (`~/src/quic-survey/fable-step4b-ii-fixes-review.md`:
+C1 to C4 fixed correctly; no error), and what was done:
+- G1: the "CRYPTO past a gap" mutant was thought to survive once C2 kept
+  the once; now also tested with the server's Initial in flight and the
+  level open (caught).
+- G2, noted: the early resend takes the oldest packet with
+  `takeOldest maxBound`, so when the server's PTO fired just before the
+  duplicate arrived it can take the probe's copy, and the ServerHello
+  and first Handshake packet go a third time within milliseconds:
+  bounded (once a connection) and allowed by Section 6.2.3.
+- G3: `probeNumbered` now checks the late ACK was taken (the connection
+  still confirmed) and that the reused 7 is answered by its own PING.
+- G4, noted: the harness exemption is per entry (a send, then a
+  discard), not per packet and key; a residual blind spot, smaller than
+  before.
+- S2: a feed's flag is reset when it starts watching (the entries
+  `newLink` recorded before). S3, noted: a packet whose only record is
+  an answered `CarriedPing` is takeable (a PING probe, one step late).
+  S4: the padding wording above.
+- Counts after the fixes: 22 mutants in the 4b-ii block and 6
+  re-anchored, all 28 caught in one run after the last change.

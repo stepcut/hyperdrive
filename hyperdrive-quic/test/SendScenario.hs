@@ -210,7 +210,7 @@ event r ev = case ev of
             params = encodeTransportParameters tp' []
         in feed (withKeys ApplicationSpace r1) (Tls [TlsKeys ApplicationSpace Read (KeyId 5), TlsDone "hq-interop" params])
     | otherwise -> r
-  OurProbe -> feed r Probe
+  OurProbe -> feed r (Probe 0)
   _ | connState (runConn r) < Complete -> r
   ClientBidi n ->
     let a = runApp r

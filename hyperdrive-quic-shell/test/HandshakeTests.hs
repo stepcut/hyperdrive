@@ -267,8 +267,8 @@ earlyProbe :: Property
 earlyProbe = ioProperty $ do
   l <- start defaultSetup
   fin <- untilFinished l
-  inputAt l TheClient Probe
-  inputAt l TheClient Probe
+  inputAt l TheClient (Probe 0)
+  inputAt l TheClient (Probe 0)
   pings <- held l TheServer
   mapM_ (deliver l TheServer) pings
   buffered <- connBuffered <$> connOf l TheServer

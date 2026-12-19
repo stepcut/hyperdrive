@@ -7,6 +7,8 @@ module SendTests (sendTests) where
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Data.Word (Word64, Word8)
+import Data.List (foldl', sortOn)
+import Data.Maybe (isJust)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
@@ -332,8 +334,8 @@ framesOf s = [ f | f <- sFrames s, not (isPadding f) ]
 
 probe :: Property
 probe =
-  let (c1, outs1) = feed [Probe] clientComplete
-      (c2, outs2) = feed [Probe] c1
+  let (c1, outs1) = feed [(Probe 0)] clientComplete
+      (c2, outs2) = feed [(Probe 0)] c1
       (_, outs3) = feed [Timeout] c2
       sent1 = concatMap readDatagram (transmitted outs1)
       sent2 = concatMap readDatagram (transmitted outs2)
@@ -351,7 +353,7 @@ probe =
 -- limit), and goes padded once the allowance takes it
 probeAllowance :: Property
 probeAllowance =
-  let (c1, outs1) = feed [DatagramArrived path 300, Probe] (serverWith defaultConnSettings)
+  let (c1, outs1) = feed [DatagramArrived path 300, (Probe 0)] (serverWith defaultConnSettings)
       (c2, outs2) = feed [DatagramArrived path 200] c1
       sent2 = concatMap readDatagram (transmitted outs2)
   in conjoin
@@ -432,9 +434,14 @@ prop_invariants = forAllShrink scenario shrinkList' $ \evs ->
       cryptoOk lvl =
         let pieces = [ (o, d) | s <- byLevel lvl, Crypto o d <- sFrames s ]
             expected = M.findWithDefault B.empty lvl tls
-        in counterexample ("CRYPTO at " ++ show lvl) $ case stream pieces of
-             Just got -> property (got `B.isPrefixOf` expected)
-             Nothing -> counterexample (show (map fst pieces)) False
+            -- from 4b-ii a probe can send octets again: each piece is
+            -- TLS's octets at its offset, and together they cover a
+            -- prefix, with no gap
+            reach at (o, d) = if o <= at then Just (max at (o + fromIntegral (B.length d))) else Nothing
+            covered = foldl' (\acc p -> acc >>= (`reach` p)) (Just 0) (sortOn fst pieces)
+        in counterexample ("CRYPTO at " ++ show lvl) $ counterexample (show (map fst pieces)) $
+             all (\(o, d) -> B.take (B.length d) (B.drop (fromIntegral o) expected) == d) pieces
+               .&&. isJust covered
       numbersOk lvl = let ns = map sNumber (byLevel lvl) in counterexample ("packet numbers at " ++ show lvl) (and (zipWith (<) ns (drop 1 ns)))
       final = rAfter (last recs)
       -- the amplification limit held something back: a step ended with

@@ -979,8 +979,8 @@ why: likewise for Handshake packets
 + HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn (len - pnLen)
 
 why: a send's key actions follow its Transmit, which may hold an Initial sealed with the keys discarded (part 3.3c review C1)
-- (sent, keyActions) <- held (datagrams [])
-+ (sent, keyActions) <- (\d -> (d, [])) <$> datagrams []
+- (sent, keyActions) <- held (datagrams before [])
++ (sent, keyActions) <- (\d -> (d, [])) <$> datagrams before []
 
 why: a Probe's PING makes its packet ack-eliciting
 - owedEliciting = done || ping || not (B.null cryptoBytes)
@@ -991,8 +991,8 @@ why: a Probe's PING goes at the highest level with keys (as quinn's ping)
 + ls@(_ : _) -> Just (last ls)
 
 why: a Probe's PING in an Initial only if the datagram may be padded (part 3.3c review C2)
-- (cPing c && cryptoAllowed && Just lvl == highestWritable c)
-+ (cPing c && Just lvl == highestWritable c)
+- appPing = not (null (cPing c)) && cryptoAllowed && Just lvl == highestWritable c
++ appPing = not (null (cPing c)) && Just lvl == highestWritable c
 
 # Part 4: closing, draining, idle (ClosingTests)
 
@@ -1087,8 +1087,8 @@ why: the end comes at, not after, its time
 + st | st == Closing || st == Draining, Just e <- cEnd c, now > e ->
 
 why: the end is once: the connection is then Ended
-- c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty }
-+ c' { cKeys = keys', cBuffered = [], cCrypto = M.empty }
+- c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
++ c' { cKeys = keys', cBuffered = [], cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
 
 why: TLS is not acted on while closing
 - when (cState c < Closing) $ case ev of
@@ -1853,7 +1853,7 @@ why: a stream answered stays waiting, and every later ACK answers it again (R12)
 + c' = c
 
 why: acknowledgements not given to the streams
-- (c1, outs) = streamsAcked lvl acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
+- (c1, outs) = streamsAcked lvl newly acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
 + (c1, outs) = (c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }, [])
 
 why: the connection's limit ignored (RFC 9000 Section 4.1)
@@ -2794,8 +2794,8 @@ why: discarding keys resets loss recovery's timer (A.11)
 + modify (\c' -> c' { cRecovery = cRecovery c'
 
 why: a late ACK acts on what the lost packet carried (RFC 9000 Section 13.3)
-- (c1, outs) = streamsAcked lvl acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
-+ (c1, outs) = streamsAcked lvl newly c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
+- (c1, outs) = streamsAcked lvl newly acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
++ (c1, outs) = streamsAcked lvl newly newly c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
 
 why: a padded packet's record is padded (R C5)
 - when padded $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
@@ -3134,8 +3134,8 @@ why: a stream's lost ranges go before its new data, without credit
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: an ended connection holds no CRYPTO (C2, as the spaces, space-leak review L-6)
-- c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty }
-+ c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing }
+- c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
++ c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cPing = [], cPingsOut = Set.empty }
 
 why: a discarded level's CRYPTO is dropped (C3)
 - modify (\c' -> setSpace lvl (S.newSpace lvl) c' { cKeys = keys', cDiscarded = lvl : cDiscarded c', cCrypto = M.delete lvl (cCrypto c') })
@@ -3162,3 +3162,97 @@ file: src/Hyperdrive/QUIC/Stream.hs
 why: a reset part is never blocked: no STREAM_DATA_BLOCKED for it (RFC 9000 Section 3.3; G4)
 - sendStillBlocked s = sQueued s > 0 && sendAvailable s == 0 && sBlockedAt s == Just (sLimit s)
 + sendStillBlocked s = sendAvailable s == 0 && sBlockedAt s == Just (sLimit s)
+
+# Step 4, part 4b-ii: probe content, the early resend, Probe n
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a probe sends what is owed, new data first, before taking an old packet's records (RFC 9002 Section 6.2.4)
+- | owesEliciting lvl c = c
++ | False = c
+
+why: CRYPTO owed is a probe's content, before an old packet's records
+- maybe False St.sendWants (M.lookup lvl (cCrypto c))
++ False
+
+why: stream data the limits allow is a probe's content, before an old packet's records
+- || let (_, ranges, _) = streamFrames maxDatagram c in not (null ranges)))
++ ))
+
+why: a packet whose records a probe took owes nothing more when lost: no third copy
+- lostRecords lvl lost = recordsAgain lvl [ p | p <- lost, not (S.sentTaken p) ]
++ lostRecords lvl lost = recordsAgain lvl lost
+
+why: the early resend once a connection (RFC 9002 Section 6.2.3; F15)
+- | B.null new, lvl == InitialSpace, cRole c == Server, not (cEarlyResent c), not (B.null d)
++ | B.null new, lvl == InitialSpace, cRole c == Server, not (B.null d)
+
+why: the early resend is a server's, on a client's duplicate Initial
+- | B.null new, lvl == InitialSpace, cRole c == Server, not (cEarlyResent c), not (B.null d)
++ | B.null new, lvl == InitialSpace, not (cEarlyResent c), not (B.null d)
+
+why: an empty CRYPTO frame duplicates nothing
+- | B.null new, lvl == InitialSpace, cRole c == Server, not (cEarlyResent c), not (B.null d)
++ | B.null new, lvl == InitialSpace, cRole c == Server, not (cEarlyResent c)
+
+why: CRYPTO past a gap is out of order, not a duplicate
+- , off + fromIntegral (B.length d) <= S.cryptoDelivered (spaceOf lvl c) ->
++ , True ->
+
+why: the early resend is of the Handshake level's CRYPTO too
+- earlyResend c0 = foldl' resend c0 [InitialSpace, HandshakeSpace]
++ earlyResend c0 = foldl' resend c0 [InitialSpace]
+
+why: the early resend's once is spent only on a resend (Fable's review of 4b-ii, C2)
+- Nothing -> c
++ Nothing -> c { cEarlyResent = True }
+
+why: the early resend takes the oldest packet a level, not every one (the survey of C3)
+- resend c lvl = case S.takeOldest maxBound (spaceOf lvl c) of
++ resend c lvl = case (\sp -> case S.takeOldest maxBound sp of { Just (p, sp') -> case S.takeOldest maxBound sp' of { Just (q, sp'') -> Just (p { S.sentCarried = S.sentCarried p ++ S.sentCarried q }, sp''); Nothing -> Just (p, sp') }; Nothing -> Nothing }) (spaceOf lvl c) of
+
+why: ProbeAcked once: a PING acknowledged after its number was answered gives nothing (R G7)
+- pinged = nub [ n | p <- newly, S.CarriedPing n <- S.sentCarried p, Set.member n (cPingsOut c0) ]
++ pinged = nub [ n | p <- newly, S.CarriedPing n <- S.sentCarried p ]
+
+why: only a newly acknowledged packet answers a Probe: a late ACK of one sent before the number was reused does not (Fable's review of 4b-ii, C1)
+- pinged = nub [ n | p <- newly, S.CarriedPing n <- S.sentCarried p, Set.member n (cPingsOut c0) ]
++ pinged = nub [ n | p <- acked, S.CarriedPing n <- S.sentCarried p, Set.member n (cPingsOut c0) ]
+
+why: a lost PING is sent again only while its number is outstanding
+- S.CarriedPing n | Set.member n (cPingsOut c), n `notElem` cPing c -> c { cPing = cPing c ++ [n] }
++ S.CarriedPing n | n `notElem` cPing c -> c { cPing = cPing c ++ [n] }
+
+why: a Probe's PING in a discarded level is owed again
+- modify (pingsAgain (spaceOf lvl c))
++ pure ()
+
+why: a Probe's PING in a client's Initial forgotten at a Retry is owed again
+- modify (pingsAgain initial)
++ pure ()
+
+why: a Probe's PING is sent once, not in every packet
+- , cPing = if appPing then [] else cPing c'
++ , cPing = cPing c'
+
+why: a Probe's PING carries its number, for ProbeAcked
+- carried = [ S.CarriedHandshakeDone | done ] ++ [ S.CarriedPing n | appPing, n <- cPing c ] ++ sentControl ++ cryptoCarried ++ ranges
++ carried = [ S.CarriedHandshakeDone | done ] ++ sentControl ++ cryptoCarried ++ ranges
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: a probe takes only packets sent before the sending began: never another probe's
+- takeOldest below sp = case filter takeable (M.elems (fst (M.split below (spSent sp)))) of
++ takeOldest below sp = case filter takeable (M.elems (spSent sp)) of
+
+why: a packet's records are taken once
+- takeable p = sentInFlight p && sentAckEliciting p && not (sentTaken p) && not (null (sentCarried p))
++ takeable p = sentInFlight p && sentAckEliciting p && not (null (sentCarried p))
+
+why: a packet with no records is not taken: a probe takes the next that has some (G2)
+- takeable p = sentInFlight p && sentAckEliciting p && not (sentTaken p) && not (null (sentCarried p))
++ takeable p = sentInFlight p && sentAckEliciting p && not (sentTaken p)
+
+why: the packet a probe or the early resend takes is marked: its loss owes nothing more (Fable's review of 4b-ii, G1)
+- p : _ -> Just (p, sp { spSent = M.insert (sentNumber p) p { sentTaken = True } (spSent sp) })
++ p : _ -> Just (p, sp)

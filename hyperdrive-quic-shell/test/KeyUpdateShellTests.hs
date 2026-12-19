@@ -33,7 +33,7 @@ updates e = ioProperty $ do
   flush l
   replicateM_ 40 $ do
     advance l 200
-    inputAt l e Probe
+    inputAt l e (Probe 0)
     flush l
   sender <- connOf l e
   receiver <- connOf l (other' e)
@@ -58,7 +58,7 @@ corruptedPhase :: Property
 corruptedPhase = ioProperty $ do
   l <- start defaultSetup
   flush l
-  inputAt l TheServer Probe
+  inputAt l TheServer (Probe 0)
   ds <- held l TheClient
   forM_ ds $ \d -> deliver l TheClient (B.cons (B.head d `xor` 0x04) (B.tail d))
   c1 <- connOf l TheClient

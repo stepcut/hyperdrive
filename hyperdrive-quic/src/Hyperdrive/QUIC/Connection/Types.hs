@@ -261,9 +261,10 @@ data Input
                                                       --   answered by one 'StreamWritable', unless they end it
   | StreamConsumed !StreamId !Int                     -- ^ the application consumed this much of a stream's data:
                                                       --   credit back (Q13, D6)
-  | Probe                                             -- ^ the application's PING: one ack-eliciting packet at the
-                                                      --   highest level with keys (as quinn's @ping@), not
-                                                      --   loss recovery's probe
+  | Probe !Word64                                     -- ^ the application's PING, with a number: one ack-eliciting
+                                                      --   packet at the highest level with keys (as quinn's @ping@),
+                                                      --   not loss recovery's probe; answered by 'ProbeAcked' with
+                                                      --   the number, sent again if lost (step 4, part 4b-ii)
   | StreamReset !StreamId !Word64                     -- ^ our RESET_STREAM, with its code: what is held is dropped (R10)
   | StopSending !StreamId !Word64                     -- ^ our STOP_SENDING, with its code: the application reads no
                                                       --   more, and the stream's credit comes back (R2)
@@ -304,6 +305,8 @@ data Output
                                                      --   reset with it, and a send waiting is answered (R4)
   | PeerStreamLimit !StreamKind !Word64              -- ^ how many streams of a kind the peer lets us open: at
                                                      --   the handshake's completion, and as it raises it (R3)
+  | ProbeAcked !Word64                               -- ^ a 'Probe''s PING acknowledged: its number, once while
+                                                     --   it is outstanding (for GOAWAY's round trip, Q17)
   deriving (Eq, Show)
 
 -- | An input that makes no sense in the connection's state: the

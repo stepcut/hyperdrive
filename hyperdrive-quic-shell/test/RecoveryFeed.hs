@@ -64,6 +64,7 @@ module RecoveryFeed
   , feedObserver
   , feedProblems
   , feedCounts
+  , sealedThenDiscarded
   , Counts(..)
   , diffView
   ) where
@@ -109,13 +110,15 @@ data F = F
   , fDone     :: !Bool
   , fProblems :: ![String]
   , fCounts   :: !Counts
+  , fSent     :: !Bool               -- ^ a 'Transmit' since the harness last asked ('sealedThenDiscarded')
+  , fSealedThenDiscarded :: !Bool    -- ^ and a 'KeysDiscard' after it
   }
 
 -- | A model for a connection with this initial RTT.
 newFeed :: Duration -> IO Feed
 newFeed rtt = Feed <$> newIORef F
   { fModel = M.initialize (dur rtt), fPrev = Nothing, fInitial = dur rtt, fOwed = [], fDone = False
-  , fProblems = [], fCounts = Counts 0 0 0 0 }
+  , fProblems = [], fCounts = Counts 0 0 0 0, fSent = False, fSealedThenDiscarded = False }
 
 feedProblems :: Feed -> IO [String]
 feedProblems (Feed ref) = reverse . fProblems <$> readIORef ref
@@ -125,8 +128,22 @@ feedCounts (Feed ref) = fCounts <$> readIORef ref
 
 feedObserver :: Feed -> Observer
 feedObserver (Feed ref) now i c outs = do
-  f <- readIORef ref
-  unless (fDone f) $ writeIORef ref $! observe f (time now) i c outs
+  f0 <- readIORef ref
+  -- the order of sealing and discarding, across the steps of one entry
+  let isTransmit o = case o of
+        Transmit {} -> True
+        _ -> False
+      after = if fSent f0 then outs else dropWhile (not . isTransmit) outs
+      f = f0 { fSent = fSent f0 || any isTransmit outs
+             , fSealedThenDiscarded = fSealedThenDiscarded f0 || or [ True | KeysDiscard _ <- after ] }
+  writeIORef ref $! if fDone f then f else observe f (time now) i c outs
+
+-- | Whether, since the last ask, a step sent something and a step at
+-- or after it discarded a key: in one shell entry, a packet then sealed
+-- with a key the shell has since freed (the harness's 'readBack').
+-- Asking starts again.
+sealedThenDiscarded :: Feed -> IO Bool
+sealedThenDiscarded (Feed ref) = atomicModifyIORef' ref (\f -> (f { fSent = False, fSealedThenDiscarded = False }, fSealedThenDiscarded f))
 
 -- | The connection before the step, as A asks about it.
 data Before = Before

@@ -7,7 +7,7 @@ module ConnectionTests (connectionTests) where
 
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
-import Data.List (nub)
+import Data.List (nub, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (isJust)
 import Data.Word (Word64, Word8)
@@ -154,6 +154,19 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "lost on the loss timer, not an ACK: sent again" (once lostOnTimer)
     , testProperty "a RESET_STREAM acknowledged before the packet that sent it again is lost: not owed again" (once lostResetAfterAck)
     , testProperty "a fin alone lost, after its octets were acknowledged: the fin again, alone (Fable's review of 4b-i, G5)" (once lostFin)
+    ]
+  , testGroup "probes, the early resend and Probe n (step 4, part 4b-ii)"
+    [ testProperty "a probe with nothing new: the oldest packet's octets, each probe the next; not sent again when that packet is lost" (once probeTakes)
+    , testProperty "a probe whose taken records are all acknowledged: a PING" (once probePing)
+    , testProperty "one packet to take: the second probe a PING, not a third copy" (once probeOnce)
+    , testProperty "new data at the PTO: the probe's content; no old packet taken" (once probeNew)
+    , testProperty "no early resend: at a client, for an empty CRYPTO frame, for CRYPTO past a gap" (once earlyResendNot)
+    , testProperty "a duplicate with nothing in flight: the once kept for the next" (once earlyResendKept)
+    , testProperty "a PING lost after its number was answered: not sent again" (once probeAnswered)
+    , testProperty "Probe n's PING in an Initial forgotten at a Retry: owed again" (once probeRetry)
+    , testProperty "a duplicate client Initial: the server's Initial and Handshake CRYPTO at once, once a connection" (once earlyResend)
+    , testProperty "Probe n: ProbeAcked n once; its PING sent again with the number when lost" (once probeNumbered)
+    , testProperty "Probe n's PING in a level discarded: owed again at the next level" (once probeDiscarded)
     ]
   ]
 
@@ -983,7 +996,7 @@ creditFrames =
       (c, _) = feed (packets [[Stream 0 0 (B.replicate half 1) False]]) serverDone
       (c1, o1) = feed [StreamConsumed (StreamId 0) (half - 1)] c
       (c2, o2) = feed [StreamConsumed (StreamId 0) 1] c1
-      (c3, o3) = feed [Probe] c2
+      (c3, o3) = feed [(Probe 0)] c2
       -- the packet carrying them alone is ack-eliciting
       eliciting = [ fmap (map S.sentAckEliciting . fst) (S.ackReceived [(n, n)] (connSpace ApplicationSpace c3))
                   | Transmit _ ds <- o2, OutDatagram ps <- ds, p <- ps
@@ -2461,7 +2474,7 @@ loseAll = loseAllFrom 0 900
 -- of this number.
 loseAllFrom :: Word64 -> Word64 -> [Frame] -> [Input] -> Conn -> ((Conn, [Output]), [Output])
 loseAllFrom base pn more after c =
-  let (c1, o1) = feedAt (atMs (base + 1000)) [Probe] c
+  let (c1, o1) = feedAt (atMs (base + 1000)) [(Probe 0)] c
       ping = maximum [ n | (n, _, fs) <- oneRttSent o1, Ping `elem` fs ]
       (c2, o2) = feedAt (atMs (base + 1010)) (oneRtt pn (ackFrameOf [ping] : more) : after) c1
   in ((c2, o1 ++ o2), o1)
@@ -2613,8 +2626,10 @@ lostStreams =
 
 -- | The server's Handshake CRYPTO in packets of its own; at 1 s a PING
 -- at the Handshake level, at 1.01 s the client's ACK of it alone: what
--- was sent at 't0' is lost, its octets sent again; a second ACK frame
--- acknowledging the middle packet late keeps that one's octets out.
+-- was sent at 't0' is lost, its octets sent again (at 1 s the PTO's two
+-- probes take the first two packets' octets, 4b-ii, and the loss the
+-- rest); a second ACK frame acknowledging the last packet late keeps
+-- that one's octets out.
 lostCrypto :: Property
 lostCrypto =
   let flight = B.pack (take 3000 (cycle [1 .. 251]))
@@ -2623,26 +2638,26 @@ lostCrypto =
                                         , Right fs <- [decodeFrames Handshake (outPayload p)] ]
       cryptoOf outs = M.fromList [ (o, d) | (_, fs) <- sentHs outs, Crypto o d <- fs ]
       pkts = [ n | (n, fs) <- sentHs o1, not (null [ () | Crypto {} <- fs ]) ]
-      middle = pkts !! 1
-      middleRange = [ (o, o + fromIntegral (B.length d)) | (n, fs) <- sentHs o1, n == middle, Crypto o d <- fs ]
+      lastPkt = last pkts
+      lastRange = [ (o, o + fromIntegral (B.length d)) | (n, fs) <- sentHs o1, n == lastPkt, Crypto o d <- fs ]
       lose more c =
-        let (k1, p1) = feedAt (atMs 1000) [Probe] c
+        let (k1, p1) = feedAt (atMs 1000) [(Probe 0)] c
             ping = maximum [ n | (n, fs) <- sentHs p1, Ping `elem` fs ]
-        in snd (feedAt (atMs 1010) [opened HandshakeSpace 1 (ackFrameOf [ping] : more)] k1)
+        in p1 ++ snd (feedAt (atMs 1010) [opened HandshakeSpace 1 (ackFrameOf [ping] : more)] k1)
       resentAll = lose [] c1
       -- the ACK's packet with the client's CRYPTO, which asks TLS, so
       -- nothing is sent until TLS's answer with new octets: what was
       -- lost, then the new, in one packet (G8)
-      withNew = let (k1, p1) = feedAt (atMs 1000) [Probe] c1
+      withNew = let (k1, p1) = feedAt (atMs 1000) [(Probe 0)] c1
                     ping = maximum [ n | (n, fs) <- sentHs p1, Ping `elem` fs ]
-                in snd (feedAt (atMs 1010) [opened HandshakeSpace 1 [ackFrameOf [ping], Crypto 0 "fin"], Tls [TlsSend HandshakeSpace "more"]] k1)
+                in p1 ++ snd (feedAt (atMs 1010) [opened HandshakeSpace 1 [ackFrameOf [ping], Crypto 0 "fin"], Tls [TlsSend HandshakeSpace "more"]] k1)
       ended = fst (feedAt (atMs 100000) [Timeout] (fst (feed [Shutdown 0 B.empty] c1)))
-      resentSome = lose [ackFrameOf [middle]] c1
+      resentSome = lose [ackFrameOf [lastPkt]] c1
       covers (a, b) m = or [ o < b && o + fromIntegral (B.length d) > a | (o, d) <- M.toList m ]
   in conjoin
        [ counterexample "three packets of CRYPTO" (length pkts >= 3)
        , counterexample "all of it again" (B.concat (M.elems (cryptoOf resentAll)) === flight)
-       , counterexample "but the acknowledged middle" (not (any (`covers` cryptoOf resentSome) middleRange) .&&. not (M.null (cryptoOf resentSome)))
+       , counterexample "but the acknowledged last" (not (any (`covers` cryptoOf resentSome) lastRange) .&&. not (M.null (cryptoOf resentSome)))
        , counterexample "lost and new in one packet" (any (\(_, fs) -> length [ () | Crypto {} <- fs ] >= 2) (sentHs withNew)
                                                        .&&. B.concat (M.elems (cryptoOf withNew)) === flight <> "more")
        , counterexample "the discarded Initial level's octets gone (Fable's review of 4b-i, C3)" (isJust (connCrypto InitialSpace c1) === False)
@@ -2689,3 +2704,261 @@ lostFin =
       ((_, o4), _) = loseAll [] [] c3
       fins outs = [ (off, d, f) | Stream 0 off d f <- sentFrames outs ]
   in conjoin [ fins o3 === [(3, "", True)], counterexample "the fin again, alone" (fins o4 === [(3, "", True)]) ]
+
+------------------------------------------------------------------------
+-- Step 4, part 4b-ii
+
+-- | Octets that differ along their length.
+varied :: Int -> ByteString
+varied n = B.pack (take n (cycle [1 .. 251]))
+
+-- | A stream's octets sent, each frame at its offset, in the order sent.
+framesOf :: Word64 -> [Output] -> [(Word64, ByteString)]
+framesOf sid outs = [ (off, d) | Stream s off d _ <- sentFrames outs, s == sid ]
+
+-- | HANDSHAKE_DONE in 'serving''s packet 0, then three packets of stream
+-- 0 at 't0'; at 1.5 s the PTO's probes, with nothing new to send, each
+-- take the next oldest packet's records: the first HANDSHAKE_DONE, the
+-- second stream 0's first octets (what of them its room left out goes
+-- after it), never a PING alone. Then new data on stream 4, and at
+-- 1.501 s an ACK of its packet alone: the first packets are lost, the
+-- probes not (1 ms old, under 9/8 of the 1 ms sample), and only what no
+-- probe carried goes again: every octet of stream 0 sent twice in all,
+-- none three times.
+probeTakes :: Property
+probeTakes =
+  let flight = varied 3000
+      (c1, o1) = feed [StreamSend (StreamId 0) [flight] False] (serving id)
+      (c2, o2) = feedAt (atMs 1500) [Timeout] c1
+      probes = oneRttSent o2
+      hasStream fs = not (null [ () | Stream {} <- fs ])
+      (c3, o3a) = feedAt (atMs 1500) [StreamSend (StreamId 4) ["late"] False] c2
+      (_, o3b) = feedAt (atMs 1501) [ackOf 900 (packetsOf 4 o3a)] c3
+      o3 = o3a ++ o3b
+      inOrder outs = B.concat [ d | (_, d) <- sortOn fst (framesOf 0 outs) ]
+  in conjoin
+       [ counterexample "three packets of data" (length (packetsOf 0 o1) >= 3)
+       , counterexample ("the oldest packets' records: " ++ show probes)
+           (case probes of
+              (_, _, fs1) : (_, _, fs2) : _ -> HandshakeDone `elem` fs1 .&&. not (hasStream fs1) .&&. hasStream fs2
+              _ -> property False)
+       , counterexample "from offset 0" (take 1 (map fst (framesOf 0 o2)) === [0])
+       , counterexample "what the probes carried, then the rest: each octet once again" (inOrder (o2 ++ o3) === flight) ]
+
+-- | One packet of stream data at 't0'; the PTO's probes at 1.5 s take
+-- HANDSHAKE_DONE's packet and its octets; the original and the
+-- HANDSHAKE_DONE sent again are then acknowledged, so at the next PTO
+-- the probes' records owe nothing: PINGs (RFC 9002 Section 6.2.4: "When
+-- there is no data to send, the sender SHOULD send a PING").
+probePing :: Property
+probePing =
+  let (c1, o1) = feed [StreamSend (StreamId 0) ["abc"] False] (serving id)
+      (c2, o2) = feedAt (atMs 1500) [Timeout] c1
+      done = [ n | (n, _, fs) <- oneRttSent o2, HandshakeDone `elem` fs ]
+      (c3, _) = feedAt (atMs 1501) [ackOf 900 (packetsOf 0 o1 ++ done)] c2
+      (c4, o4) = feedAt (atMs 9000) [Timeout] c3
+      frames = [ fs | (_, _, fs) <- oneRttSent o4 ]
+      -- then "xyz", after those PINGs: at the next PTO the probe takes
+      -- its packet, not a PING's, which carries no record (G2)
+      (c5, _) = feedAt (atMs 9000) [StreamSend (StreamId 0) ["xyz"] False] c4
+      (_, o6) = feedAt (atMs 15000) [Timeout] c5
+  in conjoin
+       [ counterexample "the first probes resend" (not (null (framesOf 0 o2)) .&&. not (null done))
+       , counterexample (show frames) (not (null frames) .&&. all (\fs -> Ping `elem` fs && null [ () | Stream {} <- fs ]) frames)
+       , counterexample "later data taken before the PINGs' packets" (take 1 (framesOf 0 o6) === [(3, "xyz")]) ]
+
+-- | A server's flight at 't0', not acknowledged; at 50 ms the client's
+-- Initial again, its CRYPTO all received before: the server's Initial
+-- and Handshake CRYPTO go again at once, long before the PTO; a second
+-- duplicate at 60 ms draws no CRYPTO (once a connection, F15); an
+-- Initial with no CRYPTO draws none.
+earlyResend :: Property
+earlyResend =
+  let hs = varied 1500
+      dup pn = [DatagramArrived path 1200, opened InitialSpace pn [Crypto 0 "hello"]]
+      s0 = fst (feed [ DatagramArrived path 1200, opened InitialSpace 0 [Crypto 0 "hello"]
+                     , Tls [TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3)] ] server)
+      (s1, o1) = feed [Tls [TlsSend InitialSpace "sh", TlsSend HandshakeSpace hs]] s0
+      (s2, o2) = feedAt (atMs 50) (dup 1) s1
+      (_, o3) = feedAt (atMs 60) (dup 2) s2
+      -- the last resent Handshake packet acknowledged at 51 ms: the
+      -- originals, taken by the resend, are lost by time and owe nothing
+      -- more, while the first resent packet is still in flight (Fable's
+      -- review of 4b-ii, G1)
+      resentHs = [ outNumber p | Transmit _ ds <- o2, OutDatagram ps <- ds, p <- ps, outKey p == KeyId 4 ]
+      -- the octets of the server's first Handshake packet
+      firstHs = case [ B.length d | Transmit _ ds <- o1, OutDatagram ps <- ds, p <- take 1 [ q | q <- ps, outKey q == KeyId 4 ]
+                                  , Right fs <- [decodeFrames Handshake (outPayload p)], Crypto _ d <- fs ] of
+        n : _ -> n
+        [] -> 0
+      (_, oAck) = feedAt (atMs 51) [opened HandshakeSpace 0 [ackFrameOf [last resentHs]]] s2
+      (_, oPing) = feedAt (atMs 50) [DatagramArrived path 1200, opened InitialSpace 1 [Ping]] s1
+      cryptoAt key outs = [ (off, d) | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, outKey p == key
+                                     , Right fs <- [decodeFrames (if key == KeyId 2 then Initial else Handshake) (outPayload p)]
+                                     , Crypto off d <- fs ]
+      whole key outs = B.concat [ d | (_, d) <- sortOn fst (cryptoAt key outs) ]
+  in conjoin
+       [ counterexample "the flight sent" (whole (KeyId 2) o1 === "sh" .&&. whole (KeyId 4) o1 === hs)
+       , counterexample "at the duplicate, the Initial's CRYPTO again" (whole (KeyId 2) o2 === "sh")
+       , counterexample "and the oldest Handshake packet's, only (the survey of 4b-ii's C3)" (whole (KeyId 4) o2 === B.take firstHs hs)
+       , counterexample "a second duplicate: nothing early" (cryptoAt (KeyId 2) o3 ++ cryptoAt (KeyId 4) o3 === [])
+       , counterexample ("the originals lost after the resend: the taken one not a third time, the other again: " ++ show (map fst (cryptoAt (KeyId 4) oAck)))
+           (length resentHs >= 2 .&&. not (null (cryptoAt (KeyId 4) oAck)) .&&. all ((>= fromIntegral firstHs) . fst) (cryptoAt (KeyId 4) oAck))
+       , counterexample "no CRYPTO in the Initial: nothing early" (cryptoAt (KeyId 2) oPing ++ cryptoAt (KeyId 4) oPing === []) ]
+
+-- | Probe 7 at 't0', Probe 8 at 5 ms, an ACK of 8's packet alone at
+-- 10 ms: ProbeAcked 8; 7's packet is lost by time (RFC 9002 Section
+-- 6.1.2), and a PING goes again in that step; its ACK gives ProbeAcked
+-- 7, once: after Probe 7 again at 25 ms, a late ACK of the first packet
+-- gives nothing (only a newly acknowledged packet answers; Fable's
+-- review of 4b-ii, C1).
+probeNumbered :: Property
+probeNumbered =
+  let pings outs = [ n | (n, _, fs) <- oneRttSent outs, Ping `elem` fs ]
+      (c1, o1) = feed [Probe 7] (serving id)
+      (c2, o2) = feedAt (atMs 5) [Probe 8] c1
+      (c3, o3) = feedAt (atMs 10) [ackOf 900 (pings o2)] c2
+      (c4, o4) = feedAt (atMs 20) [ackOf 901 (pings o3)] c3
+      (c4', o4') = feedAt (atMs 25) [Probe 7] c4
+      (c5, o5) = feedAt (atMs 30) [ackOf 902 (pings o1)] c4'
+      -- the second request answered by its own PING (Fable's review of
+      -- the fixes, G3)
+      (c6, o6) = feedAt (atMs 31) [ackOf 903 (pings o4')] c5
+      acked outs = [ n | ProbeAcked n <- outs ]
+  in conjoin
+       [ counterexample "each Probe a PING" (length (pings o1) === 1 .&&. length (pings o2) === 1)
+       , counterexample "8 acknowledged" (acked o3 === [8])
+       , counterexample "7's PING again, at its loss" (not (null (pings o3)))
+       , counterexample "7 acknowledged by the PING sent again" (acked o4 === [7])
+       , counterexample "the first acknowledged late: nothing more" (acked o5 === [] .&&. connState c5 === Confirmed)
+       , counterexample "the second request answered by its PING" (acked o6 === [7] .&&. connState c6 === Confirmed) ]
+
+-- | A client's Probe before it has Handshake keys: the PING in an
+-- Initial packet. Its first Handshake packet discards the Initial keys,
+-- and the PING is owed again: it goes at the Handshake level.
+probeDiscarded :: Property
+probeDiscarded =
+  let (c1, o1) = feed [Probe 3] clientHello
+      (_, o2) = feed [Tls [TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3), TlsSend HandshakeSpace "fin"]] c1
+      framesAt key ty outs = [ fs | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, outKey p == key
+                                  , Right fs <- [decodeFrames ty (outPayload p)] ]
+  in conjoin
+       [ counterexample "the PING in an Initial" (any (Ping `elem`) (framesAt (KeyId 2) Initial o1))
+       , counterexample "again in a Handshake packet" (any (Ping `elem`) (framesAt (KeyId 4) Handshake o2)) ]
+
+-- | 'serving''s packets acknowledged, then "abc" in one packet; at the
+-- PTO the first probe takes its records and the second, with no packet
+-- left that was sent before the probes, is a PING: not a third copy of
+-- "abc" taken from the first probe's packet (the interop runs of 4b-ii:
+-- our client's two probes each carried the ClientHello).
+probeOnce :: Property
+probeOnce =
+  let (c0, o0) = servingWith id
+      (c1, _) = feed [ackOf 2 [ n | (n, _, _) <- oneRttSent o0 ]] c0
+      (c2, _) = feed [StreamSend (StreamId 0) ["abc"] False] c1
+      (_, o3) = feedAt (atMs 1500) [Timeout] c2
+      probes = [ fs | (_, _, fs) <- oneRttSent o3 ]
+  in counterexample (show probes) $ conjoin
+       [ length probes === 2
+       , framesOf 0 o3 === [(0, "abc")]
+       , counterexample "the second a PING" (map (Ping `elem`) probes === [False, True]) ]
+
+-- | "abc" in a packet at 't0'; at 1.5 s new octets on stream 4 in the
+-- step the PTO fires: the first probe carries them, not "abc" (RFC 9002
+-- Section 6.2.4: "An endpoint SHOULD include new data in packets that
+-- are sent on PTO expiration"); the second, with nothing new left,
+-- takes "abc".
+probeNew :: Property
+probeNew =
+  let (c0, o0) = servingWith id
+      (c1, _) = feed [ackOf 2 [ n | (n, _, _) <- oneRttSent o0 ]] c0
+      (c2, _) = feed [StreamSend (StreamId 0) ["abc"] False] c1
+      (_, o3) = feedAt (atMs 1500) [StreamSend (StreamId 4) ["new"] False] c2
+      probes = [ [ (sid, d) | Stream sid _ d _ <- fs ] | (_, _, fs) <- oneRttSent o3 ]
+  in counterexample (show probes) $ probes === [[(4, "new")], [(0, "abc")]]
+
+-- | No early resend: a client's duplicate of the server's Initial
+-- CRYPTO; a server's Initial with an empty CRYPTO frame; CRYPTO past a
+-- gap, out of order, which does not use up the once: a duplicate after
+-- it draws the resend.
+earlyResendNot :: Property
+earlyResendNot =
+  let cryptoIn key outs = [ off | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, outKey p == key
+                                , Right fs <- [decodeFrames (if key == KeyId 2 then Initial else Handshake) (outPayload p)]
+                                , Crypto off _ <- fs ]
+      fromServer pn fs = PacketOpened path (Opening InitialSpace pn Current 0xc0 ours) (encodeFrames fs)
+      (k1, _) = feed [fromServer 0 [Crypto 0 "sh"]] clientHello
+      (_, kDup) = feedAt (atMs 50) [fromServer 1 [Crypto 0 "sh"]] k1
+      keys = Tls [TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3)]
+      s0 = fst (feed [DatagramArrived path 1200, opened InitialSpace 0 [Crypto 0 "hello"], keys] server)
+      (s1, _) = feed [Tls [TlsSend InitialSpace "sh", TlsSend HandshakeSpace "hs"]] s0
+      (_, sEmpty) = feedAt (atMs 50) [DatagramArrived path 1200, opened InitialSpace 1 [Crypto 0 ""]] s1
+      -- the ClientHello in two pieces, the second first: past a gap
+      g0 = fst (feed [ DatagramArrived path 1200, opened InitialSpace 0 [Crypto 3 "lo"] ] server)
+      (g1, gGap) = feed [DatagramArrived path 1200, opened InitialSpace 1 [Crypto 0 "hel"], keys] g0
+      (g2, _) = feed [Tls [TlsSend InitialSpace "sh", TlsSend HandshakeSpace "hs"]] g1
+      (_, gDup) = feedAt (atMs 50) [DatagramArrived path 1200, opened InitialSpace 2 [Crypto 0 "hello"]] g2
+      -- the server's Initial in flight, the level still open (no
+      -- Handshake keys yet): CRYPTO past a gap draws nothing early
+      -- (Fable's review of the fixes, G1)
+      i0 = fst (feed [DatagramArrived path 1200, opened InitialSpace 0 [Crypto 0 "hello"]] server)
+      (i1, _) = feed [Tls [TlsSend InitialSpace "sh"]] i0
+      (_, iGap) = feedAt (atMs 50) [DatagramArrived path 1200, opened InitialSpace 1 [Crypto 10 "x"]] i1
+  in conjoin
+       [ counterexample "a client: nothing early" (cryptoIn (KeyId 2) kDup === [])
+       , counterexample "an empty CRYPTO frame: nothing early" (cryptoIn (KeyId 2) sEmpty ++ cryptoIn (KeyId 4) sEmpty === [])
+       , counterexample "the ClientHello whole" ([ d | TlsProvide InitialSpace d <- gGap ] === ["hello"])
+       , counterexample "past a gap, no duplicate: the once kept" (cryptoIn (KeyId 2) gDup === [0])
+       , counterexample "past a gap with the flight in flight: nothing early" (cryptoIn (KeyId 2) iGap === []) ]
+
+-- | Probe 7 at 't0' and at 5 ms: two PINGs carrying 7. The second's ACK
+-- at 6 ms answers 7 and declares the first lost (by time, 9/8 of the
+-- 1 ms sample): no PING again for an answered number.
+probeAnswered :: Property
+probeAnswered =
+  let pings outs = [ n | (n, _, fs) <- oneRttSent outs, Ping `elem` fs ]
+      (c1, o1) = feed [Probe 7] (serving id)
+      (c2, o2) = feedAt (atMs 5) [Probe 7] c1
+      (c3, o3) = feedAt (atMs 6) [ackOf 900 (pings o2)] c2
+      -- the first acknowledged, then the second, newly: answered once
+      (d1, _) = feedAt (atMs 6) [ackOf 900 (pings o1)] c2
+      (_, o4) = feedAt (atMs 7) [ackOf 901 (pings o2)] d1
+  in conjoin
+       [ counterexample "answered at the first, not the second" ([ n | ProbeAcked n <- o4 ] === [])
+       , counterexample "two PINGs" (length (pings o1 ++ pings o2) === 2)
+       , counterexample "the first lost" (all (`elem` map S.sentNumber (S.lostPackets (connSpace ApplicationSpace c3))) (pings o1))
+       , counterexample "7 answered" ([ n | ProbeAcked n <- o3 ] === [7])
+       , counterexample "no PING again" (pings o3 === []) ]
+
+-- | A client's Probe in an Initial, then a Retry: the Initial space's
+-- packets are forgotten (RFC 9002 Section 6.3), and the PING is owed
+-- again: it goes with the ClientHello under the new Initial keys.
+probeRetry :: Property
+probeRetry =
+  let pingIn key outs = or [ Ping `elem` fs | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, outKey p == key
+                                          , Right fs <- [decodeFrames Initial (outPayload p)] ]
+      (c1, o1) = feed [Probe 3] clientHello
+      (_, o2) = feed [RetryReceived retryId (B.pack [9]), Tls [TlsKeys InitialSpace Read (KeyId 7), TlsKeys InitialSpace Write (KeyId 8)]] c1
+  in conjoin [ counterexample "the PING in an Initial" (pingIn (KeyId 2) o1)
+             , counterexample "again after the Retry" (pingIn (KeyId 8) o2) ]
+
+-- | The server's Initial flight alone, acknowledged: a duplicate then
+-- finds nothing in flight, and the once is kept (Fable's review of
+-- 4b-ii, C2); Handshake CRYPTO sent after it goes again at the next
+-- duplicate.
+earlyResendKept :: Property
+earlyResendKept =
+  let hsIn outs = [ off | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, outKey p == KeyId 4
+                        , Right fs <- [decodeFrames Handshake (outPayload p)], Crypto off _ <- fs ]
+      initials outs = [ outNumber p | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, outKey p == KeyId 2 ]
+      s0 = fst (feed [ DatagramArrived path 1200, opened InitialSpace 0 [Crypto 0 "hello"]
+                     , Tls [TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3)] ] server)
+      (s1, o1) = feed [Tls [TlsSend InitialSpace "sh"]] s0
+      (s2, _) = feedAt (atMs 10) [DatagramArrived path 1200, opened InitialSpace 1 [ackFrameOf (initials o1)]] s1
+      (s3, _) = feedAt (atMs 20) [DatagramArrived path 1200, opened InitialSpace 2 [Crypto 0 "hello"]] s2
+      (s4, o4) = feedAt (atMs 30) [Tls [TlsSend HandshakeSpace "hs"]] s3
+      (_, o5) = feedAt (atMs 40) [DatagramArrived path 1200, opened InitialSpace 3 [Crypto 0 "hello"]] s4
+  in conjoin
+       [ counterexample "the Initial flight" (not (null (initials o1)))
+       , counterexample "the Handshake CRYPTO sent" (hsIn o4 === [0])
+       , counterexample "at the second duplicate, again" (hsIn o5 === [0]) ]

@@ -52,7 +52,7 @@ import Control.Monad (forM_, unless, when)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.Bits (shiftL, (.&.))
-import Data.List (sortOn)
+import Data.List (nub, sortOn)
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
@@ -111,7 +111,9 @@ data Conn = Conn
   , cSendDone      :: !Bool                  -- ^ a server's HANDSHAKE_DONE still to send
   , cDoneAcked     :: !Bool                  -- ^ a server's HANDSHAKE_DONE acknowledged: not sent again (4b)
   , cGotDone       :: !Bool                  -- ^ a client received HANDSHAKE_DONE
-  , cPing          :: !Bool                  -- ^ a 'Probe''s PING still to send
+  , cPing          :: ![Word64]              -- ^ the numbers of 'Probe's whose PING is owed (again, if lost)
+  , cPingsOut      :: !(Set.Set Word64)      -- ^ the numbers of 'Probe's not yet acknowledged (4b-ii)
+  , cEarlyResent   :: !Bool                  -- ^ a server's early resend on a duplicate Initial was made (4b-ii)
   , cNow           :: !Time                  -- ^ the step's time
   , cIdleFrom      :: !Time                  -- ^ when the idle timer last restarted (RFC 9000 Section 10.1)
   , cStarted       :: !Time                  -- ^ the connection's creation: the handshake's deadline counts from it (part 5)
@@ -197,7 +199,8 @@ blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
   , cCrypto = M.fromList [ (l, St.newSend cryptoLimit) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
   , cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
-  , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cDoneAcked = False, cGotDone = False, cPing = False
+  , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cDoneAcked = False, cGotDone = False, cPing = []
+  , cPingsOut = Set.empty, cEarlyResent = False
   , cNow = now, cIdleFrom = now, cStarted = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
   , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0
   , cPreviousUntil = Nothing, cPhaseAcked = Nothing, cLimitClose = False
@@ -457,7 +460,10 @@ input' now input = case input of
     if st >= Closing then emit (KeysDiscard new)
     else modify (\c -> c { cKeys = K.keysDerived old new (cKeys c) })
   Timeout -> pure ()   -- the timers are 'expire''s
-  Probe -> modify (\c -> c { cPing = True })
+  -- a PING each time; a number outstanding is answered once, at the
+  -- first acknowledgement of a PING carrying it (the number is echoed,
+  -- not checked; R G7)
+  Probe n -> modify (\c -> c { cPing = if n `elem` cPing c then cPing c else cPing c ++ [n], cPingsOut = Set.insert n (cPingsOut c) })
   StreamConsumed (StreamId sid) n -> do
     c <- get
     case M.lookup sid (cStreams c) of
@@ -1046,7 +1052,7 @@ end reason = do
   -- ended connection does not hold its sent packets and CRYPTO
   -- (space-leak review L-6)
   modify (\c' -> foldr (\lvl -> setSpace lvl (S.newSpace lvl))
-                       c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty }
+                       c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
                        [InitialSpace, HandshakeSpace, ApplicationSpace])
   mapM_ keyAction actions   -- every key freed
   emit (Closed reason)
@@ -1253,6 +1259,9 @@ discardLevel lvl = do
   c <- get
   unless (lvl `elem` cDiscarded c) $ do
     let (keys', actions) = K.discardLevel lvl (cKeys c)
+    -- a 'Probe''s PING in a packet of the level is owed again: neither
+    -- acknowledged nor lost, it would never be answered (4b-ii)
+    modify (pingsAgain (spaceOf lvl c))
     modify (\c' -> setSpace lvl (S.newSpace lvl) c' { cKeys = keys', cDiscarded = lvl : cDiscarded c', cCrypto = M.delete lvl (cCrypto c') })
     modify (\c' -> c' { cRecovery = R.onSpaceDiscarded (recoveryContext c') (cNow c') lvl (cSpaces c') (cRecovery c')
                       , cProbeSpaces = filter (/= lvl) (cProbeSpaces c')
@@ -1434,12 +1443,27 @@ frame arrival lvl carrying f c = case f of
               first = isNothing (cPhaseAcked c) && any (\p -> S.sentKeyGen p == Just gen) acked
               -- what was acknowledged first, so that a range both
               -- acknowledged and lost is not owed again
-              (c1, outs) = streamsAcked lvl acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
+              (c1, outs) = streamsAcked lvl newly acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
           in Right (lostRecords lvl lost c1, outs)
   F.Crypto off d -> case S.cryptoReceived off d (spaceOf lvl c) of
     Left S.CryptoBufferExceeded -> Left (Fail cryptoBufferExceeded (Just 0x06) "CRYPTO past 16 KiB held")
     Left _ -> Left (Fail protocolViolation (Just 0x06) "CRYPTO past the end of a level TLS has left")
     Right (new, sp)
+      -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.3
+      -- # To speed up handshake completion under these conditions, an endpoint
+      -- # MAY, for a limited number of times per connection, send a packet
+      -- # containing unacknowledged CRYPTO data earlier than the PTO expiry,
+      -- # subject to the address validation limits in Section 8.1 of
+      -- # [QUIC-TRANSPORT].  Doing so at most once for each connection is
+      -- # adequate to quickly recover from a single packet loss.
+      --
+      -- A server, at the first Initial CRYPTO all of which it had already
+      -- received: the oldest packet in flight at the Initial and at the
+      -- Handshake level is owed again at once (taken, as a probe's
+      -- content), within the allowance as anything sent (4b-ii).
+      | B.null new, lvl == InitialSpace, cRole c == Server, not (cEarlyResent c), not (B.null d)
+      , off + fromIntegral (B.length d) <= S.cryptoDelivered (spaceOf lvl c) ->
+          Right (earlyResend (setSpace lvl sp c), [])
       | B.null new -> Right (setSpace lvl sp c, [])
       -- = https://www.rfc-editor.org/rfc/rfc9001#section-6
       -- # Endpoints MUST treat the
@@ -1673,8 +1697,8 @@ streamReset sid e size c outs = case M.lookup sid (cStreams c) of
 -- takes its part to "Reset Recvd"; the other control frames need
 -- nothing until step 4. Each stream reached is freed if it has ended
 -- (3c); the records of a freed one are ignored.
-streamsAcked :: Level -> [S.SentPacket] -> Conn -> (Conn, [Output])
-streamsAcked lvl acked c0 =
+streamsAcked :: Level -> [S.SentPacket] -> [S.SentPacket] -> Conn -> (Conn, [Output])
+streamsAcked lvl newly acked c0 =
   let ranges = [ r | p <- acked, r <- S.sentCarried p ]
       (c1, freed) = foldl' one (c0, M.empty) ranges
       one (c, fr) carried = case carried of
@@ -1693,7 +1717,29 @@ streamsAcked lvl acked c0 =
         _ -> (c, fr)
       touched = Set.fromList ([ sid | S.CarriedStream sid _ _ _ <- ranges ] ++ [ sid | S.CarriedReset sid <- ranges ])
       (c2, writable) = answerWaiting (foldr freeIfEnded c1 (Set.toAscList touched))
-  in (c2, [ StreamAcknowledged (StreamId sid) n | (sid, n) <- M.toAscList freed ] ++ writable)
+      -- each outstanding number once, at the first newly acknowledged
+      -- packet carrying it (R G7); not a late ACK of a packet declared
+      -- lost, sent before a reuse of the number (Fable's review of
+      -- 4b-ii, C1): its PING was owed again, and that one answers
+      pinged = nub [ n | p <- newly, S.CarriedPing n <- S.sentCarried p, Set.member n (cPingsOut c0) ]
+      c3 = c2 { cPingsOut = foldr Set.delete (cPingsOut c2) pinged, cPing = filter (`notElem` pinged) (cPing c2) }
+  in (c3, [ StreamAcknowledged (StreamId sid) n | (sid, n) <- M.toAscList freed ] ++ writable ++ map ProbeAcked pinged)
+
+-- | A server's early resend on a duplicate Initial, once a connection
+-- (RFC 9002 Section 6.2.3): the oldest packet in flight at the Initial
+-- level and at the Handshake level taken, its CRYPTO owed again: the
+-- first datagram rebuilt, the Handshake octets in the Initial's padding,
+-- as ngtcp2 and haproxy (decided by the user after the survey, 2026-12-18:
+-- the whole flight, neqo's and aioquic's, could use the allowance the
+-- duplicate earned and the next probe needs; the rest follows the
+-- client's ACK).
+earlyResend :: Conn -> Conn
+earlyResend c0 = foldl' resend c0 [InitialSpace, HandshakeSpace]
+  where
+    -- the once spent only on a resend (Fable's review of 4b-ii, C2)
+    resend c lvl = case S.takeOldest maxBound (spaceOf lvl c) of
+      Nothing -> c
+      Just (p, sp) -> recordsAgain lvl [p] (setSpace lvl sp c { cEarlyResent = True })
 
 -- | What packets declared lost carried, owed again from the state now,
 -- not their octets (R13, as quiche and neqo): a stream's range or the
@@ -1750,7 +1796,14 @@ streamsAcked lvl acked c0 =
 -- # Blocked signals are carried in DATA_BLOCKED, STREAM_DATA_BLOCKED, and
 -- # STREAMS_BLOCKED frames.
 lostRecords :: Level -> [S.SentPacket] -> Conn -> Conn
-lostRecords lvl lost c0 = foldl' (flip again) c0 [ k | p <- lost, k <- S.sentCarried p ]
+lostRecords lvl lost = recordsAgain lvl [ p | p <- lost, not (S.sentTaken p) ]
+
+-- | What packets carried, owed again from the state now, as
+-- 'lostRecords' has it: for a lost packet, a probe's content and the
+-- early resend (4b-ii). A 'Probe''s PING is owed again while its number
+-- is outstanding.
+recordsAgain :: Level -> [S.SentPacket] -> Conn -> Conn
+recordsAgain lvl ps c0 = foldl' (flip again) c0 [ k | p <- ps, k <- S.sentCarried p ]
   where
     again k c = case k of
       S.CarriedCrypto off len -> c { cCrypto = M.adjust (St.sendLost off len False) lvl (cCrypto c) }
@@ -1771,7 +1824,16 @@ lostRecords lvl lost c0 = foldl' (flip again) c0 [ k | p <- lost, k <- S.sentCar
       S.CarriedStreamsBlocked sk v | v == byKind sk (cOurLimit c), byKind sk (cStreamsBlockedAt c) == Just v, byKind sk (cOurNext c) > v ->
         c { cStreamsBlockedAt = setKind sk Nothing (cStreamsBlockedAt c) }
       S.CarriedHandshakeDone | not (cDoneAcked c) -> c { cSendDone = True }
+      S.CarriedPing n | Set.member n (cPingsOut c), n `notElem` cPing c -> c { cPing = cPing c ++ [n] }
       _ -> c
+
+-- | The 'Probe' PINGs in a space's packets owed again, as their packets
+-- are forgotten: a level discarded, a client's Initial after a Retry.
+pingsAgain :: S.Space -> Conn -> Conn
+pingsAgain sp c = foldl' again c [ n | p <- S.sentPackets sp, S.CarriedPing n <- S.sentCarried p ]
+  where
+    again c' n | Set.member n (cPingsOut c'), n `notElem` cPing c' = c' { cPing = cPing c' ++ [n] }
+               | otherwise = c'
 
 -- | The streams waiting for room that now have some, answered
 -- ('StreamWritable', R12) and no longer waiting: after acknowledgements,
@@ -2067,6 +2129,7 @@ retry scid token = do
           , cSpaces = S.withSpace InitialSpace (S.forgetSent (spaceOf InitialSpace c')) (cSpaces c')
           , cCrypto = M.adjust St.sendRestart InitialSpace (cCrypto c')
           , cRecovery = R.newRecovery rtt, cProbes = 0, cProbeSpaces = [] }
+        modify (pingsAgain initial)
         mapM_ keyAction actions
         emit (InitialKeys scid)
 
@@ -2088,7 +2151,10 @@ send now = do
   -- the key actions of building (a client's Initial keys discarded with
   -- its first Handshake packet) come after the Transmit, which may
   -- still hold an Initial packet sealed with them (part 3.3c review C1)
-  (sent, keyActions) <- held (datagrams [])
+  -- the probes take records only from packets sent before this
+  c0 <- get
+  let before = M.fromList [ (l, S.nextPacketNumber (spaceOf l c0)) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
+  (sent, keyActions) <- held (datagrams before [])
   c <- get
   unless (null sent) $ emit (Transmit (cPath c) sent)
   mapM_ emit keyActions
@@ -2096,14 +2162,14 @@ send now = do
     -- a PTO's probes first, filled with what is owed (RFC 9002 Section
     -- 6.2.4: "new data if available"); a probe carries all that a datagram
     -- would, so one that cannot be built ends the probing and the sending
-    datagrams acc = do
+    datagrams before acc = do
       c <- get
       let probing = cProbes c > 0
-      d <- datagram now (if probing then cProbeSpaces c else [])
+      d <- datagram now before (if probing then cProbeSpaces c else [])
       when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' - 1 else 0 })
       case d of
         Nothing -> pure (reverse acc)
-        Just dg -> datagrams (dg : acc)
+        Just dg -> datagrams before (dg : acc)
 
 -- | What a server may still send to an unvalidated address.
 --
@@ -2130,8 +2196,8 @@ ackDue now c lvl = case S.ackOwed (csAckDelay (cSettings c)) (spaceOf lvl c) of
 -- ack-eliciting packet at each level given, for a probe: a lower level
 -- leaves room for the probes of the higher ones, or what it owes could
 -- crowd them out of the datagram (Fable's review of 4a-i, C2).
-datagram :: Time -> [Level] -> S (Maybe OutDatagram)
-datagram now probe = do
+datagram :: Time -> M.Map Level Word64 -> [Level] -> S (Maybe OutDatagram)
+datagram now before probe = do
   c <- get
   let budget = min maxDatagram (allowance c)
       -- an ack-eliciting Initial must be padded to 1200; if the
@@ -2169,12 +2235,40 @@ datagram now probe = do
   where
     fill _ _ [] = pure []
     fill room initialCrypto (lvl : rest) = do
+      when (lvl `elem` probe && (lvl /= InitialSpace || initialCrypto)) (modify (probeContent lvl (M.findWithDefault 0 lvl before)))
       c' <- get
       let reserve = sum [ probeSize c' l | l <- probe, l > lvl, isJust (K.writeKey l (cKeys c')), l `notElem` cDiscarded c' ]
       p <- packet now lvl (room - reserve) (lvl /= InitialSpace || initialCrypto) (lvl `elem` probe)
       case p of
         Nothing -> fill room initialCrypto rest
         Just b -> (b :) <$> fill (room - builtSize b) initialCrypto rest
+
+-- | A probe's content (RFC 9002 Section 6.2.4): what is owed that is
+-- ack-eliciting, new data first; else the records of the oldest packet
+-- in flight at the level, taken (owed again, and not again if that
+-- packet is declared lost: 'S.takeOldest'); else, as 'packet' has it,
+-- a PING. Each probe takes the next packet's records, of those sent
+-- before the sending began.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.4
+-- # An endpoint SHOULD include new data in packets that are sent on PTO
+-- # expiration.  Previously sent data MAY be sent if no new data can be
+-- # sent.
+probeContent :: Level -> Word64 -> Conn -> Conn
+probeContent lvl below c
+  | owesEliciting lvl c = c
+  | Just (p, sp) <- S.takeOldest below (spaceOf lvl c) = recordsAgain lvl [p] (setSpace lvl sp c)
+  | otherwise = c
+
+-- | Whether something ack-eliciting is owed at a level and could be
+-- sent: CRYPTO, and at the application level HANDSHAKE_DONE, a
+-- 'Probe''s PING, a control frame, or stream data the limits allow.
+owesEliciting :: Level -> Conn -> Bool
+owesEliciting lvl c =
+  maybe False St.sendWants (M.lookup lvl (cCrypto c))
+    || (lvl == ApplicationSpace
+          && (cSendDone c || not (null (cPing c)) || not (null (controlFrames c))
+                || let (_, ranges, _) = streamFrames maxDatagram c in not (null ranges)))
 
 -- | A packet being built: its payload can still grow by padding.
 data Built = Built
@@ -2278,8 +2372,8 @@ packet now lvl room cryptoAllowed probing = do
               -- with each ACK: a side that only acknowledges would
               -- otherwise never have one of its packets acknowledged,
               -- and could never update (part 6)
-              ping = (cPing c && cryptoAllowed && Just lvl == highestWritable c)
-                     || (needPing && (isJust ack || done))
+              appPing = not (null (cPing c)) && cryptoAllowed && Just lvl == highestWritable c
+              ping = appPing || (needPing && (isJust ack || done))
               pingBytes = if ping then encodeFrame F.Ping else B.empty
               -- the control frames owed (step 3)
               control = takeFitting (frameRoom - B.length ackBytes - B.length pingBytes - B.length doneBytes)
@@ -2296,7 +2390,7 @@ packet now lvl room cryptoAllowed probing = do
               owedEliciting = done || ping || not (B.null cryptoBytes) || not (B.null controlBytes) || not (null ranges)
               probePing = if probe && not owedEliciting then encodeFrame F.Ping else B.empty
               frames = ackBytes <> pingBytes <> probePing <> doneBytes <> controlBytes <> cryptoBytes <> streamBytes
-              carried = [ S.CarriedHandshakeDone | done ] ++ sentControl ++ cryptoCarried ++ ranges
+              carried = [ S.CarriedHandshakeDone | done ] ++ [ S.CarriedPing n | appPing, n <- cPing c ] ++ sentControl ++ cryptoCarried ++ ranges
               eliciting = owedEliciting || not (B.null probePing)
           -- refused by the confidentiality limit: the close, if this
           -- packet had anything to carry (not for the send loop's last
@@ -2320,7 +2414,7 @@ packet now lvl room cryptoAllowed probing = do
                           ((if lvl == ApplicationSpace then K.sealed else id) (cKeys c'))
               , cSendDone = cSendDone c' && not done
               , cCrypto = if cryptoAllowed then M.insert lvl crypto' (cCrypto c') else cCrypto c'
-              , cPing = cPing c' && not ping
+              , cPing = if appPing then [] else cPing c'
               , cAckOnlyRun = if lvl /= ApplicationSpace then cAckOnlyRun c' else if eliciting then 0 else cAckOnlyRun c' + 1
               , cSends = cSends cStream, cSchedule = cSchedule cStream, cSentData = cSentData cStream
               , cStreamBlockedDue = cStreamBlockedDue cStream } sentControl

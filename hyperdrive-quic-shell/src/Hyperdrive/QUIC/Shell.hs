@@ -313,6 +313,7 @@ handle now outs st0 = go outs st0
       StreamAcknowledged _ _ -> pure (out o st)
       StreamStopSending _ _ -> pure (out o st)
       PeerStreamLimit _ _ -> pure (out o st)
+      ProbeAcked _ -> pure (out o st)
       ProtocolMisuse _ -> pure (out o st)
       -- the end: TLS freed now, not when the endpoint lets the shell go
       -- (space-leak review L-6); the core has discarded every key
