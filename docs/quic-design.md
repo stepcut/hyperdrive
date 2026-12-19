@@ -10753,3 +10753,56 @@ no error, two concerns, six gaps, six suggestions), and what was done:
 
 After: core 380, shell 55, interop 23 (three runs), ngtcp2 30 + 2,
 duvet; 5 more mutants (one re-anchored), all caught.
+
+### As built: part 4c-iii, the count backstop (2026-12-19)
+
+As planned. `Space.packetsInFlight`: the records sent less the
+forgettable ones, which are exactly those not in flight (padding takes a
+packet out of them), both sizes O(1); lost records kept for a late ACK
+are not counted. `recordRoom`: below 20,000 across the three spaces, or
+the test-only `csRecordCap`. It joins the brake (`elicitOk`: a probe, or
+the window, the pacer and the backstop all with room), so at the cap
+nothing ack-eliciting goes but probes, and ACKs go alone without the
+PINGs a hold suppresses; `sendStop` says `Records` after the window and
+the pacer, which counts as application-limited (no growth while the
+count, not the window, holds). RFC 9000 Section 13.2.1's MUST is cited
+there.
+
+**Tests:** `SpaceTests` (the count: ack-eliciting and padded, not ACKs
+alone, acknowledged ones leaving); `ConnectionTests` "the count
+backstop": at a cap of five without window or pacer, five in flight and
+`Records`, fifty PINGs answered by ACKs alone with no PING after 19, a
+probe past it, sending resumed up to the cap once acknowledged; a
+validated server's Initial and Handshake flight held at three packets
+(every space counts); `rAdvertised` under a backstop hold, F30's third
+and last hold.
+
+**Mutants:** 5 new, all caught after the first run's survivor (the
+count over the application space alone: every test filled the cap with
+1-RTT packets; now `backstopAcrossSpaces`); 3 re-anchored (the brake),
+caught. The tier itself, 20,000, is not reached by a test (it would take
+24 MB in flight); its mutant is not in the file.
+
+**Suites:** core 384, shell 55, interop 23 (three runs in a row), the
+ngtcp2 differential 30 + 2, duvet.
+
+**Fable's review of the build** (`~/src/quic-survey/fable-step4c-iii-review.md`:
+no error, no concern, four gaps, five suggestions), and what was done:
+the count's invariant checked through every writer, the overshoot (a
+datagram's coalesced packets, two probes a PTO) harmless and now noted
+beside `recordRoom` with quic-go's count of ack-eliciting packets
+against ours of packets in flight; G1 to G3 tested with mutants (under
+the hold the window does not grow; no pacer's `Deadline`; with the
+window and the count both binding the stop is the window's); G4 below.
+
+**Part 4c is complete:** the window, the pacer, the burst limit and the
+backstop each hold `rAdvertised`'s test. Owed from its three parts, in
+one place:
+- 4c-i: the PING after 19 ACK-only packets once a hold lifts (G4 of
+  that review); a probe past the window still held by the amplification
+  allowance.
+- 4c-ii: the burst limit beside a shell with the peer's ACK withheld
+  (G1 of that review), for 4d's event queue.
+- 4c-iii: the 20,000 tier itself (24 MB in flight).
+
+After: core 385, 3 more mutants, all caught.

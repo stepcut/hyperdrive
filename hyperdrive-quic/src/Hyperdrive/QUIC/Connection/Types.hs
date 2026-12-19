@@ -86,6 +86,7 @@ data ConnSettings = ConnSettings
   , csFlightCap       :: !(Maybe Int)           -- ^ for tests only: a lower cap on unvalidated sending
   , csPacing          :: !Bool                  -- ^ pace ack-eliciting packets (RFC 9002 Section 7.7; Q19 compares on and
                                                 --   off); off, or below 1 ms of smoothed RTT, bursts are limited (4c-ii)
+  , csRecordCap       :: !(Maybe Int)           -- ^ for tests only: a lower count backstop than 20,000 packets in flight (4c-iii)
   , csInitialWindow   :: !(Maybe Int)           -- ^ for tests only: an initial congestion window in octets in place of
                                                 --   RFC 9002's, so a test of streams' room can set the window aside (4c)
   , csInitialRtt      :: !Duration              -- ^ the RTT before any sample (RFC 9002 Section 6.2.2: 333 ms);
@@ -135,6 +136,7 @@ defaultConnSettings = ConnSettings
   , csAmplification = 3
   , csFlightCap = Nothing
   , csPacing = True
+  , csRecordCap = Nothing
   , csInitialWindow = Nothing
   , csInitialRtt = milliseconds 333
   , csHandshakeTimeout = Just (milliseconds 10000)

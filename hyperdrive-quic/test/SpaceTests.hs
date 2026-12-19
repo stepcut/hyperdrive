@@ -39,6 +39,7 @@ spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
     [ testProperty "an ACK returns the packets it newly covers, highest first" prop_ackReceived
     , testProperty "an ACK of a packet never sent is refused, the largest sent is not" (once ackUnsent)
     , testProperty "packet numbers are sent in order from 0" (once sentInOrder)
+    , testProperty "the packets in flight: ack-eliciting and padded, not ACKs alone; acknowledged ones leave (step 4, part 4c-iii)" (once packetsCounted)
     , testProperty "the largest acknowledged only grows" (once largestAckedGrows)
     , testProperty "packets received past the range cap, sent and acknowledged, leave no thunk (L-9)" (once spaceNoThunks)
     , testProperty "packets in flight are all tracked, the newest 1000 of the rest (step 4, R C4)" (once forgettableKept)
@@ -414,3 +415,12 @@ cryptoUnconsumed =
 
 unwrap :: Show e => Either e a -> a
 unwrap = either (error . show) id
+
+packetsCounted :: Property
+packetsCounted =
+  let sp1 = foldl (\sp el -> packetSent t0 el Nothing 100 sp) (newSpace ApplicationSpace) [True, False, True, False, False]
+      sp2 = packetPadded 3 1200 sp1
+  in conjoin
+       [ counterexample "two ack-eliciting, three ACKs alone" (packetsInFlight sp1 === 2)
+       , counterexample "one of them padded" (packetsInFlight sp2 === 3)
+       , counterexample "acknowledged" (fmap (packetsInFlight . snd) (ackReceived [(0, 1)] sp2) === Right 2) ]

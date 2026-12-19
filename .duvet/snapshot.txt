@@ -1576,10 +1576,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    include an ACK frame if one has not been sent recently.
 
   SECTION: [Sending ACK Frames](#section-13.2.1)
-    TEXT[!MUST]:    Every packet SHOULD be acknowledged at least once, and ack-eliciting
-    TEXT[!MUST]:    packets MUST be acknowledged at least once within the maximum delay
-    TEXT[!MUST]:    an endpoint communicated using the max_ack_delay transport parameter;
-    TEXT[!MUST]:    see Section 18.2.
+    TEXT[!MUST,implementation]:    Every packet SHOULD be acknowledged at least once, and ack-eliciting
+    TEXT[!MUST,implementation]:    packets MUST be acknowledged at least once within the maximum delay
+    TEXT[!MUST,implementation]:    an endpoint communicated using the max_ack_delay transport parameter;
+    TEXT[!MUST,implementation]:    see Section 18.2.
     TEXT[!MUST,implementation,test]:    An endpoint MUST acknowledge all ack-eliciting Initial and Handshake
     TEXT[!MUST,implementation,test]:    packets immediately and all ack-eliciting 0-RTT and 1-RTT packets
     TEXT[!MUST,implementation,test]:    within its advertised max_ack_delay, with the following exception.

@@ -36,6 +36,7 @@ module Hyperdrive.QUIC.Space
   , AckError(..)
     -- * In flight and lost
   , bytesInFlight
+  , packetsInFlight
   , elicitingInFlight
   , sentUpTo
   , declareLost
@@ -415,6 +416,12 @@ bytesInFlight = spInFlight
 
 elicitingInFlight :: Space -> Int
 elicitingInFlight = spElicitingInFlight
+
+-- | The packets in flight: every record sent but those not in flight,
+-- which are exactly the forgettable ones (padding takes a packet out of
+-- them); both sizes are O(1) (step 4, part 4c-iii).
+packetsInFlight :: Space -> Int
+packetsInFlight sp = M.size (spSent sp) - Set.size (spForgettable sp)
 
 -- | The sent packets up to a packet number, lowest first: those loss
 -- detection looks at (RFC 9002 A.10).

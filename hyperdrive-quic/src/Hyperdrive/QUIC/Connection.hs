@@ -2237,10 +2237,35 @@ sendStop c
   | allowance c < maxDatagram = Allowance
   | not (windowRoom c) = Window
   | not (paceRoom c) = if pacing c then Pacer else Burst
+  | not (recordRoom c) = Records
   | otherwise = Drained
   where
     owes = or [ owesEliciting l c | l <- [InitialSpace, HandshakeSpace, ApplicationSpace]
                                   , isJust (K.writeKey l (cKeys c)), l `notElem` cDiscarded c ]
+
+-- | The count backstop (F12, R C1, R C2; decided: one tier): below
+-- 20,000 packets in flight across the spaces, or a test's lower cap
+-- ('csRecordCap'). At it nothing ack-eliciting goes but probes; ACKs
+-- still go, without the PINGs a hold suppresses (C6). It bounds the
+-- records kept as the window bounds the octets: quic-go's 20,000 (its
+-- count is of ack-eliciting packets, ours of packets in flight). Records
+-- lost and kept for a late ACK ('spLost', at most 256 a space) are not
+-- counted. The count can pass the cap by a datagram's coalesced packets
+-- and by each PTO's two probes; an ACK or the probes' own ACKs lift the
+-- hold.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.1
+-- # Every packet SHOULD be acknowledged at least once, and ack-eliciting
+-- # packets MUST be acknowledged at least once within the maximum delay
+-- # an endpoint communicated using the max_ack_delay transport parameter;
+-- # see Section 18.2.
+recordRoom :: Conn -> Bool
+recordRoom c = sum [ S.packetsInFlight (spaceOf l c) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
+                 < fromMaybe recordCap (csRecordCap (cSettings c))
+
+-- | The count backstop's tier: quic-go's 20,000 tracked packets.
+recordCap :: Int
+recordCap = 20000
 
 -- | Pacing is on: the setting, and a smoothed RTT of 1 ms or more.
 pacing :: Conn -> Bool
@@ -2300,7 +2325,7 @@ datagram now before probe = do
       -- the window admits ack-eliciting content or not, once a
       -- datagram, its coalesced packets sharing the admission; a probe
       -- datagram is not held (docs/quic-design.md, "Plan: part 4c")
-      elicitOk = not (null probe) || (windowRoom c && paceRoom c)
+      elicitOk = not (null probe) || (windowRoom c && paceRoom c && recordRoom c)
   packets <- fill elicitOk budget initialCrypto [InitialSpace, HandshakeSpace, ApplicationSpace]
   if null packets then pure Nothing else do
     let built = pad (cRole c) packets

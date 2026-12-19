@@ -3394,12 +3394,12 @@ why: a whole datagram must fit the window, with the RFC's equality admitted (qui
 + windowRoom c = inFlightAll c + maxDatagram < CC.ccWindow (R.congestion (cRecovery c))
 
 why: a probe datagram is not held by the window (Section 7.5)
-- elicitOk = not (null probe) || (windowRoom c && paceRoom c)
-+ elicitOk = windowRoom c && paceRoom c
+- elicitOk = not (null probe) || (windowRoom c && paceRoom c && recordRoom c)
++ elicitOk = windowRoom c && paceRoom c && recordRoom c
 
 why: the window holds ack-eliciting content
-- elicitOk = not (null probe) || (windowRoom c && paceRoom c)
-+ elicitOk = not (null probe) || paceRoom c
+- elicitOk = not (null probe) || (windowRoom c && paceRoom c && recordRoom c)
++ elicitOk = not (null probe) || (paceRoom c && recordRoom c)
 
 why: a send held by the window says so: the verdict depends on it
 - | not (windowRoom c) = Window
@@ -3508,8 +3508,8 @@ why: the wait is for the bucket's capacity, not a datagram's tokens
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: the pacer and the burst limit hold ack-eliciting content
-- elicitOk = not (null probe) || (windowRoom c && paceRoom c)
-+ elicitOk = not (null probe) || windowRoom c
+- elicitOk = not (null probe) || (windowRoom c && paceRoom c && recordRoom c)
++ elicitOk = not (null probe) || (windowRoom c && recordRoom c)
 
 why: an ack-eliciting datagram spends the pacer's tokens and counts in the burst; a probe does neither (decided)
 - when (null probe && any bEliciting built) $ modify $ \c' ->
@@ -3578,3 +3578,45 @@ file: src/Hyperdrive/QUIC/Connection.hs
 why: the pacer's wait is bounded by the window's room (C1)
 - Pacer -> Just (R.pacerReadyAt now (max maxDatagram (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
 + Pacer -> Just (R.pacerReadyAt now (R.pacerCapacity (cRecovery c)) (cRecovery c))
+
+# Step 4, part 4c-iii: the count backstop
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: packets not in flight (the forgettable ones) are not counted
+- packetsInFlight sp = M.size (spSent sp) - Set.size (spForgettable sp)
++ packetsInFlight sp = M.size (spSent sp)
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: the backstop holds ack-eliciting content
+- elicitOk = not (null probe) || (windowRoom c && paceRoom c && recordRoom c)
++ elicitOk = not (null probe) || (windowRoom c && paceRoom c)
+
+why: a send held by the backstop says so
+- | not (recordRoom c) = Records
++ | not (recordRoom c) = Drained
+
+why: below the cap, not at it
+- < fromMaybe recordCap (csRecordCap (cSettings c))
++ <= fromMaybe recordCap (csRecordCap (cSettings c))
+
+why: every space's packets count
+- recordRoom c = sum [ S.packetsInFlight (spaceOf l c) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
++ recordRoom c = sum [ S.packetsInFlight (spaceOf l c) | l <- [ApplicationSpace] ]
+
+file: src/Hyperdrive/QUIC/Congestion.hs
+
+why: held by the count backstop is application-limited: the window does not grow (Fable's review of 4c-iii, G1)
+- held = stop `elem` [Window, Pacer, Burst]
++ held = stop `elem` [Window, Pacer, Burst, Records]
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a backstop hold sets no pacer's Deadline: it waits for an ACK (G2)
+- paceAt now st c = case st of
++ paceAt now st c = case (if st == Records then Burst else st) of
+
+why: held by the window and the count at once, the window's stop (G3)
+- | not (windowRoom c) = Window
++ | not (windowRoom c) = if recordRoom c then Window else Records

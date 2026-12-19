@@ -97,13 +97,15 @@ restart, `rAdvertised`, the oracle with Appendix B; Fable reviewed the
 build (`fable-step4c-i-review.md`). **Part 4c-ii is built**
 (2026-12-19): the pacer (quinn's bucket, its wait bounded by the
 window's room) and, with pacing off or under 1 ms, a burst a step;
-`csPacing`; Fable reviewed it (`fable-step4c-ii-review.md`). Next is
-4c-iii (the count backstop).
+`csPacing`; Fable reviewed it (`fable-step4c-ii-review.md`). **Part
+4c-iii is built** (2026-12-19): the count backstop at 20,000 packets in
+flight, `csRecordCap` for tests. Part 4c is complete. Next is 4d (the
+harness's lossy link on an event queue).
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 4: loss recovery,** as planned, in parts committed one by
-   one: 4a-i, 4a-ii, 4a-iii, 4b-i, 4b-ii, 4c-i and 4c-ii (done), 4c-iii
-   (NewReno, pacing, the count backstop, `rAdvertised`), 4d (the
+   one: 4a-i, 4a-ii, 4a-iii, 4b-i, 4b-ii and 4c (done; NewReno,
+   pacing, the count backstop, `rAdvertised`), 4d (the
    harness's lossy link on an event queue), 4e (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner, step 7

@@ -187,6 +187,12 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "held by the pacer is not application-limited: the window grows" (once pacerGrows)
     , testProperty "neither ACKs alone nor a probe spend the pacer's tokens" (once pacerNotSpent)
     , testProperty "the pacer's wait bounded by the window's room when it is under the capacity (Fable's review, C1)" (once pacerRoomWait)
+    ]
+  , testGroup "the count backstop (step 4, part 4c-iii)"
+    [ testProperty "at the cap: nothing ack-eliciting, ACKs alone without a PING, a probe past it; acknowledged, sending resumes" (once backstopHolds)
+    , testProperty "rAdvertised under a backstop hold (F30's third)" (once advertisedBackstop)
+    , testProperty "every space's packets count: an Initial and Handshake flight held at three packets" (once backstopAcrossSpaces)
+    , testProperty "held by the window and the count at once: the window's stop (G3)" (once backstopAfterWindow)
     , testProperty "rAdvertised under a pacer hold (F30)" (once advertisedPaced)
     , testProperty "a duplicate client Initial: the server's Initial and Handshake CRYPTO at once, once a connection" (once earlyResend)
     , testProperty "Probe n: ProbeAcked n once; its PING sent again with the number when lost" (once probeNumbered)
@@ -321,6 +327,7 @@ settingsDefaults = defaultConnSettings === ConnSettings
   , csAmplification = 3                                                      -- RFC 9000 Section 8.1
   , csFlightCap = Nothing
   , csPacing = True
+  , csRecordCap = Nothing
   , csInitialWindow = Nothing
   , csInitialRtt = milliseconds 333                                          -- RFC 9002 Section 6.2.2
   , csHandshakeTimeout = Just (milliseconds 10000)                           -- T4, part 5
@@ -3291,3 +3298,70 @@ pacerRoomWait =
        [ counterexample "held by the pacer, the window's room under the bucket" (connSendStop c2 === Pacer .&&. room < R.pacerCapacity r .&&. room >= 1200)
        , counterexample ("the Deadline for the room: " ++ show (want, whole, deadlinesOf o2))
            (take 1 (reverse (deadlinesOf o2)) === [want] .&&. want < whole) ]
+
+------------------------------------------------------------------------
+-- Step 4, part 4c-iii: the count backstop
+
+-- | A connection without window or pacer (a 64 MiB window, pacing off)
+-- whose count backstop is the cap given.
+capped :: Int -> ConnSettings
+capped n = defaultConnSettings { csInitialWindow = Just (64 * 1048576), csPacing = False, csRecordCap = Just n }
+
+inFlightPackets :: Conn -> Int
+inFlightPackets c = sum [ S.packetsInFlight (connSpace l c) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
+
+backstopHolds :: Property
+backstopHolds =
+  let (c0, o0) = servingSettings (capped 5) id
+      (c1, o1) = feed [StreamSend (StreamId 0) [octets 100000] False] c0
+      (c2, o2) = feed [ oneRtt n [Ping] | n <- [3 .. 52] ] c1
+      sent2 = oneRttSent o2
+      (_, oProbe) = feedAt (atMs 1500) [Timeout] c1
+      (c3, o3) = feed [ackOf 60 [ n | (n, _, _) <- oneRttSent (o0 ++ o1 ++ o2) ]] c2
+  in conjoin
+       [ counterexample "five in flight, held by the backstop" (inFlightPackets c1 === 5 .&&. connSendStop c1 === Records)
+       , counterexample "data packets up to the cap" (length (dataPacketsOf o1) === 5 - length (oneRttSent o0))
+       , counterexample "ACKs went" (not (null [ () | (_, _, fs) <- sent2, Ack {} <- fs ]))
+       , counterexample "nothing ack-eliciting, no PING after 19" (all (\(_, _, fs) -> not (any S.isAckEliciting fs)) sent2)
+       , counterexample "a probe past it" (any (\(_, _, fs) -> any S.isAckEliciting fs) (oneRttSent oProbe))
+       , counterexample "acknowledged: up to the cap again" (not (null (dataPacketsOf o3)) .&&. connSendStop c3 === Records)
+       -- Fable's review of 4c-iii, G1 and G2
+       , counterexample "held by the count, application-limited: the window does not grow"
+           (CC.ccWindow (R.congestion (connRecovery c3)) === CC.ccWindow (R.congestion (connRecovery c1)))
+       , counterexample "no pacer's Deadline under the hold" (all (> addDuration t0 (milliseconds 1)) (deadlinesOf o1)) ]
+
+advertisedBackstop :: Property
+advertisedBackstop =
+  let st = (capped 5) { csParameters = (csParameters defaultConnSettings) { tpInitialMaxStreamDataBidiRemote = 4000 } }
+      (c1, _) = servingSettings st id
+      (c2, _) = feed [StreamSend (StreamId 4) [octets 100000] False] c1
+      (c3, o3) = feed [oneRtt 3 [Stream 8 0 (octets 4000) False], StreamConsumed (StreamId 8) 4000] c2
+      (_, o4) = feed [oneRtt 4 [Stream 8 4000 "x" False]] c3
+  in conjoin
+       [ counterexample "held by the backstop" (connSendStop c2 === Records)
+       , counterexample "the raise held" (null [ () | MaxStreamData 8 _ <- sentFrames o3 ])
+       , counterexample "past the limit sent" (fmap fst (closeOf o4) === Just flowControlError) ]
+
+-- | A validated server under a cap of three, its Initial and Handshake
+-- flight of 6,000 octets: the first datagram's two packets and the
+-- second's one, then held (a count of the application space alone would
+-- let all of it go).
+backstopAcrossSpaces :: Property
+backstopAcrossSpaces =
+  let s0 = fst (feed [ Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]
+                     , DatagramArrived path 1200, opened InitialSpace 0 [Crypto 0 "hello"] ]
+                     (fst (newConn (capped 3) t0 (NewConn path (ours, token) original Nothing clientScid True False B.empty))))
+      (c1, o1) = feed [Tls [ TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3)
+                           , TlsSend InitialSpace "sh", TlsSend HandshakeSpace (octets 6000) ]] s0
+  in conjoin
+       [ counterexample "two datagrams" (length [ d | Transmit _ ds <- o1, d <- ds ] === 2)
+       , counterexample "three packets in flight, held" (inFlightPackets c1 === 3 .&&. connSendStop c1 === Records) ]
+
+-- | A window of 2,400 and a cap of two: the handshake's packet and one
+-- datagram of data fill both; the stop is the window's, judged first.
+backstopAfterWindow :: Property
+backstopAfterWindow =
+  let st = defaultConnSettings { csInitialWindow = Just 2400, csPacing = False, csRecordCap = Just 2 }
+      (c0, _) = servingSettings st id
+      (c1, _) = feed [StreamSend (StreamId 0) [octets 10000] False] c0
+  in inFlightPackets c1 === 2 .&&. connSendStop c1 === Window
