@@ -10205,3 +10205,318 @@ C1 to C4 fixed correctly; no error), and what was done:
   S4: the padding wording above.
 - Counts after the fixes: 22 mutants in the 4b-ii block and 6
   re-anchored, all 28 caught in one run after the last change.
+
+### Plan: part 4c, congestion control, pacing, the backstop, `rAdvertised` (2026-12-19; revised after Fable's review)
+
+The step 4 plan's "4c." above, decided by the user on 2026-12-16 and
+reviewed twice by Fable, is the brief; this is how it goes into the code
+as built through 4b-ii. Fable reviewed the first draft
+(`~/src/quic-survey/fable-step4c-plan-review.md`: two errors, eleven
+concerns, ten gaps, six suggestions); this revision takes all of it, with
+the user's three decisions marked; Fable's re-review
+(`fable-step4c-plan-rereview.md`: one error, three concerns, five gaps,
+four suggestions) is taken too, marked "re-review". Like 4a and 4b it is built in commits
+that each build and pass: **4c-i** the window, persistent congestion and
+`rAdvertised` (E1: the window is the first hold on the packet carrying a
+raised MAX_STREAM_DATA, so `rAdvertised` arrives with it, as the
+re-review said); **4c-ii** the pacer and bursts; **4c-iii** the count
+backstop.
+
+#### 4c-i: NewReno, the window's brake, persistent congestion, `rAdvertised`
+
+**`Congestion.hs`, new and pure, plain data** (C1: a record of closures
+would end `Recovery`'s `deriving (Eq, Show)`, which counterexamples print,
+and build a thunk per event; quinn's `Controller` is a trait object
+because Rust needs one for dispatch):
+
+    data Congestion = NewReno
+      { ccWindow       :: !Int            -- octets
+      , ccSsthresh     :: !(Maybe Int)    -- Nothing: infinite
+      , ccRecoveryFrom :: !(Maybe Time)   -- congestion_recovery_start_time
+      , ccMds          :: !Int            -- max_datagram_size (G2: 4e changes it)
+      , ccPending      :: !Int            -- congestion avoidance's remainder
+      } deriving (Eq, Show)
+
+with top-level functions `newReno`, `onAcked`, `onCongestionEvent`
+and, for 4e, `onMtu` (G2; quinn's `on_mtu_update`). The brief's
+swappable algorithm stays as a constructor per algorithm: CUBIC adds
+its own. **`csCongestion` is deferred to CUBIC** (G1; decided by the
+user, 2026-12-19): with one algorithm it chooses nothing.
+
+Bytes in flight stay where they are (`Space`'s `spInFlight`, summed);
+`Congestion` is given the sum when it needs it (the brake, the verdict),
+never stores it, so the oracle's existing `bytes_in_flight` comparison
+stays the one source (S5).
+
+NewReno as B.2 to B.8: initial window `min (10 * mds) (max 14720 (2 *
+mds))` (12,000 at 1200); minimum `2 * mds`; loss reduction 1/2. Slow
+start adds each newly acknowledged in-flight packet's octets.
+Congestion avoidance is ngtcp2's `pending_add`
+(`ngtcp2_cc.c:150-154`): `m = mds * size + pending; pending = m mod
+window; window += m div window`, B.5's own sanctioned alternative ("can
+use the alternative approach suggested in Section 2.1 of [RFC3465]"),
+so not a departure, and the oracle transliterates the same; `pending`
+is reset on a window reduction (S3). Nothing grows while app-limited, or
+for a packet sent at or before the recovery start. Not taken, cited for
+duvet: B.6's `MaybeSendOnePacket` (R G5). ECN: none (B.7 never runs).
+`onAcked` takes the newly acknowledged in-flight packets as
+`[SentPacket]` (S4: the numbers stay in counterexamples).
+
+**Where it lives:** `Recovery` gains `rCongestion :: !Congestion` (F28).
+`Recovery` computes, in one pass over an event's losses (S2), the
+congestion event and the persistent-congestion verdict, and hands
+`Congestion` both, as quinn's `on_congestion_event(now, sent,
+is_persistent_congestion, lost_bytes)`: from `onAckReceived` and from
+`onTimeout`'s `LossFired`. The congestion event's time is the newest
+**in-flight** lost packet's send time (C10: `detectLost` returns
+ACK-only packets too; B.8 acts only `if lost_packet.in_flight`).
+`onSpaceDiscarded` takes bytes out of flight with no event (B.9). A PTO
+is no event. A late ACK of a lost packet grows nothing (no undo,
+decided). The Retry's `newRecovery` makes a fresh window, equal to the
+old (nothing of the Initial space is lost before a Retry).
+
+**The app-limited verdict** (Section 7.8, B.5's
+`IsAppOrFlowControlLimited`, F17; E2: the first draft's rule matched no
+stack and its attribution to quinn was wrong). `send` records why it
+stopped in `cSendStop :: SendStop`:
+
+    data SendStop = Drained | Window | Pacer | Burst | Allowance | Records
+
+(`Drained`: nothing ack-eliciting the limits allowed was owed, which
+includes flow control and a stream's limit; `Pacer`, `Burst` from 4c-ii,
+`Records` from 4c-iii; G3). `datagram` decides once per datagram,
+before `fill`, on the in-flight sum then, whether ack-eliciting content
+may go (the coalesced packets share that one admission), and passes a
+`Bool` to `packet`; with it False, `packet` builds ACKs alone and
+reports whether it would have placed an ack-eliciting frame, which is
+`Window` (re-review G3). The same flag suppresses the PINGs below. An ACK may grow the
+window unless application-limited, and is **not** application-limited
+when the last send stopped at `Window`, `Pacer` or `Burst` (re-review C2:
+with pacing off, a send stopped by the burst limit would otherwise stop
+the window at about two bursts; quinn's
+`congestion_blocked`, Section 7.8's pacing clause: "A sender that paces
+packets ... might delay sending packets and not fully utilize the
+congestion window due to this delay. A sender SHOULD NOT consider
+itself application limited if it would have fully utilized the
+congestion window without pacing delay"), or, judged on the bytes in
+flight before the ACK's removals, in slow start with at least half the
+window in flight (s2n-quic's; quic-go's is strict), or in congestion
+avoidance with at most three datagrams of room (both; re-review C1).
+This is Chromium's rule as quic-go (`reno_sender.go:272-279`) and
+s2n-quic (`cubic.rs:669-690`) carry it; ngtcp2's Reno and msquic have no
+check. `Allowance` and `Drained` are limited; when a server is held by
+both, `Allowance` is judged first (the budget is cut before the window
+is looked at). The predicate is exported once by the core
+(`Recovery.applicationLimited :: SendStop -> Int -> Congestion -> Bool`,
+on the stop reason, the bytes in flight summed before `S.acknowledge`
+reduces them, and the window state) and called by the oracle's feeders
+on the pre-ACK state (re-review G4); its branches are tested on their
+own.
+
+**The brake on `datagram`** (Section 7's MUST NOT, unless a PTO; F22).
+**quinn's rules, decided by the user (2026-12-19; C7, C11):** only
+ack-eliciting content is checked against the window, and only when a
+whole datagram fits: an ack-eliciting packet may be built only if
+`inFlight + maxDatagram <= window` (quinn's, `connection/mod.rs:607-615`,
+"Assume the current packet will get padded to fill the segment", with
+the RFC's equality admitted: quinn blocks at `>=`, one octet stricter;
+the boundary a mutant; re-review S1). Not a
+partial packet cut to the room left (the first draft's), which sent
+small packets at the window's edge; nor ngtcp2's and quic-go's
+`inFlight < window`, which overshoots by up to a datagram. A datagram
+that cannot carry ack-eliciting content still carries ACKs; a client's
+ACK-only Initial is padded and so in flight (RFC 9002 Section 2) and
+may take bytes in flight past the window by its padding, rather than
+waiting for a probe to carry the ACK (C7). A probe datagram ignores the
+window (Section 7.5), counted in flight all the same, and still within
+the amplification allowance. The early resend (4b-ii) is an ordinary
+datagram, under the window. Under any hold, `packet` adds neither the
+PING after `maxAckOnly` ACK-only packets nor the key update's PING with
+an ACK (C6): either would make an ACK-only packet ack-eliciting past the
+hold; the ACK-only run counter still counts, and the PING goes with the
+first packet the hold lets through. A `Probe n`'s PING is content like
+CRYPTO or STREAM: held, `cPing` kept, sent when the hold lifts
+(re-review G2).
+
+**Persistent congestion** (Section 7.6, decided: the application space
+only). C2-C5:
+- **The run** is quinn's contiguity: this event's lost packets of the
+  application space, by number; a run is a maximal sequence of
+  consecutive numbers all lost in this event; any gap (in flight, lost
+  earlier, acknowledged, forgotten, or a skipped number) breaks it,
+  conservatively (quinn `connection/mod.rs:1707-1759`, which skips
+  numbers too, ngtcp2 `ngtcp2_rtb.c:1095-1220`, neqo
+  `classic_cc.rs:803-870` all require contiguous numbers). The first
+  draft read "none between acknowledged" from `spLost`, which keeps no
+  PING-only packet and is capped and pruned (C2). The revision's
+  exception for skipped numbers is dropped (re-review E1): `acknowledge`
+  drops the skips below an ACK's largest before losses are detected,
+  and they are pruned at 3 x PTO, the persistent-congestion duration
+  itself, so the core could never see one the oracle was told of.
+- **The gate** is on send times, as ngtcp2's: only ack-eliciting packets
+  sent strictly after both the first RTT sample (B.8's `>`) and
+  confirmation count (C3; ngtcp2 uses `>=`; a mutant each);
+  `cConfirmedAt` is recorded and passed in `Context` as `ctxConfirmed ::
+  Maybe Time` (re-review S2; the model's `handshakeConfirmed` likewise
+  a `Maybe`), exported as `connConfirmedAt` for the feed. The verdict is
+  computed on losses from an ACK and from the loss timer alike, as B.8
+  (A.9 calls `OnPacketsLost` too) and ngtcp2; quinn only on an ACK
+  (re-review S4).
+- **The test:** within a run, the first and last such packets' send
+  times differ by **more than** `3 * (smoothed + max (4 * rttvar)
+  granularity + max_ack_delay)` (C4: 7.6.2 says "exceeds"; 7.6.3's
+  example has 7 > 6).
+- **Then** the window goes to the minimum, the recovery start is
+  cleared, `pending` reset, and **the RTT estimate restarts as
+  s2n-quic's** (decided by the user, 2026-12-19; C5): the first-sample
+  time is cleared, so the next sample is taken as a first one, setting
+  `min_rtt`, `smoothed_rtt` and `rttvar` together. s2n-quic cites
+  Section 5.2's SHOULD for exactly this (`rtt_estimator.rs:401-409`);
+  ngtcp2 resets all three explicitly; quinn and neqo leave the RTT
+  alone. No stack sets `min_rtt` alone. Its consequences, each a test
+  (re-review G1): no persistent congestion until a new sample, and then
+  only from packets sent after it; until that sample `smoothed_rtt`,
+  `rttvar`, `latest_rtt` and the PTO and loss timers keep their values;
+  the next sample sets `smoothed = latest`, `rttvar = latest / 2`
+  without the ack-delay adjustment (A.7's first branch); on one ACK the
+  sample comes first, then the losses, the run gated on the old first
+  sample, the restart clearing it after (the core's order and the
+  model's agree already).
+- **Pinned** by Section 7.6.3's example as a table test, with the equal
+  case (span exactly the duration: no declaration) and a skipped number
+  breaking a run; each condition a mutant (G10): the duration's three
+  terms, the threshold 3, `>` against `>=`, the ack-eliciting filter,
+  the contiguity break, the first-sample gate, the confirmation gate,
+  the space gate, the RTT restart.
+
+**`rAdvertised`** (the 3d-ii review's M4; E1): `Stream.Recv` gains
+`rAdvertised`, the largest MAX_STREAM_DATA sent (the initial limit
+first), raised in `settle` when the frame goes; `recvData` and
+`recvReset` judge the peer's data and final size against it instead of
+`rLimit` (`rLimit` stays the limit to send), as `cFlowAdvertised` for the
+connection. `recordsAgain`'s lost MAX_STREAM_DATA is owed again when `v
+== rAdvertised r` (S1; the same today, and the brief's wording). Test
+(F30, R C2): credit due after `StreamConsumed`, no packet built under a
+window hold, then a frame past the old limit is FLOW_CONTROL_ERROR; a
+final size past it likewise. The pacer and backstop holds join the test
+in 4c-ii and 4c-iii.
+
+**The oracle** (R G6, G8): `RecoveryModel` gains B.2 to B.6 and B.8 with
+B's names (`congestion_window`, `ssthresh`,
+`congestion_recovery_start_time`, `max_datagram_size`, and `pending` per
+B.5's alternative), and Section 7.6.2's persistent congestion written
+from the RFC text, not from `Recovery.hs`, with the same run rule and
+gates, and the RTT restart in its A.7. Its `OnAckReceived` gains the
+app-limited verdict (a `Bool`: the branch is compared, the predicate is
+ours, from the core's exported predicate); it is given the
+confirmation time (`connConfirmedAt`; the World records `wConfirmedAt`
+on `Confirm`). No skipped numbers are needed (re-review E1: a skip
+breaks a run in both, as a removed packet in the model's
+`sent_packets`). `View` gains four fields, `congestion_window`,
+`ssthresh`, `congestion_recovery_start_time` and `pending` (re-review
+G5: a remainder mutant shows in the window only after enough ACKs), and
+`diffView` their names. Plumbing: `RecoveryTests`' `apply` and `World`
+(a stop reason to derive the verdict as the connection would),
+`RecoveryFeed.observe` (the predicate on the pre-ACK state), and the
+generator's app-limited flips and long silences with coverage asked
+for persistent congestion. The core forgets ACK-only records past
+`maxForgettable` (1000), which would break a run the model, keeping
+every packet, does not: the generators keep ACK-only runs below the
+cap, a departure recorded in the model's header (re-review C3).
+
+**Tests that move** (each listed in the commit, with why): core tests
+sending past 12,000 octets without an ACK: `sendAcknowledged` (1,300
+packets unacknowledged) needs ACKs in rounds; `lifeRapidReset`'s churn
+(1,100 MAX_STREAMS packets) is held after ten, the raises then
+coalescing at the newest limit, so its "every one tracked" changes
+meaning; the pieces-out-of-order cases and the random send scenarios.
+Shell: `reordered` and the drop-every-fifth run see the window collapse
+to the minimum within a flush and not regrow on a no-delay link (the
+brief's R C8), so their `fBound`s are approached by PTO-driven rounds:
+re-pinned, or moved to 4d's event queue as the brief already says for
+`reordered`. Interop: the initial window binds first, then flow
+control. ngtcp2's `ConnDiff`: ngtcp2's own initial window is 12,000;
+the scenarios' send sizes are checked before expectations are
+re-derived.
+
+**New tests:** slow start; the recovery period (one reduction per round
+of losses; a loss of a packet sent before the start ignored); congestion
+avoidance's growth over many ACKs (the remainder) and its reset; the
+minimum window by halvings (12,000, 6,000, 3,000, 2,400) and a further
+loss leaving it there; a late ACK of a lost packet growing nothing; the
+app-limited rule's four branches; the brake: ACKs still go with the
+window full, a probe goes past it (and is still held by the
+amplification allowance at a server), a whole datagram or none, a
+client's padded ACK-only Initial past it, coalesced Initial and
+Handshake packets sharing one budget; C6's PING suppression (19 ACK-only
+packets under a hold, the 20th without a PING, the first after the hold
+with one); persistent congestion's table and gates; `min_rtt` after it;
+`rAdvertised` as above. Mutants for each.
+
+**duvet:** Section 7's MUST NOT (unless PTO); 7.2's initial window;
+7.3.1-7.3.3; 7.5 (probes not blocked); 7.6.1; 7.6.2's MUSTs
+(ack-eliciting; the window reduced to the minimum) and the duration;
+7.8's two SHOULD NOTs (not fully utilized; pacing delay not application
+limiting); 7.6.2's SHOULD NOT before an RTT sample and its MAY (the
+acknowledged space's state only: the decided scope; re-review S3);
+5.2's persistent-congestion SHOULD; B.6 not taken.
+
+#### 4c-ii: the pacer and bursts
+
+**The pacer** (decided: from the initial RTT before a sample, off below
+1 ms): quinn's token bucket in `Recovery`, octets and `Word64`
+nanoseconds. Rate `1.25 * window / smoothed_rtt`; capacity a burst:
+2 ms at the rate, at least the initial window's octets, at most 256
+datagrams (F7, R S2). Tokens refill by `elapsed * 5 * window / (4 *
+smoothed)`, `elapsed` capped at a full refill's time before the
+multiplication, the product saturating as `Recovery`'s `clamp`, the
+tokens clamped at the capacity, and at the new capacity when the window
+shrinks (G9, G6; quinn `pacing.rs:70-74`). An ack-eliciting datagram
+spends its size; when the bucket is short, `send` stops (`Pacer`).
+**The wait is for a burst** (C8; open question 2): the `Deadline` is
+when the bucket holds the lesser of the capacity and what is owed, and
+never earlier than 1 ms from now; tokens accrued by then are spent in
+that burst (quinn waits for the capacity, `pacing.rs:95-105`, its 2 ms
+because "framework timers might have 1ms precision"; quic-go floors at
+1 ms, `pacer.go:14-16`). Waiting for one datagram's tokens, the first
+draft's, wakes every ~48 µs at 25 MB/s. The pacer's `Deadline` is
+emitted only when the send stopped at `Pacer` or `Burst` (G4): an idle
+connection does not wake. Not paced: ACK-only packets (Section 7.7's
+SHOULD), probes (decided). `csPacing :: Bool` (Q19; default on). Under a
+100 ms initial RTT the interop runs' first round trips are slower
+(150 KB/s before a sample): noted so it is not read as a regression
+(S6).
+
+**Bursts with pacing off** (smoothed RTT under 1 ms, or `csPacing`
+False; R C6, decided): at most one burst (the initial window's octets)
+of ack-eliciting datagrams per step (`Burst`), the rest after a 1 ms
+`Deadline`. **The harness is left as it is** (C9; open question 4): it
+fires deadlines only on an empty queue, so in a lossless transfer the
+next ACK step overtakes the 1 ms `Deadline`, and the limit binds only
+when one step frees more than the initial window. It is tested in the
+core (a 40,000 window freed in one step: 12,000 go, `Deadline` now +
+1 ms, the rest at the `Timeout`) and in one shell scenario with the
+peer's ACK withheld. Which existing tests' RTTs change is measured when
+4c-ii is built, not predicted (the ACK delay timer at a transfer's tail
+already moves the harness clock 20 ms).
+
+**Tests:** the rate, the capacity's bounds, the refill's saturation and
+clamping; the burst wait and its 1 ms floor; no pacer `Deadline` with
+nothing owed; ACK-only and probes not held; pacing off below 1 ms and
+the burst limit; `csPacing False`; `rAdvertised` under a pacer hold.
+The oracle does not cover pacing (own tests).
+
+**duvet:** 7.7's MUST ("MUST either use pacing or limit such bursts"),
+its SHOULDs (pace; limit bursts to the initial window; ACK-only not
+paced).
+
+#### 4c-iii: the count backstop
+
+At 20,000 packets in flight across the spaces, `sum [ M.size (spSent sp)
+- Set.size (spForgettable sp) ]` (every sent record not in flight is in
+`spForgettable`; both sizes O(1); `spLost` excluded; G5), nothing
+ack-eliciting goes but probes (`Records`); ACKs always go (RFC 9000
+Section 13.2.1's MUST, cited), with C6's PING suppression.
+`csRecordCap :: Maybe Int`, test-only, as `csFlightCap` (decided).
+Tests: at the cap, only ACKs and probes; below it again, sending
+resumes; `rAdvertised` under a backstop hold.
