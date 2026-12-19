@@ -29,6 +29,8 @@ module Hyperdrive.QUIC.Stream
   , recvPieces
   , recvHighest
   , recvLimit
+  , recvAdvertised
+  , recvAdvertise
   , recvFinal
   , recvCredited
   , recvDelivered
@@ -114,7 +116,7 @@ data Recv = Recv
   , rHighest   :: !Word64                       -- ^ the largest received offset (Section 4.1)
   , rFinal     :: !(Maybe Word64)               -- ^ when known, equal to 'rHighest': a fin and a reset
                                                 --   set both, and nothing moves 'rHighest' past it
-  , rLimit     :: !Word64                       -- ^ the MAX_STREAM_DATA we have sent: the initial one first
+  , rLimit     :: !Word64                       -- ^ the MAX_STREAM_DATA to send: the initial one first
   , rWindow    :: !Word64
   , rConsumed  :: !Word64                       -- ^ what the application has consumed
   , rCredited  :: !Word64                       -- ^ octets given back to the connection's window
@@ -124,11 +126,14 @@ data Recv = Recv
                                                 --   then extended by what arrives in order
   , rReleased  :: !Bool                         -- ^ the application released the stream (part 3c): apart
                                                 --   from 'rStopped', which our 'StopSending' also sets
+  , rAdvertised :: !Word64                      -- ^ the largest MAX_STREAM_DATA sent, the initial one first: the
+                                                --   peer's data is judged against it, not 'rLimit', which a
+                                                --   held packet may not have carried yet (step 4, part 4c; M4)
   } deriving (Eq, Show)
 
 -- | A receiving part with its window, which is also the first limit.
 newRecv :: Word64 -> Recv
-newRecv window = Recv 0 M.empty 0 Nothing window window 0 0 False False 0 False
+newRecv window = Recv 0 M.empty 0 Nothing window window 0 0 False False 0 False window
 
 data RecvError
   = FlowControl   -- ^ FLOW_CONTROL_ERROR
@@ -169,7 +174,7 @@ data Received = Received
 -- # or stream data limits; see Section 11 for details on error handling.
 recvData :: Word64 -> ByteString -> Bool -> Recv -> Either RecvError (Received, Recv)
 recvData off d fin r
-  | end > rLimit r = Left FlowControl
+  | end > rAdvertised r = Left FlowControl
   -- a known final size is also the largest offset received (a fin or a
   -- reset sets both), so a fin at another size is either below what
   -- arrived or past the final size
@@ -239,7 +244,7 @@ data ResetOutcome
 -- # the application.
 recvReset :: Word64 -> Recv -> Either RecvError (ResetOutcome, Recv)
 recvReset size r
-  | size > rLimit r = Left FlowControl
+  | size > rAdvertised r = Left FlowControl
   | Just f <- rFinal r, f /= size = Left FinalSize
   | size < rHighest r = Left FinalSize
   | rReset r = Right (ResetIgnored, r)
@@ -318,9 +323,14 @@ recvEnded r = rFinal r == Just (rCredited r)
 recvPieces :: Recv -> Int
 recvPieces = M.size . rPieces
 
-recvHighest, recvLimit, recvCredited, recvDelivered :: Recv -> Word64
+recvHighest, recvLimit, recvAdvertised, recvCredited, recvDelivered :: Recv -> Word64
 recvHighest = rHighest
 recvLimit = rLimit
+recvAdvertised = rAdvertised
+
+-- | A MAX_STREAM_DATA carrying this limit went: the largest sent.
+recvAdvertise :: Word64 -> Recv -> Recv
+recvAdvertise v r = r { rAdvertised = max v (rAdvertised r) }
 recvCredited = rCredited
 recvDelivered = rDelivered
 

@@ -865,16 +865,23 @@ ourStreams = do
           (not (null (maybe [] (\tp -> wireProblems False streamWindows tp (ds ++ [madeUp])) (mc >>= connPeerParameters)))) ]
 
 -- | Our BLOCKED frames, one a limit: on each of the four streams, a
--- STREAM_DATA_BLOCKED at 16384 first, then one at each later limit we
--- reached (aioquic doubles), rising; a DATA_BLOCKED at 65536 first, the
--- same. That each is a limit aioquic sent is the wire check's.
+-- STREAM_DATA_BLOCKED at 16384 or a later limit first (aioquic doubles;
+-- from step 4's part 4c the congestion window can hold the frame at the
+-- first limit until aioquic's raise makes it untrue, and then none may
+-- go at all), then one at each later limit we reached, rising; a
+-- DATA_BLOCKED from 65536, the same.
+-- That each is a limit aioquic sent is the wire check's.
 ourBlocked :: [Dgram] -> Property
 ourBlocked ds =
   let ours = framesOf Out ds
-      oneALimit first' vs = counterexample (show vs) (take 1 vs === [first'] .&&. and (zipWith (<) vs (drop 1 vs)))
+      oneALimit first' vs = counterexample (show vs)
+        (take 1 vs `elem` ([] : [ [first' * 2 ^ k] | k <- [0 .. 10 :: Int] ]) .&&. and (zipWith (<) vs (drop 1 vs)))
   in conjoin
     ([ counterexample ("our STREAM_DATA_BLOCKED on " ++ show sid) (oneALimit (kib 16) [ v | StreamDataBlocked s v <- ours, s == sid ]) | sid <- fourStreams ]
-     ++ [ counterexample "our DATA_BLOCKED" (oneALimit (kib 64) [ v | DataBlocked v <- ours ]) ])
+     ++ [ counterexample "our DATA_BLOCKED" (oneALimit (kib 64) [ v | DataBlocked v <- ours ])
+        -- at least one BLOCKED frame in the run, of either kind (Fable's
+        -- review of 4c-i, G2)
+        , counterexample "some BLOCKED frame" (not (null ([ () | StreamDataBlocked {} <- ours ] ++ [ () | DataBlocked {} <- ours ]))) ])
 
 ------------------------------------------------------------------------
 -- Run 15: aioquic's client resets and stops

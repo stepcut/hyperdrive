@@ -10520,3 +10520,140 @@ Section 13.2.1's MUST, cited), with C6's PING suppression.
 `csRecordCap :: Maybe Int`, test-only, as `csFlightCap` (decided).
 Tests: at the cap, only ACKs and probes; below it again, sending
 resumes; `rAdvertised` under a backstop hold.
+
+### As built: part 4c-i, NewReno, the window's brake, persistent congestion, `rAdvertised` (2026-12-19)
+
+As the plan above, revised twice. What the code has, and where it went
+past the plan:
+
+**`Congestion.hs`** (new, pure, plain data): NewReno with
+`ccWindow`, `ccSsthresh`, `ccRecoveryFrom`, `ccMds`, `ccPending`;
+`onAcked` (B.5, `pending_add` in congestion avoidance), 
+`onCongestionEvent` (B.6), `onPersistentCongestion`; `SendStop` and
+`applicationLimited` (Chromium's rule as quic-go and s2n-quic, with
+`Burst`). `Recovery` holds it (`rCongestion`) and feeds it: an ACK's
+losses and the loss timer's are a congestion event at the newest lost
+packet in flight; the newly acknowledged packets go to `onAcked` lowest
+first (congestion avoidance's remainder depends on the order, which B.5
+leaves open; the oracle had them lowest first, and the first random run
+differed by a few octets); the verdict is taken on the bytes in flight
+before the ACK's removals and the window its losses left (B.5 runs in
+OnPacketAcked, after OnPacketsLost), from `ctxSendStop`. Persistent congestion
+(`persistent`): runs of consecutive numbers in this event's losses, the
+ack-eliciting packets sent strictly after the first sample and
+confirmation (`ctxConfirmed :: Maybe Time`, `cConfirmedAt`), a span
+exceeding three PTO periods with max_ack_delay; then the window to the
+minimum and `rFirst` cleared (s2n-quic's restart). On the ACK that
+establishes it, B.8 clears the recovery start before B.5 takes the same
+ACK, so that ACK's packet grows the collapsed window by its octets in
+slow start unless application-limited: as the pseudocode, and the
+oracle agrees.
+
+**The brake** (`windowRoom`, quinn's rule with the RFC's equality):
+`datagram` decides once whether ack-eliciting content may go
+(`elicitOk`, a probe datagram always), and `packet` builds ACKs alone
+otherwise, with neither PING (C6), nor HANDSHAKE_DONE, nor a `Probe`'s
+PING, nor control, CRYPTO or stream frames. `send` records `cSendStop`
+(`sendStop`: something ack-eliciting still owed and the allowance short
+of a datagram is `Allowance`, else the window full is `Window`, else
+`Drained`).
+
+**`rAdvertised`** in `Stream.Recv`, raised by `settle` as the
+MAX_STREAM_DATA goes; `recvData` and `recvReset` judge against it.
+
+**A test-only knob the plan did not have: `csInitialWindow`.** The
+stream tests that send megabytes without an ACK (`sendWaiting`,
+`sendAcknowledged`, `sendRoomZero`, `sendOthersAck`, `ctlLimits`,
+`ctlReset`, the stream model `ctlModel`, and `lifeRapidReset`'s churn)
+examine streams' room, which any ACK frees; with the window they could
+neither finish nor keep their meaning with ACKs added. They run on
+`servingUnwindowed` (a 64 MiB initial window). `lifeRapidReset`'s churn
+showed why it is needed: with the window, the MAX_STREAMS raises are
+held after ten packets and its peer, opening as if each had arrived,
+went past the limit it was sent, and we closed, correctly.
+
+**Tests that moved:** the shell's `asymmetric` (stream 4's first
+STREAM_DATA_BLOCKED came at 40 KiB, not 16: the window held the frame
+at the first limit until the server's raise made it untrue, so it was
+dropped; now each first BLOCKED is checked against the limit its own
+data reached, and streams 0 and 2 still at 16 and 8 KiB). The interop
+runs 14 and 16 (`ourBlocked`): the same cause, timing-dependent there,
+so a first STREAM_DATA_BLOCKED or DATA_BLOCKED may be at a later
+doubling of the first limit, or none at all (held, then untrue); when
+they go they still rise, and the wire check still holds each to a limit
+aioquic sent. Nothing else moved: not the ngtcp2 differential
+(30 + 2), the shell's lossy and reordering runs.
+
+**The oracle:** `RecoveryModel` gains B.2 to B.8 with B's names and
+Section 7.6.2 written as pairs of candidates with every number between
+lost, not as the core's runs; `View` compares `vWindow`, `vSsthresh`,
+`vRecovery`, `vPending`. The core's random comparison gains `StopAt`
+events (the verdict) and long silences; coverage asked for slow start
+and avoidance growth, a congestion event, an application-limited ACK
+and persistent congestion (about 1.3% of runs, so `checkCoverage` runs
+more of them: the property takes about 8 s).
+
+**New tests:** `CongestionTests` (NewReno: the windows, slow start, the
+recovery period, avoidance's remainder and its reset, halvings to the
+minimum, no growth when limited, the collapse, the verdict's branches;
+persistent congestion on `Recovery`: Section 7.6.3's example scaled to
+300 ms units, the boundary at exactly the duration and a nanosecond
+more, a gap, the first-sample gate, the confirmation gate, the space,
+ack-eliciting ends, the RTT restart's next sample); `ConnectionTests`
+"the congestion window": a whole datagram or none at 2,400 and 2,399,
+ten at the default, the stop reasons; under the hold ACKs alone with no
+PING after forty, a probe past it; a client's padded ACK-only Initial
+past a one-datagram window; `rAdvertised` under the hold; a late ACK of
+a lost packet growing nothing.
+
+**Mutants:** 42 new (`hyperdrive-quic/mutants`, "Step 4, part 4c-i"),
+all caught after the first run's five survivors: a probe datagram held
+by the window still carried a probe's PING, so the test now checks the
+probe carries the taken octets; HANDSHAKE_DONE and a `Probe`'s PING
+under a hold, and a reset's final size against `rAdvertised`, had no
+test (`heldContent`, `advertisedHeld`). One dropped as equivalent for
+now: `ctxSendStop` forced to `Drained`. Equivalent because every step
+ends in `send`, which recomputes `cSendStop`, and a send stopped at the
+window leaves less than a datagram of room, which the size branches
+already count as fully used; with 4c-ii's `Pacer` and `Burst` the stop
+reason decides on its own, and the mutant comes back (Fable's review,
+G3, corrected the first reason given here). 22 older mutants re-anchored, all
+caught (21 core, 1 of the ngtcp2 differential's). duvet: three
+quotations corrected.
+
+**Suites:** core 365, shell 55, interop 23 (three runs in a row), the
+ngtcp2 differential 30 + 2, duvet.
+
+**Fable's review of the build** (`~/src/quic-survey/fable-step4c-i-review.md`:
+no error, three concerns, four gaps, six suggestions), and what was done:
+- C1, fixed: the shell feed judged the verdict on the previous step's
+  state, before the step's `expire`; the model is now given the stop
+  reason and asks the core's predicate (exported) on its own bytes in
+  flight before the ACK and window after its losses, so after `expire`
+  as the core.
+- C2, fixed: the verdict on the window the ACK's losses left, B.5's
+  order (it differed only on the persistent-congestion collapse); a
+  mutant.
+- C3, tested with mutants: CRYPTO held by the window (a server's
+  Handshake flight under a window below a datagram, its ACK going); the
+  key update's PING not added to an ACK under the hold (a confidentiality
+  limit of 16, ACKs past three quarters with no PING); the window over
+  every space (a validated server's Initial and Handshake flight held at
+  three datagrams under 3,600: our client sends no stream data before
+  confirmation, which discards its Handshake keys, so the 1-RTT case the
+  review suggested cannot arise).
+- G1, tested: `Allowance` as a stop reason (an unvalidated server); its
+  order before `Window` is not reached by a test (a server held by both
+  is limited either way until 4c-ii).
+- G2, fixed: `ourBlocked` asks for at least one BLOCKED frame in a run.
+- G3: the note above corrected.
+- Owed, recorded: G4 (the ACK-only run's PING after a hold lifts: the
+  first packet after it carries data, so it is ack-eliciting anyway, and
+  a test isolating the PING needs a hold with nothing owed) and the
+  plan's "a probe past the window still held by the allowance".
+- S: the restart's reach, `csInitialWindow`, the `asymmetric`
+  relaxation and the oracle's independence confirmed; a windowed
+  variant of a long transfer is in the shell runs already.
+
+After: core 368, shell 55, interop 23 (three runs), ngtcp2 30 + 2,
+duvet; 6 more mutants (the review's), all caught.

@@ -89,12 +89,17 @@ answers its first ClientHello slowly, and a probe carrying the
 ClientHello made it declare loss). Fable reviewed the build
 (`fable-step4b-ii-review.md`): no error; C1, C2, C4 fixed, C3 by the
 survey. See each
-part's "As built". Next is 4c (NewReno, pacing, the count backstop,
-`rAdvertised`).
+part's "As built". **Part 4c is planned** (reviewed and re-reviewed by
+Fable, decisions by the user 2026-12-19) **and 4c-i built**
+(2026-12-19): NewReno (`Congestion.hs`), quinn's window rules, the
+application-limited verdict, persistent congestion with s2n-quic's RTT
+restart, `rAdvertised`, the oracle with Appendix B; Fable reviewed the
+build (`fable-step4c-i-review.md`). Next is 4c-ii (the pacer and the
+burst limit), then 4c-iii (the count backstop).
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 4: loss recovery,** as planned, in parts committed one by
-   one: 4a-i, 4a-ii, 4a-iii, 4b-i and 4b-ii (done), 4c
+   one: 4a-i, 4a-ii, 4a-iii, 4b-i, 4b-ii and 4c-i (done), 4c-ii and 4c-iii
    (NewReno, pacing, the count backstop, `rAdvertised`), 4d (the
    harness's lossy link on an event queue), 4e (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,

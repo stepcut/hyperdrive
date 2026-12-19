@@ -18,9 +18,12 @@ import qualified Hyperdrive.QUIC.Stream as St
 import qualified Hyperdrive.QUIC.Connection.Types as T
 import Hyperdrive.QUIC.Error
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames, encodeStreamLast, maxStreamCount)
-import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..), writeKey)
+import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..), sealedInPhase, writeKey)
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..))
 import qualified Hyperdrive.QUIC.Space as S
+import qualified Hyperdrive.QUIC.Recovery as R
+import qualified Hyperdrive.QUIC.Congestion as CC
+import Hyperdrive.QUIC.Congestion (SendStop(..))
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters
@@ -164,6 +167,17 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "a duplicate with nothing in flight: the once kept for the next" (once earlyResendKept)
     , testProperty "a PING lost after its number was answered: not sent again" (once probeAnswered)
     , testProperty "Probe n's PING in an Initial forgotten at a Retry: owed again" (once probeRetry)
+    ]
+  , testGroup "the congestion window (step 4, part 4c-i)"
+    [ testProperty "a whole datagram or none: 2,400 of window, two; 2,399, one; the default, ten; the stop at the window" (once windowWhole)
+    , testProperty "under the window's hold: ACKs alone, no PING in them however many (C6); a probe past it" (once windowHold)
+    , testProperty "a client's padded ACK-only Initial goes past the window (quinn's rule, C7)" (once ackInitialPast)
+    , testProperty "rAdvertised: a raise held by the window is not the limit; data past the one sent is FLOW_CONTROL_ERROR (M4)" (once advertisedHeld)
+    , testProperty "a loss halves the window; a late ACK of the lost packet grows nothing (no undo)" (once lateNoGrowth)
+    , testProperty "under the hold, HANDSHAKE_DONE and a Probe's PING wait; the PING goes when it lifts" (once heldContent)
+    , testProperty "under the hold, CRYPTO waits, and the key update's PING is not added to an ACK (Fable's review of 4c-i, C3)" (once heldCryptoPing)
+    , testProperty "the window counts every space's bytes in flight: an Initial and Handshake flight held at three datagrams (C3)" (once windowAcrossSpaces)
+    , testProperty "a send stopped by the amplification allowance says so (G1)" (once stopAllowance)
     , testProperty "a duplicate client Initial: the server's Initial and Handshake CRYPTO at once, once a connection" (once earlyResend)
     , testProperty "Probe n: ProbeAcked n once; its PING sent again with the number when lost" (once probeNumbered)
     , testProperty "Probe n's PING in a level discarded: owed again at the next level" (once probeDiscarded)
@@ -296,6 +310,7 @@ settingsDefaults = defaultConnSettings === ConnSettings
   , csAckDelay = milliseconds 20                                             -- Q11
   , csAmplification = 3                                                      -- RFC 9000 Section 8.1
   , csFlightCap = Nothing
+  , csInitialWindow = Nothing
   , csInitialRtt = milliseconds 333                                          -- RFC 9002 Section 6.2.2
   , csHandshakeTimeout = Just (milliseconds 10000)                           -- T4, part 5
   , csConfidentialityLimit = 8388608                                         -- 2^23: RFC 9001 Section 6.6, AES-GCM
@@ -1117,6 +1132,29 @@ servingWith f = (feed [ opened HandshakeSpace 0 [Ping]
                             , TlsDone hq (clientLimits f) ]
                       , oneRtt 1 [Stream 0 0 "GET" True, Stream 4 0 "GET" True] ] serverHs)
 
+-- | 'serving' with the congestion window set aside (a 64 MiB initial
+-- window, 'csInitialWindow'): for the tests of streams' room, which send
+-- megabytes without an ACK, where any ACK would free the room they
+-- examine (step 4, part 4c).
+servingUnwindowed :: (TransportParameters -> TransportParameters) -> Conn
+servingUnwindowed = fst . servingWindow (64 * 1048576)
+
+-- | 'servingWith' with an initial congestion window of the octets given
+-- ('csInitialWindow').
+servingWindow :: Int -> (TransportParameters -> TransportParameters) -> (Conn, [Output])
+servingWindow w = servingSettings defaultConnSettings { csInitialWindow = Just w }
+
+-- | 'servingWith' under the settings given.
+servingSettings :: ConnSettings -> (TransportParameters -> TransportParameters) -> (Conn, [Output])
+servingSettings st f = feed [ opened HandshakeSpace 0 [Ping]
+                         , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+                               , TlsDone hq (clientLimits f) ]
+                         , oneRtt 1 [Stream 0 0 "GET" True, Stream 4 0 "GET" True] ] hs
+  where
+    hs = fst (feed [ Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]
+                   , Tls [TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3)] ]
+                   (fst (newConn st t0 newConnInfo)))
+
 -- | The same, its address not validated: it sends only as datagrams
 -- arrive.
 servingUnvalidated :: (TransportParameters -> TransportParameters) -> Conn
@@ -1196,7 +1234,7 @@ big = 1572864
 
 sendWaiting :: Property
 sendWaiting =
-  let (c, o1) = feed [StreamSend (StreamId 0) [B.replicate big 1] False] (serving id)
+  let (c, o1) = feed [StreamSend (StreamId 0) [B.replicate big 1] False] (servingUnwindowed id)
       (_, o2) = feed [StreamSend (StreamId 0) ["x"] False] c
       (_, o3) = feed [StreamSend (StreamId 0) [] False] c
       (_, o4) = feed [StreamSend (StreamId 0) [] True] c
@@ -1214,7 +1252,7 @@ sendWaiting =
 
 sendAcknowledged :: Property
 sendAcknowledged =
-  let (c, o1) = feed [StreamSend (StreamId 0) [B.replicate big 1] False] (serving id)
+  let (c, o1) = feed [StreamSend (StreamId 0) [B.replicate big 1] False] (servingUnwindowed id)
       pns = dataPacketsOf o1
       lastOne = last pns
       -- the 21st first: the 18 below it by three are declared lost
@@ -1320,7 +1358,7 @@ sendFloor =
 -- room still 0) not.
 sendRoomZero :: Property
 sendRoomZero =
-  let (c1, o1) = feed [StreamSend (StreamId 0) [B.replicate 1048576 0] False] (serving id)
+  let (c1, o1) = feed [StreamSend (StreamId 0) [B.replicate 1048576 0] False] (servingUnwindowed id)
       (c2, o2) = feed [StreamSend (StreamId 4) [B.replicate 1048576 4] False] c1
       (_, o3) = feed [ackOf 2 (packetsOf 4 o2)] c2
   in conjoin
@@ -1334,7 +1372,7 @@ sendRoomZero =
 -- acknowledged answer stream 4.
 sendOthersAck :: Property
 sendOthersAck =
-  let (c1, o1) = feed [StreamSend (StreamId 0) [B.replicate big 0] True] (serving id)
+  let (c1, o1) = feed [StreamSend (StreamId 0) [B.replicate big 0] True] (servingUnwindowed id)
       (c2, o2) = feed [StreamSend (StreamId 4) [B.replicate 614400 4] False] c1
       (_, o3) = feed [ackOf 2 (packetsOf 0 o1)] c2
   in conjoin
@@ -1486,11 +1524,11 @@ spans sid outs = [ (o, B.length d) | (s, o, d, _) <- streamsSent outs, s == sid 
 -- # a peer of the maximum amount of data that can be sent on a stream.
 ctlLimits :: Property
 ctlLimits =
-  let limited = serving (\tp -> tp { tpInitialMaxStreamDataBidiLocal = 3000 })
+  let limited = servingUnwindowed (\tp -> tp { tpInitialMaxStreamDataBidiLocal = 3000 })
       (c1, o1) = feed [StreamSend (StreamId 0) [octets 5000] False] limited
       (c2, o2) = feed [oneRtt 2 [MaxStreamData 0 4000]] c1
       (_, o3) = feed [oneRtt 3 [MaxStreamData 0 3500]] c2
-      conn = serving (\tp -> tp { tpInitialMaxData = 5000 })
+      conn = servingUnwindowed (\tp -> tp { tpInitialMaxData = 5000 })
       (d1, p1) = feed [StreamSend (StreamId 0) [octets 10000] False] conn
       (d2, p2) = feed [oneRtt 2 [MaxData 8000]] d1
       (_, p3) = feed [oneRtt 3 [MaxData 7000]] d2
@@ -1720,7 +1758,7 @@ ctlClientWindows =
 -- # retransmission of STREAM frames on the identified stream.
 ctlReset :: Property
 ctlReset =
-  let (c1, o1) = feed [StreamSend (StreamId 0) [B.replicate big 0] False] (serving id)
+  let (c1, o1) = feed [StreamSend (StreamId 0) [B.replicate big 0] False] (servingUnwindowed id)
       (c2, o2) = feed [StreamSend (StreamId 4) [B.replicate 614400 4] False] c1
       (c3, o3) = feed [StreamReset (StreamId 0) 9] c2
       (c4, o4) = feed [ackOf 2 (packetsOf 0 o1)] c3
@@ -2178,7 +2216,10 @@ lifeRapidReset =
       -- once, each drawing a MAX_STREAMS it never acknowledges (the 3c
       -- audit, finding 1)
       churn n c = fst (feed [oneRtt (2 + n) [ ResetStream (4 * (uniLimit * n + j) + 2) 1 0 | j <- [0 .. uniLimit - 1] ]] c)
-      churned = foldl (flip churn) s [0 .. 1099]
+      -- the window set aside: with it, the raises are held after ten
+      -- packets and this peer, opening as if each had arrived, would go
+      -- past the limit it was sent (step 4, part 4c)
+      churned = foldl (flip churn) (servingUnwindowed id) [0 .. 1099]
       app = connSpace ApplicationSpace churned
       tracked = fmap (length . fst) (S.ackReceived [(0, S.nextPacketNumber app - 1)] app)
   in conjoin
@@ -2322,7 +2363,9 @@ ctlModel :: Property
 ctlModel =
   forAll (listOf ev) $ \evs ->
   let limits tp = tp { tpInitialMaxData = 100000, tpInitialMaxStreamDataBidiLocal = 60000, tpInitialMaxStreamDataUni = 60000 }
-      start = fst (feed [oneRtt 2 [Stream 8 0 "hello" False]] (servingUni 1 limits))
+      -- the window set aside: a model of streams, whose invariants hold
+      -- of everything owed having gone (step 4, part 4c)
+      start = fst (feed [oneRtt 2 [Stream 8 0 "hello" False]] (servingUnwindowed (\tp -> limits tp { tpInitialMaxStreamsUni = 1, tpInitialMaxStreamDataUni = 10485760 })))
       m0 = Model start 3 [] [] [] [] M.empty (M.fromList [ (s, 60000) | s <- sending ]) 100000 False 5 [0, 4, 8] [] False 3 bidiLimit [] []
       (mEnd, props, allOuts, late) = foldl' (\(m, ps, os, l) e -> let (m', p, o, l') = event m e in (m', ps ++ [counterexample (show e) p], os ++ o, l || l'))
                                             (m0, [], [], False) evs
@@ -2962,3 +3005,155 @@ earlyResendKept =
        [ counterexample "the Initial flight" (not (null (initials o1)))
        , counterexample "the Handshake CRYPTO sent" (hsIn o4 === [0])
        , counterexample "at the second duplicate, again" (hsIn o5 === [0]) ]
+
+------------------------------------------------------------------------
+-- Step 4, part 4c-i: the congestion window
+
+-- | A connection with the window given, everything it sent at the
+-- handshake acknowledged, then 10,000 octets on stream 0.
+filled :: Int -> (Conn, [Output])
+filled w =
+  let (c0, o0) = servingWindow w id
+      (c1, _) = feed [ackOf 2 [ n | (n, _, _) <- oneRttSent o0 ]] c0
+  in feed [StreamSend (StreamId 0) [octets 10000] False] c1
+
+windowWhole :: Property
+windowWhole =
+  let datagrams outs = length (dataPacketsOf outs)
+      (c2, o2) = filled 2400
+      (_, o1) = filled 2399
+      (c0, o0) = servingWith id
+      (c1, _) = feed [ackOf 2 [ n | (n, _, _) <- oneRttSent o0 ]] c0
+      (_, oDef) = feed [StreamSend (StreamId 0) [octets 20000] False] c1
+  in conjoin
+       [ counterexample "2,400: two" (datagrams o2 === 2)
+       , counterexample "2,399: one (the equality admitted, no more)" (datagrams o1 === 1)
+       , counterexample "the default 12,000: ten" (datagrams oDef === 10)
+       , counterexample "stopped at the window" (connSendStop c2 === Window)
+       , counterexample "drained once nothing is owed" (connSendStop c1 === Drained) ]
+
+windowHold :: Property
+windowHold =
+  let (c2, _) = filled 2400
+      pings = [ oneRtt n [Ping] | n <- [3 .. 42] ]
+      (c3, o3) = feed pings c2
+      sent3 = oneRttSent o3
+      (_, o4) = feedAt (atMs 1500) [Timeout] c3
+  in conjoin
+       [ counterexample "ACKs went" (not (null [ () | (_, _, fs) <- sent3, Ack {} <- fs ]))
+       , counterexample ("nothing ack-eliciting, no PING after 19: " ++ show [ fs | (_, _, fs) <- sent3 ])
+           (all (\(_, _, fs) -> not (any S.isAckEliciting fs)) sent3)
+       , counterexample "a probe past the window, with the oldest packet's octets" (not (null (framesOf 0 o4))) ]
+
+-- | A client whose window is one datagram: its padded ClientHello fills
+-- it, and the ACK of the server's Initial, padded too, goes all the same.
+ackInitialPast :: Property
+ackInitialPast =
+  let st = defaultConnSettings { csInitialWindow = Just 1200 }
+      cl = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
+                     (either error fst (newClient st t0 (ClientStart path original clientScid "localhost" False B.empty))))
+      (c1, _) = feed [Tls [TlsSend InitialSpace hello]] cl
+      (c2, o2) = feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])] c1
+      acks = [ fs | Transmit _ ds <- o2, OutDatagram ps <- ds, p <- ps, outKey p == KeyId 2
+                  , Right fs <- [decodeFrames Initial (outPayload p)], not (null [ () | Ack {} <- fs ]) ]
+  in conjoin
+       [ counterexample "the ACK went" (not (null acks))
+       , counterexample "padded and in flight: past the window" (S.bytesInFlight (connSpace InitialSpace c2) > 1200) ]
+
+-- | A stream window of 4,000 and a congestion window filled: the peer's
+-- 4,000 octets consumed raise the limit to 8,000, but the window holds
+-- the MAX_STREAM_DATA; one octet past 4,000 is FLOW_CONTROL_ERROR.
+advertisedHeld :: Property
+advertisedHeld =
+  let st = defaultConnSettings { csInitialWindow = Just 2400
+                               , csParameters = (csParameters defaultConnSettings) { tpInitialMaxStreamDataBidiRemote = 4000 } }
+      (c0, o0) = servingSettings st id
+      (c1, _) = feed [ackOf 2 [ n | (n, _, _) <- oneRttSent o0 ]] c0
+      (c2, _) = feed [StreamSend (StreamId 4) [octets 10000] False] c1
+      (c3, o3) = feed [oneRtt 3 [Stream 8 0 (octets 4000) False], StreamConsumed (StreamId 8) 4000] c2
+      (_, o4) = feed [oneRtt 4 [Stream 8 4000 "x" False]] c3
+      (_, o5) = feed [oneRtt 4 [ResetStream 8 0 4001]] c3
+  in conjoin
+       [ counterexample "the raise held" (null [ () | MaxStreamData 8 _ <- sentFrames o3 ])
+       , counterexample "past the limit sent" (fmap fst (closeOf o4) === Just flowControlError)
+       , counterexample "a final size past it" (fmap fst (closeOf o5) === Just flowControlError) ]
+
+lateNoGrowth :: Property
+lateNoGrowth =
+  let (c1, o1) = feed [StreamSend (StreamId 0) [octets 3000] False] (serving id)
+      ((c2, _), _) = loseAll [] [] c1
+      w0 = CC.ccWindow (R.congestion (connRecovery c1))
+      w2 = CC.ccWindow (R.congestion (connRecovery c2))
+      (c3, _) = feedAt (atMs 1020) [ackOf 901 (packetsOf 0 o1)] c2
+      w3 = CC.ccWindow (R.congestion (connRecovery c3))
+  in conjoin [ counterexample "halved" (w2 === w0 `div` 2), counterexample "the late ACK grows nothing" (w3 === w2) ]
+
+-- | A window below a datagram: at the handshake's end HANDSHAKE_DONE is
+-- held; a filled window holds a Probe's PING, which goes once an ACK
+-- makes room.
+heldContent :: Property
+heldContent =
+  let (_, o0) = servingWindow 1000 id
+      dones outs = [ () | HandshakeDone <- sentFrames outs ]
+      (c2, o2) = filled 2400
+      (c3, o3) = feed [Probe 7] c2
+      (_, o4) = feed [ackOf 3 (dataPacketsOf o2)] c3
+      pings outs = [ () | Ping <- sentFrames outs ]
+  in conjoin
+       [ counterexample "HANDSHAKE_DONE held" (null (dones o0))
+       , counterexample "the PING held" (null (pings o3))
+       , counterexample "the PING once the window has room" (not (null (pings o4))) ]
+
+-- | A window below a datagram holds the server's Handshake CRYPTO, while
+-- the ACK of the client's Handshake packet goes; and a connection near
+-- its confidentiality limit, its key phase unacknowledged, sends its
+-- ACKs under the window's hold without the PING it would add (part 6).
+heldCryptoPing :: Property
+heldCryptoPing =
+  let st0 = defaultConnSettings { csInitialWindow = Just 1000 }
+      hs = fst (feed [ Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]
+                     , Tls [TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3)] ]
+                     (fst (newConn st0 t0 newConnInfo)))
+      (_, oHs) = feed [opened HandshakeSpace 0 [Ping], Tls [TlsSend HandshakeSpace (octets 500)]] hs
+      hsFrames = [ f | Transmit _ ds <- oHs, OutDatagram ps <- ds, p <- ps, outKey p == KeyId 4
+                     , Right fs <- [decodeFrames Handshake (outPayload p)], f <- fs ]
+      -- the limit 16: from 12 sealed, an ACK would carry a PING
+      st = defaultConnSettings { csInitialWindow = Just 2400, csConfidentialityLimit = 16 }
+      (c0, _) = servingSettings st id
+      (c1, _) = feed [StreamSend (StreamId 0) [octets 10000] False] c0
+      sealed c = sealedInPhase (connKeys c)
+      go c n outs
+        | sealed c >= 13 || n > 200 = (c, outs)
+        | otherwise = let (c', o) = feed [oneRtt n [Ping]] c in go c' (n + 1) (outs ++ [ (sealed c, o) | sealed c >= 12 ])
+      (cEnd, late) = go c1 3 []
+  in conjoin
+       [ counterexample "the ACK went" (not (null [ () | Ack {} <- hsFrames ]))
+       , counterexample "no CRYPTO" (null [ () | Crypto {} <- hsFrames ])
+       , counterexample "past three quarters, still open" (sealed cEnd >= 13 .&&. connState cEnd === Confirmed)
+       , counterexample "ACKs went past three quarters" (not (null [ () | (_, o) <- late, Ack {} <- sentFrames o ]))
+       , counterexample "none with a PING" (null [ () | (_, o) <- late, Ping <- sentFrames o ]) ]
+
+-- | A validated server's Initial and Handshake flight of 6,000 octets
+-- with a window of 3,600: three datagrams, the Initial packet's bytes
+-- counted with the Handshake packets' (a window over one space alone
+-- would let all of them go).
+windowAcrossSpaces :: Property
+windowAcrossSpaces =
+  let st = defaultConnSettings { csInitialWindow = Just 3600 }
+      s0 = fst (feed [ Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]
+                     , DatagramArrived path 1200, opened InitialSpace 0 [Crypto 0 "hello"] ]
+                     (fst (newConn st t0 (NewConn path (ours, token) original Nothing clientScid True False B.empty))))
+      (c1, o1) = feed [Tls [ TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3)
+                           , TlsSend InitialSpace "sh", TlsSend HandshakeSpace (octets 6000) ]] s0
+      datagrams = [ d | Transmit _ ds <- o1, d <- ds ]
+  in conjoin
+       [ counterexample "three datagrams" (length datagrams === 3)
+       , counterexample "the Initial counted" (S.bytesInFlight (connSpace InitialSpace c1) > 0)
+       , counterexample "held at the window" (connSendStop c1 === Window) ]
+
+-- | A server not yet validated with 10,000 octets owed stops at the
+-- allowance.
+stopAllowance :: Property
+stopAllowance =
+  let (c1, _) = feed [StreamSend (StreamId 0) [octets 10000] False] (servingUnvalidated id)
+  in connSendStop c1 === Allowance

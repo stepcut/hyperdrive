@@ -13,6 +13,11 @@
 -- a probe of the timer's space, judged per probe (R G9); and a PTO
 -- probes every space with ack-eliciting packets in flight (R G11).
 -- Durations are whole nanoseconds, each formula rounded down once.
+--
+-- From part 4c it holds the congestion controller ('Congestion', B.3 to
+-- B.8), fed by the same events: an ACK's losses and the loss timer's are
+-- a congestion event, and in the application space may establish
+-- persistent congestion; newly acknowledged packets grow the window.
 module Hyperdrive.QUIC.Recovery
   ( Recovery
   , newRecovery
@@ -39,13 +44,19 @@ module Hyperdrive.QUIC.Recovery
   , amplificationBlocked
   , ptoPeriod
   , decodeAckDelay
+  , congestion
+  , applicationLimited
     -- * Constants
   , packetThreshold
   , granularity
   , retryRttFloor
   ) where
 
+import Data.List (sortOn)
+import Data.Maybe (isJust)
 import Data.Word (Word64)
+import Hyperdrive.QUIC.Congestion (Congestion, SendStop)
+import qualified Hyperdrive.QUIC.Congestion as CC
 import Hyperdrive.QUIC.Frame (AckRange)
 import Hyperdrive.QUIC.Space (AckError, Acked(..), SentPacket(..), Space, SpaceKind(..), Spaces)
 import qualified Hyperdrive.QUIC.Space as S
@@ -78,6 +89,7 @@ data Recovery = Recovery
   , rLastEliciting :: !(PerSpace (Maybe Time))     -- ^ time_of_last_ack_eliciting_packet
   , rTimer         :: !(Maybe (Time, TimerMode))   -- ^ the loss detection timer
   , rBlocked       :: !Bool                        -- ^ the last setting found a server at the amplification limit (A.6)
+  , rCongestion    :: !Congestion                  -- ^ the window (part 4c)
   } deriving (Eq, Show)
 
 -- | What the timer does when it fires: declare losses in a space, or
@@ -95,22 +107,27 @@ data TimerMode = LossMode !SpaceKind | PtoMode !SpaceKind
 -- # Before any RTT samples are available for a new path or when the
 -- # estimator is reset, the estimator is initialized using the initial RTT;
 -- # see Section 6.2.2.
-newRecovery :: Duration -> Recovery
-newRecovery (Duration initial) = Recovery
+newRecovery :: Duration -> Congestion -> Recovery
+newRecovery (Duration initial) cc = Recovery
   { rLatest = Duration 0, rSmoothed = Duration initial, rVar = Duration (initial `div` 2), rMin = Duration 0
   , rFirst = Nothing, rPtoCount = 0, rLossTime = PerSpace Nothing Nothing Nothing
-  , rLastEliciting = PerSpace Nothing Nothing Nothing, rTimer = Nothing, rBlocked = False }
+  , rLastEliciting = PerSpace Nothing Nothing Nothing, rTimer = Nothing, rBlocked = False
+  , rCongestion = cc }
 
 -- | What the connection knows that the timer depends on.
 data Context = Context
   { ctxServer        :: !Bool
-  , ctxConfirmed     :: !Bool                -- ^ the handshake is confirmed (RFC 9001 Section 4.1.2)
+  , ctxConfirmed     :: !(Maybe Time)        -- ^ when the handshake was confirmed (RFC 9001 Section 4.1.2)
   , ctxHandshakeKeys :: !Bool                -- ^ Handshake keys to send with: a client's anti-deadlock probe is a Handshake packet
   , ctxPeerValidated :: !Bool                -- ^ A.8's PeerCompletedAddressValidation: a server, or a client with a
                                              --   Handshake ACK received or the handshake confirmed
   , ctxMaxAckDelay   :: !Duration            -- ^ the peer's max_ack_delay
   , ctxCanProbe      :: SpaceKind -> Bool    -- ^ the amplification limit leaves room for a probe at this level
+  , ctxSendStop      :: !SendStop            -- ^ why the last send stopped: the application-limited verdict (part 4c)
   }
+
+confirmed :: Context -> Bool
+confirmed = isJust . ctxConfirmed
 
 ------------------------------------------------------------------------
 -- Constants (RFC 9002 A.2)
@@ -188,6 +205,7 @@ onAckReceived :: Context -> Time -> SpaceKind -> Word64 -> Duration -> [AckRange
 onAckReceived ctx now k largest delay ranges life sps r = do
   (acked, sp1) <- S.acknowledge largest ranges (S.pruneLost now life (S.spaceIn k sps))
   let newly = ackedSent acked
+      before = inFlight sps
   if null newly then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r) else do
     -- no sample from an ACK of a packet sent after the ACK arrived: only a
     -- replayed packet's arrival can be earlier than a send, and only a
@@ -198,7 +216,16 @@ onAckReceived ctx now k largest delay ranges life sps r = do
                 -> updateRtt ctx now (since now (sentAt p)) delay r
           _ -> r
         (lost, sp2, r2) = detectLost now k sp1 r1
-        r3 = if ctxPeerValidated ctx then r2 { rPtoCount = 0 } else r2
+        -- A.7: the losses (B.8), then the acknowledged (B.5)
+        r2' = onLost ctx now k lost r2
+        -- B.5's verdict, inside OnPacketAcked after OnPacketsLost: on the
+        -- window those losses left and the bytes in flight before this
+        -- ACK's removals (Fable's review of 4c-i, C2)
+        limited = applicationLimited (ctxSendStop ctx) before (rCongestion r2')
+        -- lowest first: congestion avoidance's remainder depends on the
+        -- order, which B.5 leaves open
+        r2'' = r2' { rCongestion = CC.onAcked limited (sortOn sentNumber newly) (rCongestion r2') }
+        r3 = if ctxPeerValidated ctx then r2'' { rPtoCount = 0 } else r2''
         sps' = S.withSpace k sp2 sps
     Right (AckOutcome newly (ackedLost acked) lost, sps', setTimer ctx now sps' r3)
 
@@ -228,7 +255,7 @@ updateRtt ctx now latest@(Duration l) delay r = case rFirst r of
   Nothing -> r { rLatest = latest, rMin = latest, rSmoothed = latest, rVar = Duration (l `div` 2), rFirst = Just now }
   Just _ ->
     let Duration mn = min (rMin r) latest
-        Duration d = if ctxConfirmed ctx then min delay (ctxMaxAckDelay ctx) else delay
+        Duration d = if confirmed ctx then min delay (ctxMaxAckDelay ctx) else delay
         adjusted = if toInteger l >= toInteger mn + toInteger d then l - d else l
         Duration sm = rSmoothed r
         Duration var = rVar r
@@ -293,13 +320,13 @@ onTimeout ctx now sps r = case rTimer r of
     Just (_, k) ->
       let (lost, sp', r') = detectLost now k (S.spaceIn k sps) r
           sps' = S.withSpace k sp' sps
-      in (LossFired k lost, sps', setTimer ctx now sps' r')
+      in (LossFired k lost, sps', setTimer ctx now sps' (onLost ctx now k lost r'))
     Nothing ->
       let r' = r { rPtoCount = rPtoCount r + 1 }
           fired
             | not (anyEliciting sps) = AntiDeadlockFired (if ctxHandshakeKeys ctx then HandshakeSpace else InitialSpace)
             | otherwise = ProbeFired [ k | k <- [InitialSpace, HandshakeSpace, ApplicationSpace], eliciting sps k
-                                         , k /= ApplicationSpace || ctxConfirmed ctx ]
+                                         , k /= ApplicationSpace || confirmed ctx ]
       in (fired, sps, setTimer ctx now sps r')
   _ -> (NotDue, sps, r)
 
@@ -339,6 +366,88 @@ onSpaceDiscarded ctx now k sps r =
   setTimer ctx now sps r { rLossTime = setIn k Nothing (rLossTime r), rLastEliciting = setIn k Nothing (rLastEliciting r), rPtoCount = 0 }
 
 ------------------------------------------------------------------------
+-- Congestion (B.5 to B.8, part 4c)
+
+-- | The bytes in flight across the spaces.
+inFlight :: Spaces -> Int
+inFlight sps = sum [ S.bytesInFlight (S.spaceIn k sps) | k <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
+
+-- | B.8's OnPacketsLost, the bytes in flight left to the spaces: a
+-- congestion event at the newest lost packet in flight; then, in the
+-- application space, persistent congestion, which collapses the window
+-- and restarts the RTT estimate.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.3.2
+-- # A sender that is already in a recovery period stays in it and does
+-- # not reenter it.
+onLost :: Context -> Time -> SpaceKind -> [SentPacket] -> Recovery -> Recovery
+onLost ctx now k lost r =
+  let cc1 = case [ sentAt p | p <- lost, sentInFlight p ] of
+        [] -> rCongestion r
+        ts -> CC.onCongestionEvent now (maximum ts) (rCongestion r)
+  in if k == ApplicationSpace && persistent ctx lost r
+       then r { rCongestion = CC.onPersistentCongestion cc1, rFirst = Nothing }
+       else r { rCongestion = cc1 }
+
+-- | Section 7.6.2, decided (docs/quic-design.md, "Plan: part 4c"): among
+-- this event's lost packets, by number, a run of consecutive numbers
+-- (any gap breaks it: quinn's rule, conservative); in a run, the
+-- ack-eliciting packets sent after both the first RTT sample and
+-- confirmation; the first and last of them sent more than the
+-- persistent congestion duration apart.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.6.2
+-- # A sender establishes persistent congestion after the receipt of an
+-- # acknowledgment if two packets that are ack-eliciting are declared
+-- # lost, and:
+-- #
+-- # *  across all packet number spaces, none of the packets sent between
+-- #    the send times of these two packets are acknowledged;
+-- #
+-- # *  the duration between the send times of these two packets exceeds
+-- #    the persistent congestion duration (Section 7.6.1); and
+-- #
+-- # *  a prior RTT sample existed when these two packets were sent.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.6.2
+-- # The persistent congestion period SHOULD NOT start until there is at
+-- # least one RTT sample.  Before the first RTT sample, a sender arms its
+-- # PTO timer based on the initial RTT (Section 6.2.2), which could be
+-- # substantially larger than the actual RTT.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.6.2
+-- # A sender that does not have state for all packet
+-- # number spaces or an implementation that cannot compare send times
+-- # across packet number spaces MAY use state for just the packet number
+-- # space that was acknowledged.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.6.1
+-- # (smoothed_rtt + max(4*rttvar, kGranularity) + max_ack_delay) *
+-- # kPersistentCongestionThreshold
+persistent :: Context -> [SentPacket] -> Recovery -> Bool
+persistent ctx lost r = case (rFirst r, ctxConfirmed ctx) of
+  (Just first, Just conf) -> any (spans first conf) (runs (sortOn sentNumber lost))
+  _ -> False
+  where
+    Duration period = times persistentThreshold (ptoPeriod (ctxMaxAckDelay ctx) r)
+    spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > first, sentAt p > conf ] of
+      ts@(_ : _ : _) -> let Time a = minimum ts; Time b = maximum ts in toInteger b - toInteger a > toInteger period
+      _ -> False
+    runs [] = []
+    runs (p : ps) = let (run, rest) = consecutive p ps in (p : run) : runs rest
+    consecutive p (q : qs) | sentNumber q == sentNumber p + 1 = let (run, rest) = consecutive q qs in (q : run, rest)
+    consecutive _ qs = ([], qs)
+
+-- | kPersistentCongestionThreshold.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.6.1
+-- # The RECOMMENDED value for kPersistentCongestionThreshold is 3, which
+-- # results in behavior that is approximately equivalent to a TCP sender
+-- # declaring an RTO after two TLPs.
+persistentThreshold :: Integer
+persistentThreshold = 3
+
+------------------------------------------------------------------------
 -- The timer (A.8)
 
 eliciting :: Spaces -> SpaceKind -> Bool
@@ -376,7 +485,7 @@ ptoTimeAndSpace ctx now sps r
     go [] best = best
     go (k : ks) best
       | not (eliciting sps k) = go ks best
-      | k == ApplicationSpace, not (ctxConfirmed ctx) = best
+      | k == ApplicationSpace, not (confirmed ctx) = best
       | otherwise =
           let duration = if k == ApplicationSpace then plusDuration base (backedOff (ctxMaxAckDelay ctx)) else base
               t = addDuration (maybe (Time 0) id (inSpace k (rLastEliciting r))) duration
@@ -432,6 +541,16 @@ lossTimer = rTimer
 
 amplificationBlocked :: Recovery -> Bool
 amplificationBlocked = rBlocked
+
+-- | The congestion controller's state.
+congestion :: Recovery -> Congestion
+congestion = rCongestion
+
+-- | B.5's IsAppOrFlowControlLimited, as the core decides it: on why the
+-- last send stopped and the bytes in flight before an ACK's removals
+-- ('CC.applicationLimited'); exported for the oracle's feeders.
+applicationLimited :: SendStop -> Int -> Congestion -> Bool
+applicationLimited = CC.applicationLimited
 
 -- | The PTO period without backoff, with the max_ack_delay given (0
 -- where the peer does not delay its ACKs): for the timers that RFC 9000

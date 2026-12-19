@@ -82,6 +82,8 @@ import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (PacketType(..))
+import Hyperdrive.QUIC.Congestion (SendStop)
+import qualified Hyperdrive.QUIC.Congestion as CC
 import qualified Hyperdrive.QUIC.Recovery as R
 import Hyperdrive.QUIC.Shell (Observer)
 import Hyperdrive.QUIC.Space (SpaceKind(..))
@@ -117,8 +119,22 @@ data F = F
 -- | A model for a connection with this initial RTT.
 newFeed :: Duration -> IO Feed
 newFeed rtt = Feed <$> newIORef F
-  { fModel = M.initialize (dur rtt), fPrev = Nothing, fInitial = dur rtt, fOwed = [], fDone = False
+  { fModel = M.initialize (dur rtt) windowDatagram, fPrev = Nothing, fInitial = dur rtt, fOwed = [], fDone = False
   , fProblems = [], fCounts = Counts 0 0 0 0, fSent = False, fSealedThenDiscarded = False }
+
+-- | The datagram size the core reckons its window in (its
+-- 'maxDatagram', until part 4e).
+windowDatagram :: Integer
+windowDatagram = 1200
+
+-- | The core's application-limited predicate, for the model: on the stop
+-- reason before the step and the model's own bytes in flight before the
+-- ACK and window after its losses, so after the step's 'expire' as the
+-- core judges it (Fable's review of 4c-i, C1).
+limitedFor :: SendStop -> Integer -> Integer -> Maybe Integer -> Bool
+limitedFor st b w ss = R.applicationLimited st (fromInteger b)
+  (CC.NewReno { CC.ccWindow = fromInteger w, CC.ccSsthresh = fromInteger <$> ss, CC.ccRecoveryFrom = Nothing
+              , CC.ccMds = fromInteger windowDatagram, CC.ccPending = 0 })
 
 feedProblems :: Feed -> IO [String]
 feedProblems (Feed ref) = reverse . fProblems <$> readIORef ref
@@ -153,6 +169,7 @@ data Before = Before
   , bEnv       :: Int -> M.Env           -- ^ given the allowance
   , bAllowance :: Int
   , bExponent  :: Word
+  , bStop      :: SendStop               -- ^ why the last send stopped, for the application-limited verdict (part 4c)
   }
 
 -- | Before the first step, the connection is as after it in all A asks:
@@ -162,13 +179,14 @@ before post = maybe (known post) { bState = Handshaking, bProbes = 0, bDiscarded
   where
     known c = Before (connState c) (connProbesOwed c) (connDiscarded c) (envOf c) (connAllowance c)
                      (maybe 3 (fromIntegral . tpAckDelayExponent) (connPeerParameters c))
+                     (connSendStop c)
 
 -- | What A asks of the endpoint, from the connection, with the
 -- allowance given.
 envOf :: Conn -> Int -> M.Env
 envOf c allowance' = M.Env
   { M.isServer = connRole c == Server
-  , M.handshakeConfirmed = connState c == Confirmed
+  , M.handshakeConfirmed = time <$> connConfirmedAt c
   , M.hasHandshakeKeys = isJust (K.writeKey HandshakeSpace (connKeys c)) && HandshakeSpace `notElem` connDiscarded c
   , M.max_ack_delay = dur (milliseconds (maybe 25 tpMaxAckDelay (connPeerParameters c)))
   , M.probeFits = \s -> allowance' >= connProbeSize c (toKind s) }
@@ -244,7 +262,7 @@ observe f0 now i post outs
             rtt = case sentTimes of
               [] -> fInitial f0
               ts -> max (dur R.retryRttFloor) (now - minimum ts)
-        in (M.initialize rtt, seen)
+        in (M.initialize rtt windowDatagram, seen)
       _ -> (m, seen)
 
     opened at op payload m seen = case decodeFrames (typeOf (opLevel op)) payload of
@@ -256,7 +274,7 @@ observe f0 now i post outs
         let env = bEnv b (bAllowance b)
             ackDelay = dur (R.decodeAckDelay (fromIntegral (bExponent b)) delay)
             (lost, m') = M.onAckReceived env at (toSpace lvl) (toInteger largest)
-                           [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] ackDelay m
+                           [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] ackDelay (limitedFor (bStop b)) m
         in (m', seen { sLost = sLost seen ++ [ (toSpace lvl, lost) | not (null lost) ]
                      , sSamples = sSamples seen + M.samples m' - M.samples m })
       _ -> (m, seen)
@@ -321,7 +339,7 @@ observe f0 now i post outs
 probeLevels :: M.Env -> M.Fire -> M.Model -> [M.Space]
 probeLevels env fr m = case fr of
   M.Probed _ -> [ s | (s, sent) <- Map.toList (M.sent_packets m), any (\p -> M.ack_eliciting p && M.in_flight p) (Map.elems sent)
-                    , s /= M.ApplicationData || M.handshakeConfirmed env ]
+                    , s /= M.ApplicationData || M.confirmed env ]
   M.AntiDeadlock s -> [s]
   _ -> []
 

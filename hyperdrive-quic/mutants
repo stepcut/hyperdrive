@@ -819,8 +819,8 @@ why: a server confirms when TLS completes (RFC 9001 Section 4.1.2)
 + when False $ do
 
 why: a server sends HANDSHAKE_DONE once it confirms (RFC 9001 Section 4.1.2)
-- modify (\c' -> c' { cState = Confirmed, cTlsFreed = True, cSendDone = True })
-+ modify (\c' -> c' { cState = Confirmed, cTlsFreed = True })
+- modify (\c' -> c' { cState = Confirmed, cConfirmedAt = Just (cNow c'), cTlsFreed = True, cSendDone = True })
++ modify (\c' -> c' { cState = Confirmed, cConfirmedAt = Just (cNow c'), cTlsFreed = True })
 
 why: a TLS alert closes with 0x0100 + alert (RFC 9001 Section 4.8)
 - TlsAlert a -> closeUs (cryptoError a) (Just 0x06) "TLS alert"
@@ -909,8 +909,8 @@ why: a client discards Initial keys once it sends a Handshake packet (RFC 9001 S
 + when False $
 
 why: each packet takes room from the next in the datagram
-- Just b -> (b :) <$> fill (room - builtSize b) initialCrypto rest
-+ Just b -> (b :) <$> fill room initialCrypto rest
+- Just b -> (b :) <$> fill ok (room - builtSize b) initialCrypto rest
++ Just b -> (b :) <$> fill ok room initialCrypto rest
 
 why: the packet number's offset is the header's end less its length
 - in OutPacket (bKey b) (bNumber b) header (B.length header - bPnLen b) (bPayload b)
@@ -991,8 +991,8 @@ why: a Probe's PING goes at the highest level with keys (as quinn's ping)
 + ls@(_ : _) -> Just (last ls)
 
 why: a Probe's PING in an Initial only if the datagram may be padded (part 3.3c review C2)
-- appPing = not (null (cPing c)) && cryptoAllowed && Just lvl == highestWritable c
-+ appPing = not (null (cPing c)) && Just lvl == highestWritable c
+- appPing = elicitOk && not (null (cPing c)) && cryptoAllowed && Just lvl == highestWritable c
++ appPing = elicitOk && not (null (cPing c)) && Just lvl == highestWritable c
 
 # Part 4: closing, draining, idle (ClosingTests)
 
@@ -1461,8 +1461,8 @@ why: the close at seven eighths asked for by the send loop's last look, which fi
 + modify (\c' -> c' { cLimitClose = True })
 
 why: no PING with the ACKs past three quarters: a side that only acknowledges never has a packet acknowledged, and closes (part 6)
-- || (needPing && (isJust ack || done))
-+ || False
+- ping = appPing || (elicitOk && needPing && (isJust ack || done))
++ ping = appPing
 
 why: the PING past three quarters only once a packet of the generation is acknowledged (part 6)
 - | otherwise -> pure (True, sealed >= startAt && cState c == Confirmed && isNothing (cPhaseAcked c))
@@ -1559,8 +1559,8 @@ why: data past the final size accepted (RFC 9000 Section 4.5)
 + | Just f <- rFinal r, end > f + 1 = Left FinalSize
 
 why: the stream's data limit one octet loose (RFC 9000 Section 4.1)
-- | end > rLimit r = Left FlowControl
-+ | end > rLimit r + 1 = Left FlowControl
+- | end > rAdvertised r = Left FlowControl
++ | end > rAdvertised r + 1 = Left FlowControl
 
 why: an empty frame without fin moves the largest offset (R7)
 - | B.null d, not fin = Right (Received B.empty False 0 0, r)
@@ -1583,7 +1583,7 @@ why: a reset below the data already received accepted (RFC 9000 Section 4.5)
 + | False = Left FinalSize
 
 why: a reset's final size past the stream's limit accepted (RFC 9000 Section 4.5: it counts)
-- | size > rLimit r = Left FlowControl
+- | size > rAdvertised r = Left FlowControl
 + | False = Left FlowControl
 
 why: a reset after everything was delivered aborts a complete stream (R15)
@@ -1681,8 +1681,8 @@ why: a packet carrying only MAX_DATA or MAX_STREAM_DATA recorded as not ack-elic
 + || False
 
 why: MAX_DATA and MAX_STREAM_DATA allowed in Handshake packets (RFC 9000 Section 12.4)
-- (if lvl == ApplicationSpace then controlFrames c else [])
-+ (controlFrames c)
+- (if elicitOk && lvl == ApplicationSpace then controlFrames c else [])
++ (if elicitOk then controlFrames c else [])
 
 why: each frame taken against the whole room, not what is left of it
 - f : takeFitting (room - B.length b) rest
@@ -1901,8 +1901,8 @@ why: a packet of stream data alone not ack-eliciting
 + || not (B.null controlBytes)
 
 why: stream data in Initial and Handshake packets
-- if lvl == ApplicationSpace then streamFrames (afterFixed - B.length cryptoBytes) c else (B.empty, [], c)
-+ streamFrames (afterFixed - B.length cryptoBytes) c
+- if elicitOk && lvl == ApplicationSpace then streamFrames (afterFixed - B.length cryptoBytes) c else (B.empty, [], c)
++ if elicitOk then streamFrames (afterFixed - B.length cryptoBytes) c else (B.empty, [], c)
 
 why: the peer's connection limit not read from its parameters
 - , cSendLimit = tpInitialMaxData tp
@@ -2211,8 +2211,8 @@ why: DATA_BLOCKED with credit left
 + cSentData c <= cSendLimit c && cDataBlockedAt c /= Just (cSendLimit c)
 
 why: a MAX_STREAM_DATA sent again in every packet
-- S.CarriedMaxStreamData s _ -> c { cStreamDataDue = Set.delete s (cStreamDataDue c) }
-+ S.CarriedMaxStreamData s _ -> c
+- S.CarriedMaxStreamData s v -> c { cStreamDataDue = Set.delete s (cStreamDataDue c), cStreams = M.adjust (St.recvAdvertise v) s (cStreams c) }
++ S.CarriedMaxStreamData s v -> c { cStreams = M.adjust (St.recvAdvertise v) s (cStreams c) }
 
 # Part 3b-ii, after review: the owed STOP_SENDING, and the checks not listed
 
@@ -2480,12 +2480,12 @@ why: a MAX_DATA sent raises the limit the peer's data is judged against
 file: src/Hyperdrive/QUIC/Stream.hs
 
 why: a STREAM frame's stream window is checked before a known final size
-- | end > rLimit r = Left FlowControl
-+ | end > rLimit r, rFinal r == Nothing = Left FlowControl
+- | end > rAdvertised r = Left FlowControl
++ | end > rAdvertised r, rFinal r == Nothing = Left FlowControl
 
 why: a RESET_STREAM's size is checked against the stream window before a known final size
-- | size > rLimit r = Left FlowControl
-+ | size > rLimit r, rFinal r == Nothing = Left FlowControl
+- | size > rAdvertised r = Left FlowControl
++ | size > rAdvertised r, rFinal r == Nothing = Left FlowControl
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -2542,8 +2542,8 @@ why: a sample only when a newly acknowledged packet was ack-eliciting (RFC 9002 
 + p : _ | sentNumber p == largest, sentAt p <= now
 
 why: a client unsure of its validation keeps its PTO backoff (RFC 9002 Section 6.2.1)
-- r3 = if ctxPeerValidated ctx then r2 { rPtoCount = 0 } else r2
-+ r3 = r2 { rPtoCount = 0 }
+- r3 = if ctxPeerValidated ctx then r2'' { rPtoCount = 0 } else r2''
++ r3 = r2'' { rPtoCount = 0 }
 
 why: the first sample's variation is half of it (RFC 9002 Section 5.3)
 - Nothing -> r { rLatest = latest, rMin = latest, rSmoothed = latest, rVar = Duration (l `div` 2), rFirst = Just now }
@@ -2554,11 +2554,11 @@ why: min_rtt is the least sample (RFC 9002 Section 5.2)
 + let Duration mn = rMin r
 
 why: the ACK delay is capped at max_ack_delay only once confirmed (RFC 9002 Section 5.3)
-- Duration d = if ctxConfirmed ctx then min delay (ctxMaxAckDelay ctx) else delay
+- Duration d = if confirmed ctx then min delay (ctxMaxAckDelay ctx) else delay
 + Duration d = min delay (ctxMaxAckDelay ctx)
 
 why: once confirmed, the ACK delay is capped at max_ack_delay (RFC 9002 Section 5.3)
-- Duration d = if ctxConfirmed ctx then min delay (ctxMaxAckDelay ctx) else delay
+- Duration d = if confirmed ctx then min delay (ctxMaxAckDelay ctx) else delay
 + Duration d = delay
 
 why: the delay is not subtracted below min_rtt (RFC 9002 Section 5.3)
@@ -2606,7 +2606,7 @@ why: the anti-deadlock probe is a Handshake packet with Handshake keys (RFC 9002
 + | not (anyEliciting sps) = AntiDeadlockFired InitialSpace
 
 why: no probe of Application Data before confirmation (RFC 9002 Section 6.2.1)
-- , k /= ApplicationSpace || ctxConfirmed ctx ]
+- , k /= ApplicationSpace || confirmed ctx ]
 + ]
 
 why: a server held by the limit sets its timer again when a datagram arrives (A.6)
@@ -2654,7 +2654,7 @@ why: the PTO is at least kGranularity (RFC 9002 Section 6.2.1)
 + base = backedOff (plusDuration (rSmoothed r) (times 4 (rVar r)))
 
 why: no PTO for Application Data before confirmation (RFC 9002 Section 6.2.1)
-- | k == ApplicationSpace, not (ctxConfirmed ctx) = best
+- | k == ApplicationSpace, not (confirmed ctx) = best
 + | False = best
 
 why: Application Data's PTO adds max_ack_delay (RFC 9002 Section 6.2.1)
@@ -2810,8 +2810,8 @@ why: a probe's packet is ack-eliciting (RFC 9002 Section 6.2.4)
 + probePing = B.empty
 
 why: a server's Initial probe only when it can be padded (RFC 9000 Section 14.1)
-- probe = (probing && cryptoAllowed) || (lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
-+ probe = probing || (lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
+- probe = (probing && cryptoAllowed) || (elicitOk && lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
++ probe = probing || (elicitOk && lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
 
 why: the ACK Delay is scaled by the peer's ack_delay_exponent (RFC 9000 Section 19.3)
 - scale = maybe 3 tpAckDelayExponent (cPeerParams c0)
@@ -2916,8 +2916,8 @@ why: entropy given is used at once for the skip
 + addEntropy bs c = c { cEntropy = cEntropy c <> B.copy bs }
 
 why: the 20th ACK-only packet carries a PING, not the 21st (decided 2026-12-17)
-- probe = (probing && cryptoAllowed) || (lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
-+ probe = (probing && cryptoAllowed) || (lvl == ApplicationSpace && cAckOnlyRun c > maxAckOnly && ackDue now c lvl)
+- probe = (probing && cryptoAllowed) || (elicitOk && lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
++ probe = (probing && cryptoAllowed) || (elicitOk && lvl == ApplicationSpace && cAckOnlyRun c > maxAckOnly && ackDue now c lvl)
 
 why: quic-go's 19
 - maxAckOnly = 19
@@ -2928,7 +2928,7 @@ why: the count starts again after an ack-eliciting packet
 + , cAckOnlyRun = if lvl /= ApplicationSpace then cAckOnlyRun c' else cAckOnlyRun c' + 1
 
 why: a Retry resets loss recovery (RFC 9002 Section 6.3)
-- , cRecovery = R.newRecovery rtt, cProbes = 0, cProbeSpaces = [] }
+- , cRecovery = R.newRecovery rtt (congestionFor (cSettings c')), cProbes = 0, cProbeSpaces = [] }
 + , cRecovery = cRecovery c', cProbes = 0, cProbeSpaces = [] }
 
 why: the round trip is from the first Initial, not the latest (RFC 9002 Section 6.3)
@@ -2936,8 +2936,8 @@ why: the round trip is from the first Initial, not the latest (RFC 9002 Section 
 + ts -> max R.retryRttFloor (since (cNow c) (maximum ts))
 
 why: probes owed are dropped with the Retry
-- , cRecovery = R.newRecovery rtt, cProbes = 0, cProbeSpaces = [] }
-+ , cRecovery = R.newRecovery rtt, cProbeSpaces = [] }
+- , cRecovery = R.newRecovery rtt (congestionFor (cSettings c')), cProbes = 0, cProbeSpaces = [] }
++ , cRecovery = R.newRecovery rtt (congestionFor (cSettings c')), cProbeSpaces = [] }
 
 why: the Retry's round trip replaces the initial RTT (decided by the user, R E1)
 - ts -> max R.retryRttFloor (since (cNow c) (minimum ts))
@@ -3074,8 +3074,8 @@ why: MAX_DATA is owed again only when the most recently sent is lost (RFC 9000 S
 + S.CarriedMaxData _ -> c { cMaxDataDue = True }
 
 why: MAX_STREAM_DATA is not owed again once the final size is known (RFC 9000 Section 13.3)
-- S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), isNothing (St.recvFinal r), v == St.recvLimit r ->
-+ S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), v == St.recvLimit r ->
+- S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), isNothing (St.recvFinal r), v == St.recvAdvertised r ->
++ S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), v == St.recvAdvertised r ->
 
 why: the newest MAX_STREAMS lost is owed again
 - S.CarriedMaxStreams sk n | n == byKind sk (cPeerLimit c) -> c { cStreamsAgain = setKind sk True (cStreamsAgain c) }
@@ -3256,3 +3256,203 @@ why: a packet with no records is not taken: a probe takes the next that has some
 why: the packet a probe or the early resend takes is marked: its loss owes nothing more (Fable's review of 4b-ii, G1)
 - p : _ -> Just (p, sp { spSent = M.insert (sentNumber p) p { sentTaken = True } (spSent sp) })
 + p : _ -> Just (p, sp)
+
+# Step 4, part 4c-i: NewReno, the window's brake, persistent congestion, rAdvertised
+
+file: src/Hyperdrive/QUIC/Congestion.hs
+
+why: the initial window is the lesser of ten datagrams and the larger of 14,720 and two (RFC 9002 Section 7.2)
+- initialWindow mds = min (10 * mds) (max 14720 (2 * mds))
++ initialWindow mds = 10 * mds
+
+why: the minimum window is two datagrams
+- minimumWindow mds = 2 * mds
++ minimumWindow mds = mds
+
+why: slow start below ssthresh, not at it (Section 7.3.1)
+- slowStart c = maybe True (ccWindow c <) (ccSsthresh c)
++ slowStart c = maybe True (ccWindow c <=) (ccSsthresh c)
+
+why: a packet sent at the recovery start is in the period
+- inRecovery sent c = maybe False (sent <=) (ccRecoveryFrom c)
++ inRecovery sent c = maybe False (sent <) (ccRecoveryFrom c)
+
+why: no growth while application-limited (Section 7.8)
+- | limited = c0
++ | False = c0
+
+why: a packet not in flight grows nothing; one sent before the recovery start grows nothing
+- | not (sentInFlight p) || inRecovery (sentAt p) c = c
++ | not (sentInFlight p) = c
+
+why: slow start adds the acknowledged octets
+- | slowStart c = c { ccWindow = ccWindow c + sentSize p }
++ | slowStart c = c { ccWindow = ccWindow c + ccMds c }
+
+why: congestion avoidance keeps its remainder (B.5's alternative)
+- in c { ccWindow = ccWindow c + m `div` ccWindow c, ccPending = m `mod` ccWindow c }
++ in c { ccWindow = ccWindow c + m `div` ccWindow c, ccPending = 0 }
+
+why: a loss of a packet sent within the recovery period starts no new one (Section 7.3.2)
+- | inRecovery sent c = c
++ | False = c
+
+why: the window halves on a congestion event
+- let half = ccWindow c `div` 2
++ let half = ccWindow c * 3 `div` 4
+
+why: never below the minimum window; the remainder reset
+- in c { ccRecoveryFrom = Just now, ccSsthresh = Just half, ccWindow = max half (minimumWindow (ccMds c)), ccPending = 0 }
++ in c { ccRecoveryFrom = Just now, ccSsthresh = Just half, ccWindow = half, ccPending = 0 }
+
+why: a reduction resets the remainder
+- in c { ccRecoveryFrom = Just now, ccSsthresh = Just half, ccWindow = max half (minimumWindow (ccMds c)), ccPending = 0 }
++ in c { ccRecoveryFrom = Just now, ccSsthresh = Just half, ccWindow = max half (minimumWindow (ccMds c)) }
+
+why: persistent congestion takes the window to the minimum and ends the recovery period (Section 7.6.2)
+- onPersistentCongestion c = c { ccWindow = minimumWindow (ccMds c), ccRecoveryFrom = Nothing, ccPending = 0 }
++ onPersistentCongestion c = c { ccWindow = minimumWindow (ccMds c), ccPending = 0 }
+
+why: held by the burst limit is not application-limited (re-review C2)
+- held = stop `elem` [Window, Pacer, Burst]
++ held = stop `elem` [Window, Pacer]
+
+why: half the window in flight in slow start is fully used
+- | slowStart c = 2 * inFlight >= ccWindow c
++ | slowStart c = 2 * inFlight > ccWindow c
+
+why: three datagrams of room in congestion avoidance is fully used (re-review C1)
+- | otherwise = ccWindow c - inFlight <= 3 * ccMds c
++ | otherwise = ccWindow c - inFlight < 3 * ccMds c
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: the core's application-limited verdict reaches the window
+- limited = applicationLimited (ctxSendStop ctx) before (rCongestion r2')
++ limited = False
+
+why: the verdict on the window the ACK's losses left (B.5 after B.8; Fable's review of 4c-i, C2)
+- limited = applicationLimited (ctxSendStop ctx) before (rCongestion r2')
++ limited = applicationLimited (ctxSendStop ctx) before (rCongestion r)
+
+why: the congestion event is at the newest lost packet in flight (B.8; C10)
+- let cc1 = case [ sentAt p | p <- lost, sentInFlight p ] of
++ let cc1 = case [ sentAt p | p <- lost ] of
+
+why: the newest lost packet, not the oldest
+- ts -> CC.onCongestionEvent now (maximum ts) (rCongestion r)
++ ts -> CC.onCongestionEvent now (minimum ts) (rCongestion r)
+
+why: persistent congestion in the application space only (decided)
+- in if k == ApplicationSpace && persistent ctx lost r
++ in if persistent ctx lost r
+
+why: persistent congestion restarts the RTT estimate (s2n-quic's; Section 5.2's SHOULD)
+- then r { rCongestion = CC.onPersistentCongestion cc1, rFirst = Nothing }
++ then r { rCongestion = CC.onPersistentCongestion cc1 }
+
+why: its ends are ack-eliciting packets sent after the first sample and after confirmation
+- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > first, sentAt p > conf ] of
++ spans first conf run = case [ sentAt p | p <- run, sentAt p > first, sentAt p > conf ] of
+
+why: only packets sent after the first RTT sample count (Section 7.6.2)
+- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > first, sentAt p > conf ] of
++ spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > conf ] of
+
+why: only packets sent after confirmation count (C3)
+- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > first, sentAt p > conf ] of
++ spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > first ] of
+
+why: the span exceeds the duration (C4)
+- ts@(_ : _ : _) -> let Time a = minimum ts; Time b = maximum ts in toInteger b - toInteger a > toInteger period
++ ts@(_ : _ : _) -> let Time a = minimum ts; Time b = maximum ts in toInteger b - toInteger a >= toInteger period
+
+why: kPersistentCongestionThreshold is 3
+- persistentThreshold = 3
++ persistentThreshold = 2
+
+why: the duration's max_ack_delay term
+- Duration period = times persistentThreshold (ptoPeriod (ctxMaxAckDelay ctx) r)
++ Duration period = times persistentThreshold (ptoPeriod (Duration 0) r)
+
+why: any gap breaks a run (quinn's contiguity)
+- consecutive p (q : qs) | sentNumber q == sentNumber p + 1 = let (run, rest) = consecutive q qs in (q : run, rest)
++ consecutive p (q : qs) | sentNumber q > sentNumber p = let (run, rest) = consecutive q qs in (q : run, rest)
+
+why: no persistent congestion before the first sample or confirmation
+- (Just first, Just conf) -> any (spans first conf) (runs (sortOn sentNumber lost))
++ (first', conf') | let first = maybe (Time 0) id first'; conf = maybe (Time 0) id conf', True -> any (spans first conf) (runs (sortOn sentNumber lost))
+
+why: the loss timer's losses are a congestion event too (B.8 from A.9)
+- in (LossFired k lost, sps', setTimer ctx now sps' (onLost ctx now k lost r'))
++ in (LossFired k lost, sps', setTimer ctx now sps' r')
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a whole datagram must fit the window, with the RFC's equality admitted (quinn's rule, S1)
+- windowRoom c = inFlightAll c + maxDatagram <= CC.ccWindow (R.congestion (cRecovery c))
++ windowRoom c = inFlightAll c + maxDatagram < CC.ccWindow (R.congestion (cRecovery c))
+
+why: a probe datagram is not held by the window (Section 7.5)
+- elicitOk = not (null probe) || windowRoom c
++ elicitOk = windowRoom c
+
+why: the window holds ack-eliciting content
+- elicitOk = not (null probe) || windowRoom c
++ elicitOk = True
+
+why: a send held by the window says so: the verdict depends on it
+- | not (windowRoom c) = Window
++ | False = Window
+
+why: the confirmation time is recorded: persistent congestion's gate (C3)
+- modify (\c' -> c' { cState = Confirmed, cConfirmedAt = Just (cNow c'), cTlsFreed = True, cSendDone = True })
++ modify (\c' -> c' { cState = Confirmed, cTlsFreed = True, cSendDone = True })
+
+why: under a hold, no PING after the ACK-only run (C6)
+- probe = (probing && cryptoAllowed) || (elicitOk && lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
++ probe = (probing && cryptoAllowed) || (lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
+
+why: under a hold, HANDSHAKE_DONE waits
+- done = elicitOk && lvl == ApplicationSpace && cSendDone c
++ done = lvl == ApplicationSpace && cSendDone c
+
+why: under a hold, a Probe's PING waits (re-review G2)
+- appPing = elicitOk && not (null (cPing c)) && cryptoAllowed && Just lvl == highestWritable c
++ appPing = not (null (cPing c)) && cryptoAllowed && Just lvl == highestWritable c
+
+why: a test's initial window is used (csInitialWindow)
+- congestionFor st = maybe id (\w cc -> cc { CC.ccWindow = w }) (csInitialWindow st) (CC.newReno maxDatagram)
++ congestionFor _ = CC.newReno maxDatagram
+
+why: a MAX_STREAM_DATA sent raises the limit the peer is judged against
+- S.CarriedMaxStreamData s v -> c { cStreamDataDue = Set.delete s (cStreamDataDue c), cStreams = M.adjust (St.recvAdvertise v) s (cStreams c) }
++ S.CarriedMaxStreamData s v -> c { cStreamDataDue = Set.delete s (cStreamDataDue c) }
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: a stream's data is judged against the limit sent, not one a held packet has yet to carry (M4)
+- | end > rAdvertised r = Left FlowControl
++ | end > rLimit r = Left FlowControl
+
+why: a reset's final size is judged against the limit sent (M4)
+- | size > rAdvertised r = Left FlowControl
++ | size > rLimit r = Left FlowControl
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: under a hold, CRYPTO waits (Fable's review of 4c-i, C3)
+- if cryptoAllowed && elicitOk then cryptoFrames afterFixed crypto0 else (B.empty, [], crypto0)
++ if cryptoAllowed then cryptoFrames afterFixed crypto0 else (B.empty, [], crypto0)
+
+why: under a hold, the key update's PING is not added to an ACK (C6; Fable's review of 4c-i, C3)
+- ping = appPing || (elicitOk && needPing && (isJust ack || done))
++ ping = appPing || (needPing && (isJust ack || done))
+
+why: the window counts every space's bytes in flight (C3)
+- inFlightAll c = sum [ S.bytesInFlight (spaceOf l c) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
++ inFlightAll c = sum [ S.bytesInFlight (spaceOf l c) | l <- [ApplicationSpace] ]
+
+why: a send stopped by the amplification allowance says so (G1)
+- | allowance c < maxDatagram = Allowance
++ | False = Allowance

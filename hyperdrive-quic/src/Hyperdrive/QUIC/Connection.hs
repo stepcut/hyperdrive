@@ -39,6 +39,8 @@ module Hyperdrive.QUIC.Connection
   , connRecovery
   , connSpaces
   , connProbesOwed
+  , connConfirmedAt
+  , connSendStop
   , connCrypto
   , connAllowance
   , connProbeSize
@@ -66,6 +68,8 @@ import Hyperdrive.QUIC.Keys (KeyAction(..), KeyId, Keys, ReadChoice(..))
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), decodePacketNumber, keyPhase, longHeader,
                                packetNumberLengthFor, reservedBitsClear, shortHeader)
+import Hyperdrive.QUIC.Congestion (SendStop(..))
+import qualified Hyperdrive.QUIC.Congestion as CC
 import qualified Hyperdrive.QUIC.Recovery as R
 import Hyperdrive.QUIC.Space (Received(..), Space, SpaceKind(..), Spaces)
 import qualified Hyperdrive.QUIC.Space as S
@@ -114,6 +118,8 @@ data Conn = Conn
   , cPing          :: ![Word64]              -- ^ the numbers of 'Probe's whose PING is owed (again, if lost)
   , cPingsOut      :: !(Set.Set Word64)      -- ^ the numbers of 'Probe's not yet acknowledged (4b-ii)
   , cEarlyResent   :: !Bool                  -- ^ a server's early resend on a duplicate Initial was made (4b-ii)
+  , cConfirmedAt   :: !(Maybe Time)          -- ^ when the handshake was confirmed (4c: persistent congestion's gate)
+  , cSendStop      :: !SendStop              -- ^ why the last send stopped (4c: the application-limited verdict)
   , cNow           :: !Time                  -- ^ the step's time
   , cIdleFrom      :: !Time                  -- ^ when the idle timer last restarted (RFC 9000 Section 10.1)
   , cStarted       :: !Time                  -- ^ the connection's creation: the handshake's deadline counts from it (part 5)
@@ -193,14 +199,14 @@ held (S g) = S $ \c -> let (a, c', o) = g c in ((a, o []), c', id)
 blank :: Role -> ConnSettings -> Time -> PathInfo -> ConnectionId -> ConnectionId -> ConnectionId -> Bool -> ByteString -> Conn
 blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   { cRole = role, cSettings = settings, cState = Handshaking, cPath = path
-  , cSpaces = S.newSpaces, cRecovery = R.newRecovery (csInitialRtt settings), cHandshakeAcked = False
+  , cSpaces = S.newSpaces, cRecovery = R.newRecovery (csInitialRtt settings) (congestionFor settings), cHandshakeAcked = False
   , cProbes = 0, cProbeSpaces = [], cEntropy = B.copy entropy, cAckOnlyRun = 0, cKeys = K.noKeys, cDiscarded = []
   , cOurId = ours, cPeerId = peer, cOriginalDcid = original, cRetryScid = Nothing
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
   , cCrypto = M.fromList [ (l, St.newSend cryptoLimit) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
   , cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
   , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cDoneAcked = False, cGotDone = False, cPing = []
-  , cPingsOut = Set.empty, cEarlyResent = False
+  , cPingsOut = Set.empty, cEarlyResent = False, cConfirmedAt = Nothing, cSendStop = Drained
   , cNow = now, cIdleFrom = now, cStarted = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
   , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0
   , cPreviousUntil = Nothing, cPhaseAcked = Nothing, cLimitClose = False
@@ -914,7 +920,8 @@ lostLifetime c = let Duration d = R.ptoPeriod (peerMaxAckDelay c) (cRecovery c) 
 recoveryContext :: Conn -> R.Context
 recoveryContext c = R.Context
   { R.ctxServer = cRole c == Server
-  , R.ctxConfirmed = cState c == Confirmed
+  , R.ctxConfirmed = cConfirmedAt c
+  , R.ctxSendStop = cSendStop c
   , R.ctxHandshakeKeys = isJust (K.writeKey HandshakeSpace (cKeys c)) && HandshakeSpace `notElem` cDiscarded c
   , R.ctxPeerValidated = cRole c == Server || cHandshakeAcked c || cState c == Confirmed
   , R.ctxMaxAckDelay = peerMaxAckDelay c
@@ -1815,7 +1822,7 @@ recordsAgain lvl ps c0 = foldl' (flip again) c0 [ k | p <- ps, k <- S.sentCarrie
       S.CarriedStopSending sid code | Just r <- M.lookup sid (cStreams c), not (St.recvResetByPeer r), not (St.recvComplete r) ->
         c { cStopDue = M.insert sid code (cStopDue c) }
       S.CarriedMaxData v | v == cFlowAdvertised c -> c { cMaxDataDue = True }
-      S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), isNothing (St.recvFinal r), v == St.recvLimit r ->
+      S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), isNothing (St.recvFinal r), v == St.recvAdvertised r ->
         c { cStreamDataDue = Set.insert sid (cStreamDataDue c) }
       S.CarriedMaxStreams sk n | n == byKind sk (cPeerLimit c) -> c { cStreamsAgain = setKind sk True (cStreamsAgain c) }
       S.CarriedDataBlocked v | v == cSendLimit c, cDataBlockedAt c == Just v -> c { cDataBlockedAt = Nothing }
@@ -1982,7 +1989,7 @@ confirmIfDone :: S ()
 confirmIfDone = do
   c <- get
   when (cRole c == Client && cGotDone c && cState c == Complete) $ do
-    modify (\c' -> c' { cState = Confirmed })
+    modify (\c' -> c' { cState = Confirmed, cConfirmedAt = Just (cNow c') })
     discardLevel HandshakeSpace   -- the client's, at confirmation
 
 ------------------------------------------------------------------------
@@ -2046,7 +2053,7 @@ handshakeDone alpn raw = do
           emit (PeerStreamLimit Bidirectional (tpInitialMaxStreamsBidi tp))
           emit (PeerStreamLimit Unidirectional (tpInitialMaxStreamsUni tp))
           when (cRole c == Server) $ do
-            modify (\c' -> c' { cState = Confirmed, cTlsFreed = True, cSendDone = True })
+            modify (\c' -> c' { cState = Confirmed, cConfirmedAt = Just (cNow c'), cTlsFreed = True, cSendDone = True })
             -- the Handshake ACK of the client's Finished goes with the
             -- keys: HANDSHAKE_DONE says the same (the survey, decided
             -- 2026-12-03)
@@ -2128,7 +2135,7 @@ retry scid token = do
           { cKeys = keys', cPeerId = scid, cRetryScid = Just scid, cToken = token, cRetrySeen = True
           , cSpaces = S.withSpace InitialSpace (S.forgetSent (spaceOf InitialSpace c')) (cSpaces c')
           , cCrypto = M.adjust St.sendRestart InitialSpace (cCrypto c')
-          , cRecovery = R.newRecovery rtt, cProbes = 0, cProbeSpaces = [] }
+          , cRecovery = R.newRecovery rtt (congestionFor (cSettings c')), cProbes = 0, cProbeSpaces = [] }
         modify (pingsAgain initial)
         mapM_ keyAction actions
         emit (InitialKeys scid)
@@ -2155,6 +2162,7 @@ send now = do
   c0 <- get
   let before = M.fromList [ (l, S.nextPacketNumber (spaceOf l c0)) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
   (sent, keyActions) <- held (datagrams before [])
+  modify (\c' -> c' { cSendStop = sendStop c' })
   c <- get
   unless (null sent) $ emit (Transmit (cPath c) sent)
   mapM_ emit keyActions
@@ -2185,6 +2193,48 @@ allowance c
       let limit = csAmplification (cSettings c) * cReceived c
       in maybe limit (min limit) (csFlightCap (cSettings c)) - cSent c
 
+-- | NewReno at the datagram size, with a test's initial window if it
+-- sets one ('csInitialWindow').
+congestionFor :: ConnSettings -> CC.Congestion
+congestionFor st = maybe id (\w cc -> cc { CC.ccWindow = w }) (csInitialWindow st) (CC.newReno maxDatagram)
+
+-- | The bytes in flight across the spaces.
+inFlightAll :: Conn -> Int
+inFlightAll c = sum [ S.bytesInFlight (spaceOf l c) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
+
+-- | Whether the congestion window admits an ack-eliciting datagram: a
+-- whole datagram fits (quinn's rule, with the RFC's equality admitted;
+-- decided by the user, docs/quic-design.md, "Plan: part 4c", C7 and
+-- C11). Only ack-eliciting content is held: a client's ACK-only Initial
+-- is padded and so in flight, and may take the bytes in flight past the
+-- window by its padding.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7
+-- # An endpoint MUST NOT send a packet if it would cause bytes_in_flight
+-- # (see Appendix B.2) to be larger than the congestion window, unless the
+-- # packet is sent on a PTO timer expiration (see Section 6.2) or when
+-- # entering recovery (see Section 7.3.2).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.5
+-- # Probe packets MUST NOT be blocked by the congestion controller.
+windowRoom :: Conn -> Bool
+windowRoom c = inFlightAll c + maxDatagram <= CC.ccWindow (R.congestion (cRecovery c))
+
+-- | Why a send stopped, once it has: something ack-eliciting still owed
+-- and held by the amplification allowance (judged first: the budget is
+-- cut before the window is looked at) or the window; else drained, which
+-- includes flow control and a stream's limit (docs/quic-design.md,
+-- "Plan: part 4c", G3).
+sendStop :: Conn -> SendStop
+sendStop c
+  | not owes = Drained
+  | allowance c < maxDatagram = Allowance
+  | not (windowRoom c) = Window
+  | otherwise = Drained
+  where
+    owes = or [ owesEliciting l c | l <- [InitialSpace, HandshakeSpace, ApplicationSpace]
+                                  , isJust (K.writeKey l (cKeys c)), l `notElem` cDiscarded c ]
+
 -- | Whether an ACK is due now at a level.
 ackDue :: Time -> Conn -> Level -> Bool
 ackDue now c lvl = case S.ackOwed (csAckDelay (cSettings c)) (spaceOf lvl c) of
@@ -2204,7 +2254,11 @@ datagram now before probe = do
       -- allowance cannot take that, only an ACK goes in an Initial
       -- (the survey of step 2, Q1; review C5)
       initialCrypto = budget >= maxDatagram
-  packets <- fill budget initialCrypto [InitialSpace, HandshakeSpace, ApplicationSpace]
+      -- the window admits ack-eliciting content or not, once a
+      -- datagram, its coalesced packets sharing the admission; a probe
+      -- datagram is not held (docs/quic-design.md, "Plan: part 4c")
+      elicitOk = not (null probe) || windowRoom c
+  packets <- fill elicitOk budget initialCrypto [InitialSpace, HandshakeSpace, ApplicationSpace]
   if null packets then pure Nothing else do
     let built = pad (cRole c) packets
         dg = OutDatagram (map finish built)
@@ -2233,15 +2287,15 @@ datagram now before probe = do
       discardLevel InitialSpace
     pure (Just dg)
   where
-    fill _ _ [] = pure []
-    fill room initialCrypto (lvl : rest) = do
+    fill _ _ _ [] = pure []
+    fill ok room initialCrypto (lvl : rest) = do
       when (lvl `elem` probe && (lvl /= InitialSpace || initialCrypto)) (modify (probeContent lvl (M.findWithDefault 0 lvl before)))
       c' <- get
       let reserve = sum [ probeSize c' l | l <- probe, l > lvl, isJust (K.writeKey l (cKeys c')), l `notElem` cDiscarded c' ]
-      p <- packet now lvl (room - reserve) (lvl /= InitialSpace || initialCrypto) (lvl `elem` probe)
+      p <- packet now lvl (room - reserve) (lvl /= InitialSpace || initialCrypto) (lvl `elem` probe) ok
       case p of
-        Nothing -> fill room initialCrypto rest
-        Just b -> (b :) <$> fill (room - builtSize b) initialCrypto rest
+        Nothing -> fill ok room initialCrypto rest
+        Just b -> (b :) <$> fill ok (room - builtSize b) initialCrypto rest
 
 -- | A probe's content (RFC 9002 Section 6.2.4): what is owed that is
 -- ack-eliciting, new data first; else the records of the oldest packet
@@ -2319,8 +2373,8 @@ pad role bs
 -- | One packet at a level, within the room, if the level has keys and
 -- something is owed: an ACK, CRYPTO, a server's HANDSHAKE_DONE; or, for
 -- a probe, always, and ack-eliciting.
-packet :: Time -> Level -> Int -> Bool -> Bool -> S (Maybe Built)
-packet now lvl room cryptoAllowed probing = do
+packet :: Time -> Level -> Int -> Bool -> Bool -> Bool -> S (Maybe Built)
+packet now lvl room cryptoAllowed probing elicitOk = do
   (allowed, needPing) <- if lvl == ApplicationSpace then confidentiality now else pure (True, False)
   c <- get
   -- the number due to be skipped is skipped as this packet is numbered,
@@ -2354,7 +2408,9 @@ packet now lvl room cryptoAllowed probing = do
               -- # In such a case, a receiver could
               -- # send a PING or other small ack-eliciting frame occasionally, such as
               -- # once per round trip, to elicit an ACK from the peer.
-              probe = (probing && cryptoAllowed) || (lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
+              -- held by the window, an ACK alone: neither PING turns it
+              -- ack-eliciting (docs/quic-design.md, "Plan: part 4c", C6)
+              probe = (probing && cryptoAllowed) || (elicitOk && lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
               -- room for frames: the header (its Length takes two
               -- octets) and the tag
               frameRoom = room - B.length (header (pnLen + 2)) - tagLength - (if probe then 1 else 0)
@@ -2362,7 +2418,7 @@ packet now lvl room cryptoAllowed probing = do
                       then S.ackFrame now (fromIntegral (tpAckDelayExponent (csParameters (cSettings c)))) sp
                       else Nothing
               ackBytes = maybe B.empty encodeFrame ack
-              done = lvl == ApplicationSpace && cSendDone c
+              done = elicitOk && lvl == ApplicationSpace && cSendDone c
               doneBytes = if done then encodeFrame F.HandshakeDone else B.empty
               -- a Probe's PING at the highest level with keys; in an
               -- Initial only if it may be padded, as Initial CRYPTO
@@ -2372,21 +2428,21 @@ packet now lvl room cryptoAllowed probing = do
               -- with each ACK: a side that only acknowledges would
               -- otherwise never have one of its packets acknowledged,
               -- and could never update (part 6)
-              appPing = not (null (cPing c)) && cryptoAllowed && Just lvl == highestWritable c
-              ping = appPing || (needPing && (isJust ack || done))
+              appPing = elicitOk && not (null (cPing c)) && cryptoAllowed && Just lvl == highestWritable c
+              ping = appPing || (elicitOk && needPing && (isJust ack || done))
               pingBytes = if ping then encodeFrame F.Ping else B.empty
               -- the control frames owed (step 3)
               control = takeFitting (frameRoom - B.length ackBytes - B.length pingBytes - B.length doneBytes)
-                          (if lvl == ApplicationSpace then controlFrames c else [])
+                          (if elicitOk && lvl == ApplicationSpace then controlFrames c else [])
               controlBytes = B.concat (map snd control)
               sentControl = map fst control
               afterFixed = frameRoom - B.length ackBytes - B.length pingBytes - B.length doneBytes - B.length controlBytes
               crypto0 = M.findWithDefault (St.newSend cryptoLimit) lvl (cCrypto c)
               (cryptoBytes, cryptoCarried, crypto') =
-                if cryptoAllowed then cryptoFrames afterFixed crypto0 else (B.empty, [], crypto0)
+                if cryptoAllowed && elicitOk then cryptoFrames afterFixed crypto0 else (B.empty, [], crypto0)
               -- stream data last, in the room left (part 3b-i)
               (streamBytes, ranges, cStream) =
-                if lvl == ApplicationSpace then streamFrames (afterFixed - B.length cryptoBytes) c else (B.empty, [], c)
+                if elicitOk && lvl == ApplicationSpace then streamFrames (afterFixed - B.length cryptoBytes) c else (B.empty, [], c)
               owedEliciting = done || ping || not (B.null cryptoBytes) || not (B.null controlBytes) || not (null ranges)
               probePing = if probe && not owedEliciting then encodeFrame F.Ping else B.empty
               frames = ackBytes <> pingBytes <> probePing <> doneBytes <> controlBytes <> cryptoBytes <> streamBytes
@@ -2492,7 +2548,7 @@ dataBlocked c =
 settle :: S.Carried -> Conn -> Conn
 settle k c = case k of
   S.CarriedMaxData _ -> c { cMaxDataDue = False, cFlowAdvertised = cFlowLimit c }
-  S.CarriedMaxStreamData s _ -> c { cStreamDataDue = Set.delete s (cStreamDataDue c) }
+  S.CarriedMaxStreamData s v -> c { cStreamDataDue = Set.delete s (cStreamDataDue c), cStreams = M.adjust (St.recvAdvertise v) s (cStreams c) }
   S.CarriedReset s -> c { cResetDue = Set.delete s (cResetDue c) }
   S.CarriedStopSending s _ -> c { cStopDue = M.delete s (cStopDue c) }
   S.CarriedDataBlocked v -> c { cDataBlockedAt = Just v }
@@ -2753,6 +2809,14 @@ connCrypto lvl = M.lookup lvl . cCrypto
 
 connProbesOwed :: Conn -> Int
 connProbesOwed = cProbes
+
+-- | When the handshake was confirmed (persistent congestion's gate).
+connConfirmedAt :: Conn -> Maybe Time
+connConfirmedAt = cConfirmedAt
+
+-- | Why the last send stopped (the application-limited verdict).
+connSendStop :: Conn -> SendStop
+connSendStop = cSendStop
 
 connAllowance :: Conn -> Int
 connAllowance = allowance

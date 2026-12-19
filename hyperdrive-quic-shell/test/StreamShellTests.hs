@@ -299,6 +299,9 @@ asymmetric = ioProperty $ do
       -- the largest end of a stream's STREAM frames before the sender's
       -- first STREAM_DATA_BLOCKED on it
       reachedBefore sid fs = maximum (0 : [ off + fromIntegral (B.length d) | Stream s off d _ <- takeWhile (not . blockedOn sid) fs, s == sid ])
+      firstBlocked sid fs = case [ v | StreamDataBlocked s v <- fs, s == sid ] of
+        v : _ -> v
+        [] -> 0
       blockedOn sid f = case f of
         StreamDataBlocked s _ -> s == sid
         _ -> False
@@ -319,8 +322,14 @@ asymmetric = ioProperty $ do
     , counterexample "the echo's first raises, once half is consumed and one packet's more"
         (counterexample "MAX_STREAM_DATA" (firstAtMost (kib 30 + 1500) (streamRaises 0 raisesB))
          .&&. counterexample "MAX_DATA" (firstAtMost (kib 72 + 1500) (connRaises raisesB)))
+    -- each stream's first STREAM_DATA_BLOCKED at the limit its data
+    -- reached: from part 4c the window can hold the frame at a first
+    -- limit until a raise makes it untrue (stream 4 at 40 KiB, not its
+    -- first 16), so the limit is the frame's own
     , counterexample "each window reached exactly before STREAM_DATA_BLOCKED"
-        ([ reachedBefore sid blockedA | sid <- [0, 4, 2] ] === [kib 16, kib 16, kib 8] .&&. reachedBefore 0 blockedB === kib 20)
+        ([ reachedBefore sid blockedA | sid <- [0, 4, 2] ] === [ firstBlocked sid blockedA | sid <- [0, 4, 2] ]
+         .&&. [ firstBlocked sid blockedA | sid <- [0, 2] ] === [kib 16, kib 8]
+         .&&. reachedBefore 0 blockedB === kib 20)
     , counterexample "the wire check exact on (a)'s records: the server's connection window, bidi_remote and uni, one lower"
         (edge sp { tpInitialMaxData = kib 32 - 1 } cp recsA .&&. edge sp { tpInitialMaxStreamDataBidiRemote = kib 16 - 1 } cp recsA
          .&&. edge sp { tpInitialMaxStreamDataUni = kib 8 - 1 } cp recsA)

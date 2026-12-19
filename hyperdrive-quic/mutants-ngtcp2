@@ -62,8 +62,8 @@ why: a RESET_STREAM's final size below what arrived is FINAL_SIZE_ERROR, in both
 file: src/Hyperdrive/QUIC/Stream.hs
 
 why: a STREAM frame past a final size and the stream's window is FLOW_CONTROL_ERROR, as ngtcp2 checks it (R6)
-- | end > rLimit r = Left FlowControl
-+ | end > rLimit r, rFinal r == Nothing = Left FlowControl
+- | end > rAdvertised r = Left FlowControl
++ | end > rAdvertised r, rFinal r == Nothing = Left FlowControl
 
 file: src/Hyperdrive/QUIC/Connection.hs
 

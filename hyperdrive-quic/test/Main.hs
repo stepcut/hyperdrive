@@ -1,6 +1,7 @@
 module Main (main) where
 
 import ClosingTests (closingTests)
+import CongestionTests (congestionTests)
 import ConnectionTests (connectionTests)
 import FrameTests (frameTests)
 import KeysTests (keysTests)
@@ -18,4 +19,4 @@ main :: IO ()
 main = do
   rfc9000 <- readFile "test/data/rfc9000.txt"
   rfc9001 <- readFile "test/data/rfc9001.txt"
-  defaultMain $ testGroup "hyperdrive-quic" [ varintTests rfc9000, packetTests rfc9000 rfc9001, frameTests rfc9000, transportParametersTests rfc9000, spaceTests, streamTests, keysTests, connectionTests, closingTests, keyUpdateTests, sendTests, recoveryTests ]
+  defaultMain $ testGroup "hyperdrive-quic" [ varintTests rfc9000, packetTests rfc9000 rfc9001, frameTests rfc9000, transportParametersTests rfc9000, spaceTests, streamTests, keysTests, connectionTests, closingTests, keyUpdateTests, sendTests, recoveryTests, congestionTests ]

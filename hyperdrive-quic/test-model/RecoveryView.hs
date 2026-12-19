@@ -14,6 +14,7 @@ module RecoveryView
 
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
+import qualified Hyperdrive.QUIC.Congestion as CC
 import Hyperdrive.QUIC.Recovery (TimerMode(..))
 import qualified Hyperdrive.QUIC.Recovery as R
 import Hyperdrive.QUIC.Space (SpaceKind(..))
@@ -34,6 +35,10 @@ data View = View
   , vInFlight :: Integer
   , vOutstanding :: [[Integer]]                         -- ^ the numbers in flight, neither acknowledged nor lost,
                                                         --   of the spaces not discarded: which were declared lost
+  , vWindow   :: Integer                                -- ^ B.3: congestion_window (part 4c)
+  , vSsthresh :: Maybe Integer
+  , vRecovery :: Maybe Integer                          -- ^ congestion_recovery_start_time
+  , vPending  :: Integer                                -- ^ congestion avoidance's remainder
   } deriving (Eq, Show)
 
 kinds :: [SpaceKind]
@@ -64,8 +69,11 @@ ourView discarded sps r = View
   , vBlocked = R.amplificationBlocked r
   , vInFlight = toInteger (sum [ S.bytesInFlight (S.spaceIn k sps) | k <- kinds ])
   , vOutstanding = [ [ toInteger (S.sentNumber p) | p <- S.sentUpTo maxBound (S.spaceIn k sps), S.sentInFlight p ]
-                   | k <- kinds, k `notElem` discarded ] }
+                   | k <- kinds, k `notElem` discarded ]
+  , vWindow = toInteger (CC.ccWindow cc), vSsthresh = toInteger <$> CC.ccSsthresh cc
+  , vRecovery = time <$> CC.ccRecoveryFrom cc, vPending = toInteger (CC.ccPending cc) }
   where
+    cc = R.congestion r
     modeName m = case m of
       LossMode k -> "loss " ++ show k
       PtoMode k -> "pto " ++ show k
@@ -97,7 +105,9 @@ modelView discarded m = View
   , vBlocked = M.atAmplificationLimit m
   , vInFlight = M.bytes_in_flight m
   , vOutstanding = [ [ M.packet_number p | p <- Map.elems (Map.findWithDefault Map.empty (toSpace k) (M.sent_packets m)), M.in_flight p ]
-                   | k <- kinds, k `notElem` discarded ] }
+                   | k <- kinds, k `notElem` discarded ]
+  , vWindow = M.congestion_window m, vSsthresh = M.ssthresh m
+  , vRecovery = M.congestion_recovery_start_time m, vPending = M.pending m }
   where
     at' mp k = Map.findWithDefault Nothing (toSpace k) mp
     modeName md = case md of

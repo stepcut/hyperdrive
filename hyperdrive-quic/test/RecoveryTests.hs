@@ -10,6 +10,9 @@ import qualified Data.ByteString as B
 import Data.List (nub, sort)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64, Word8)
+import Data.Maybe (isJust, isNothing)
+import Hyperdrive.QUIC.Congestion (SendStop(..))
+import qualified Hyperdrive.QUIC.Congestion as CC
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
@@ -84,6 +87,7 @@ data Event
   | Arrive Int                          -- ^ a datagram of this size: three times as much allowance
   | Skip                                -- ^ the next 1-RTT packet number skipped (4a-ii)
   | RetryIn                             -- ^ a client's Retry: A.4 again, with its round trip (4a-ii)
+  | StopAt SendStop                     -- ^ why the connection's last send stopped: the application-limited verdict (4c)
   deriving (Show)
 
 data World = World
@@ -91,7 +95,8 @@ data World = World
   , wServer     :: Bool
   , wValidated  :: Bool        -- ^ a server's peer address: no amplification limit
   , wAllowance  :: Int
-  , wConfirmed  :: Bool
+  , wConfirmed  :: Maybe Word64  -- ^ when
+  , wStop       :: SendStop
   , wHsKeys     :: Bool
   , wHsAcked    :: Bool
   , wDiscarded  :: [SpaceKind]
@@ -111,13 +116,13 @@ probeFits w k = not (wServer w) || wValidated w || wAllowance w >= (if k == Init
 
 ctx :: World -> R.Context
 ctx w = R.Context
-  { R.ctxServer = wServer w, R.ctxConfirmed = wConfirmed w, R.ctxHandshakeKeys = wHsKeys w
-  , R.ctxPeerValidated = wServer w || wHsAcked w || wConfirmed w
-  , R.ctxMaxAckDelay = Duration maxAckDelay, R.ctxCanProbe = probeFits w }
+  { R.ctxServer = wServer w, R.ctxConfirmed = Time <$> wConfirmed w, R.ctxHandshakeKeys = wHsKeys w
+  , R.ctxPeerValidated = wServer w || wHsAcked w || isJust (wConfirmed w)
+  , R.ctxMaxAckDelay = Duration maxAckDelay, R.ctxCanProbe = probeFits w, R.ctxSendStop = wStop w }
 
 env :: World -> M.Env
 env w = M.Env
-  { M.isServer = wServer w, M.handshakeConfirmed = wConfirmed w, M.hasHandshakeKeys = wHsKeys w
+  { M.isServer = wServer w, M.handshakeConfirmed = toInteger <$> wConfirmed w, M.hasHandshakeKeys = wHsKeys w
   , M.max_ack_delay = toInteger maxAckDelay, M.probeFits = probeFits w . toKind }
 
 now' :: World -> Time
@@ -158,7 +163,7 @@ apply w ev = case ev of
          Left e -> Left ("our ACK failed: " ++ show e)
          Right (ao, sps, r) ->
            let (lost, m) = M.onAckReceived (env w1) (toInteger (wNow w1)) (toSpace k) (toInteger largest)
-                             [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] (toInteger delay) (wModel w1)
+                             [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] (toInteger delay) (limitedFor (wStop w1)) (wModel w1)
                ourLost = sort (map (toInteger . sentNumber) (R.aoLost ao))
            in if ourLost /= sort lost then Left ("lost on the ACK: ours " ++ show ourLost ++ ", the model's " ++ show lost)
               else Right w1 { wSpaces = sps, wRec = r, wModel = m }
@@ -174,7 +179,8 @@ apply w ev = case ev of
     let w1 = w { wSpaces = S.withSpace k (S.newSpace k) (wSpaces w), wDiscarded = k : wDiscarded w }
     in Right w1 { wRec = R.onSpaceDiscarded (ctx w1) (now' w1) k (wSpaces w1) (wRec w1)
                 , wModel = M.onPacketNumberSpaceDiscarded (env w1) (toInteger (wNow w1)) (toSpace k) (wModel w1) }
-  Confirm -> Right w { wConfirmed = True }
+  Confirm -> Right w { wConfirmed = Just (wNow w) }
+  StopAt st -> Right w { wStop = st }
   HandshakeKeys -> Right w { wHsKeys = True }
   Skip -> Right w { wSpaces = S.withSpace ApplicationSpace (S.skipNumber (now' w) (S.spaceIn ApplicationSpace (wSpaces w))) (wSpaces w) }
   -- the round trip from the first Initial, as the model has it, or the
@@ -188,8 +194,8 @@ apply w ev = case ev of
         initial = S.spaceIn InitialSpace (wSpaces w)
     in Right w { wRetried = True
                , wSpaces = S.withSpace InitialSpace (S.forgetSent initial) (wSpaces w)
-               , wRec = R.newRecovery (Duration (fromInteger rtt))
-               , wModel = M.initialize rtt }
+               , wRec = R.newRecovery (Duration (fromInteger rtt)) (CC.newReno mds)
+               , wModel = M.initialize rtt (toInteger mds) }
   Arrive n ->
     let w1 = w { wAllowance = wAllowance w + 3 * n }
         (fired, sps, r) = R.onDatagramReceived (ctx w1) (now' w1) (wSpaces w1) (wRec w1)
@@ -214,12 +220,19 @@ eventLabels w w' ev =
   ++ [ "a loss across a skip" | AckOf ApplicationSpace pns _ <- [ev], s' <- S.skippedNumbers (S.spaceIn ApplicationSpace (wSpaces w))
                               , s' < maximum pns, M.bytes_in_flight (wModel w') < M.bytes_in_flight (wModel w) - acked ]
   ++ [ "a second RTT sample" | Just _ <- [M.first_rtt_sample (wModel w)], M.smoothed_rtt (wModel w') /= M.smoothed_rtt (wModel w) ]
+  ++ [ "the window grew in slow start" | grew, maybe True (M.congestion_window (wModel w) <) (M.ssthresh (wModel w)) ]
+  ++ [ "the window grew in congestion avoidance" | grew, maybe False (M.congestion_window (wModel w) >=) (M.ssthresh (wModel w)) ]
+  ++ [ "a congestion event" | M.congestion_recovery_start_time (wModel w') /= M.congestion_recovery_start_time (wModel w)
+                            , isJust (M.congestion_recovery_start_time (wModel w')) ]
+  ++ [ "persistent congestion" | M.persistents (wModel w') > M.persistents (wModel w) ]
+  ++ [ "an application-limited ACK" | AckOf {} <- [ev], wStop w `elem` [Drained, Allowance] ]
   where
     -- the octets the ACK newly acknowledged, so what else left flight was lost
     acked = case ev of
       AckOf k pns _ -> sum [ toInteger (sentSize p) | p <- S.sentUpTo (maximum pns) (S.spaceIn k (wSpaces w))
                                                      , sentNumber p `elem` pns, sentInFlight p ]
       _ -> 0
+    grew = M.congestion_window (wModel w') > M.congestion_window (wModel w)
     isFire = case ev of
       Fire -> True
       ToTimer -> True
@@ -242,7 +255,7 @@ compareFired w fired mFired = case (fired, mFired) of
     | k == toKind s && sort (map (toInteger . sentNumber) ps) == sort pns -> Right ()
   (ProbeFired ks, M.Probed s)
     | toKind s `elem` ks
-    , ks == [ k | k <- kinds, S.elicitingInFlight (S.spaceIn k (wSpaces w)) > 0, k /= ApplicationSpace || wConfirmed w ] -> Right ()
+    , ks == [ k | k <- kinds, S.elicitingInFlight (S.spaceIn k (wSpaces w)) > 0, k /= ApplicationSpace || isJust (wConfirmed w) ] -> Right ()
   (AntiDeadlockFired k, M.AntiDeadlock s) | k == toKind s -> Right ()
   _ -> Left ("fired: ours " ++ show fired ++ ", the model's " ++ show mFired)
 
@@ -252,9 +265,12 @@ genEvent w = frequency $
   [ (6, genSend) | not (null open) ]
   ++ [ (5, genAck) | not (null sentIn) ]
   ++ [ (3, Wait <$> elements [0, 100000, 1000000, 5000000, 20000000, 100000000]) ]
+  -- long silences, so persistent congestion is reached (4c)
+  ++ [ (1, Wait <$> elements [500000000, 2000000000]) ]
+  ++ [ (1, StopAt <$> elements [Drained, Window, Pacer, Allowance]) ]
   ++ [ (2, pure Fire), (3, pure ToTimer) ]
   ++ [ (1, DropSpace <$> elements ds) | let ds = [ k | k <- [InitialSpace, HandshakeSpace], k `elem` open ], not (null ds) ]
-  ++ [ (1, pure Confirm) | not (wConfirmed w) ]
+  ++ [ (1, pure Confirm) | isNothing (wConfirmed w) ]
   ++ [ (1, pure HandshakeKeys) | not (wHsKeys w) ]
   ++ [ (2, Arrive <$> elements [50, 400, 1200]) ]
   ++ [ (1, pure Skip) | ApplicationSpace `elem` open ]
@@ -289,9 +305,19 @@ genWorld = do
   validated <- arbitrary
   initial <- elements [1000000, 10000000, 333000000]
   let start = 1000000000
-  pure World { wNow = start, wServer = server, wValidated = validated, wAllowance = 3600, wConfirmed = False
+  pure World { wNow = start, wServer = server, wValidated = validated, wAllowance = 3600, wConfirmed = Nothing, wStop = Drained
              , wHsKeys = False, wHsAcked = False, wDiscarded = [], wRetried = False, wSpaces = S.newSpaces
-             , wRec = R.newRecovery (Duration initial), wModel = M.initialize (toInteger initial) }
+             , wRec = R.newRecovery (Duration initial) (CC.newReno mds), wModel = M.initialize (toInteger initial) (toInteger mds) }
+
+-- | The core's application-limited predicate for the model, on the stop
+-- reason and the model's own bytes in flight, window and ssthresh.
+limitedFor :: SendStop -> Integer -> Integer -> Maybe Integer -> Bool
+limitedFor st b w ss = R.applicationLimited st (fromInteger b)
+  (CC.NewReno { CC.ccWindow = fromInteger w, CC.ccSsthresh = fromInteger <$> ss, CC.ccRecoveryFrom = Nothing, CC.ccMds = mds, CC.ccPending = 0 })
+
+-- | The datagram size the window is reckoned in.
+mds :: Int
+mds = 1200
 
 -- | Each scenario must reach what it is for: every kind of firing, and
 -- losses on an ACK, a second RTT sample, a server held by the limit.
@@ -312,7 +338,9 @@ prop_model = checkCoverage $ forAllBlind genWorld $ \w0 -> forAll (choose (1, 12
           | otherwise -> go (n - 1) w' past' (seen ++ eventLabels w w' ev)
     covering seen p = foldr (\(pct, l) -> cover pct (l `elem` seen) l) p
       [ (20, "lost on an ACK"), (10, "lost on the timer"), (20, "a PTO probe"), (5, "an anti-deadlock probe")
-      , (5, "a server held by the limit"), (20, "a second RTT sample"), (5, "a Retry"), (5, "a loss across a skip") ]
+      , (5, "a server held by the limit"), (20, "a second RTT sample"), (5, "a Retry"), (5, "a loss across a skip")
+      , (20, "the window grew in slow start"), (2, "the window grew in congestion avoidance"), (10, "a congestion event")
+      , (1, "persistent congestion"), (10, "an application-limited ACK") ]
 
 ------------------------------------------------------------------------
 -- The connection

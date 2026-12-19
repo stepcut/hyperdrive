@@ -38,6 +38,7 @@ library
                     Hyperdrive.QUIC.Keys
                     Hyperdrive.QUIC.Packet
                     Hyperdrive.QUIC.Recovery
+                    Hyperdrive.QUIC.Congestion
                     Hyperdrive.QUIC.Space
                     Hyperdrive.QUIC.Stream
                     Hyperdrive.QUIC.Time
@@ -69,6 +70,7 @@ test-suite hyperdrive-quic-tests
   hs-source-dirs:   test
   main-is:          Main.hs
   other-modules:    ClosingTests
+                    CongestionTests
                     ConnectionTests
                     FrameTests
                     KeysTests
