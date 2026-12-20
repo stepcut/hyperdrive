@@ -10806,3 +10806,263 @@ one place:
 - 4c-iii: the 20,000 tier itself (24 MB in flight).
 
 After: core 385, 3 more mutants, all caught.
+
+### Plan: part 4d, the lossy link (2026-12-19; revised after Fable's review)
+
+The step 4 plan's "4d." above (decided by the user on 2026-12-16,
+decision 12: neqo's ranges with picoquic's bursts of up to 3, a bound on
+simulated completion time, fixed seeds on every push and random seeds
+weekly, each printed for replay; the re-review's decision 5, the bound)
+is the brief. Fable reviewed the first draft
+(`~/src/quic-survey/fable-step4d-plan-review.md`: one error, six
+concerns, twelve gaps, five suggestions; its second short check of
+4d-ii's text, `fable-step4d-plan-rereview2.md`, is taken too, marked
+"second check"); this revision takes all of it,
+with two decisions by the user (2026-12-19): picoquic's time-limited
+bursts (C3), and a completion bound with a throughput term (C4). Fable's
+re-review (`fable-step4d-plan-rereview.md`) is taken too, marked
+"re-review", with a third decision by the user: the bound tightened
+(re-review C3). It is built in five commits that each build and pass.
+
+#### 4d-i: the event queue, no behaviour change
+
+Today `lQueue :: Seq (End, ByteString)` (internal to `Harness`: no test
+reads it; its surface is `deliverNext` and the `held`/`queued` helpers,
+S2) holds what is in flight, `lDeadlines` each side's timer; `flushWith`
+delivers the whole queue in `fOrder`'s order, with `fDup`, `fLate` and
+`fDrop` by a count, and fires the earlier deadline only on an empty
+queue, the clock moving to it (`max`, never back).
+
+- **The queue** becomes `Map (Time, Word64) (End, ByteString)`, each
+  datagram at its delivery time, a sequence number keeping insertion
+  order among equal times; `record` queues at `now + delay`, the delay
+  0 on the default link.
+- **The rule for what is due (E1 b):** every event at or before `now` is
+  due now; among them deliveries first, in insertion order, then late
+  copies (`fLate`'s, as today, before any deadline: re-review C1), then
+  deadlines in time order; the clock never moves backwards. On a
+  delayed link the Map's key is the order. When nothing
+  is due, the clock moves to the earliest future event. At delay 0 this
+  is today's order exactly, including a test that advances the clock
+  past a deadline and then delivers (`dueOnArrival`, `heldInitial`,
+  `serverUnanswered`, the key-update tests): the deliveries go before
+  the stale deadline, as now.
+- **Batches:** the deliveries due now are taken as one batch and ordered
+  by `fOrder`; what they send is queued at now (delay 0) and forms the
+  next batch; `reordered`'s `reverseEach 64` keeps its meaning.
+- **The counter (E1 a):** one counter over deliveries, late copies
+  delivered when nothing is due, and timers fired, as today, so
+  `fDrop`/`fDup`'s "nth" keeps its numbering (`handshakeLosses` and
+  `transferLosses` are pinned to it): a dropped delivery advances it,
+  and a late copy delivered inside a batch is not counted (second
+  check, G5). On a faulted link (4d-ii)
+  `fOrder` is the identity and `fDup`, `fDrop`, `fLate` are off: the
+  faults do their work (re-review G5).
+- **Proof, beyond "every test passes":** a one-off comparison, run
+  before and after and recorded in the as-built, of the delivered
+  `(End, length)` sequence and each record's `(rFrom, rEntry, level,
+  packet number)` for `reorderedTransfer`, `transferLosses`,
+  `handshakeLosses`, `reordered`, and two that advance the clock past a
+  deadline and then deliver, `dueOnArrival` and a key-update test
+  (re-review G1) (lengths, not bytes: ECDSA signatures vary in length,
+  G6).
+
+#### 4d-ii: the faults, seeded, the properties
+
+**The fault model** (`LinkFaults`, per direction), its stages in order
+(G3): the MTU first (second check, G1); loss; the bandwidth queue and
+serialisation; delay plus jitter
+(jitter after the queue is what reorders); duplication last (a
+byte-identical copy at its own jitter); and an MTU, default none, a
+larger datagram dropped and counted (G11, for 4e).
+- **Loss in bursts (C3, decided: picoquic's, time-limited):** the
+  loss rate p is the fraction of datagrams lost (neqo's and Mathis's
+  meaning): a burst starts with probability `q = p / (2 - p)`, which with
+  a mean burst length of 2 makes the lost fraction exactly p (re-review
+  E1; `p / 2` gave `p / (1 + p / 2)`, Fable's second check, C2), and the
+  state is per direction. The burst's clock is the send time (loss
+  comes before the queue), its time limit the count times 1,200 octets'
+  serialisation time (second check, G2). A loss
+  starts a burst of 1 to 3 datagrams (the uniform draw is ours;
+  picoquic's is a configured length, S1), which ends after its count or
+  after that many datagrams' serialisation time at the link's rate
+  (1 ms on a link without a rate), whichever is first, so a burst
+  cannot span a PTO and eat consecutive probes. A fixed loss pattern
+  (`LossPattern [Bool]`, picoquic's mask, S1) for the pinned cases.
+- **The bandwidth queue (G3):** with a rate, a datagram departs at
+  `max now previous + size / rate`; it is dropped if the octets queued
+  and not yet departed would exceed the queue, `max (q x BDP) (16 x
+  1200)`, with `BDP = rate x 2 x delay` and q = 4, or 1 at the lossy
+  points (re-review C3, decided). Without a rate there is no queue
+  (re-review G3); the burst's time limit is then 1 ms for the whole
+  burst (re-review G4).
+- **Ranges** (neqo's 1% and 10% loss, 0 to 50 ms delay, 0 to 10 ms
+  jitter, its DSL tail-drop links; 5% and duplication are ours, S1).
+  Jitter is paired with the 10 Mbit/s rate at the interior points;
+  unlimited rate with jitter reorders whole bursts far past the packet
+  threshold, so that corner is liveness-only, without a tight bound
+  (G4).
+
+**The grid as data (S3, open question 2):** a list of points, each
+with its faults, its bound's k, m, n and its fixed seeds, about 12
+points x 3 scenarios x 3 seeds, sized from one measured run to about
+30 s of the shell suite; the weekly job runs random seeds over it.
+
+**Randomness (open question 1):** a `QCGen` held in the link, split per
+draw, each distribution `unGen` at a fixed size, never one `QCGen` for
+two draws; the harness is single-threaded, so draw order is the code's.
+A seed's meaning shifts when the core sends a different number of
+datagrams; that is inherent. **Replay:** failures print
+`scenario/point/seed`, accepted by `HYPERDRIVE_LINK_SEED` (G7).
+**Determinism (G6):** the lossy scenarios use the `rsa` certificate
+(fixed-length RSA-PSS signatures; ECDSA's DER lengths vary by a few
+octets and would shift the draws; `rsa`'s flight is under 3600, so it
+is not the amplification case, which uses `rsa5-4096`), and a test runs one seed twice and
+compares the delivered sequences. **Random seeds weekly (G8):** the nix
+sandbox passes no environment, so `ci.yml`'s scheduled job gains a
+`nix develop -c cabal test hyperdrive-quic-shell-tests` step with
+`HYPERDRIVE_LINK_RANDOM` set, run `if: success() || failure()` so the
+mutation step's result does not skip it; a failing seed's counterexample is its
+replay.
+
+**Initial RTT per scenario (G5):** the harness's 10 ms gives spurious
+Initial probes on a 50 ms link before the server's flight arrives; the
+lossy scenarios use `RTT_initial = max 10 ms (2 x 2 x (delay +
+jitter))`, twice the base round trip (the interop driver's reason for
+100 ms). It is a `Setup` field threaded to both shells' settings and to
+the oracle's feed (`observed` builds the feed from `testSettings`'s
+10 ms today, which would differ at the first Timeout: re-review C2).
+Simulated time is free on the event queue.
+
+**Completion (C1):** a stop predicate, `fStop :: Link -> IO Bool`
+(the interop driver's `stop`), at both sides: `connState == Confirmed`,
+`connHeld == (0, 0)` (nothing held), `connSendStop == Drained`, no
+bytes in flight in any space, and the app's every stream arrived and
+freed (re-review C4: `Drained` alone includes flow-control blocking).
+The accessors are there (`connOf`, `connState`, `connHeld`,
+`connSendStop`, `connSpace` with `S.bytesInFlight`; the harness imports
+`SendStop(..)` for `Drained`: second check, G6). It cannot hold early:
+in flight 0 needs the peer's ACK, a loss leaves
+the sender owing, and HANDSHAKE_DONE is in flight from the step that
+confirms. `shutdown` after a lossy run clears the faults first. The completion time is the clock
+when it first holds. The idle timeout and handshake deadline stay off in
+these runs and are checked numerically: completion under 30 s, the
+handshake confirmed under 10 s (the production values); one scenario
+with the timers on shows they fire only when they should. `fUntil`, a
+simulated-time limit, is the bound itself; `fBound` is effectively
+infinite on a delayed link, where pacing's wake-ups are Timeouts (G9).
+
+**The bound (C2, C4, decided: a throughput term; tightened, re-review
+C3, decided):** computed before the run from the link,
+`k x max (T_lossless, T_mathis) + m x PTO_max`, where
+`RTT_base = 2 x (delay + jitter)`,
+`RTT_max = 2 x (delay + jitter + queue / rate)`,
+`PTO_max = (3 x max RTT_max RTT_initial + 25 ms) x 2^n` (before the
+first sample the PTO is three initial RTTs: re-review C2),
+`T_mathis = bytes x RTT_base x sqrt p / (1.22 x 1200)`, `bytes` the
+larger direction's octets at the scenario's maximum stream sizes (second
+check, C1: both directions of the echo would give 41 s at the loosest
+point, over the cap) (NewReno's
+throughput at loss p, on the base round trip: when loss dominates the
+queue stays short), `T_lossless` the same scenario run first in the
+test on the lossless twin of the point, itself bounded by the 30 s cap
+and the twin's own `m x PTO_max` (re-review G2; second check, G3).
+k = 2, m = 2, n = 1, 2, 3 at 1%, 5%, 10%, with the 1-BDP queue at the
+lossy points; at the loosest point (10 Mbit/s, 50 ms, 10 ms jitter, 10%)
+that is about 28 s, under the 30 s production cap, so the bound still
+checks something there (Fable's figures: 184 s as first decided). The
+run's limit `fUntil` is `min bound 30 s`; the liveness-only corner's is
+the cap alone (re-review G7). The constants are measured on the fixed
+seeds and recorded per point. At delay 0 and jitter 0 the Mathis term
+is 0 and the PTO term is the bound, `m x 2^n` PTOs of one round trip
+each (about 30 at 10%): loss there costs PTOs, not round trips (second
+check, G4).
+
+**Properties, each run:** every stream's octets arrive exactly once and
+in order; the harness's checks (the wire check, the amplification
+limit, the oracle after every step, every packet read back); completion
+within the bound and the two production limits.
+
+**The link's own tests (G2):** all faults 0 gives the default link's
+trace; the lost fraction over 10^4 datagrams sent densely (back to back
+at the link's rate, so the time limit does not cut bursts short) within
+p +- 1%; bursts never
+over 3 nor past their time; jitter within its range; the queue's
+spacing and its drops; a duplicate byte-identical; the MTU's drops.
+**Mutants the properties must catch (G2)**, each failing at some grid
+point on the fixed seeds: lost stream ranges not resent, no PTO
+backoff, an infinite packet threshold, the window never halved.
+
+**Scenarios:** an echo transfer (the client's four streams of 30 to 60
+KiB), a handshake alone, bidirectional streams.
+
+#### 4d-iii: the handshake cases, 4c's owed tests, 3d-i's eight
+
+- **Handshake cases (C5):** each first flight lost (the client's
+  Initial; the server's whole first flight); the client's ACK lost while
+  the server is held by the amplification limit, with the `rsa5-4096`
+  certificate (`threeTimes` shows that flight held; with `ec` the
+  server is never held), asserting the server's model at the limit with
+  no timer (A.6) until the client's anti-deadlock probe lands; the
+  server on its timers alone, asserting its probes bounded by the
+  allowance, none past it, then completion when the client's datagrams
+  get through; and a Retry with the client's post-Retry Initial lost,
+  the token sent again with the probe.
+- **4c's owed tests (G1):** the burst limit beside a shell with the
+  peer's ACK held back, and window regrowth after a loss, on a delayed
+  link; the PING after 19 ACK-only packets once a hold lifts and a probe
+  past the window still held by the allowance, as core tests. The
+  20,000 tier stays owed: it needs 24 MB in flight and about 100 MB of
+  the harness's records (G12).
+- **3d-i's eight stream tests (S4, open question 4):** the lossless
+  originals stay unchanged; each gains a lossy variant on fixed seeds
+  asserting only what loss cannot change (the echoes exact, every stream
+  ended and freed, `linkOk`), the counts dropped. The wire check keeps
+  reading what each side sent: its rules are the sender's obligations
+  (no frame past a limit, no STREAM after RESET_STREAM, a final size
+  unchanged), which retransmission does not break.
+
+#### 4d-iv: aioquic's drops
+
+The driver drops chosen datagrams, seeded, each way (G10).
+- **Incoming,** in `received` after `readBack` and before `receive`,
+  recorded apart with its packets: only 1-RTT datagrams once confirmed,
+  and only before the application is done; the witness is that the
+  numbers missing from what was delivered (`theirMissing` run over the
+  datagrams not dropped, compared as sets: a dropped datagram's own
+  record would otherwise fill its gap, re-review G6) equal the dropped
+  datagrams' packets, and aioquic's `packets-lost` is at least the
+  ack-eliciting ones among them.
+- **Outgoing,** in `entryPoint` at `sendTo`, the record kept as sent.
+  The "done" predicate becomes nothing owed (in flight 0, `Drained`,
+  nothing held, streams freed), not every number acknowledged, with the
+  stronger witness that each dropped packet's STREAM ranges and limit
+  frames appear in a later acknowledged packet.
+- **The runs with drops** change their loss witness from "fails as
+  loss" to "loss recovered, nothing stalled"; the others keep failing on
+  any loss.
+- **The ACK Delay check** (3.4's G4), both halves without the qlog for
+  ours: each of our ACKs' delay at most the time from the arrival of
+  its largest to its send, plus the longest turn; aioquic's qlog
+  `ack_delay` equal to our decode of its field with its
+  ack_delay_exponent, and at most the gap between our send of the
+  largest and the ACK's arrival.
+
+#### 4d-v: ngtcp2's timerless case
+
+In `StreamDiff` (C6: `ConnDiff` is the key-update differential), a new
+event `AckAllBut [i]`, by position in each side's sent list, not by
+packet number (ngtcp2 skips numbers, and each side's ACK is built from
+its own sent list: re-review C5): one packet unacknowledged and at
+least three later ones acknowledged (RFC 9002 A.10: `largest_acked >=
+pn + 3`), so each side declares it lost and its next packet carries the
+lost frames (a STREAM range, MAX_STREAM_DATA at the newest limit,
+RESET_STREAM; HANDSHAKE_DONE at position 0 on both); a fixed scenario
+with at least three ack-eliciting echo packets before the first ACK,
+and a second ACK of everything to acknowledge the retransmission. No `Wait` in the scenario, so neither
+side's time threshold or PTO fires. Expected differences: probe content,
+ngtcp2's lost-record lifetime, its skips, its frame order.
+
+**Memory (G12):** a 240 KB echo at 10% loss keeps a few MB of records;
+the figures go in the as-built.
+
