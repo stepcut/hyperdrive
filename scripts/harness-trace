@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Record or compare the QUIC shell harness's traces: each delivery (to
+# whom, how long) and each record's sender, entry and packets (level,
+# number), for six tests that pin the link's order (step 4, part 4d-i):
+# a reordered transfer, a transfer with every fifth datagram lost, the
+# handshake with each of its first 12 datagrams lost, reordering and
+# duplication, a timer due as a datagram arrives, and a key update.
+#
+#   scripts/harness-trace record DIR     write DIR/<test> for each test
+#   scripts/harness-trace compare A B    compare two recordings
+#
+# Record on the commit before a change to the harness, record again
+# after, compare. Datagram lengths are masked in the comparison: the
+# server's ECDSA signature varies by an octet from run to run, so two
+# runs of the same code differ there; the order and every packet number
+# must not. Run inside the dev shell (nix develop -c scripts/harness-trace ...).
+set -eu
+cd "$(dirname "$0")/.."
+
+tests='a transfer reordered 64 deep:reorderedTransfer
+every fifth datagram lost:transferLosses
+first 12 datagrams lost:handshakeLosses
+reordered and duplicated:reordered
+the client'"'"'s PTO due as the server'"'"'s flight arrives:dueOnArrival
+the server starts updates:updates'
+
+case "${1:-}" in
+  record)
+    dir=${2:?usage: harness-trace record DIR}
+    mkdir -p "$dir"
+    while IFS= read -r t; do
+      pat=${t%%:*}; name=${t##*:}
+      rm -f "$dir/$name"
+      HYPERDRIVE_TRACE="$(cd "$dir" && pwd)/$name" \
+        cabal test hyperdrive-quic-shell:tests --test-options="-p \"/$pat/\"" 2>&1 \
+        | grep -E 'tests passed|failed' | sed "s/^/$name: /"
+      [ -s "$dir/$name" ] || { echo "$name: nothing recorded (did the test's name change?)"; exit 1; }
+    done <<< "$tests"
+    ;;
+  compare)
+    a=${2:?usage: harness-trace compare A B}; b=${3:?usage: harness-trace compare A B}
+    status=0
+    mask='s/^(\(The[A-Za-z]*\),[0-9]*)$/(\1,LEN)/'
+    while IFS= read -r t; do
+      name=${t##*:}
+      if [ ! -s "$a/$name" ] || [ ! -s "$b/$name" ]; then echo "$name: MISSING from $a or $b"; status=1
+      elif cmp -s "$a/$name" "$b/$name"; then echo "$name: byte-identical"
+      elif cmp -s <(sed "$mask" "$a/$name") <(sed "$mask" "$b/$name"); then echo "$name: the same but for datagram lengths"
+      else echo "$name: DIFFERENT"; status=1; fi
+    done <<< "$tests"
+    exit $status
+    ;;
+  *) sed -n '2,18p' "$0"; exit 2 ;;
+esac

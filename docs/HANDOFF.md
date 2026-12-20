@@ -99,14 +99,32 @@ build (`fable-step4c-i-review.md`). **Part 4c-ii is built**
 window's room) and, with pacing off or under 1 ms, a burst a step;
 `csPacing`; Fable reviewed it (`fable-step4c-ii-review.md`). **Part
 4c-iii is built** (2026-12-19): the count backstop at 20,000 packets in
-flight, `csRecordCap` for tests. Part 4c is complete. Next is 4d (the
-harness's lossy link on an event queue).
+flight, `csRecordCap` for tests. Part 4c is complete; its owed tests
+are listed in one place under "Part 4c is complete" in the design note.
+**Part 4d is planned** (2118179: reviewed, re-reviewed and checked a
+third time by Fable; the user decided picoquic's time-limited loss
+bursts and a completion bound with a throughput term, then its
+tightening) **and 4d-i built** (2026-12-19, d5d4922): the harness's
+event queue, with no behaviour change, proved by
+`scripts/harness-trace` (six tests' delivery and packet-number traces
+byte-identical before and after). Next is 4d-ii: the seeded faults,
+the grid of points, completion by a stop predicate within the bound.
+Then 4d-iii (handshake cases, 4c's owed tests, 3d-i's eight tests on
+the lossy link), 4d-iv (aioquic's drops), 4d-v (ngtcp2's timerless
+case).
+
+**Owed, to run when the sources are quiet:** the full core mutation
+run (`--only Connection.hs --only Space.hs`, about two to three hours at
+`-j 3`; the last was after 4b-i). Every part since has run its own new
+and re-anchored mutants, all caught.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 4: loss recovery,** as planned, in parts committed one by
    one: 4a-i, 4a-ii, 4a-iii, 4b-i, 4b-ii and 4c (done; NewReno,
-   pacing, the count backstop, `rAdvertised`), 4d (the
-   harness's lossy link on an event queue), 4e (path MTU's core half).
+   pacing, the count backstop, `rAdvertised`), 4d-i (done, the event
+   queue), 4d-ii to 4d-v (the lossy link: faults, handshake cases and
+   3d-i's tests on it, aioquic's drops, ngtcp2's timerless case), 4e
+   (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner, step 7
    HTTP/3 and QPACK (with the 3d audit's step 7 list: M4,
@@ -375,6 +393,15 @@ Open:
   scenario, not only the failing step, or it cannot be replayed.
 - A difference explained by belief is not explained: replay it before
   dropping a matcher (the 3d audit's "seen once", which was known 4).
+- Changing the QUIC shell harness's link (`Harness.hs`'s queue or
+  `flushWith`): `nix develop -c scripts/harness-trace record A` on the
+  commit before, `record B` after, `compare A B`. Datagram lengths are
+  masked (the server's ECDSA signature varies by an octet a run); the
+  order and every packet number must match. The hook is
+  `HYPERDRIVE_TRACE`, inert when unset.
+- Fable's reviews of the step 4 parts are in `~/src/quic-survey/`
+  (`fable-step4*-review.md`, `-rereview.md`), the C3 survey of the early
+  resend in `notes/step4b-ii-early-resend-survey.md`.
 - The intermittent hang of hyperdrive-tls-tests (threads
   `BlockedOnBlackHole`) was a GHC 9.10 RTS bug; it does not happen on
   9.14.1, which the project uses since 271d0a7.
@@ -402,7 +429,9 @@ Open:
   (`TLS=1` for TLS); `nix develop .#tlsfuzzer -c scripts/tlsfuzzer`;
   `scripts/differential-llhttp`, `scripts/differential-nghttp2`,
   `scripts/differential-ngtcp2`, `scripts/differential-http1`;
-  `scripts/interop-aioquic [--mutants]`. `*_SURVEY=N` in front of a
+  `scripts/interop-aioquic [--mutants]`; `scripts/harness-trace
+  record DIR` / `compare A B` (the QUIC shell harness's order, before
+  and after a change to it). `*_SURVEY=N` in front of a
   differential lists every kind of difference (the stream survey runs
   N/10 scenarios); `NGTCP2_STREAM_SCENARIO='Scenario {...}'
   scripts/differential-ngtcp2` replays one stream scenario step by

@@ -11079,9 +11079,10 @@ next delivery; never backwards. One counter numbers deliveries, late
 copies and timers, as before. `deliverNext` takes the earliest and moves
 the clock to it; `held` and `queued` read the whole queue, as before.
 
-**The proof beyond the suites passing** (the plan's E1): a temporary
-trace hook (in `linkProblems` and `shutdown`, behind an environment
-variable, removed before the commit) wrote each delivery `(End,
+**The proof beyond the suites passing** (the plan's E1): a trace hook
+(in `linkProblems` and `shutdown`, behind `HYPERDRIVE_TRACE`, inert when
+unset; kept since, with `scripts/harness-trace` to record and compare)
+wrote each delivery `(End,
 length)` and each record's `(rFrom, rEntry, [(level, packet number)])`
 for `reorderedTransfer`, `transferLosses`, `handshakeLosses`,
 `reordered`, `dueOnArrival` and the key-update test `updates`, before

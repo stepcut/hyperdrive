@@ -90,6 +90,7 @@ import Data.IORef
 import Data.List (partition, sortOn)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
+import System.Environment (lookupEnv)
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Word (Word64, Word8)
 import qualified Data.ByteString.Unsafe as BU
@@ -665,6 +666,7 @@ outputsOf l e = (\os -> concat (reverse [ o | (e', o) <- os, e' == e ])) <$> rea
 -- | The invariants, on everything sent so far.
 linkProblems :: Link -> IO [String]
 linkProblems l = do
+  traceDump l
   recs <- records l
   found <- reverse <$> readIORef (lProblems l)
   discards <- readIORef (lDiscards l)
@@ -840,6 +842,7 @@ data W = W
 -- still held at the end is a problem (space-leak review L-6).
 shutdown :: Link -> IO (Maybe Bool, (Int, Int))
 shutdown l = do
+  traceDump l
   wiped <- wipedAtFree (lServer l)
   modifyIORef (lNow l) (`later` 1)
   inputAt l TheServer (Shutdown 0 B.empty)
@@ -893,3 +896,16 @@ sealWith keys op = do
     r <- sealPacket keys buf 2048 op
     maybe (fail "not sealed") (\n -> B.packCStringLen (castPtr buf, n)) r
 
+-- | With HYPERDRIVE_TRACE set to a file, the link's deliveries (to whom,
+-- how long) and each record's sender, entry and packets (level, number)
+-- are appended to it, at 'linkProblems' and 'shutdown': for
+-- scripts/harness-trace, which compares a change to the harness against
+-- the order it had (step 4, part 4d-i). Unset, nothing.
+traceDump :: Link -> IO ()
+traceDump l = lookupEnv "HYPERDRIVE_TRACE" >>= \out -> case out of
+  Nothing -> pure ()
+  Just f -> do
+    ds <- delivered l
+    rs <- records l
+    appendFile f (unlines (["== delivered"] ++ [ show (e, B.length d) | (e, d) <- ds ]
+                           ++ ["== records"] ++ [ show (rFrom r, rEntry r, [ (pkLevel p, pkNumber p) | p <- rPkts r ]) | r <- rs ]))
