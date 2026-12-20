@@ -11066,3 +11066,33 @@ ngtcp2's lost-record lifetime, its skips, its frame order.
 **Memory (G12):** a 240 KB echo at 10% loss keeps a few MB of records;
 the figures go in the as-built.
 
+### As built: part 4d-i, the event queue (2026-12-19)
+
+`lQueue` is a `Map (Time, Word64) (End, ByteString)`, each datagram at
+its delivery time with a sequence number (`lSeq`) keeping the order
+queued among equal times; `record` queues each datagram at the clock
+(`enqueue`; a delay comes with 4d-ii). `flushWith`: the deliveries due
+(at or before the clock) as one batch in `fOrder`'s order, then late
+copies, then the earliest deadline if it is before the next delivery
+(a delivery first at a tie); with nothing due, the clock moves to the
+next delivery; never backwards. One counter numbers deliveries, late
+copies and timers, as before. `deliverNext` takes the earliest and moves
+the clock to it; `held` and `queued` read the whole queue, as before.
+
+**The proof beyond the suites passing** (the plan's E1): a temporary
+trace hook (in `linkProblems` and `shutdown`, behind an environment
+variable, removed before the commit) wrote each delivery `(End,
+length)` and each record's `(rFrom, rEntry, [(level, packet number)])`
+for `reorderedTransfer`, `transferLosses`, `handshakeLosses`,
+`reordered`, `dueOnArrival` and the key-update test `updates`, before
+and after. Before the change, two runs of `handshakeLosses` differed
+only in two datagrams' lengths by one octet (the server's ECDSA
+signature, as the plan's G6 said), so the comparison masked lengths;
+in the event all six traces were byte-identical before and after.
+
+At a delay of 0 no datagram is ever queued in the future, so the new
+branches (a deadline before the next delivery, the clock moving to a
+delivery) are not yet reached: 4d-ii's faults reach them, and their
+mutants come with it.
+
+**Suites:** shell 55, interop 23; nothing else touches the harness.

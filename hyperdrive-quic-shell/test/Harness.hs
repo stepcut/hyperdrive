@@ -84,8 +84,6 @@ module Harness
 
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.Bits (shiftR, testBit, xor)
-import Data.Foldable (toList)
-import qualified Data.Sequence as Seq
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.IORef
@@ -288,7 +286,10 @@ data Link = Link
   { lServer    :: Shell
   , lClient    :: Shell
   , lNow       :: IORef Time
-  , lQueue     :: IORef (Seq.Seq (End, ByteString))  -- ^ in flight, oldest first, by destination
+  , lQueue     :: IORef (M.Map (Time, Word64) (End, ByteString))
+                                                    -- ^ in flight, by destination, at the time each is delivered;
+                                                    --   the sequence number keeps the order queued among equal
+                                                    --   times (step 4, part 4d-i)
   , lDeadlines :: IORef (M.Map End Time)
   , lRecs      :: IORef [Rec]                         -- ^ newest first
   , lOuts      :: IORef [(End, [Output])]               -- ^ newest first
@@ -303,6 +304,7 @@ data Link = Link
   , lFeeds     :: IORef [(End, Feed)]                   -- ^ the models beside the sides ('watch')
   , lKeyGone   :: IORef (Set.Set (ByteString, Int))     -- ^ packets, by datagram and place, sealed with a key the same
                                                         --   entry discarded: not read back (step 4, part 4b-ii)
+  , lSeq       :: IORef Word64                          -- ^ the next datagram's sequence number in the queue (4d-i)
   }
 
 shellOf :: Link -> End -> Shell
@@ -327,9 +329,10 @@ newLink now initialId server client firstSent = do
   (cs, ss) <- initialSecrets initialId
   ck <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM cs
   sk <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM ss
-  l <- Link server client <$> newIORef now <*> newIORef Seq.empty <*> newIORef M.empty <*> newIORef []
+  l <- Link server client <$> newIORef now <*> newIORef M.empty <*> newIORef M.empty <*> newIORef []
          <*> newIORef [] <*> newIORef 0 <*> newIORef M.empty <*> newIORef [] <*> newIORef []
          <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty
+         <*> newIORef 0
   record l TheClient firstSent
   pure l
 
@@ -396,7 +399,7 @@ record l e (dgrams, outs) = do
               when closedBefore $ problem l (show e ++ " sent something other than its close after closing")
               readBack l e c d (gen /= before) seenCurrent discardAfterSend
     modifyIORef (lRecs l) (Rec e now n d pkts :)
-    modifyIORef' (lQueue l) (Seq.|> (other e, d))
+    enqueue l now (other e) d
   -- only a change is kept, forced, so no entry holds its 'Conn' (Fable's
   -- review of the 3d-i fixes, M3 and L1)
   let ds = connDiscarded c
@@ -514,13 +517,20 @@ openCopy keys largest d i p = do
             plain <- B.packCStringLen (castPtr (buf `plusPtr` hdrLen), n)
             pure (either (const Nothing) (\fs -> Just (pn, fs)) (decodeFrames (packetType p) plain))
 
+-- | A datagram queued for a side, to be delivered at the time given;
+-- among equal times, in the order queued (step 4, part 4d-i).
+enqueue :: Link -> Time -> End -> ByteString -> IO ()
+enqueue l at e d = do
+  n <- atomicModifyIORef' (lSeq l) (\k -> (k + 1, k))
+  modifyIORef' (lQueue l) (M.insert (at, n) (e, d))
+
 -- | Everything queued for a side, taken out of the link.
 held :: Link -> End -> IO [ByteString]
-held l e = atomicModifyIORef' (lQueue l) $ \q -> (Seq.filter ((/= e) . fst) q, [ d | (to, d) <- toList q, to == e ])
+held l e = atomicModifyIORef' (lQueue l) $ \q -> (M.filter ((/= e) . fst) q, [ d | (to, d) <- M.elems q, to == e ])
 
 -- | Everything queued for a side, left in the link.
 queued :: Link -> End -> IO [ByteString]
-queued l e = (\q -> [ d | (to, d) <- toList q, to == e ]) <$> readIORef (lQueue l)
+queued l e = (\q -> [ d | (to, d) <- M.elems q, to == e ]) <$> readIORef (lQueue l)
 
 -- | A datagram delivered to a side now.
 deliver :: Link -> End -> ByteString -> IO ()
@@ -576,18 +586,28 @@ defaultFlush :: Flush
 defaultFlush = Flush (\_ _ -> pure []) 300 id (const False) 0 (const False)
 
 -- | Delivers what is in flight, in the order asked, each side's
--- application answering every entry's outputs; when nothing is in
--- flight, fires the earlier timer; until neither side has anything to
--- send or a timer set. A copy made late waits for that many more
--- deliveries, or until nothing else is in flight. The order and the
--- deliveries counted are of both directions together.
+-- application answering every entry's outputs; when nothing is due,
+-- fires the earlier timer; until neither side has anything to send or a
+-- timer set. A copy made late waits for that many more deliveries, or
+-- until nothing else is due. The order and the deliveries counted are of
+-- both directions together.
+--
+-- On the event queue (step 4, part 4d-i): every event at or before the
+-- clock is due; the deliveries due go first, as one batch in 'fOrder''s
+-- order, then late copies, then the earliest deadline due; when nothing
+-- is due the clock moves to the earlier of the next delivery and the
+-- earliest deadline, a delivery first at a tie, and never backwards. One
+-- counter numbers deliveries, late copies and timers, as before. With
+-- every datagram queued at the time it was sent, this is the order the
+-- link had before it had a queue.
 flushWith :: Flush -> Link -> IO ()
 flushWith f l = go 0 []
   where
     go :: Int -> [(Int, End, ByteString)] -> IO ()
     go n _ | n > fBound f = problem l "the link never went quiet"
     go n late = do
-      q <- toList <$> atomicModifyIORef' (lQueue l) (\x -> (Seq.empty, x))
+      now <- readIORef (lNow l)
+      q <- atomicModifyIORef' (lQueue l) (\x -> let (due, rest) = M.spanAntitone ((<= now) . fst) x in (rest, M.elems due))
       case q of
         _ : _ -> foldM one (n, late) (fOrder f q) >>= uncurry go
         [] | not (null late) -> do
@@ -595,13 +615,15 @@ flushWith f l = go 0 []
           go (n + length late) []
         [] -> do
           ds <- readIORef (lDeadlines l)
-          case sortOn snd (M.toList ds) of
-            [] -> pure ()
-            (e, t) : _ -> do
+          next <- fmap (fst . fst) . M.lookupMin <$> readIORef (lQueue l)
+          case (sortOn snd (M.toList ds), next) of
+            ((e, t) : _, _) | maybe True (t <) next -> do
               modifyIORef (lNow l) (max t)
               modifyIORef (lDeadlines l) (M.delete e)
               inputOuts l e Timeout >>= answer e
               go (n + 1) []
+            (_, Just t) -> modifyIORef (lNow l) (max t) >> go n []
+            ([], Nothing) -> pure ()
     one (k, late) (e, d) = do
       if fDrop f k then pure () else deliverOuts l e d >>= answer e
       let (due, waiting) = partition (\(t, _, _) -> t <= k) (late ++ [ (k + fLate f, e, d) | fDup f k ])
@@ -613,10 +635,10 @@ flushWith f l = go 0 []
 -- answering; False if nothing was in flight.
 deliverNext :: Flush -> Link -> IO Bool
 deliverNext f l = do
-  q <- toList <$> atomicModifyIORef' (lQueue l) (\x -> (Seq.drop 1 x, Seq.take 1 x))
+  q <- atomicModifyIORef' (lQueue l) (\x -> maybe (x, Nothing) (\(kv, rest) -> (rest, Just kv)) (M.minViewWithKey x))
   case q of
-    [(e, d)] -> True <$ (deliverOuts l e d >>= fApp f e >>= feedInputs f l e)
-    _ -> pure False
+    Just ((at, _), (e, d)) -> True <$ (modifyIORef (lNow l) (max at) >> deliverOuts l e d >>= fApp f e >>= feedInputs f l e)
+    Nothing -> pure False
 
 -- | Inputs at a side, and its application's answers to what they give,
 -- until it has none.
@@ -870,3 +892,4 @@ sealWith keys op = do
   withForeignPtr fp $ \buf -> do
     r <- sealPacket keys buf 2048 op
     maybe (fail "not sealed") (\n -> B.packCStringLen (castPtr buf, n)) r
+
