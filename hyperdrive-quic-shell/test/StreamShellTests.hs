@@ -5,10 +5,19 @@
 -- with the link's invariants ('linkOk'), among them flow control seen
 -- from the wire ('streamLimitProblems'), which has its own test here on
 -- records made up for it.
-module StreamShellTests (streamShellTests) where
+module StreamShellTests
+  ( streamShellTests
+    -- * For LossCaseTests
+  , Run(..)
+  , allEnded
+  , appOf
+  , cmd
+  , running
+  , serverUni
+  ) where
 
 import Control.Monad (forM_, replicateM_)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, sort)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Data.IORef
@@ -16,11 +25,14 @@ import qualified Data.Map.Strict as M
 import Data.Word (Word64)
 import App
 import Harness
+import LinkFaults (Tally(..))
+import LossyLinkTests (firstFailure, fixedSeeds, onLossyLink)
 import StreamCheck
 import Hyperdrive.QUIC.Connection (Conn, connCredit, connMentions, connRole)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..))
 import Hyperdrive.QUIC.Space (SpaceKind(..))
+import Hyperdrive.QUIC.Time (milliseconds, since)
 import Hyperdrive.QUIC.TransportParameters (Role(..), TransportParameters(..))
 import Test.QuickCheck
 import Test.Tasty (TestTree, testGroup)
@@ -36,6 +48,15 @@ streamShellTests = testGroup "Streams between two shells (step 3, part 3d-i)"
   , testProperty "reordered and duplicated: the echoes exact" (once reordered)
   , testProperty "a reset each way mid-transfer and a STOP_SENDING each way: the codes arrive, the streams freed" (once resetsAndStops)
   , testProperty "the peer's unidirectional streams: 8 at once, a ninth after MAX_STREAMS" (once peerUnidirectional)
+  , testGroup "the same on a lossy link, three seeds each (step 4, part 4d-iii)"
+      [ testProperty "the client's streams echoed, every octet acknowledged" (once (onSeeds lossyEchoes))
+      , testProperty "both roles open" (once (onSeeds lossyBothOpen))
+      , testProperty "windows of every size apart" (once (onSeeds lossyAsymmetric))
+      , testProperty "250 streams against 100" (once (onSeeds lossyManyStreams))
+      , testProperty "delivered in reverse, 16 at a time, as well" (once (onSeeds lossyReordered))
+      , testProperty "a reset each way mid-transfer and a STOP_SENDING each way" (once (onSeeds lossyResetsAndStops))
+      , testProperty "the peer's unidirectional streams: 9 against 8" (once (onSeeds lossyPeerUnidirectional))
+      ]
   ]
 
 ------------------------------------------------------------------------
@@ -484,3 +505,154 @@ peerUnidirectional = ioProperty $ do
     , counterexample "the server told 8, then more" (take 1 limits === [8] .&&. property (maximum (0 : limits) >= 9))
     , counterexample "MAX_STREAMS sent" (property (maximum (0 : raised) >= 9))
     , ended, linked ]
+
+------------------------------------------------------------------------
+-- On a lossy link (step 4, part 4d-iii)
+
+-- | The tests above, but for the wire check (made-up records), on
+-- 'onLossyLink': only what loss cannot change is asked, that everything
+-- arrives exactly and is freed at both ends, and 'linkOk'. How many
+-- frames that took, and in what order streams opened, is not.
+onSeeds :: (Word64 -> IO Property) -> Property
+onSeeds run = ioProperty $ firstFailure [ counterexample ("seed " ++ show seed) <$> run seed | seed <- fixedSeeds ]
+
+-- | The end of a run: every stream given freed, the link's invariants,
+-- and that the link did lose something, and duplicate something.
+lossyEnd :: Run -> [Word64] -> [Property] -> IO Property
+lossyEnd r sids ps = do
+  met <- map snd <$> tallies (runLink r)
+  ended <- allEnded r sids
+  linked <- linkOk (runLink r)
+  pure $ conjoin (ps ++ [ ended, linked, counterexample ("nothing lost, or nothing twice: " ++ show met)
+                                           (sum (map taLost met) > 0 .&&. sum (map taDuplicated met) > 0) ])
+
+putAll :: Run -> End -> [(Word64, Int)] -> IO ()
+putAll r e = mapM_ (\(sid, n) -> cmd r e (Put (StreamId sid) (payload sid n) True))
+
+lossyEchoes :: Word64 -> IO Property
+lossyEchoes seed = do
+  r <- running (onLossyLink seed defaultSetup) Echo Echo 16384
+  -- 0 to 50 KiB, one of them empty
+  let sent = [ (clientBidi i, (i * 7919 * (fromIntegral seed + 1)) `mod` kib 50) | i <- [0 .. 39] ]
+  putAll r TheClient sent
+  settle r
+  ca <- appOf r TheClient
+  opened <- (\os -> [ sid | StreamOpened (StreamId sid) <- os ]) <$> outputsOf (runLink r) TheServer
+  let acked = [ (sid, n, maybe 0 slAcknowledged (streamLog (StreamId sid) ca)) | (sid, n) <- sent ]
+  lossyEnd r (map fst sent)
+    [ counterexample "echoes wrong (stream, octets back)" (wrongEchoes ca sent === [])
+    , counterexample "opened at the server, each once" (sort opened === map fst sent)
+    , counterexample "acknowledged (stream, sent, told)" ([ x | x@(_, n, a) <- acked, n /= a ] === []) ]
+
+lossyBothOpen :: Word64 -> IO Property
+lossyBothOpen seed = do
+  r <- running (onLossyLink seed defaultSetup) Echo Echo 16384
+  let bidi = [ (clientBidi i, kib 30 + i) | i <- [0 .. 19] ]
+      cUni = [ (clientUni i, kib 10 + i) | i <- [0 .. 7] ]
+      sUni = [ (serverUni i, kib 12 + i) | i <- [0 .. 7] ]
+  putAll r TheClient (bidi ++ cUni)
+  putAll r TheServer sUni
+  settle r
+  sa <- appOf r TheServer
+  ca <- appOf r TheClient
+  lossyEnd r (map fst (bidi ++ cUni ++ sUni))
+    [ counterexample "echoes" (wrongEchoes ca bidi === [])
+    , counterexample "the client's unidirectional streams, at the server" (wrongEchoes sa cUni === [])
+    , counterexample "the server's, at the client" (wrongEchoes ca sUni === []) ]
+
+-- | 'asymmetric''s two halves: a slow sink, whose raises, each lost or
+-- not, let the client go on; and an echo through the client's window.
+lossyAsymmetric :: Word64 -> IO Property
+lossyAsymmetric seed = do
+  let sp = params (kib 32) (kib 24) (kib 16) (kib 8)
+      cp = params (kib 48) (kib 20) (kib 12) (kib 6)
+      su = onLossyLink seed defaultSetup { suParams = (Just sp, Just cp) }
+      sent = [(0, kib 100), (4, kib 70), (2, kib 30)]
+  r <- running su SlowSink Echo 8192
+  putAll r TheClient sent
+  settle r
+  replicateM_ 40 $ do
+    forM_ sent $ \(sid, _) -> cmd r TheServer (Consume (StreamId sid))
+    settle r
+  sa <- appOf r TheServer
+  a <- lossyEnd r (map fst sent) [ counterexample "all arrived" (wrongEchoes sa sent === []) ]
+  r' <- running su Echo Echo 8192
+  putAll r' TheClient [(0, kib 100)]
+  settle r'
+  ca <- appOf r' TheClient
+  b <- lossyEnd r' [0] [ counterexample "echoed" (wrongEchoes ca [(0, kib 100)] === []) ]
+  pure (counterexample "the slow sink" a .&&. counterexample "the echo" b)
+
+lossyManyStreams :: Word64 -> IO Property
+lossyManyStreams seed = do
+  r <- running (onLossyLink seed defaultSetup) Echo Echo 16384
+  let sent = [ (clientBidi i, 1024) | i <- [0 .. 249] ]
+  putAll r TheClient sent
+  settle r
+  ca <- appOf r TheClient
+  lossyEnd r (map fst sent) [ counterexample "echoes" (wrongEchoes ca sent === []) ]
+
+-- | On a link that spaces its deliveries few are due at once, so the
+-- reversal is of what is in flight, taken from the link and put back.
+lossyReordered :: Word64 -> IO Property
+lossyReordered seed = do
+  r <- running (onLossyLink seed defaultSetup) Echo Echo 16384
+  let sent = [ (clientBidi i, kib 50 + 17 * i) | i <- [0 .. 9] ]
+      l = runLink r
+      reverseEach n xs = if null xs then [] else reverse (take n xs) ++ reverseEach n (drop n xs)
+      turns = newIORef (0 :: Int) >>= \ref -> pure $ do
+        k <- atomicModifyIORef' ref (\n -> (n + 1, n))
+        if k `mod` 16 /= 0 then pure () else
+          reorderQueue l (reverseEach 16)
+  scramble <- turns
+  putAll r TheClient sent
+  flushWith (runFlush r) { fStop = Just (\_ -> scramble >> quiescent l) } l
+  settle r
+  ca <- appOf r TheClient
+  sentAt <- M.fromList . map (\x -> (rBytes x, rTime x)) <$> records l
+  -- sooner than the link's 25 ms, as only the reversal has them
+  early <- (\ds -> length [ () | (t, _, d) <- ds, Just t' <- [M.lookup d sentAt], since t t' < milliseconds 25 ]) <$> deliveredAt l
+  lossyEnd r (map fst sent) [ counterexample "the reversal happened" (early > 0), counterexample "echoes" (wrongEchoes ca sent === []) ]
+
+-- | 'resetsAndStops', the resets and stops coming once the server has
+-- had ten datagrams of the 199 KiB.
+lossyResetsAndStops :: Word64 -> IO Property
+lossyResetsAndStops seed = do
+  let small = params (kib 1024) (kib 32) (kib 32) (kib 4)
+  r <- running (onLossyLink seed defaultSetup { suParams = (Just small, Just small) }) Echo Echo 16384
+  let sids = [0, 4, 8, 12]
+      toServer = length . filter ((== TheServer) . fst) <$> delivered (runLink r)
+  forM_ sids $ \sid -> cmd r TheClient (Put (StreamId sid) (B.take 1024 (payload sid (kib 200))) False)
+  settle r
+  before <- toServer
+  forM_ sids $ \sid -> cmd r TheClient (Put (StreamId sid) (B.drop 1024 (payload sid (kib 200))) False)
+  flushWith (runFlush r) { fStop = Just (const ((>= before + 10) <$> toServer)) } (runLink r)
+  cmd r TheClient (Reset (StreamId 0) 7)
+  cmd r TheServer (Reset (StreamId 4) 9)
+  cmd r TheClient (Stop (StreamId 8) 11)
+  cmd r TheServer (Stop (StreamId 12) 13)
+  settle r
+  cmd r TheClient (Put (StreamId 4) B.empty True)
+  cmd r TheClient (Put (StreamId 8) B.empty True)
+  settle r
+  sa <- appOf r TheServer
+  ca <- appOf r TheClient
+  let lg a sid = streamLog (StreamId sid) a
+      resetBy a sid = lg a sid >>= slResetByPeer
+      stopBy a sid = lg a sid >>= slStopByPeer
+  lossyEnd r sids
+    [ counterexample "0: the client's reset at the server, the server's answer at the client" ((resetBy sa 0, resetBy ca 0) === (Just 7, Just 0))
+    , counterexample "4: the server's reset at the client" (resetBy ca 4 === Just 9)
+    , counterexample "8: the client's STOP_SENDING at the server, its code on the server's reset" ((stopBy sa 8, resetBy ca 8) === (Just 11, Just 11))
+    , counterexample "12: the server's STOP_SENDING at the client, its code on the client's reset" ((stopBy ca 12, resetBy sa 12) === (Just 13, Just 13))
+    , counterexample "a partial transfer" (property (all (\sid -> B.length (received sa sid) < kib 200) [0, 12]))
+    , counterexample "4 and 8 whole at the server" (wrongEchoes sa [(4, kib 200), (8, kib 200)] === []) ]
+
+lossyPeerUnidirectional :: Word64 -> IO Property
+lossyPeerUnidirectional seed = do
+  r <- running (onLossyLink seed defaultSetup) Echo Echo 16384
+  let sent = [ (serverUni i, kib 10) | i <- [0 .. 8] ]
+  putAll r TheServer sent
+  settle r
+  ca <- appOf r TheClient
+  lossyEnd r (map fst sent) [ counterexample "all read" (wrongEchoes ca sent === []) ]

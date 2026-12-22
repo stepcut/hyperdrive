@@ -7,7 +7,7 @@ module ConnectionTests (connectionTests) where
 
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
-import Data.List (nub, sortOn)
+import Data.List (nub, sort, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (isJust)
 import Data.Word (Word64, Word8)
@@ -157,6 +157,7 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "lost on the loss timer, not an ACK: sent again" (once lostOnTimer)
     , testProperty "a RESET_STREAM acknowledged before the packet that sent it again is lost: not owed again" (once lostResetAfterAck)
     , testProperty "a fin alone lost, after its octets were acknowledged: the fin again, alone (Fable's review of 4b-i, G5)" (once lostFin)
+    , testProperty "fins alone lost, owed again behind a stream that leaves the packet 0 octets and up: no datagram past 1200 (4b-i's E1, part 4d-iii)" (once lostFinsNoRoom)
     ]
   , testGroup "probes, the early resend and Probe n (step 4, part 4b-ii)"
     [ testProperty "a probe with nothing new: the oldest packet's octets, each probe the next; not sent again when that packet is lost" (once probeTakes)
@@ -171,6 +172,7 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
   , testGroup "the congestion window (step 4, part 4c-i)"
     [ testProperty "a whole datagram or none: 2,400 of window, two; 2,399, one; the default, ten; the stop at the window" (once windowWhole)
     , testProperty "under the window's hold: ACKs alone, no PING in them however many (C6); a probe past it" (once windowHold)
+    , testProperty "the PING that waited out the hold goes with the first ACK once it lifts (4c-i's G4, part 4d-iii)" (once pingAfterHold)
     , testProperty "a client's padded ACK-only Initial goes past the window (quinn's rule, C7)" (once ackInitialPast)
     , testProperty "rAdvertised: a raise held by the window is not the limit; data past the one sent is FLOW_CONTROL_ERROR (M4)" (once advertisedHeld)
     , testProperty "a loss halves the window; a late ACK of the lost packet grows nothing (no undo)" (once lateNoGrowth)
@@ -2767,6 +2769,29 @@ lostFin =
       fins outs = [ (off, d, f) | Stream 0 off d f <- sentFrames outs ]
   in conjoin [ fins o3 === [(3, "", True)], counterexample "the fin again, alone" (fins o4 === [(3, "", True)]) ]
 
+-- | Stream 0's octets, one packet of them, and fins alone on streams 4
+-- and 8, all lost: the resend of stream 0 leaves the packet less and
+-- less room as it is longer, down to none for a fin's frame, which then
+-- waits for the next packet.
+lostFinsNoRoom :: Property
+lostFinsNoRoom = conjoin (map one sizes ++ [ counterexample "the room ran out for some, not for all" (or together .&&. not (and together)) ])
+  where
+    sizes = [1100 .. 1180]
+    resent n =
+      let (c1, _) = feed [oneRtt 2 [Stream 8 0 "GET" True], StreamSend (StreamId 0) [varied n] False] (serving id)
+          (c2, _) = feed [StreamSend (StreamId 4) [] True, StreamSend (StreamId 8) [] True] c1
+          ((_, o3), _) = loseAll [] [] c2
+      in o3
+    finsIn fs = [ sid | Stream sid 0 "" True <- fs, sid `elem` [4, 8] ]
+    -- whether a packet has both the last of stream 0 and both fins
+    together = [ or [ length (finsIn fs) == 2 && or [ off + fromIntegral (B.length d) == fromIntegral n | Stream 0 off d _ <- fs ] | (_, _, fs) <- oneRttSent (resent n) ] | n <- sizes ]
+    one n =
+      let outs = resent n
+      in counterexample ("stream 0 of " ++ show n) $ conjoin
+           [ counterexample "no datagram past 1200" (filter (> 1200) (map datagramSize [ d | Transmit _ ds <- outs, d <- ds ]) === [])
+           , counterexample "stream 0 whole" (octetsSent 0 outs === varied n)
+           , counterexample "both fins, once" (sort (concat [ finsIn fs | (_, _, fs) <- oneRttSent outs ]) === [4, 8]) ]
+
 ------------------------------------------------------------------------
 -- Step 4, part 4b-ii
 
@@ -3063,6 +3088,31 @@ windowHold =
        , counterexample ("nothing ack-eliciting, no PING after 19: " ++ show [ fs | (_, _, fs) <- sent3 ])
            (all (\(_, _, fs) -> not (any S.isAckEliciting fs)) sent3)
        , counterexample "a probe past the window, with the oldest packet's octets" (not (null (framesOf 0 o4))) ]
+
+-- | Two datagrams fill the window, nothing more owed; 40 PINGs are
+-- answered by ACKs alone. The two acknowledged, the next ACK, long past
+-- the nineteenth alone, takes the PING; the one after it is alone again.
+pingAfterHold :: Property
+pingAfterHold =
+  let (c0, o0) = servingWindow 2400 id
+      (c1, _) = feed [ackOf 2 [ n | (n, _, _) <- oneRttSent o0 ]] c0
+      (c2, o2) = feed [StreamSend (StreamId 0) [octets 2300] False] c1
+      (c3, o3) = feed [ oneRtt n [Ping] | n <- [3 .. 42] ] c2
+      (c4, o4) = feed [ackOf 43 (dataPacketsOf o2)] c3
+      (c5, o5) = feed [oneRtt 44 [Ping], oneRtt 45 [Ping]] c4
+      (_, o6) = feed [oneRtt 46 [Ping], oneRtt 47 [Ping]] c5
+      framesIn outs = [ [ f | f <- fs, isPingOrAck f ] | (_, _, fs) <- oneRttSent outs ]
+      isPingOrAck f = case f of
+        Ping -> True
+        Ack {} -> True
+        _ -> False
+      kinds = map (map (\f -> if f == Ping then "PING" else "ACK" :: String)) . framesIn
+  in conjoin
+       [ counterexample "two datagrams, and no room in the window for another" (length (dataPacketsOf o2) === 2 .&&. S.bytesInFlight (connSpace ApplicationSpace c2) + 1200 > CC.ccWindow (R.congestion (connRecovery c2)))
+       , counterexample "under the hold, 19 ACKs or more, none with a PING" (length (kinds o3) >= 19 .&&. all (== ["ACK"]) (kinds o3))
+       , counterexample "the hold's end owes nothing itself" (kinds o4 === [])
+       , counterexample "then the PING with the next ACK" (map sort (kinds o5) === [["ACK", "PING"]])
+       , counterexample "and the count begins again" (kinds o6 === [["ACK"]]) ]
 
 -- | A client whose window is one datagram: its padded ClientHello fills
 -- it, and the ACK of the server's Initial, padded too, goes all the same.

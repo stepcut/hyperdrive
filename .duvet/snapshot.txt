@@ -1949,6 +1949,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]:    logic; see Section 8.1.4.
 
   SECTION: [Continuing a Handshake after Retry](#section-17.2.5.3)
+    TEXT[test]: The value of the
+    TEXT[test]:    Token field is copied to all subsequent Initial packets; see
+    TEXT[test]:    Section 8.1.2.
     TEXT[!MUST,exception]: A client MUST use the same
     TEXT[!MUST,exception]:    cryptographic handshake message it included in this packet.
     TEXT[!MAY]: A server

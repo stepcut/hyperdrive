@@ -10,7 +10,13 @@
 -- > HYPERDRIVE_LINK_SEED=transfer/worst/2   runs that one alone;
 -- > HYPERDRIVE_LINK_RANDOM=20               runs 20 random seeds a point and scenario (CI's weekly job);
 -- > HYPERDRIVE_LINK_REPORT=FILE             appends each run's time, bound and faults to a file (with -j1).
-module LossyLinkTests (lossyLinkTests) where
+module LossyLinkTests
+  ( lossyLinkTests
+    -- * For StreamShellTests
+  , firstFailure
+  , fixedSeeds
+  , onLossyLink
+  ) where
 
 import Control.Monad (forM, forM_, unless)
 import qualified Data.ByteString as B
@@ -270,6 +276,13 @@ setupFor s seed (down, up) = defaultSetup
     narrow = (csParameters defaultConnSettings)
       { tpInitialMaxData = kib 64, tpInitialMaxStreamDataBidiLocal = kib 24, tpInitialMaxStreamDataBidiRemote = kib 24, tpInitialMaxStreamDataUni = kib 24 }
 
+-- | A setup on the grid's "everything" (10 Mbit/s, 25 ms and up to 10
+-- more, 5% lost, 5% twice), its parameters kept, for the stream tests'
+-- lossy variants (part 4d-iii).
+onLossyLink :: Word64 -> Setup -> Setup
+onLossyLink seed su = (setupFor Transfer seed (poDown p, poUp p)) { suParams = suParams su }
+  where p = pointNamed "everything"
+
 -- | Twice the round trip without queueing, at least the harness's 10 ms.
 initialRtt :: (Faults, Faults) -> Duration
 initialRtt fs = max (ms 10) (Duration (2 * roundTrip fs))
@@ -450,7 +463,7 @@ oneRun p s seed told = do
   pure $ counterexample ("HYPERDRIVE_LINK_SEED=" ++ name ++ "\nconfirmed at " ++ show (elapsed (ouConfirmed out)) ++ " s, over at "
                           ++ show (elapsed (ouDone out)) ++ " s, the bound " ++ show bound ++ " s\n" ++ show met ++ concatMap ('\n' :) problems) $
     counterexample "the lossless twin" (ouCheck twin .&&. twinOk) .&&. ouCheck out .&&. ok
-      .&&. counterexample "confirmed before the link's delay allows" (since (ouConfirmed out) t0 >= Duration (sum [ length' (faDelay f) | f <- [poDown p, poUp p] ]))
+      .&&. counterexample "confirmed before the link's delay allows" (since (ouConfirmed out) t0 >= Duration (2 * sum [ length' (faDelay f) | f <- [poDown p, poUp p] ]))
 
 ------------------------------------------------------------------------
 -- The harness on the faults

@@ -51,6 +51,7 @@ test-suite hyperdrive-quic-shell-tests
                     LinkFaults
                     HandshakeTests
                     KeyUpdateShellTests
+                    LossCaseTests
                     LossyLinkTests
                     RecoveryFeed
                     RecoveryShellTests

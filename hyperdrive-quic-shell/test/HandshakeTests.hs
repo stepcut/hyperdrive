@@ -2,7 +2,15 @@
 -- | Whole handshakes between two shells (docs/quic-design.md, step 2
 -- part 3.3c): each test checks the link's invariants ('linkOk') as
 -- well as its own claim.
-module HandshakeTests (handshakeTests) where
+module HandshakeTests
+  ( handshakeTests
+    -- * For LossCaseTests
+  , completes
+  , hasCryptoAt
+  , levels
+  , retriedWith
+  , serverCounts
+  ) where
 
 import Control.Monad (forM, forM_)
 import Data.ByteString (ByteString)

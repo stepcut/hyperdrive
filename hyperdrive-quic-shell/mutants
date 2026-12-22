@@ -523,3 +523,69 @@ why: a queue that never overflows is a failure (Fable's review of 4d-ii, M1)
 why: a run named for a point not in the grid is refused, not passed over (Fable's review of 4d-ii, S1)
 - , Just seed <- [readMaybe digits], point `elem` map poName grid
 + , Just seed <- [readMaybe digits]
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: a Retry's token goes with a probe's Initial too (RFC 9000 Section 17.2.5.3; step 4, part 4d-iii)
+- token = if cRole c == Client then cToken c else B.empty
++ token = if cRole c == Client && cProbes c == 0 then cToken c else B.empty
+
+why: the burst limit binds beside a shell (4d-iii)
+- | otherwise = cBurstSent c + maxDatagram <= burstLimit c
++ | otherwise = True
+
+why: what the burst limit held goes 1 ms on, with no ACK (4d-iii)
+- Burst -> Just (addDuration now R.granularity)
++ Burst -> Nothing
+
+why: a probe carries the ClientHello, not a PING alone (4d-iii)
+- | Just (p, sp) <- S.takeOldest below (spaceOf lvl c) = recordsAgain lvl [p] (setSpace lvl sp c)
++ | lvl /= InitialSpace, Just (p, sp) <- S.takeOldest below (spaceOf lvl c) = recordsAgain lvl [p] (setSpace lvl sp c)
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Recovery.hs
+
+why: a server at the amplification limit has no timer (RFC 9002 Section 6.2.2.1; 4d-iii)
+- | not (ctxCanProbe ctx k) -> r { rTimer = Nothing, rBlocked = True }
++ | False -> r { rTimer = Nothing, rBlocked = True }
+
+why: a client with nothing in flight keeps its timer for the server's sake (RFC 9002 Section 6.2.2.1; 4d-iii)
+- | not (anyEliciting sps) && ctxPeerValidated ctx -> r { rTimer = Nothing, rBlocked = False }
++ | not (anyEliciting sps) -> r { rTimer = Nothing, rBlocked = False }
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Congestion.hs
+
+why: past the threshold the window grows a datagram a round trip, not by what is acknowledged (RFC 9002 Section 7.3.3; 4d-iii)
+- | slowStart c = c { ccWindow = ccWindow c + sentSize p }
++ | True = c { ccWindow = ccWindow c + sentSize p }
+
+why: a loss halves the window (RFC 9002 Section 7.3.2; 4d-iii)
+- let half = ccWindow c `div` 2
++ let half = ccWindow c * 3 `div` 4
+
+why: after a loss the window grows again (4d-iii)
+- in c { ccWindow = ccWindow c + m `div` ccWindow c, ccPending = m `mod` ccWindow c }
++ in c
+
+file: test/Harness.hs
+
+why: the reversal of what is in flight does happen (Fable's review of 4d-iii, G2)
+- reorderQueue l f = modifyIORef' (lQueue l) (\q -> M.fromDistinctAscList (zip (M.keys q) (f (M.elems q))))
++ reorderQueue l _ = modifyIORef' (lQueue l) id
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: a lost RESET_STREAM is owed again (RFC 9000 Section 13.3; G1)
+- S.CarriedReset sid | Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue = Set.insert sid (cResetDue c) }
++ S.CarriedReset _ -> c
+
+why: a lost STOP_SENDING is owed again (RFC 9000 Section 13.3; G1)
+- c { cStopDue = M.insert sid code (cStopDue c) }
++ code `seq` c
+
+why: a lost MAX_STREAMS is owed again (RFC 9000 Section 13.3; G1)
+- S.CarriedMaxStreams sk n | n == byKind sk (cPeerLimit c) -> c { cStreamsAgain = setKind sk True (cStreamsAgain c) }
++ S.CarriedMaxStreams _ _ -> c
+
+why: a lost MAX_STREAM_DATA is owed again (RFC 9000 Section 13.3; the lossy stream tests', S6)
+- S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), isNothing (St.recvFinal r), v == St.recvAdvertised r ->
++ S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), isNothing (St.recvFinal r), v < St.recvAdvertised r, False ->

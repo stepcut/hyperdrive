@@ -3626,3 +3626,15 @@ file: src/Hyperdrive/QUIC/Connection.hs
 why: a client's first Handshake packet discards the probes owed at Initial as its datagram is built: counted again, -1 are owed and loss recovery's timer never fires again (step 4, part 4d-ii)
 - when probing $ modify (\c' -> c' { cProbes = if isJust d then max 0 (cProbes c' - 1) else 0 })
 + when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' - 1 else 0 })
+
+why: a probe is held by the amplification allowance, if not by the window (step 4, part 4d-iii, 4c's owed test)
+- let budget = min maxDatagram (allowance c)
++ let budget = if null probe then min maxDatagram (allowance c) else maxDatagram
+
+why: a fin alone owed again waits for a packet with room for its frame (Fable's review of 4b-i, E1; 4d-iii)
+- in case (if dataRoom < 0 then Nothing else St.sendSlice dataRoom s) of
++ in case St.sendSlice (max 0 dataRoom) s of
+
+why: a PING due stays due under the window's hold: the count does not start again without it (Fable's review of 4d-iii, S3)
+- , cAckOnlyRun = if lvl /= ApplicationSpace then cAckOnlyRun c' else if eliciting then 0 else cAckOnlyRun c' + 1
++ , cAckOnlyRun = if lvl /= ApplicationSpace then cAckOnlyRun c' else if eliciting || not elicitOk then 0 else cAckOnlyRun c' + 1

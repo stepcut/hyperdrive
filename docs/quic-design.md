@@ -10043,6 +10043,7 @@ one error, five concerns, nine gaps), and what was done:
   case needs a lost fin alone owed while a 1-RTT packet has less room
   than a STREAM frame's header (coalesced behind a resent Handshake
   flight), which no test builds; noted for 4d's lossy link.
+  [Caught since 4d-iii, by `lostFinsNoRoom`.]
 - C1, fixed: the BLOCKED records carry the limit they were sent at, and
   one lost is owed again only if that is still the limit and the latest
   sent (as MAX_DATA's). C2, fixed: an ended connection drops its CRYPTO
@@ -11188,3 +11189,70 @@ the faults. Fixed from it: a run misnamed in `HYPERDRIVE_LINK_SEED`, or
 no seeds in `HYPERDRIVE_LINK_RANDOM`, passed without running anything
 (S1); the `queue` point (M1); the faults shown to happen (M2); delivery
 times in the one-seed-twice test (M3).
+
+### As built: part 4d-iii, the handshake cases, 4c's owed tests, 3d-i's eight (2026-12-22)
+
+Tests only; the core and the shell are unchanged.
+
+**The handshake cases** (`LossCaseTests`, each loss chosen by hand):
+- The client's Initial lost: at its PTO (30 ms, three initial RTTs), two
+  padded Initials, the ClientHello and then a PING, as 4b-ii decided for
+  a second probe with nothing left to take.
+- The server's whole first flight lost: sent again at both levels.
+- The client's ACKs lost with the `rsa5-4096` certificate: the server at
+  the limit, its flight not all sent, no timer; silent until the
+  client's anti-deadlock probe, a Handshake packet from a client with
+  nothing in flight there, which validates it and lets the rest go.
+- The server on its timers alone: PTOs 30 ms on and doubling, three or
+  more, its probes going until less than a datagram of the allowance is
+  left, then no timer; completed once the client is heard. The client's
+  first datagram arrives three times, for the allowance: with one, the
+  first PTO's two probes spend it all.
+- A Retry, and the client's next Initial lost: both probes go to the
+  Retry's connection ID with its token.
+
+**4c's owed tests:**
+- In the core: the PING that waited out the window's hold goes with the
+  first ACK once it lifts (`pingAfterHold`); a probe past the window is
+  held by the amplification allowance all the same
+  (`probeHeldByAllowance`).
+- Beside a shell: one ACK frees a full window, the others held back, and
+  ten datagrams go, the other ten 1 ms on with nothing delivered between
+  (`burstHeldBack`); on 10 ms each way, one datagram lost halves the
+  window once, exactly, and it then grows by no more than two datagrams
+  in any round trip (`windowRegrown`; about one, in fact).
+- The 20,000 tier stays owed (G12).
+
+**3d-i's tests on a lossy link:** seven of the eight, each on the grid's
+"everything" point with seeds 1, 2 and 3, asking only that everything
+arrives exactly and is freed at both ends, with `linkOk`, and that the
+link did lose and duplicate something. The eighth, the wire check, reads
+made-up records and has no link. "Reordered" reverses what is in flight,
+16 at a time, on top of the link's own faults (`reorderQueue`), since few
+deliveries on such a link are due at once; that it happened is shown by
+datagrams delivered sooner than the link's 25 ms.
+
+**Control frames lost** (Fable's review, G1: on those seeds no
+RESET_STREAM, STOP_SENDING or MAX_STREAMS is lost where it matters):
+each, with every datagram that carries it at first, is lost by hand
+between two shells, sent again and acted on.
+
+**The harness** gains `timerAt`, `fireTimer` and `reorderQueue`.
+
+**4b-i's surviving mutant** (its review's E1) was left for this link, and
+the link does not reach it: it survived the whole shell suite with 20
+random seeds a point. A core test builds the case instead
+(`lostFinsNoRoom`): a lost stream whose resend leaves the packet less and
+less room, and two lost fins alone behind it.
+
+**Mutants:** 14 in the shell's list and three in the core's, all caught,
+each by the new tests run without the others. The suites: 106 tests in
+the shell's, 389 in the core's.
+
+**Fable's review** (`fable-step4d-iii-review.md`): no error, nothing
+wrong in the core. It read 4d-ii's test changes made after its review
+too. All taken: `serverAlone`'s doubling was unfalsifiable, one PTO
+firing (C1); the control frames above (G1); the reversal shown (G2); the
+server's own PTO pinned as what sends its flight again (G3); 4d-ii's
+check that no handshake is confirmed sooner than the delays allow is now
+two round trips, not one (S4).

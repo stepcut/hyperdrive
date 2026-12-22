@@ -57,6 +57,7 @@ recoveryTests = testGroup "loss recovery (step 4, part 4a)"
     ]
   , testGroup "the connection"
     [ testProperty "a server at the amplification limit arms no PTO; a datagram unblocks it, and a passed timer fires in that step (A.6)" (once ampBlocked)
+    , testProperty "a probe past the congestion window is held by the amplification allowance all the same (4c-i's G4, part 4d-iii)" (once probeHeldByAllowance)
     , testProperty "a PTO is armed under the limit only when its probe can be built: each armed one fires with a Handshake probe (Fable's review of 4a-iii, G3)" (once probeRoom)
     , testProperty "a client with nothing ack-eliciting in flight, unvalidated: the anti-deadlock probe, Handshake with its keys, else a padded Initial" (once antiDeadlock)
     , testProperty "a PTO probes every space with ack-eliciting packets in flight, in two datagrams, each packet ack-eliciting" (once probesEverySpace)
@@ -474,6 +475,23 @@ ampBlocked =
        , counterexample "1500 octets: one probe" (map (\(l, fs, n) -> (l, elicits fs, n)) (sentOf oneProbe) === [(InitialSpace, True, 1200)])
        , counterexample ("under 1200 left: " ++ show (connSent part))
            (connSent part > 2400 .&&. connSent part <= 3000 .&&. timer part === Nothing .&&. R.amplificationBlocked (connRecovery part) === True) ]
+
+-- | A window of 2,400 and an allowance of 3,600: the PTO's first probe
+-- goes past the window, and the second, past the allowance, does not;
+-- nor is there a timer until a datagram comes, whose 3,600 let both of
+-- the next PTO's probes go, the window still full.
+probeHeldByAllowance :: Property
+probeHeldByAllowance =
+  let (c1, _) = feedAt t0 [Tls [TlsSend InitialSpace (B.replicate 9000 1)]] (serverAtWith settings { csInitialWindow = Just 2400 } B.empty False)
+      (c2, o2) = feedAt (at 1000) [Timeout] c1
+      (c3, o3) = feedAt (at 9000) [DatagramArrived path 1200, PacketDropped NoKeysYet, Timeout] c2
+      probes outs = [ (l, elicits fs, n) | (l, fs, n) <- sentOf outs ]
+      initials n = replicate n (InitialSpace, True, 1200)
+  in conjoin
+       [ counterexample "held at the window, the allowance not used up" ((connSent c1, connSendStop c1) === (2400, CC.Window))
+       , counterexample "one probe: past the window, up to the allowance" (probes o2 === initials 1 .&&. connSent c2 === 3600)
+       , counterexample "at the limit, no timer" (timer c2 === Nothing .&&. connSendStop c2 === CC.Allowance)
+       , counterexample "a datagram's allowance: two more, and no data past the window with them" (probes o3 === initials 2 .&&. connSent c3 === 6000) ]
 
 -- | A server held by the limit with Handshake data in flight (its
 -- Initial carries ACKs alone, not in flight, so the PTO's space is the

@@ -76,8 +76,8 @@ from what is current (only the newest MAX_DATA, MAX_STREAM_DATA,
 MAX_STREAMS and BLOCKED frames, each record carrying its value), lost
 stream ranges sent before new data without spending credit, and a late
 ACK clearing what was owed again. Fable reviewed the build
-(`fable-step4b-i-review.md`); all taken, its E1 guard's mutant survives
-(left for 4d's lossy link). The full core mutant run, 543 of 543 caught.
+(`fable-step4b-i-review.md`); all taken, its E1 guard's mutant survived
+(caught since 4d-iii). The full core mutant run, 543 of 543 caught.
 **Part 4b-ii is built** (2026-12-18): a probe's content (new data,
 else the oldest packet's records, taken and marked so its loss owes
 nothing more, else a PING), the server's early resend on a duplicate
@@ -112,10 +112,13 @@ the seeded faults, a grid of 15 links by three scenarios, each run over
 within its bound; replay a failure with `HYPERDRIVE_LINK_SEED`, run
 random seeds with `HYPERDRIVE_LINK_RANDOM`. A random seed found a bug in
 the core (probes owed went to -1 and the loss timer never fired again),
-fixed; Fable reviewed the build (`fable-step4d-ii-review.md`). Next is
-4d-iii (handshake cases, 4c's owed tests, 3d-i's eight tests on the
-lossy link), 4d-iv (aioquic's drops), 4d-v (ngtcp2's timerless
-case).
+fixed; Fable reviewed the build (`fable-step4d-ii-review.md`). **Part
+4d-iii is built** (2026-12-22), tests only: `LossCaseTests` (handshake
+losses chosen by hand, 4c's owed shell tests), 3d-i's stream tests on a
+lossy link, control frames lost by hand, and core tests for 4b-i's
+surviving mutant and 4c-i's G4; Fable reviewed it
+(`fable-step4d-iii-review.md`), all taken. Next is 4d-iv (aioquic's
+drops), then 4d-v (ngtcp2's timerless case).
 
 **Owed, to run when the sources are quiet:** the full core mutation
 run (`--only Connection.hs --only Space.hs`, about two to three hours at
@@ -126,9 +129,9 @@ and re-anchored mutants, all caught.
 1. **Step 4: loss recovery,** as planned, in parts committed one by
    one: 4a-i, 4a-ii, 4a-iii, 4b-i, 4b-ii and 4c (done; NewReno,
    pacing, the count backstop, `rAdvertised`), 4d-i (done, the event
-   queue), 4d-ii (done, the seeded faults and the grid), 4d-iii to 4d-v
-   (the lossy link: handshake cases and 3d-i's tests on it, aioquic's
-   drops, ngtcp2's timerless case), 4e
+   queue), 4d-ii (done, the seeded faults and the grid), 4d-iii
+   (done, the handshake cases and 3d-i's tests on the lossy link),
+   4d-iv and 4d-v (aioquic's drops, ngtcp2's timerless case), 4e
    (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner, step 7

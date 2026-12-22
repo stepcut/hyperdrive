@@ -62,7 +62,10 @@ module Harness
   , deliverAll
   , held
   , queued
+  , reorderQueue
   , inputAt
+  , timerAt
+  , fireTimer
   , flush
   , flushDuplicating
   , Flush(..)
@@ -583,6 +586,12 @@ held l e = atomicModifyIORef' (lQueue l) $ \q -> (M.filter ((/= e) . fst) q, [ d
 queued :: Link -> End -> IO [ByteString]
 queued l e = (\q -> [ d | (to, d) <- M.elems q, to == e ]) <$> readIORef (lQueue l)
 
+-- | What is in flight, for both sides, put in another order: the times
+-- of delivery stay, and who and what arrives at each changes. Only for
+-- an order that keeps every datagram.
+reorderQueue :: Link -> ([(End, ByteString)] -> [(End, ByteString)]) -> IO ()
+reorderQueue l f = modifyIORef' (lQueue l) (\q -> M.fromDistinctAscList (zip (M.keys q) (f (M.elems q))))
+
 -- | A datagram delivered to a side now.
 deliver :: Link -> End -> ByteString -> IO ()
 deliver l e d = () <$ deliverOuts l e d
@@ -603,6 +612,19 @@ deliverAll l e = held l e >>= mapM_ (deliver l e)
 
 inputAt :: Link -> End -> Input -> IO ()
 inputAt l e i = () <$ inputOuts l e i
+
+-- | A side's timer, if it has one set.
+timerAt :: Link -> End -> IO (Maybe Time)
+timerAt l e = M.lookup e <$> readIORef (lDeadlines l)
+
+-- | The clock moved to a side's timer, and the timer fired; its time.
+fireTimer :: Link -> End -> IO Time
+fireTimer l e = timerAt l e >>= \t -> case t of
+  Nothing -> fail ("no timer at " ++ show e)
+  Just at -> do
+    modifyIORef (lNow l) (max at)
+    modifyIORef (lDeadlines l) (M.delete e)
+    at <$ inputAt l e Timeout
 
 -- | 'inputAt', with the side's outputs.
 inputOuts :: Link -> End -> Input -> IO [Output]
