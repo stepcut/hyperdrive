@@ -13,6 +13,7 @@ module Peer
   , payload
   , theirRead
   , writeTheirs
+  , theirPayloads
   , ackOf
   , feed
   , readGen
@@ -25,6 +26,7 @@ module Peer
   , sentBy
   ) where
 
+import Control.Monad (forM)
 import Data.Bits (shiftR, (.&.), (.|.))
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
@@ -59,11 +61,13 @@ foreign import ccall unsafe "hdqc_error_code" c_error_code :: CInt -> IO Word64
 
 -- | A server with stream parameters (max_data, the three stream
 -- windows, the two stream counts), whether its application consumes,
--- and whether it ends its side with a reset.
-foreign import ccall unsafe "hdqc_new_streams" c_new_streams :: Word64 -> Word64 -> Word64 -> Ptr Word64 -> CInt -> CInt -> IO (Ptr Hdqc)
+-- whether it ends its side with a reset, and the octets it sends
+-- before its fin.
+foreign import ccall unsafe "hdqc_new_streams" c_new_streams :: Word64 -> Word64 -> Word64 -> Ptr Word64 -> CInt -> CInt -> CSize -> IO (Ptr Hdqc)
 foreign import ccall unsafe "hdqc_max_streams" c_max_streams :: Ptr Hdqc -> CInt -> IO Word64
 foreign import ccall unsafe "hdqc_stream_limit" c_stream_limit :: Ptr Hdqc -> Int64 -> IO Word64
 foreign import ccall unsafe "hdqc_conn_limit" c_conn_limit :: Ptr Hdqc -> IO Word64
+foreign import ccall unsafe "hdqc_sent" c_sent :: Ptr Hdqc -> CInt -> Ptr Word8 -> IO CSize
 foreign import ccall unsafe "hdqc_held" c_held :: Ptr Hdqc -> Int64 -> IO CInt
 
 ------------------------------------------------------------------------
@@ -111,6 +115,12 @@ writeTheirs h now = allocaArray 64 $ \pns -> allocaArray 64 $ \gs -> do
     g <- peekArray (fromIntegral n) gs
     pure (Right (zip (map fromIntegral ps) (map fromIntegral g)))
 
+-- | The frames of each of the packets the last 'writeTheirs' gave.
+theirPayloads :: Ptr Hdqc -> Int -> IO [ByteString]
+theirPayloads h n = forM [0 .. n - 1] $ \i -> allocaArray 1500 $ \p -> do
+  len <- c_sent h (fromIntegral i) p
+  B.packCStringLen (castPtr p, fromIntegral len)
+
 -- | An ACK of exactly the packets sent, highest range first.
 ackOf :: [(Word64, Int)] -> [Frame]
 ackOf sent = case ranges (reverse (sort (map fst sent))) of
@@ -139,11 +149,11 @@ readGen (KeyId k) = fromIntegral ((k - 5) `div` 100)
 writeGen (KeyId k) = fromIntegral ((k - 6) `div` 100)
 
 ourServer :: (Conn, [(Word64, Int)])
-ourServer = ourServerWith id
+ourServer = sentBy <$> ourServerWith id
 
 -- | Our server, its transport parameters changed as given (part 3d-ii's
 -- stream limits).
-ourServerWith :: (TransportParameters -> TransportParameters) -> (Conn, [(Word64, Int)])
+ourServerWith :: (TransportParameters -> TransportParameters) -> (Conn, [Output])
 ourServerWith tp =
   let ours = ConnectionId (B.replicate 8 0x11)
       peer = ConnectionId (B.replicate 8 0x33)
@@ -156,7 +166,7 @@ ourServerWith tp =
         , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 peer) (encodeFrames [Ping])
         , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
               , TlsDone "hq-interop" params ] ]
-  in (c, sentBy outs)
+  in (c, outs)
 
 path :: PathInfo
 path = PathInfo (Address (IPv4 0x7f000001) 4433) (Address (IPv4 0x7f000001) 50000)

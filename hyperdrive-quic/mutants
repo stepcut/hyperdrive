@@ -3019,6 +3019,10 @@ why: what was acknowledged since is not owed again
 - let owed = [ r | r@(a, b) <- gaps (max off (sAcked s)) (off + len) (sRanges s), b > a ]
 + let owed = [ r | r@(a, b) <- [(max off (sAcked s), off + len)], b > a ]
 
+why: only the octets of the range lost are owed again, not earlier ones still in flight (step 4, part 4d-v)
+- let owed = [ r | r@(a, b) <- gaps (max off (sAcked s)) (off + len) (sRanges s), b > a ]
++ let owed = [ r | r@(a, b) <- gaps (sAcked s) (off + len) (sRanges s), b > a ]
+
 why: an acknowledged fin is not owed again
 - , sFinLost = sFinLost s || (fin && not (sFinAcked s)) }
 + , sFinLost = sFinLost s || fin }

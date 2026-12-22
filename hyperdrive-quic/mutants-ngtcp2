@@ -70,3 +70,67 @@ file: src/Hyperdrive/QUIC/Connection.hs
 why: a STREAM frame past a final size and the connection's window is FLOW_CONTROL_ERROR, as ngtcp2 checks it (R6)
 - Left St.FinalSize | not (B.null d && not fin), Left stop <- flowReceived 0x08 (beyond (off + fromIntegral (B.length d)) r) c -> Left stop
 + Left St.FinalSize | False, Left stop <- flowReceived 0x08 (beyond (off + fromIntegral (B.length d)) r) c -> Left stop
+
+# Part 4d-v: what a packet lost by the packet threshold carried, which
+# both servers send again in their next packet, a limit only while it is
+# still the newest
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a STREAM frame lost is sent again
+- let s' = St.sendLost off len fin s
++ let s' = s
+
+why: a RESET_STREAM lost is sent again
+- S.CarriedReset sid | Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue
++ S.CarriedReset sid | False, Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue
+
+why: the newest MAX_DATA lost is sent again
+- S.CarriedMaxData v | v == cFlowAdvertised c -> c { cMaxDataDue = True }
++ S.CarriedMaxData v | v < cFlowAdvertised c -> c { cMaxDataDue = True }
+
+why: the newest MAX_STREAM_DATA lost is sent again
+- isNothing (St.recvFinal r), v == St.recvAdvertised r ->
++ isNothing (St.recvFinal r), v < St.recvAdvertised r ->
+
+why: a MAX_STREAM_DATA lost after a newer one is not
+- isNothing (St.recvFinal r), v == St.recvAdvertised r ->
++ isNothing (St.recvFinal r), v <= St.recvAdvertised r ->
+
+why: the newest MAX_STREAMS lost is sent again
+- n == byKind sk (cPeerLimit c) -> c { cStreamsAgain = setKind sk True (cStreamsAgain c) }
++ n < byKind sk (cPeerLimit c) -> c { cStreamsAgain = setKind sk True (cStreamsAgain c) }
+
+why: HANDSHAKE_DONE lost is sent again
+- S.CarriedHandshakeDone | not (cDoneAcked c) -> c { cSendDone = True }
++ S.CarriedHandshakeDone | False -> c { cSendDone = True }
+
+file: src/Hyperdrive/QUIC/Stream.hs
+
+why: a fin lost with its octets is sent again with them
+- sFinLost = sFinLost s || (fin && not (sFinAcked s)) }
++ sFinLost = sFinLost s }
+
+why: every octet lost is sent again
+- gaps (max off (sAcked s)) (off + len) (sRanges s), b > a ]
++ gaps (max off (sAcked s)) (off + len - 1) (sRanges s), b > a ]
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: two later packets acknowledged do not make one lost
+- packetThreshold = 3
++ packetThreshold = 2
+
+why: three do
+- packetThreshold = 3
++ packetThreshold = 4
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a MAX_DATA lost after a newer one is not sent again
+- S.CarriedMaxData v | v == cFlowAdvertised c -> c { cMaxDataDue = True }
++ S.CarriedMaxData v | v <= cFlowAdvertised c -> c { cMaxDataDue = True }
+
+why: what was lost is sent again, and nothing else (Fable's review, M3)
+- S.CarriedReset sid | Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue = Set.insert sid (cResetDue c) }
++ S.CarriedReset sid | Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue = Set.insert sid (cResetDue c), cSendDone = True }

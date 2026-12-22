@@ -122,8 +122,11 @@ built** (2026-12-22): interop runs 19 to 22, a tenth of the datagrams
 dropped each way, what was lost shown to be recovered; the ACK Delay
 check on every stream run; our side now closes every stream run but
 18. Fable reviewed it (`fable-step4d-iv-review.md`). The runs found a bug in the shell, fixed: an ACK sealed in the entry that
-then drained was given to the caller to send. Next is 4d-v (ngtcp2's
-timerless case).
+then drained was given to the caller to send. **Part 4d-v is built**
+(2026-12-22), tests only: the ngtcp2 differential loses one packet on
+each side by the packet threshold alone, and both send again just what
+it carried; Fable reviewed it (`fable-step4d-v-review.md`), all taken.
+That ends 4d. Next is 4e (path MTU's core half).
 
 **Owed, to run when the sources are quiet:** the full core mutation
 run (`--only Connection.hs --only Space.hs`, about two to three hours at
@@ -136,7 +139,7 @@ and re-anchored mutants, all caught.
    pacing, the count backstop, `rAdvertised`), 4d-i (done, the event
    queue), 4d-ii (done, the seeded faults and the grid), 4d-iii
    (done, the handshake cases and 3d-i's tests on the lossy link),
-   4d-iv (done, aioquic's drops), 4d-v (ngtcp2's timerless case), 4e
+   4d-iv (done, aioquic's drops), 4d-v (done, ngtcp2's timerless case), 4e
    (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner, step 7

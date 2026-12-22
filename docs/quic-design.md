@@ -11335,3 +11335,70 @@ fix's mutant, all caught. Fable reviewed the build
 (`fable-step4d-iv-review.md`) and found no error; all taken but one.
 Clearing what is sealed at `Closed` as well as on draining was left out:
 no entry can seal a datagram and then end, so no test could show it.
+
+### As built: part 4d-v, ngtcp2's timerless case (2026-12-22)
+
+**The event** `AckAllBut` acknowledges all each server sent but one
+packet, never acknowledged after. It names the packet by what it carried
+(`Losing`: HANDSHAKE_DONE, a stream's STREAM, RESET_STREAM or
+MAX_STREAM_DATA, MAX_DATA, MAX_STREAMS), not by position as planned: our
+core sends some ACKs alone, in packets ngtcp2 does not have, so
+one position is different content on the two sides. Fixed scenarios
+only; the generator never makes one. No `Wait`, so no time threshold or
+PTO. Frames may follow the ACK in its packet.
+
+**Three corrections to the plan,** which spoke of echo packets:
+- Neither application sent any data, only fins and resets. A scenario
+  now has a reply (`scReply`), sent before the fin by both; 0 in the
+  random ones.
+- ngtcp2 never sent HANDSHAKE_DONE here: its handshake queues it, and
+  the shim sets the state after the handshake by hand. The shim now
+  queues it the same way.
+- The harness saw only the numbers of ngtcp2's packets. The shim now
+  keeps the frames of each packet written, read with our decoder, and
+  each step has both sides' packets.
+
+With these, the 2,000 random scenarios of the suite and 2,000 more in a
+survey still found nothing unexplained. The
+key-update differential (`ConnDiff`) uses the same shim, so ngtcp2 now
+sends HANDSHAKE_DONE there too; its tests pass as before.
+
+**Ten cases of one packet lost,** each with four later ack-eliciting
+packets from each side (a STOP_SENDING answered with a RESET_STREAM,
+which frees no stream): HANDSHAKE_DONE; a reply of 600 octets with its
+fin; the last packet of a reply of 3000; a fin alone; RESET_STREAM;
+MAX_STREAM_DATA; MAX_DATA; MAX_STREAMS; and an older MAX_STREAM_DATA and
+an older MAX_DATA, a newer one having been sent. In each, for each side:
+- what it sends in the same step, ACKs and padding aside, is what the
+  lost packet carried and nothing else, less any superseded limit;
+- once everything else is acknowledged, no more of that kind, and the
+  stream of the STREAM and RESET_STREAM cases is freed, which needs the
+  second copy acknowledged.
+
+The frames of the kind lost are also the same on both sides, except in
+three cases: the reply of 3000, which they cut differently, and the two
+older limits, as ngtcp2 raises a limit after a quarter of its window and
+ours after half.
+
+**The threshold's edge:** with two later packets acknowledged neither
+side sends HANDSHAKE_DONE again; with a third, both do. ngtcp2's
+threshold is the larger of 3 and half the datagrams in flight, so they
+agree only with fewer than eight in flight, as here.
+
+**One difference, from the source, which no case reaches:** when a
+MAX_STREAM_DATA is lost and a higher one is due when the next packet is
+built, ngtcp2 1.23.0 sends both and ours the higher alone. For MAX_DATA
+both send only the higher. The case that tries it has the raise come of
+data in the ACK's own packet; ours has sent the lost one again before
+the application consumes that data, so both send both. Either is
+allowed: the receiver ignores a limit that is not higher.
+
+**Checked:** 26 mutants of this suite, 13 of them new here, and the new
+core mutant, all caught. Fable reviewed the build
+(`fable-step4d-v-review.md`) and found nothing wrong in the shim or the
+harness; all taken. From it: the comparison of the whole packet, not
+only the kind lost; the threshold's edge; the fin alone and the older
+MAX_DATA; a packet already acknowledged never chosen to be lost. One
+mutant could not be caught here, a lost range starting too early, as the
+ACK that shows the loss also acknowledges all before it. It showed a gap
+in the core's own tests, which now have a test and that mutant.

@@ -8,7 +8,8 @@
 -- > data delivered (consumption)   extend_max_stream_offset, _max_offset    StreamConsumed, the packet's step
 -- > a peer stream's fin delivered  extend_max_offset by what is not yet     (our core: at the release, or a
 -- >                                given back                                unidirectional stream's fin)
--- > a peer bidi stream's fin       the fin queued, written in hdqc_write    StreamSend sid [] True, then
+-- > a peer bidi stream's fin       the fin queued, after the reply if the   StreamSend sid [reply] True, then
+-- >                                scenario has one, written in hdqc_write
 -- >                                (with the reset flag:                    StreamRelease (StreamReset sid 0,
 -- >                                shutdown_stream_write(sid, 0))           then StreamRelease)
 -- > the peer's reset              extend_max_offset by what was delivered  (our core: at the reset, everything
@@ -38,6 +39,8 @@ module StreamDiff
   , Class(..)
   , Scenario(..)
   , Event(..)
+  , Losing(..)
+  , carriedBy
   , FrameEv(..)
   , Kind(..)
   , Target(..)
@@ -56,7 +59,7 @@ module StreamDiff
   , codeOf
   ) where
 
-import Control.Monad (forM)
+import Control.Monad (forM, when)
 import Data.Bits ((.&.))
 import qualified Data.ByteString as B
 import Data.List (foldl')
@@ -65,7 +68,7 @@ import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Foreign.Marshal.Array (withArray)
-import Foreign.Ptr (Ptr)
+import Foreign.Ptr (Ptr, nullPtr)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types hiding (StopSending)
 import Hyperdrive.QUIC.Frame (Frame(..), StreamKind(..), decodeFrames)
@@ -99,13 +102,34 @@ data Class = NoConsumption | Consumption
 data Scenario = Scenario
   { scClass  :: !Class
   , scReset  :: !Bool       -- ^ the application ends its side with a reset, not a fin
+  , scReply  :: !Int        -- ^ the octets it sends before its fin
   , scParams :: !Params
   , scEvents :: ![Event]
   } deriving (Eq, Show, Read)
 
 -- | What the peer does next: a packet of frames (with the ACK of all
 -- each server sent first, or none), or time passing.
-data Event = Send !Bool ![FrameEv] | Wait !Word64
+--
+-- 'AckAllBut' (part 4d-v): an ACK of all each server sent but one packet
+-- of each, which stays unacknowledged for good: a packet declared lost
+-- by the packet threshold alone, if three later ones were sent (ngtcp2
+-- asks for more with eight datagrams or more in flight); then frames,
+-- in the ACK's packet.
+data Event = Send !Bool ![FrameEv] | Wait !Word64 | AckAllBut !Losing ![FrameEv]
+  deriving (Eq, Show, Read)
+
+-- | The packet lost, by what it carried, found in each server's own
+-- sent packets: the servers' numbers and their packets of ACKs alone
+-- differ. A stream is the client's bidirectional one of that index.
+data Losing
+  = LosingDone            -- ^ HANDSHAKE_DONE
+  | LosingStream !Word64  -- ^ the stream's last STREAM frame
+  | LosingReset !Word64   -- ^ its last RESET_STREAM
+  | LosingLimit !Word64   -- ^ its last MAX_STREAM_DATA
+  | LosingOldLimit !Word64 -- ^ its first MAX_STREAM_DATA
+  | LosingMaxData         -- ^ the last MAX_DATA
+  | LosingOldMaxData      -- ^ the first MAX_DATA
+  | LosingMaxStreams      -- ^ the last MAX_STREAMS (bidirectional)
   deriving (Eq, Show, Read)
 
 -- | A kind of stream the client opens.
@@ -189,7 +213,7 @@ scenario = do
   -- the last packet mostly without its ACK, which would free a stream
   -- ended in the packet before (Fable's review of the audit's fixes, L3)
   let lastAck = frequency [(3, pure False), (1, pure True)]
-  Scenario cls rst ps <$> frequency
+  Scenario cls rst 0 ps <$> frequency
     [ (6, vectorOf n (event False benignFrame)), (2, vectorOf n (event True frameEv))
     , (1, (++) <$> vectorOf n (event False benignFrame) <*> ((: []) <$> (Send <$> lastAck <*> ((: []) <$> finalSizeEv)))) ]
 
@@ -266,6 +290,7 @@ shrinkScenario s =
     shrinkEvent e = case e of
       Send a fs -> [ Send a fs' | fs' <- shrinkList shrinkFrame fs, not (null fs') ] ++ [ Send False fs | a ]
       Wait ms -> [ Wait m | m <- shrink ms, m > 0 ]
+      AckAllBut _ _ -> []
     shrinkFrame f = case f of
       Data t o n fin -> [ Data t o n' fin | n' <- shrink n, n' >= 1 ] ++ [ Data t Contig n fin | o /= Contig ]
                         ++ [ Data t o n NoFin | fin /= NoFin ]
@@ -307,11 +332,46 @@ data Run = Run
   , rNext       :: !Word64                   -- ^ the peer's next packet number
   , rStreams    :: !(M.Map Word64 PS)        -- ^ the streams the peer has named
   , rPeerRaised :: !(M.Map Word64 Word64, Word64, (Word64, Word64))  -- ^ the peer's MAX_STREAM_DATA, MAX_DATA, MAX_STREAMS
-  , rOursSent   :: !(Set.Set Word64)
-  , rTheirsSent :: !(Set.Set Word64)
+  , rOursSent   :: !Sent
+  , rTheirsSent :: !Sent
   , rOurs       :: !Limits                   -- ^ from the frames we sent
   , rApp        :: !App
   }
+
+-- | A server's packets, by number, with their frames, those lost
+-- ('AckAllBut'), never acknowledged, and those acknowledged, never lost.
+data Sent = Sent { sPackets :: !(M.Map Word64 [Frame]), sLost, sAcked :: !(Set.Set Word64) }
+
+-- | All but the lost, acknowledged.
+allAcked :: Sent -> Sent
+allAcked s = s { sAcked = M.keysSet (sPackets s) Set.\\ sLost s }
+
+sentMore :: [(Word64, [Frame])] -> Sent -> Sent
+sentMore ps s = s { sPackets = foldl' (\m (pn, fs) -> M.insert pn fs m) (sPackets s) ps }
+
+ackSent :: Sent -> [Frame]
+ackSent s = ackOf [ (pn, 0) | pn <- Set.toList (sAcked s) ]
+
+-- | The packet 'AckAllBut' loses, if the server sent one: none already
+-- acknowledged.
+losing :: Losing -> Sent -> Maybe (Word64, [Frame])
+losing l s = fst <$> (if first then M.minViewWithKey else M.maxViewWithKey) having
+  where
+    having = M.filter (any (carriedBy l)) (sPackets s `M.withoutKeys` sAcked s)
+    first = case l of { LosingOldLimit _ -> True; LosingOldMaxData -> True; _ -> False }
+
+-- | Whether a frame is of the kind lost.
+carriedBy :: Losing -> Frame -> Bool
+carriedBy l f = case (l, f) of
+  (LosingDone, HandshakeDone) -> True
+  (LosingStream i, Stream sid _ _ _) -> sid == clientBidi i
+  (LosingReset i, ResetStream sid _ _) -> sid == clientBidi i
+  (LosingLimit i, MaxStreamData sid _) -> sid == clientBidi i
+  (LosingOldLimit i, MaxStreamData sid _) -> sid == clientBidi i
+  (LosingMaxData, MaxData _) -> True
+  (LosingOldMaxData, MaxData _) -> True
+  (LosingMaxStreams, MaxStreams Bidirectional _) -> True
+  _ -> False
 
 -- | One step: the event, the frames the peer sent (resolved), each
 -- server's outcome, the limits each had sent before, what the peer had
@@ -332,6 +392,8 @@ data StepS = StepS
   , ssBreaches    :: ![String]
   , ssMisuse      :: ![Output]
   , ssPrefixes    :: [Outcome]        -- ^ ours on the packet cut after each frame (lazy: for the matchers)
+  , ssSent        :: !([(Word64, [Frame])], [(Word64, [Frame])])  -- ^ the packets each sent in the step
+  , ssLost        :: !(Maybe (Word64, [Frame]), Maybe (Word64, [Frame]))  -- ^ the packet of each an 'AckAllBut' lost
   , ssAckHeld     :: Set.Set Word64   -- ^ the named streams ours held after the packet's ACK, before its
                                       --   other frames (lazy: for the matchers; the ACK can free a stream)
   , ssPrefixHeld  :: [Set.Set Word64] -- ^ the named streams ours held after each frame, as 'ssPrefixes'
@@ -360,13 +422,17 @@ runStreams :: Scenario -> IO [StepS]
 runStreams sc = do
   let limits = [pMaxData ps, w, w, w, pStreamsBidi ps, pStreamsUni ps]
       consume = scClass sc == Consumption
-  h <- withArray limits $ \lp -> c_new_streams t0ns maxBound 30000 lp (if consume then 1 else 0) (if scReset sc then 1 else 0)
+  h <- withArray limits $ \lp -> c_new_streams t0ns maxBound 30000 lp (if consume then 1 else 0) (if scReset sc then 1 else 0) (fromIntegral (scReply sc))
   let tp p = p { tpInitialMaxData = pMaxData ps, tpInitialMaxStreamDataBidiLocal = w, tpInitialMaxStreamDataBidiRemote = w
                , tpInitialMaxStreamDataUni = w, tpInitialMaxStreamsBidi = pStreamsBidi ps, tpInitialMaxStreamsUni = pStreamsUni ps }
-      (c0, sent0) = ourServerWith tp
+      (c0, sent0) = ourPackets <$> ourServerWith tp
+  -- c_new_streams refuses a reply past its buffer
+  when (h == nullPtr) (fail "no ngtcp2 server for the scenario")
   theirs0 <- either (\e -> fail ("ngtcp2's first write: " ++ show e)) pure =<< writeTheirs h t0ns
-  let ours0 = Limits M.empty (pMaxData ps) (pStreamsBidi ps, pStreamsUni ps)
-      run0 = Run c0 t0ns 0 M.empty (M.empty, 0, (0, 0)) (Set.fromList (map fst sent0)) (Set.fromList (map fst theirs0))
+  theirSent0 <- zip (map fst theirs0) <$> theirFrames h (length theirs0)
+  let noneSent = Sent M.empty Set.empty Set.empty
+      ours0 = Limits M.empty (pMaxData ps) (pStreamsBidi ps, pStreamsUni ps)
+      run0 = Run c0 t0ns 0 M.empty (M.empty, 0, (0, 0)) (sentMore sent0 noneSent) (sentMore theirSent0 noneSent)
                  ours0 (App M.empty Set.empty Set.empty Set.empty Set.empty M.empty M.empty)
   r <- go h run0 (scEvents sc) []
   c_free h
@@ -375,18 +441,27 @@ runStreams sc = do
     ps = scParams sc
     w = pWindow ps
     go _ _ [] acc = pure (reverse acc)
-    go h r (e : es) acc = do
+    go h rBefore (e : es) acc = do
+      let lost = case e of
+            AckAllBut l _ -> (losing l (rOursSent rBefore), losing l (rTheirsSent rBefore))
+            _ -> (Nothing, Nothing)
+          lose p s = s { sLost = maybe id (Set.insert . fst) p (sLost s) }
+          acks = case e of
+            Send a _ -> a
+            AckAllBut _ _ -> True
+            Wait _ -> False
+          acked p s = if acks then allAcked (lose p s) else s
+          r = rBefore { rOursSent = acked (fst lost) (rOursSent rBefore), rTheirsSent = acked (snd lost) (rTheirsSent rBefore) }
+          (ackO, ackT) = if acks then (ackSent (rOursSent r), ackSent (rTheirsSent r)) else ([], [])
       theirBefore <- theirLimits h ps (M.keys (rStreams r))
-      let (ackO, ackT) = case e of
-            Send True _ -> (ackOf [ (p, 0) | p <- Set.toList (rOursSent r) ], ackOf [ (p, 0) | p <- Set.toList (rTheirsSent r) ])
-            _ -> ([], [])
-          pn = rNext r
+      let pn = rNext r
           -- ours after the packet's ACK alone, before its other frames:
           -- the ACK can free a stream (Fable's review of the audit's
           -- fixes, L2)
           (_, cAck, _) = if null ackO then (Nothing, rConn r, []) else ourRead (rNow r) (rConn r) pn 0 False ackO
       (frames, r1) <- case e of
         Send _ fevs -> pure (resolve ps r cAck theirBefore fevs)
+        AckAllBut _ fevs -> pure (resolve ps r cAck theirBefore fevs)
         Wait _ -> pure ([], r)
       let now = case e of
             Wait ms -> rNow r1 + ms * 1000000
@@ -412,19 +487,21 @@ runStreams sc = do
       let theirOut = case wr of
             Left code | not (isClose (snd theirRead')) -> Closes code Nothing
             _ -> snd theirRead'
-          theirSent = either (const []) (map fst) wr
+          theirPns = either (const []) (map fst) wr
+          ourSent = ourPackets (outs ++ appOuts)
+      theirSent <- zip theirPns <$> theirFrames h (length theirPns)
       theirAfter <- theirLimits h ps (M.keys (rStreams r1))
       let named = M.keys (rStreams r1)
       theirHeld <- Set.fromList <$> fmap concat (forM named (\sid -> (\x -> [ sid | x /= 0 ]) <$> c_held h (fromIntegral sid)))
       let oursHeld = Set.fromList [ sid | sid <- named, not (null (connMentions sid c2)) ]
           r2 = r1 { rConn = c2, rNow = now, rNext = case e of { Wait _ -> pn; _ -> pn + 1 }
-                  , rOursSent = foldr Set.insert (rOursSent r1) (map fst (sentBy (outs ++ appOuts)))
-                  , rTheirsSent = foldr Set.insert (rTheirsSent r1) theirSent
+                  , rOursSent = sentMore ourSent (rOursSent r1)
+                  , rTheirsSent = sentMore theirSent (rTheirsSent r1)
                   , rOurs = ourAfter, rApp = app' }
           st = StepS e frames oursOut theirOut (rOurs r) theirBefore (rStreams r)
                      (lStreams ourAfter, lStreams theirAfter) (oursHeld, theirHeld) ourAfter theirAfter
                      (breaches sc c2 app' r1 ourAfter) misuse
-                     (map fst prefixes)
+                     (map fst prefixes) (ourSent, theirSent) lost
                      (Set.fromList [ sid | sid <- M.keys (rStreams r), not (null (connMentions sid cAck)) ])
                      (map snd prefixes)
           prefixes = [ let (tried, ck, o) = ourRead now (rConn r1) pn 0 False (ackO ++ take k frames)
@@ -463,8 +540,16 @@ streamLimit ps l sid = M.findWithDefault (pWindow ps) sid (lStream l)
 
 -- | Our 1-RTT frames in the outputs.
 ourFrames :: [Output] -> [Frame]
-ourFrames outs = [ f | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, B.head (outHeader p) .&. 0x80 == 0
-                     , Right fs <- [decodeFrames OneRtt (outPayload p)], f <- fs ]
+ourFrames = concatMap snd . ourPackets
+
+-- | Our 1-RTT packets in the outputs: numbers and frames.
+ourPackets :: [Output] -> [(Word64, [Frame])]
+ourPackets outs = [ (outNumber p, fs) | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, B.head (outHeader p) .&. 0x80 == 0
+                                      , let fs = either (\e -> error ("our frames: " ++ show e)) id (decodeFrames OneRtt (outPayload p)) ]
+
+-- | The frames of ngtcp2's last packets, of its last 'writeTheirs'.
+theirFrames :: Ptr Hdqc -> Int -> IO [[Frame]]
+theirFrames h n = mapM (either (\e -> fail ("ngtcp2's frames: " ++ show e)) pure . decodeFrames OneRtt) =<< theirPayloads h n
 
 noteSent :: Limits -> Frame -> Limits
 noteSent l f = case f of
@@ -657,7 +742,7 @@ application sc t c0 a0 outs0 = go c0 a0 outs0 []
       StreamStopSending (StreamId sid) _ -> (a { aEnded = Set.insert sid (aEnded a) }, [])
       _ -> (a, [])
     endAndRelease a sid =
-      let end = [ if scReset sc then StreamReset (StreamId sid) 0 else StreamSend (StreamId sid) [] True
+      let end = [ if scReset sc then StreamReset (StreamId sid) 0 else StreamSend (StreamId sid) [ B.replicate (scReply sc) 0x62 | scReply sc > 0 ] True
                 | not (Set.member sid (aEnded a)) ]
           release = [ StreamRelease (StreamId sid) | not (Set.member sid (aReleased a)) ]
       in (a { aEnded = Set.insert sid (aEnded a), aReleased = Set.insert sid (aReleased a) }, end ++ release)

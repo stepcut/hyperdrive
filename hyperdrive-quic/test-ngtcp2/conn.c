@@ -34,12 +34,15 @@
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2-internal/ngtcp2_conn.h>
+#include <ngtcp2-internal/ngtcp2_frame_chain.h>
 #include <ngtcp2-internal/ngtcp2_ksl.h>
 #include <ngtcp2-internal/ngtcp2_pq.h>
 
 #define TAG 16
 #define GENS 256
 #define STREAMS 512
+#define SENT 64
+#define REPLY 4096
 
 static int gens[GENS];
 static int tried, opened, unexpected, chose_other;
@@ -53,12 +56,19 @@ typedef struct {
   uint64_t credited;    /* of those, given back to the connection */
   int fin_seen;         /* the fin delivered (everything up to it) */
   int fin_queued;       /* our fin owed, not yet accepted by writev_stream */
+  size_t replied;       /* octets of the reply before it, accepted */
 } hdqc_strm;
+
+/* The reply's octets, which ngtcp2 reads again to send them again. */
+static uint8_t reply_octets[REPLY];
 
 typedef struct {
   ngtcp2_conn *conn;
   int consume;          /* the application consumes what arrives */
   int reset_mode;       /* it ends its side with a reset, not a fin */
+  size_t reply;         /* the octets it sends before its fin */
+  uint8_t sent[SENT][1500];  /* the last hdqc_write's packets' frames (part 4d-v) */
+  size_t sentlen[SENT];
   hdqc_strm strms[STREAMS];
   int nstrms;
   ngtcp2_path_storage path;
@@ -260,7 +270,8 @@ static void addr(struct sockaddr_in *a, uint16_t port) {
  * Source Connection ID 0x33 x 8, ours 0x11 x 8. The integrity limit is
  * the crypto context's max_decryption_failure. */
 hdqc *hdqc_new_streams(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms, const uint64_t *limits, int consume,
-                       int reset_mode) {
+                       int reset_mode, size_t reply) {
+  if (reply > REPLY) return NULL;
   hdqc *h = calloc(1, sizeof(hdqc));
   if (!h) return NULL;
   for (int i = 0; i < GENS; i++) gens[i] = i;
@@ -294,6 +305,8 @@ hdqc *hdqc_new_streams(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms, 
   cb.stream_close = stream_close_cb;
   h->consume = consume;
   h->reset_mode = reset_mode;
+  h->reply = reply;
+  memset(reply_octets, 0x62, sizeof(reply_octets));
 
   ngtcp2_settings settings;
   ngtcp2_settings_default(&settings);
@@ -362,13 +375,25 @@ hdqc *hdqc_new_streams(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms, 
     return NULL;
   }
   c->handshake_confirmed_ts = ts;
+  /* the HANDSHAKE_DONE its handshake would have queued
+     (conn_enqueue_handshake_done, called where the state set above is
+     otherwise reached), so that it can be lost (part 4d-v) */
+  ngtcp2_frame_chain *done;
+  if (ngtcp2_frame_chain_objalloc_new(&done, &c->frc_objalloc) != 0) {
+    ngtcp2_conn_del(c);
+    free(h);
+    return NULL;
+  }
+  done->fr.handshake_done.type = NGTCP2_FRAME_HANDSHAKE_DONE;
+  done->next = c->pktns.tx.frq;
+  c->pktns.tx.frq = done;
   return h;
 }
 
 /* As part 6 had it: no streams. */
 hdqc *hdqc_new(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms) {
   static const uint64_t none[6];
-  return hdqc_new_streams(ts, integrity_limit, idle_ms, none, 0, 0);
+  return hdqc_new_streams(ts, integrity_limit, idle_ms, none, 0, 0, 0);
 }
 
 void hdqc_free(hdqc *h) {
@@ -394,39 +419,56 @@ int hdqc_read(hdqc *h, const uint8_t *pkt, size_t len, uint64_t ts, int *tried_o
 /* Everything ngtcp2 sends at ts, after its timers: the packet numbers
  * and the generation that sealed each, written to pns and gens (at most
  * max); the count, or a negative library error. */
-static void noted(const uint8_t *buf, ngtcp2_ssize w, int64_t *pns, int *gens_out, int max, int *n) {
+static void noted(hdqc *h, const uint8_t *buf, ngtcp2_ssize w, int64_t *pns, int *gens_out, int max, int *n) {
   /* a short header: 1 + 8 (DCID) octets, then the packet number */
-  if (*n < max && w >= 1 + 8 + 1) {
-    int pnlen = (buf[0] & 0x03) + 1;
+  int pnlen = (buf[0] & 0x03) + 1;
+  if (*n < max && w >= 1 + 8 + pnlen + TAG) {
     int64_t pn = 0;
     for (int i = 0; i < pnlen; i++) pn = (pn << 8) | buf[9 + i];
     pns[*n] = pn;
     gens_out[*n] = buf[w - TAG];
+    if (*n < SENT) {
+      h->sentlen[*n] = (size_t)w - TAG - 9 - (size_t)pnlen;
+      memcpy(h->sent[*n], buf + 9 + pnlen, h->sentlen[*n]);
+    }
     (*n)++;
   }
 }
 
-/* Each owed fin, alone (no data). ngtcp2 writes it only once nothing
+/* The i-th packet's frames of the last hdqc_write, copied to out (1500
+ * octets); their length. */
+size_t hdqc_sent(hdqc *h, int i, uint8_t *out) {
+  if (i < 0 || i >= SENT) return 0;
+  memcpy(out, h->sent[i], h->sentlen[i]);
+  return h->sentlen[i];
+}
+
+/* Each owed fin, after the reply if there is one. ngtcp2 writes it only once nothing
  * else of its streams is queued, so each is tried until it is accepted
  * or nothing more is written; a stream already shut (the peer's
  * STOP_SENDING) or gone is dropped from the queue, as the header says
- * (Fable's review of the plan, M2). */
+ * (Fable's review of the plan, M2). One whose reply the peer's limits
+ * stop waits. */
 static int write_fins(hdqc *h, uint64_t ts, int64_t *pns, int *gens_out, int max, int *n) {
   for (int i = 0; i < h->nstrms; i++) {
     hdqc_strm *s = &h->strms[i];
     while (s->fin_queued) {
       uint8_t buf[1500];
       ngtcp2_ssize accepted = -1;
+      ngtcp2_vec left = {reply_octets + s->replied, h->reply - s->replied};
       ngtcp2_ssize w = ngtcp2_conn_writev_stream(h->conn, &h->path.path, NULL, buf, sizeof(buf), &accepted,
-                                                 NGTCP2_WRITE_STREAM_FLAG_FIN, s->id, NULL, 0, ts);
+                                                 NGTCP2_WRITE_STREAM_FLAG_FIN, s->id, left.len ? &left : NULL,
+                                                 left.len ? 1 : 0, ts);
+      if (w == NGTCP2_ERR_STREAM_DATA_BLOCKED) break;
       if (w == NGTCP2_ERR_STREAM_SHUT_WR || w == NGTCP2_ERR_STREAM_NOT_FOUND) {
         s->fin_queued = 0;
         break;
       }
       if (w < 0) return (int)w;
       if (w == 0) break;
-      noted(buf, w, pns, gens_out, max, n);
-      if (accepted >= 0) s->fin_queued = 0;
+      noted(h, buf, w, pns, gens_out, max, n);
+      if (accepted >= 0) s->replied += (size_t)accepted;
+      if (accepted >= 0 && s->replied == h->reply) s->fin_queued = 0;
     }
   }
   return 0;
@@ -445,7 +487,7 @@ int hdqc_write(hdqc *h, uint64_t ts, int64_t *pns, int *gens_out, int max) {
     ngtcp2_ssize w = ngtcp2_conn_write_pkt(h->conn, &h->path.path, NULL, buf, sizeof(buf), ts);
     if (w < 0) return (int)w;
     if (w == 0) break;
-    noted(buf, w, pns, gens_out, max, &n);
+    noted(h, buf, w, pns, gens_out, max, &n);
   }
   return n;
 }

@@ -121,11 +121,106 @@ streamTests =
       (once (verdictIs ignoredThenBlocked (\v -> case v of { StreamKnown ('7' : _) -> True; _ -> False })))
   , testProperty "two resets give ngtcp2 a quarter's credit, not ours a half's: a frame between the windows, known difference 6"
       (once (verdictIs quarterNotHalf (\v -> case v of { StreamKnown ('6' : _) -> True; _ -> False })))
+  -- a packet lost by the packet threshold alone (part 4d-v): no 'Wait',
+  -- so neither a time threshold nor a PTO
+  , testProperty "HANDSHAKE_DONE lost: both send it again"
+      (once (lost LosingDone True [] (fillers ++ [StreamDiff.AckAllBut LosingDone []])))
+  , testProperty "a reply and its fin lost: both send the octets and the fin again, and free the stream once they are acknowledged"
+      (once (lost (LosingStream 0) True [0] (replying 1 ++ fillers ++ [StreamDiff.AckAllBut (LosingStream 0) []])))
+  , testProperty "the last packet of a reply of three lost: each sends its own octets again, no others"
+      (once (lostWith (\sc -> sc { scReply = 3000 }) (LosingStream 0) False [0] (replying 3 ++ fillers ++ [StreamDiff.AckAllBut (LosingStream 0) []])))
+  , testProperty "RESET_STREAM lost: both send it again, and free the stream once it is acknowledged"
+      (once (lost (LosingReset 0) True [0]
+        ([StreamDiff.Send False [Stop (Next Bidi) 7]] ++ fillers ++ [StreamDiff.AckAllBut (LosingReset 0) [], StreamDiff.Send True [Data (Open 0) Contig 1 FinEnd]])))
+  , testProperty "MAX_STREAM_DATA lost: both send it again"
+      (once (lost (LosingLimit 0) True [] (consuming 2 ++ fillers ++ [StreamDiff.AckAllBut (LosingLimit 0) []])))
+  , testProperty "a MAX_STREAM_DATA lost after a newer one: neither sends it again"
+      (once (lostWith id (LosingOldLimit 0) False [] (consuming 4 ++ fillers ++ [StreamDiff.AckAllBut (LosingOldLimit 0) []])))
+  , testProperty "MAX_DATA lost: both send it again"
+      (once (lostWith (\sc -> sc { scParams = Params 8192 8192 8 2 }) LosingMaxData True [] (consuming 5 ++ fillers ++ [StreamDiff.AckAllBut LosingMaxData []])))
+  , testProperty "a MAX_DATA lost after a newer one: neither sends it again"
+      (once (lostWith (\sc -> sc { scParams = Params 8192 8192 8 2 }) LosingOldMaxData False [] (consuming 8 ++ fillers ++ [StreamDiff.AckAllBut LosingOldMaxData []])))
+  , testProperty "a fin alone lost: both send it again, and free the stream once it is acknowledged"
+      (once (lostWith (\sc -> sc { scReply = 0 }) (LosingStream 0) True [0]
+        ([StreamDiff.Send False [Data (Next Bidi) Contig 10 FinEnd]] ++ fillers ++ [StreamDiff.AckAllBut (LosingStream 0) []])))
+  , testProperty "MAX_STREAM_DATA lost, and a higher one due in the same packet: both send the lost one, then the higher"
+      (once lostThenHigher)
+  , testProperty "two later packets acknowledged, not three: neither sends again; three: both do"
+      (once twoThenThree)
+  , testProperty "MAX_STREAMS lost: both send it again"
+      (once (lostWith (\sc -> sc { scReply = 0 }) LosingMaxStreams True []
+        ([StreamDiff.Send False [Data (Next Bidi) Contig 100 FinEnd], StreamDiff.Send True []] ++ fillers ++ [StreamDiff.AckAllBut LosingMaxStreams []])))
   , testProperty "random scenarios: agreed, or a known difference"
       (withMaxSuccess 2000 (checkCoverage (forAllShrink StreamDiff.scenario shrinkScenario streamAgrees)))
   ]
   where
-    plain es = Scenario NoConsumption False defaultParams es
+    plain es = Scenario NoConsumption False 0 defaultParams es
+    lost = lostWith id
+    -- each server lost a packet of its own with the frame wanted; what
+    -- it sends in the same step is what that packet carried and nothing
+    -- else (for a superseded limit, less the limits, all
+    -- superseded there), and it sends none of that kind
+    -- after all is acknowledged, when the streams named are freed. Where
+    -- the two lay out their packets and raise their limits alike (ngtcp2
+    -- raises one after a quarter of its window, ours after half), the
+    -- same frames of that kind from both.
+    lostWith f l alike gone es = ioProperty $ do
+      let sc = f (Scenario Consumption False 600 (Params 16384 4096 8 2) (es ++ [StreamDiff.Send True [], StreamDiff.Send True []]))
+          kind = filter (carriedBy l)
+      steps <- runStreams sc
+      let (_, after) = break (isLoss . ssEvent) steps
+          isLoss e = case e of { StreamDiff.AckAllBut _ _ -> True; _ -> False }
+          superseded = case l of { LosingOldLimit _ -> True; LosingOldMaxData -> True; _ -> False }
+          side name sent lostOne = conjoin
+            [ counterexample (name ++ ": lost, then sent again") $ case after of
+                s : _ | Just (_, fs) <- lostOne s ->
+                  sortOn show (concatMap (filter owed . snd) (sent s))
+                    === sortOn show (filter (\f' -> owed f' && not (superseded && isLimit f')) fs)
+                _ -> counterexample "no packet lost" False
+            , counterexample (name ++ ": sent once more after the ACK") $
+                concatMap (kind . snd) (concatMap sent (drop 1 after)) === [] ]
+      pure $ counterexample (unlines (map show steps)) $ conjoin
+        [ compareStreams sc steps === StreamAgree
+        , side "ours" (fst . ssSent) (fst . ssLost)
+        , side "ngtcp2" (snd . ssSent) (snd . ssLost)
+        , counterexample "the two lost different frames" $
+            not alike .||. map (fmap (kind . snd) . fst . ssLost) (take 1 after) === map (fmap (kind . snd) . snd . ssLost) (take 1 after)
+        , counterexample "a stream not freed" $
+            conjoin [ property (Set.disjoint (Set.fromList (map (4 *) gone)) held)
+                    | s <- lastOf steps, held <- [fst (ssHeld s), snd (ssHeld s)] ] ]
+    isLimit f = case f of { MaxData _ -> True; MaxStreamData {} -> True; _ -> False }
+    owed f = case f of { Ack {} -> False; Padding _ -> False; _ -> True }
+    -- (Fable's review of the build, M1) stream 0's limit lost in the
+    -- packet whose data makes the next one due: ours has sent the lost
+    -- one again before the application consumes the data
+    lostThenHigher = ioProperty $ do
+      let sc = Scenario Consumption False 0 (Params 16384 4096 8 2)
+                 (consuming 3 ++ fillers ++ [StreamDiff.AckAllBut (LosingLimit 0) [Data (Open 0) Contig 1100 NoFin]])
+          limits = concatMap (filter (carriedBy (LosingLimit 0)) . snd)
+      steps <- runStreams sc
+      pure $ counterexample (unlines (map show steps)) $
+        compareStreams sc steps === StreamAgree
+        .&&. map (\s -> (limits (fst (ssSent s)), limits (snd (ssSent s)))) (lastOf steps)
+          === [([MaxStreamData 0 6296, MaxStreamData 0 8496], [MaxStreamData 0 7396, MaxStreamData 0 8496])]
+    -- (M4) HANDSHAKE_DONE in packet 0, then two packets, then a third
+    twoThenThree = ioProperty $ do
+      let sc = Scenario Consumption False 0 (Params 16384 4096 8 2)
+                 (take 2 fillers ++ [StreamDiff.AckAllBut LosingDone []] ++ take 1 fillers ++ [StreamDiff.Send True []])
+          dones = length . concatMap (filter (carriedBy LosingDone) . snd)
+      steps <- runStreams sc
+      pure $ counterexample (unlines (map show steps)) $
+        compareStreams sc steps === StreamAgree
+        .&&. map (\s -> (dones (fst (ssSent s)), dones (snd (ssSent s)))) steps === [(0, 0), (0, 0), (0, 0), (0, 0), (1, 1)]
+    -- each answered with one RESET_STREAM by both, and none freed (the
+    -- peer's side is open), so MAX_STREAMS stays
+    fillers = replicate 4 (StreamDiff.Send False [Stop (Next Bidi) 7])
+    -- stream 0 taken whole and answered, with credit for n KiB
+    replying n =
+      [ StreamDiff.Send False (Data (Next Bidi) Contig 10 NoFin : replicate n (RaiseData True)) ]
+      ++ [ StreamDiff.Send False (replicate n (RaiseStreamData (Open 0) True) ++ [Data (Open 0) Contig 1 FinEnd]) ]
+    -- n packets of 1100 octets on stream 0, consumed
+    consuming n = StreamDiff.Send False [Data (Next Bidi) Contig 1100 NoFin]
+      : replicate (n - 1) (StreamDiff.Send False [Data (Open 0) Contig 1100 NoFin])
     freed rst = ioProperty $ do
       let sc = (plain [StreamDiff.Send False [Data (Next Bidi) Contig 100 FinEnd], StreamDiff.Send True []]) { scReset = rst }
       steps <- runStreams sc
@@ -180,8 +275,8 @@ streamTests =
           , StreamDiff.Send False [Data (EndedStream 0) Contig 2097 NoFin] ])
     -- two scenarios a survey found unexplained, kept whole (each was a
     -- matcher's gap, not a difference of ours)
-    survey9 = "Scenario {scClass = NoConsumption, scReset = False, scParams = Params {pMaxData = 30381, pWindow = 5866, pStreamsBidi = 6, pStreamsUni = 2}, scEvents = [Send True [Stop (Open 0) 7],Send True [Data (Open 1) Contig 1000 NoFin],Send False [Reset (Skip Bidi) FinalEqual 7],Send True [],Wait 1,Send False [Data (Next Uni) Contig 1000 FinEnd],Wait 400,Send True [Data (Next Bidi) Contig 100 NoFin,Data (Open 4) Contig 1 NoFin],Send True [RaiseStreams Bidi False],Send False [Reset (Open 0) FinalEqual 2,StreamsBlockedEv Bidi AtOurs,Data (EndedStream 3) Contig 1000 NoFin,Stop ServerBidi 6,Data (Open 0) Contig 400 FinEnd,Data (Next Uni) ConnBetween 2 NoFin,Data (Next Bidi) Contig 1 FinEnd],Send False [],Send True [Data (Next Bidi) Between 1000 FinEnd],Send False [Data ServerUni Contig 10 NoFin,Data (Next Bidi) Contig 2 NoFin,Data (Open 7) Contig 10 NoFin,Data ServerUni Contig 100 FinEnd,Data (Freed 3) AtLower 10 FinEnd,DataBlockedEv Above],Send True [Reset (Next Uni) FinalAbove 5],Send False [Data (Open 4) Contig 10 NoFin],Wait 1100,Send True [],Send True [Data (Open 0) (Inside (-3)) 400 NoFin,Data (Open 1) Contig 100 NoFin],Send False [Data (Open 4) Contig 1000 FinEnd,Data (Next Uni) Contig 1 NoFin,Stop ServerUni 5],Send False [DataBlockedEv AtOurs],Send True [],Send True [DataBlockedEv Above],Send True [RefusedEv MaxStreamsPastMax],Wait 400,Send True [RaiseData False],Send True [DataBlockedEv Below],Send True [Data ServerUni Contig 1000 NoFin],Send True [RefusedEv MaxStreamsPastMax],Send True [Reset (Open 2) FinalEqual 2,Data (Open 4) Contig 1 FinEnd,Data (PastCount Bidi) PastBoth 100 NoFin],Send True [Data ServerUni Contig 10 NoFin],Send True [],Send True [RaiseData True],Send True [DataBlockedEv Below],Send True [DataBlockedEv AtOurs]]}"
-    survey6 = "Scenario {scClass = NoConsumption, scReset = False, scParams = Params {pMaxData = 10902, pWindow = 3998, pStreamsBidi = 4, pStreamsUni = 3}, scEvents = [Wait 1,Send False [Data (Living False 3) Within 1000 NoFin],Send True [Data (Living False 0) Within 1000 FinEnd],Send False [Data (NextWithin Bidi) Within 1000 NoFin],Send False [Data (Living False 1) Within 1000 NoFin],Send True [Data (Living False 5) Within 400 NoFin],Send True [Data (NextWithin Bidi) Within 1000 NoFin],Send True [Data (NextWithin Bidi) Within 1000 NoFin],Send True [Data (Living False 3) Within 100 NoFin],Send True [Data (NextWithin Bidi) Within 100 NoFin,Data (NextWithin Bidi) Within 100 NoFin,Data (Living False 1) Within 100 NoFin,Data (Living False 7) Within 400 NoFin,Data (Living False 3) Within 1000 NoFin],Send True [Reset (Living False 6) FinalEqual 0],Send True [Data (Living False 7) Within 1000 NoFin,Data (Living False 1) Within 1000 NoFin,Data (Living False 4) Within 1000 NoFin,RaiseData False,Data (Living False 7) Within 1000 NoFin,Data (Living False 4) Within 1000 NoFin,Reset (Living False 7) FinalEqual 3,Stop (Living True 4) 5],Send True [],Send True [Data (Living False 7) Within 1000 NoFin],Send True [Data (Living False 1) Within 100 NoFin,Data (Living False 0) Within 100 NoFin,RaiseData False,Data (Living False 4) Within 1000 FinEnd,Data (Living False 3) Within 100 NoFin,Data (Living False 1) Within 400 NoFin,Data (NextWithin Uni) Within 1000 NoFin,Data (NextWithin Bidi) Within 100 NoFin],Send True [Data (Living False 3) Within 100 NoFin,Data (NextWithin Uni) Within 100 NoFin,Data (Living False 3) Within 400 NoFin,Reset (Living False 1) FinalEqual 5,Data (Living False 3) Within 1000 NoFin,Data (NextWithin Uni) Within 1000 NoFin,Data (Living False 6) Within 100 NoFin,Data (Living False 3) Within 1000 NoFin],Send True [Data (Living False 6) Within 1000 NoFin],Send True [Data (Living False 0) Within 100 NoFin],Send True [Data (NextWithin Bidi) Within 1000 NoFin,Data (NextWithin Uni) Within 1000 NoFin,Data (NextWithin Bidi) Within 100 FinEnd,Data (Living False 1) Within 1000 NoFin,Stop (Living True 6) 3,Data (Living False 0) Within 100 NoFin],Wait 1100,Send False [Data (EndedStream 2) (Inside (-17)) 1 FinChange]]}"
+    survey9 = "Scenario {scClass = NoConsumption, scReset = False, scReply = 0, scParams = Params {pMaxData = 30381, pWindow = 5866, pStreamsBidi = 6, pStreamsUni = 2}, scEvents = [Send True [Stop (Open 0) 7],Send True [Data (Open 1) Contig 1000 NoFin],Send False [Reset (Skip Bidi) FinalEqual 7],Send True [],Wait 1,Send False [Data (Next Uni) Contig 1000 FinEnd],Wait 400,Send True [Data (Next Bidi) Contig 100 NoFin,Data (Open 4) Contig 1 NoFin],Send True [RaiseStreams Bidi False],Send False [Reset (Open 0) FinalEqual 2,StreamsBlockedEv Bidi AtOurs,Data (EndedStream 3) Contig 1000 NoFin,Stop ServerBidi 6,Data (Open 0) Contig 400 FinEnd,Data (Next Uni) ConnBetween 2 NoFin,Data (Next Bidi) Contig 1 FinEnd],Send False [],Send True [Data (Next Bidi) Between 1000 FinEnd],Send False [Data ServerUni Contig 10 NoFin,Data (Next Bidi) Contig 2 NoFin,Data (Open 7) Contig 10 NoFin,Data ServerUni Contig 100 FinEnd,Data (Freed 3) AtLower 10 FinEnd,DataBlockedEv Above],Send True [Reset (Next Uni) FinalAbove 5],Send False [Data (Open 4) Contig 10 NoFin],Wait 1100,Send True [],Send True [Data (Open 0) (Inside (-3)) 400 NoFin,Data (Open 1) Contig 100 NoFin],Send False [Data (Open 4) Contig 1000 FinEnd,Data (Next Uni) Contig 1 NoFin,Stop ServerUni 5],Send False [DataBlockedEv AtOurs],Send True [],Send True [DataBlockedEv Above],Send True [RefusedEv MaxStreamsPastMax],Wait 400,Send True [RaiseData False],Send True [DataBlockedEv Below],Send True [Data ServerUni Contig 1000 NoFin],Send True [RefusedEv MaxStreamsPastMax],Send True [Reset (Open 2) FinalEqual 2,Data (Open 4) Contig 1 FinEnd,Data (PastCount Bidi) PastBoth 100 NoFin],Send True [Data ServerUni Contig 10 NoFin],Send True [],Send True [RaiseData True],Send True [DataBlockedEv Below],Send True [DataBlockedEv AtOurs]]}"
+    survey6 = "Scenario {scClass = NoConsumption, scReset = False, scReply = 0, scParams = Params {pMaxData = 10902, pWindow = 3998, pStreamsBidi = 4, pStreamsUni = 3}, scEvents = [Wait 1,Send False [Data (Living False 3) Within 1000 NoFin],Send True [Data (Living False 0) Within 1000 FinEnd],Send False [Data (NextWithin Bidi) Within 1000 NoFin],Send False [Data (Living False 1) Within 1000 NoFin],Send True [Data (Living False 5) Within 400 NoFin],Send True [Data (NextWithin Bidi) Within 1000 NoFin],Send True [Data (NextWithin Bidi) Within 1000 NoFin],Send True [Data (Living False 3) Within 100 NoFin],Send True [Data (NextWithin Bidi) Within 100 NoFin,Data (NextWithin Bidi) Within 100 NoFin,Data (Living False 1) Within 100 NoFin,Data (Living False 7) Within 400 NoFin,Data (Living False 3) Within 1000 NoFin],Send True [Reset (Living False 6) FinalEqual 0],Send True [Data (Living False 7) Within 1000 NoFin,Data (Living False 1) Within 1000 NoFin,Data (Living False 4) Within 1000 NoFin,RaiseData False,Data (Living False 7) Within 1000 NoFin,Data (Living False 4) Within 1000 NoFin,Reset (Living False 7) FinalEqual 3,Stop (Living True 4) 5],Send True [],Send True [Data (Living False 7) Within 1000 NoFin],Send True [Data (Living False 1) Within 100 NoFin,Data (Living False 0) Within 100 NoFin,RaiseData False,Data (Living False 4) Within 1000 FinEnd,Data (Living False 3) Within 100 NoFin,Data (Living False 1) Within 400 NoFin,Data (NextWithin Uni) Within 1000 NoFin,Data (NextWithin Bidi) Within 100 NoFin],Send True [Data (Living False 3) Within 100 NoFin,Data (NextWithin Uni) Within 100 NoFin,Data (Living False 3) Within 400 NoFin,Reset (Living False 1) FinalEqual 5,Data (Living False 3) Within 1000 NoFin,Data (NextWithin Uni) Within 1000 NoFin,Data (Living False 6) Within 100 NoFin,Data (Living False 3) Within 1000 NoFin],Send True [Data (Living False 6) Within 1000 NoFin],Send True [Data (Living False 0) Within 100 NoFin],Send True [Data (NextWithin Bidi) Within 1000 NoFin,Data (NextWithin Uni) Within 1000 NoFin,Data (NextWithin Bidi) Within 100 FinEnd,Data (Living False 1) Within 1000 NoFin,Stop (Living True 6) 3,Data (Living False 0) Within 100 NoFin],Wait 1100,Send False [Data (EndedStream 2) (Inside (-17)) 1 FinChange]]}"
     -- (L2: replay B) stream 0 filled and reset at 4096, stream 4 reset
     -- at 1000: 5,096 given back, past a quarter of 16,384 (ngtcp2 sends
     -- MAX_DATA 21,480) and under half (ours stays at 16,384); streams 8,
@@ -202,12 +297,12 @@ streamTests =
                                 , Data (Next Uni) Contig 1 NoFin ] ])
     -- 4096 octets on stream 0 consumed, then 2048 more: past the initial
     -- window, within both raised limits
-    creditStream = Scenario Consumption False defaultParams
+    creditStream = Scenario Consumption False 0 defaultParams
       ([StreamDiff.Send True [Data (Next Bidi) Contig 1024 NoFin]] ++ replicate 3 (StreamDiff.Send True [Data (Open 0) Contig 1024 NoFin])
        ++ [StreamDiff.Send True [Data (Open 0) Contig 1000 NoFin], StreamDiff.Send True [Data (Open 0) Contig 1000 NoFin]])
     -- each of the four streams filled to its window (16 KiB, the
     -- connection's), all consumed, then 1000 more on the first
-    creditConn = Scenario Consumption False defaultParams
+    creditConn = Scenario Consumption False 0 defaultParams
       ([ StreamDiff.Send True [Data (Next Bidi) Contig 1024 NoFin] | _ <- [1 :: Int, 2, 3, 4] ]
        ++ concat [ replicate 3 (StreamDiff.Send True [Data (Open i) Contig 1024 NoFin]) | i <- [0, 1, 2, 3] ]
        ++ [StreamDiff.Send True [Data (Open 0) Contig 1000 NoFin]])

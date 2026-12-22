@@ -24,6 +24,7 @@ streamTests = testGroup "a stream" [receiving, sending, resending]
 resending :: TestTree
 resending = testGroup "its sending part, resent (step 4, part 4b)"
   [ testProperty "a model: frames lost and acknowledged in any order; each slice is the octets at its offset, none acknowledged; all resent and acknowledged, everything is" (withMaxSuccess 500 resendModel)
+  , testProperty "the later octets lost, the earlier still in flight: only those lost are sent again" (once resendOnlyLost)
   , testProperty "the fin lost: sent again at the end, alone if no octet is owed; not once acknowledged" (once resendFin)
   , testProperty "a reset: nothing owed again; a Retry's restart: everything from offset 0" (once resendResetRestart)
   ]
@@ -494,6 +495,11 @@ resendModel =
     genOp n = oneof [LoseFrame <$> choose (0, n), AckFrame <$> choose (0, n), Slice <$> choose (0, 500)]
     splitPlaces [] _ = []
     splitPlaces (k : ks) b = B.take k b : splitPlaces ks (B.drop k b)
+
+resendOnlyLost :: Property
+resendOnlyLost =
+  let (_, _, s1) = sendTake 100 (sendAppend [B.replicate 5 1, B.replicate 5 2] False (newSend 1000))
+  in fmap (\(o, ps, f, _) -> (o, B.concat ps, f)) (sendSlice 100 (sendLost 5 5 False s1)) === Just (5, B.replicate 5 2, False)
 
 resendFin :: Property
 resendFin =
