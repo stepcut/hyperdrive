@@ -59,3 +59,11 @@ jobs:
         run: scripts/differential-ngtcp2 --mutants
       - if: success() || failure()
         run: scripts/interop-aioquic --mutants
+      # QUIC over a lossy link on random seeds (docs/quic-design.md, step
+      # 4, part 4d-ii): a failure names its run, and
+      # HYPERDRIVE_LINK_SEED=scenario/point/seed runs it again
+      - if: success() || failure()
+        run: >-
+          HYPERDRIVE_LINK_RANDOM=500 nix develop -c
+          cabal test hyperdrive-quic-shell-tests --test-show-details=direct
+          --test-option=-p '--test-option=within the bound'

@@ -3620,3 +3620,9 @@ why: a backstop hold sets no pacer's Deadline: it waits for an ACK (G2)
 why: held by the window and the count at once, the window's stop (G3)
 - | not (windowRoom c) = Window
 + | not (windowRoom c) = if recordRoom c then Window else Records
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a client's first Handshake packet discards the probes owed at Initial as its datagram is built: counted again, -1 are owed and loss recovery's timer never fires again (step 4, part 4d-ii)
+- when probing $ modify (\c' -> c' { cProbes = if isJust d then max 0 (cProbes c' - 1) else 0 })
++ when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' - 1 else 0 })

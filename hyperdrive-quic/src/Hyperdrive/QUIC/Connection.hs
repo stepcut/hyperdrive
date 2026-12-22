@@ -2176,11 +2176,14 @@ send now = do
     -- a PTO's probes first, filled with what is owed (RFC 9002 Section
     -- 6.2.4: "new data if available"); a probe carries all that a datagram
     -- would, so one that cannot be built ends the probing and the sending
+    -- (a client's first Handshake packet discards the Initial keys, and
+    -- the probes owed there with them, as the datagram is built: none are
+    -- then left to count; found by 4d-ii's random seeds)
     datagrams before acc = do
       c <- get
       let probing = cProbes c > 0
       d <- datagram now before (if probing then cProbeSpaces c else [])
-      when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' - 1 else 0 })
+      when probing $ modify (\c' -> c' { cProbes = if isJust d then max 0 (cProbes c' - 1) else 0 })
       case d of
         Nothing -> pure (reverse acc)
         Just dg -> datagrams before (dg : acc)

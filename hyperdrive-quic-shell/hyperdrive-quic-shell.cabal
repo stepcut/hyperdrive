@@ -48,8 +48,10 @@ test-suite hyperdrive-quic-shell-tests
   other-modules:    App
                     ClosingShellTests
                     Harness
+                    LinkFaults
                     HandshakeTests
                     KeyUpdateShellTests
+                    LossyLinkTests
                     RecoveryFeed
                     RecoveryShellTests
                     ShellTests
@@ -76,6 +78,7 @@ test-suite hyperdrive-quic-shell-interop
   other-modules:    App
                     Driver
                     Harness
+                    LinkFaults
                     RecoveryFeed
                     StreamCheck
   default-language: GHC2021

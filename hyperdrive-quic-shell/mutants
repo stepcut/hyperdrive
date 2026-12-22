@@ -395,5 +395,131 @@ why: the Deadline includes loss recovery's timer (G4)
 + | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, probesAt, cPaceAt c]
 
 why: the probes owed are counted down as they go, or the timer is held for ever (C3)
-- when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' - 1 else 0 })
+- when probing $ modify (\c' -> c' { cProbes = if isJust d then max 0 (cProbes c' - 1) else 0 })
 + when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' else 0 })
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: a client's first Handshake packet discards the probes owed at Initial as its datagram is built: counted again as a probe, -1 are owed and loss recovery's timer never fires again (found by 4d-ii's random seeds)
+- when probing $ modify (\c' -> c' { cProbes = if isJust d then max 0 (cProbes c' - 1) else 0 })
++ when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' - 1 else 0 })
+
+why: a lost packet's stream octets are owed again (step 4, part 4b; caught on the grid, 4d-ii)
+- let s' = St.sendLost off len fin s
++ let s' = s
+
+why: a lost MAX_DATA is owed again (caught on the grid's both-ways scenario, 4d-ii)
+- S.CarriedMaxData v | v == cFlowAdvertised c -> c { cMaxDataDue = True }
++ S.CarriedMaxData v | v == cFlowAdvertised c -> c
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Recovery.hs
+
+why: each PTO doubles the next (RFC 9002 Section 6.2.1; caught on the grid, 4d-ii)
+- let r' = r { rPtoCount = rPtoCount r + 1 }
++ let r' = r
+
+why: a packet three behind the largest acknowledged is lost (RFC 9002 Section 6.1.1; caught on the grid, 4d-ii)
+- packetThreshold = 3
++ packetThreshold = 1000000
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Congestion.hs
+
+why: a loss halves the window (RFC 9002 Section 7.3.2; caught on the grid, 4d-ii)
+- in c { ccRecoveryFrom = Just now, ccSsthresh = Just half, ccWindow = max half (minimumWindow (ccMds c)), ccPending = 0 }
++ in c { ccRecoveryFrom = Just now, ccSsthresh = Just half, ccPending = 0 }
+
+file: test/LinkFaults.hs
+
+why: a burst starts at p / (2 - p), so that with a mean length of 2 the fraction lost is p (4d-ii)
+- starts <- chance (p / (2 - p))
++ starts <- chance p
+
+why: a burst is at most 3 datagrams (4d-ii)
+- if starts then choose (1, 3) else pure 0
++ if starts then choose (1, 4) else pure 0
+
+why: a burst ends with its time, so that it cannot span a PTO (4d-ii)
+- | (left, ends) <- diBurst d, left > 0, now < ends -> (True, d { diBurst = (left - 1, ends) })
++ | (left, ends) <- diBurst d, left > 0 -> (True, d { diBurst = (left - 1, ends) })
+
+why: a datagram leaves after the one before it (4d-ii)
+- _ Seq.:> (t, _) -> t
++ _ Seq.:> _ -> now
+
+why: a full queue drops what would pass its octets (4d-ii)
+- | Just most <- queueOctets f, sum (fmap snd waiting) + fromIntegral size > most -> Nothing
++ | Just most <- queueOctets f, sum (fmap snd waiting) > most -> Nothing
+
+why: what has departed leaves the queue (4d-ii)
+- waiting = Seq.dropWhileL ((<= now) . fst) (diQueued d1)
++ waiting = Seq.dropWhileL ((< now) . fst) (diQueued d1)
+
+why: the smallest queue is 16 full datagrams (4d-ii)
+- in Just (max (n * (rate * 2 * d `div` 1000000000)) (16 * fromIntegral fullDatagram))
++ in Just (n * (rate * 2 * d `div` 1000000000))
+
+why: a copy has a jitter of its own (4d-ii)
+- mapM (const (Duration <$> choose (0, most))) [ () | _ <- [1 .. if twice then 2 else 1 :: Int] ]
++ replicate (if twice then 2 else 1) . Duration <$> choose (0, most)
+
+why: a datagram of the MTU itself passes (4d-ii)
+- | Just m <- faMtu f, size > m = (TooLarge, counted (\t -> t { taTooLarge = taTooLarge t + 1 }) d)
++ | Just m <- faMtu f, size >= m = (TooLarge, counted (\t -> t { taTooLarge = taTooLarge t + 1 }) d)
+
+why: a draw is never made twice from one generator (4d-ii)
+- draw g d = let (x, gen') = unGen ((,) <$> g <*> MkGen const) (diGen d) 0 in (x, d { diGen = gen' })
++ draw g d = (unGen g (diGen d) 0, d)
+
+file: test/Harness.hs
+
+why: a datagram arrives when the link says, not when it was sent (4d-ii)
+- Arrives ts -> forM_ ts $ \t -> enqueue l t (other e) d
++ Arrives ts -> forM_ ts $ \_ -> enqueue l now (other e) d
+
+why: an event past the limit is a problem (4d-ii)
+- let past t = maybe False (t >) (fUntil f)
++ let past _ = False
+
+why: a link quiet before the run is over is a problem (4d-ii)
+- (_, Nothing) -> when (isJust (fStop f)) $ problem l "the link went quiet before the run was over"
++ (_, Nothing) -> pure ()
+
+why: a timer due before the next delivery fires first (4d-i; only a delay reaches it)
+- ((e, t) : _, _) | maybe True (t <) next -> do
++ ((e, t) : _, _) | isNothing next -> do
+
+why: a delivery goes before a timer due at the same time (4d-i; only a delay reaches it)
+- ((e, t) : _, _) | maybe True (t <) next -> do
++ ((e, t) : _, _) | maybe True (t <=) next -> do
+
+why: only what is due is delivered (4d-i; only a delay reaches it)
+- q <- atomicModifyIORef' (lQueue l) (\x -> let (due, rest) = M.spanAntitone ((<= now) . fst) x in (rest, M.elems due))
++ q <- atomicModifyIORef' (lQueue l) (\x -> (M.empty, M.elems x))
+
+why: a run is over only when nothing is in flight (4d-ii)
+- && all (\lvl -> S.bytesInFlight (connSpace lvl c) == 0) [InitialSpace, HandshakeSpace, ApplicationSpace]
++ && True
+
+why: each side's configuration has the initial RTT asked for (4d-ii)
+- limited su st = (maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)) { csInitialRtt = suInitialRtt su }
++ limited su st = maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Recovery.hs
+
+why: a packet is lost after 9/8 of a round trip (RFC 9002 Section 6.1.2; caught on the grid, 4d-ii)
+- timeThreshold (Duration d) = Duration (clamp (toInteger d * 9 `div` 8))
++ timeThreshold (Duration d) = Duration (clamp (toInteger d * 90000 `div` 8))
+
+file: test/LossyLinkTests.hs
+
+why: a grid point whose faults do nothing is a failure (Fable's review of 4d-ii, M2)
+- , both "near-1" 1 noFaults { faLoss = LossRate 0.01 }
++ , both "near-1" 1 noFaults { faLoss = LossRate 0.000001 }
+
+why: a queue that never overflows is a failure (Fable's review of 4d-ii, M1)
+- , both "queue" 1 noFaults { faRate = Just tenMbit, faDelay = ms 10, faQueue = QueueOctets 19200 }
++ , both "queue" 1 noFaults { faRate = Just tenMbit, faDelay = ms 10, faQueue = QueueOctets 1920000 }
+
+why: a run named for a point not in the grid is refused, not passed over (Fable's review of 4d-ii, S1)
+- , Just seed <- [readMaybe digits], point `elem` map poName grid
++ , Just seed <- [readMaybe digits]

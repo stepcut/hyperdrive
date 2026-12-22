@@ -1,5 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
--- | Two shells over an in-memory, lossless link with a fake clock
+-- | Two shells over an in-memory link with a fake clock, lossless unless
+-- given faults ('suFaults', "LinkFaults")
 -- (docs/quic-design.md, part 3.3c). Every datagram either side sends is
 -- recorded, read back with the sender's keys, and queued for the other;
 -- a test delivers what is queued in order ('flush'), or takes it and
@@ -32,6 +33,7 @@ module Harness
   , clientStartFor
   , serverFor
   , observed
+  , observedFrom
   , dropsOf
   , closedWith
   , endedBy
@@ -49,6 +51,9 @@ module Harness
   , Pkt(..)
   , Rec(..)
   , newLink
+  , newLinkOver
+  , clearFaults
+  , tallies
   , watch
   , feedsOf
   , start
@@ -63,10 +68,13 @@ module Harness
   , Flush(..)
   , defaultFlush
   , flushWith
+  , quiescent
+  , bothConfirmed
   , deliverNext
   , feedInputs
   , records
   , delivered
+  , deliveredAt
   , recordOf
   , outputsOf
   , connOf
@@ -91,13 +99,14 @@ import Data.List (partition, sortOn)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
 import System.Environment (lookupEnv)
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Word (Word64, Word8)
 import qualified Data.ByteString.Unsafe as BU
 import Foreign.ForeignPtr (mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (castPtr, plusPtr)
-import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connPeerId, connPeerParameters, connReceived, connValidated)
+import Hyperdrive.QUIC.Congestion (SendStop(..))
+import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connHeld, connKeys, connPeerId, connPeerParameters, connReceived, connSendStop, connSpace, connState, connValidated)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error (TransportError)
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
@@ -111,6 +120,7 @@ import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
 import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
 import qualified Hyperdrive.TLS as T
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, openInPlace)
+import LinkFaults
 import RecoveryFeed (Feed, feedObserver, feedProblems, newFeed, sealedThenDiscarded)
 import Test.QuickCheck
 
@@ -148,6 +158,10 @@ data Setup = Setup
   , suParams       :: (Maybe TransportParameters, Maybe TransportParameters)
                                            -- ^ the server's and the client's, in place of the default (the
                                            --   max_idle_timeout still 'suIdle''s)
+  , suInitialRtt   :: Duration             -- ^ both sides' initial RTT, and their models' (part 4d-ii)
+  , suFaults       :: Maybe (Word64, Faults, Faults)
+                                           -- ^ a seed, and what the link does to what the server and the client send;
+                                           --   without, nothing is lost or late
   } deriving (Show)
 
 defaultSetup :: Setup
@@ -155,7 +169,8 @@ defaultSetup = Setup
   { suCert = "ec", suServerGroups = "X25519", suClientGroups = "X25519", suSuites = Nothing
   , suCap = Nothing, suClientAlpn = Nothing
   , suServerId = B.replicate 8 0x11, suClientScid = B.replicate 8 0x33, suClientDcid = B.replicate 8 0x22
-  , suIdle = (0, 0), suHandshake = Nothing, suLimit = Nothing, suSeed = 1, suParams = (Nothing, Nothing) }
+  , suIdle = (0, 0), suHandshake = Nothing, suLimit = Nothing, suSeed = 1, suParams = (Nothing, Nothing)
+  , suInitialRtt = csInitialRtt testSettings, suFaults = Nothing }
 
 serverConfigFor :: Setup -> IO ShellConfig
 serverConfigFor su = do
@@ -192,12 +207,16 @@ seeded seed = do
 -- made from it (step 4, part 4a-iii): its feed, for 'watch'. One feed
 -- follows one connection.
 observed :: ShellConfig -> IO (ShellConfig, Feed)
-observed sc = do
-  feed <- newFeed (csInitialRtt testSettings)
+observed = observedFrom (csInitialRtt testSettings)
+
+-- | 'observed', with the initial RTT the configuration has.
+observedFrom :: Duration -> ShellConfig -> IO (ShellConfig, Feed)
+observedFrom rtt sc = do
+  feed <- newFeed rtt
   pure (withStepObserver (feedObserver feed) sc, feed)
 
 limited :: Setup -> ConnSettings -> ConnSettings
-limited su st = maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)
+limited su st = (maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)) { csInitialRtt = suInitialRtt su }
 
 -- | A 10 ms initial RTT, so that closing and draining last at most 165
 -- ms of the fake clock rather than 3 s (part 4 review G8); 78 ms once
@@ -301,11 +320,12 @@ data Link = Link
   , lInitial   :: (PacketKeys, PacketKeys)            -- ^ the client's and the server's Initial keys
   , lCloses    :: IORef (M.Map End (OutDatagram, Bool)) -- ^ each side's close as built, and whether it has gone
   , lWriteGen  :: IORef (M.Map End Word64)              -- ^ each side's 1-RTT write generation after its last entry (part 6)
-  , lDelivered :: IORef [(End, ByteString)]             -- ^ newest first: each datagram delivered, and to whom
+  , lDelivered :: IORef [(Time, End, ByteString)]       -- ^ newest first: each datagram delivered, when and to whom
   , lFeeds     :: IORef [(End, Feed)]                   -- ^ the models beside the sides ('watch')
   , lKeyGone   :: IORef (Set.Set (ByteString, Int))     -- ^ packets, by datagram and place, sealed with a key the same
                                                         --   entry discarded: not read back (step 4, part 4b-ii)
   , lSeq       :: IORef Word64                          -- ^ the next datagram's sequence number in the queue (4d-i)
+  , lFaults    :: IORef (M.Map End (Faults, LinkWay)) -- ^ what the link does to what each side sends; none, nothing (4d-ii)
   }
 
 shellOf :: Link -> End -> Shell
@@ -326,7 +346,12 @@ connOf l = shellConn . shellOf l
 -- first; the Initial keys from the given ID (the client's first
 -- Destination Connection ID, or a Retry's Source Connection ID).
 newLink :: Time -> ByteString -> Shell -> Shell -> Sent -> IO Link
-newLink now initialId server client firstSent = do
+newLink = newLinkOver Nothing
+
+-- | 'newLink', with 'suFaults': they meet the client's first datagrams
+-- too.
+newLinkOver :: Maybe (Word64, Faults, Faults) -> Time -> ByteString -> Shell -> Shell -> Sent -> IO Link
+newLinkOver faults now initialId server client firstSent = do
   (cs, ss) <- initialSecrets initialId
   ck <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM cs
   sk <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM ss
@@ -334,6 +359,8 @@ newLink now initialId server client firstSent = do
          <*> newIORef [] <*> newIORef 0 <*> newIORef M.empty <*> newIORef [] <*> newIORef []
          <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty
          <*> newIORef 0
+         <*> newIORef (M.fromList [ x | Just (seed, s, c) <- [faults], x <- [ (TheServer, (s, newLinkWay s (2 * seed)))
+                                                                         , (TheClient, (c, newLinkWay c (2 * seed + 1))) ] ])
   record l TheClient firstSent
   pure l
 
@@ -352,13 +379,13 @@ feedsOf l = reverse <$> readIORef (lFeeds l)
 -- datagrams queued for the server, each watched by the model.
 start :: Setup -> IO Link
 start su = do
-  (sc, sf) <- observed =<< serverConfigFor su
-  (cc, cf) <- observed =<< clientConfigFor su
+  (sc, sf) <- observedFrom (suInitialRtt su) =<< serverConfigFor su
+  (cc, cf) <- observedFrom (suInitialRtt su) =<< clientConfigFor su
   r <- newClient cc t0 (clientStartFor su)
   case r of
     Right (client, sent@((_, d) : _, _)) -> do
       server <- serverFor sc su t0 d (suClientDcid su) Nothing
-      l <- newLink t0 (suClientDcid su) server client sent
+      l <- newLinkOver (suFaults su) t0 (suClientDcid su) server client sent
       watch l TheServer sf
       watch l TheClient cf
       pure l
@@ -400,7 +427,7 @@ record l e (dgrams, outs) = do
               when closedBefore $ problem l (show e ++ " sent something other than its close after closing")
               readBack l e c d (gen /= before) seenCurrent discardAfterSend
     modifyIORef (lRecs l) (Rec e now n d pkts :)
-    enqueue l now (other e) d
+    transmit l now e d
   -- only a change is kept, forced, so no entry holds its 'Conn' (Fable's
   -- review of the 3d-i fixes, M3 and L1)
   let ds = connDiscarded c
@@ -518,6 +545,29 @@ openCopy keys largest d i p = do
             plain <- B.packCStringLen (castPtr (buf `plusPtr` hdrLen), n)
             pure (either (const Nothing) (\fs -> Just (pn, fs)) (decodeFrames (packetType p) plain))
 
+-- | A datagram sent by a side, over the link's faults if it has any
+-- (step 4, part 4d-ii).
+transmit :: Link -> Time -> End -> ByteString -> IO ()
+transmit l now e d = do
+  faults <- readIORef (lFaults l)
+  case M.lookup e faults of
+    Nothing -> enqueue l now (other e) d
+    Just (f, dir) -> do
+      let (fate, dir') = cross f now (B.length d) dir
+      writeIORef (lFaults l) $! M.insert e (f, dir') faults
+      case fate of
+        Arrives ts -> forM_ ts $ \t -> enqueue l t (other e) d
+        _ -> pure ()
+
+-- | The link's faults gone: what is sent from now on arrives at once.
+-- What is in flight still arrives when it would have.
+clearFaults :: Link -> IO ()
+clearFaults l = writeIORef (lFaults l) M.empty
+
+-- | What the faults did to what the server and the client sent.
+tallies :: Link -> IO [(End, Tally)]
+tallies l = M.toList . M.map (tally . snd) <$> readIORef (lFaults l)
+
 -- | A datagram queued for a side, to be delivered at the time given;
 -- among equal times, in the order queued (step 4, part 4d-i).
 enqueue :: Link -> Time -> End -> ByteString -> IO ()
@@ -540,8 +590,8 @@ deliver l e d = () <$ deliverOuts l e d
 -- | 'deliver', with the side's outputs.
 deliverOuts :: Link -> End -> ByteString -> IO [Output]
 deliverOuts l e d = do
-  modifyIORef (lDelivered l) ((e, d) :)
   now <- readIORef (lNow l)
+  modifyIORef (lDelivered l) ((now, e, d) :)
   sent <- receive (shellOf l e) now (if e == TheServer then path else clientPath) d
   record l e sent
   pure (snd sent)
@@ -580,11 +630,14 @@ data Flush = Flush
   , fDup   :: Int -> Bool                     -- ^ the nth delivery made twice
   , fLate  :: Int                             -- ^ how many deliveries later the copy comes
   , fDrop  :: Int -> Bool                     -- ^ the nth delivery lost: never delivered (step 4, part 4b)
+  , fStop  :: Maybe (Link -> IO Bool)         -- ^ when the run is over; going quiet before it, or meeting 'fUntil',
+                                              --   is a problem (part 4d-ii)
+  , fUntil :: Maybe Time                      -- ^ no event past this time
   }
 
 -- | No application, 300 deliveries, in order, none twice, none lost.
 defaultFlush :: Flush
-defaultFlush = Flush (\_ _ -> pure []) 300 id (const False) 0 (const False)
+defaultFlush = Flush (\_ _ -> pure []) 300 id (const False) 0 (const False) Nothing Nothing
 
 -- | Delivers what is in flight, in the order asked, each side's
 -- application answering every entry's outputs; when nothing is due,
@@ -601,12 +654,19 @@ defaultFlush = Flush (\_ _ -> pure []) 300 id (const False) 0 (const False)
 -- counter numbers deliveries, late copies and timers, as before. With
 -- every datagram queued at the time it was sent, this is the order the
 -- link had before it had a queue.
+--
+-- On a link with faults (part 4d-ii) 'fOrder', 'fDup', 'fLate' and
+-- 'fDrop' stay as 'defaultFlush' has them: the faults do their work.
+-- 'fStop' is asked after each batch and each timer.
 flushWith :: Flush -> Link -> IO ()
 flushWith f l = go 0 []
   where
     go :: Int -> [(Int, End, ByteString)] -> IO ()
     go n _ | n > fBound f = problem l "the link never went quiet"
     go n late = do
+      over <- maybe (pure False) ($ l) (fStop f)
+      unless over (turn n late)
+    turn n late = do
       now <- readIORef (lNow l)
       q <- atomicModifyIORef' (lQueue l) (\x -> let (due, rest) = M.spanAntitone ((<= now) . fst) x in (rest, M.elems due))
       case q of
@@ -617,20 +677,38 @@ flushWith f l = go 0 []
         [] -> do
           ds <- readIORef (lDeadlines l)
           next <- fmap (fst . fst) . M.lookupMin <$> readIORef (lQueue l)
+          let past t = maybe False (t >) (fUntil f)
           case (sortOn snd (M.toList ds), next) of
+            (timers, _) | t : _ <- sortOn id (map snd timers ++ maybe [] pure next), past t ->
+              problem l ("not over by " ++ show (fUntil f) ++ ", the next event at " ++ show t)
             ((e, t) : _, _) | maybe True (t <) next -> do
               modifyIORef (lNow l) (max t)
               modifyIORef (lDeadlines l) (M.delete e)
               inputOuts l e Timeout >>= answer e
               go (n + 1) []
             (_, Just t) -> modifyIORef (lNow l) (max t) >> go n []
-            ([], Nothing) -> pure ()
+            (_, Nothing) -> when (isJust (fStop f)) $ problem l "the link went quiet before the run was over"
     one (k, late) (e, d) = do
       if fDrop f k then pure () else deliverOuts l e d >>= answer e
       let (due, waiting) = partition (\(t, _, _) -> t <= k) (late ++ [ (k + fLate f, e, d) | fDup f k ])
       mapM_ (\(_, e', d') -> deliverOuts l e' d' >>= answer e') due
       pure (k + 1, waiting)
     answer e outs = fApp f e outs >>= feedInputs f l e
+
+-- | Both sides have confirmed the handshake.
+bothConfirmed :: Link -> IO Bool
+bothConfirmed l = all ((== Confirmed) . connState) <$> mapM (connOf l) [TheServer, TheClient]
+
+-- | Neither side has anything left to do: both confirmed, nothing held
+-- to send, nothing owed, nothing in flight (step 4, part 4d-ii). It
+-- cannot hold early: nothing in flight takes the peer's ACK, a loss
+-- leaves its sender owing, and HANDSHAKE_DONE is in flight from the step
+-- that confirms. A copy may still be on the link.
+quiescent :: Link -> IO Bool
+quiescent l = all idle <$> mapM (connOf l) [TheServer, TheClient]
+  where
+    idle c = connState c == Confirmed && connHeld c == (0, 0) && connSendStop c == Drained
+             && all (\lvl -> S.bytesInFlight (connSpace lvl c) == 0) [InitialSpace, HandshakeSpace, ApplicationSpace]
 
 -- | The oldest datagram in flight delivered, its side's application
 -- answering; False if nothing was in flight.
@@ -651,7 +729,11 @@ records l = reverse <$> readIORef (lRecs l)
 
 -- | Every datagram delivered, in order, and to whom.
 delivered :: Link -> IO [(End, ByteString)]
-delivered l = reverse <$> readIORef (lDelivered l)
+delivered l = map (\(_, e, d) -> (e, d)) <$> deliveredAt l
+
+-- | 'delivered', and when.
+deliveredAt :: Link -> IO [(Time, End, ByteString)]
+deliveredAt l = reverse <$> readIORef (lDelivered l)
 
 -- | The record of a datagram sent, by its octets.
 recordOf :: Link -> ByteString -> IO (Maybe Rec)
@@ -843,6 +925,7 @@ data W = W
 shutdown :: Link -> IO (Maybe Bool, (Int, Int))
 shutdown l = do
   traceDump l
+  clearFaults l
   wiped <- wipedAtFree (lServer l)
   modifyIORef (lNow l) (`later` 1)
   inputAt l TheServer (Shutdown 0 B.empty)

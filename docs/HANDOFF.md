@@ -107,10 +107,14 @@ bursts and a completion bound with a throughput term, then its
 tightening) **and 4d-i built** (2026-12-19, d5d4922): the harness's
 event queue, with no behaviour change, proved by
 `scripts/harness-trace` (six tests' delivery and packet-number traces
-byte-identical before and after). Next is 4d-ii: the seeded faults,
-the grid of points, completion by a stop predicate within the bound.
-Then 4d-iii (handshake cases, 4c's owed tests, 3d-i's eight tests on
-the lossy link), 4d-iv (aioquic's drops), 4d-v (ngtcp2's timerless
+byte-identical before and after). **Part 4d-ii is built** (2026-12-22):
+the seeded faults, a grid of 15 links by three scenarios, each run over
+within its bound; replay a failure with `HYPERDRIVE_LINK_SEED`, run
+random seeds with `HYPERDRIVE_LINK_RANDOM`. A random seed found a bug in
+the core (probes owed went to -1 and the loss timer never fired again),
+fixed; Fable reviewed the build (`fable-step4d-ii-review.md`). Next is
+4d-iii (handshake cases, 4c's owed tests, 3d-i's eight tests on the
+lossy link), 4d-iv (aioquic's drops), 4d-v (ngtcp2's timerless
 case).
 
 **Owed, to run when the sources are quiet:** the full core mutation
@@ -122,8 +126,9 @@ and re-anchored mutants, all caught.
 1. **Step 4: loss recovery,** as planned, in parts committed one by
    one: 4a-i, 4a-ii, 4a-iii, 4b-i, 4b-ii and 4c (done; NewReno,
    pacing, the count backstop, `rAdvertised`), 4d-i (done, the event
-   queue), 4d-ii to 4d-v (the lossy link: faults, handshake cases and
-   3d-i's tests on it, aioquic's drops, ngtcp2's timerless case), 4e
+   queue), 4d-ii (done, the seeded faults and the grid), 4d-iii to 4d-v
+   (the lossy link: handshake cases and 3d-i's tests on it, aioquic's
+   drops, ngtcp2's timerless case), 4e
    (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner, step 7
@@ -455,7 +460,7 @@ Open:
 - `~/src/quic-survey/`: the QUIC survey (14 projects pinned, notes,
   `SYNTHESIS.md`), the requirement classification, and every Fable
   review of the QUIC plans.
-- `~/.claude/settings.json` sets `"model": "claude-opus-5-5"`;
+- `~/.claude/settings.json` sets `"model": "claude-opus-5-6"`;
   `~/.emacs` has `C-c a f` for a Fable agent-shell session.
 - No timing worktrees or build copies are left in `/tmp` (removed
   2026-12-09). `dist-ticky/` in the repository is a ticky

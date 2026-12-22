@@ -52,6 +52,7 @@ recoveryTests = testGroup "loss recovery (step 4, part 4a)"
     , testProperty "a skip drawn after its whole range was passed is drawn from the next number on (Fable's review, G1)" (once skipAfterRange)
     , testProperty "Retry: the round trip from the first Initial, not the latest; probes owed dropped (Fable's review, G3)" (once retryFirstInitial)
     , testProperty "probes go only in a Timeout step: a Finished in the datagram confirms first, and no Handshake probe goes" (once noProbeBeforeConfirmation)
+    , testProperty "a client's probes owed at Initial, their datagram carrying its first Handshake packet: none owed after, and the next PTO fires (4d-ii)" (once probesDiscardInitial)
     , testProperty "probes owed make the Deadline now, though the re-armed timer is later" (once probesDeadlineNow)
     ]
   , testGroup "the connection"
@@ -1006,6 +1007,32 @@ noProbeBeforeConfirmation =
   in conjoin
        [ connState c2 === Confirmed
        , counterexample "no Handshake packet sent" ([ () | (HandshakeSpace, _, _) <- sentOf o2 ] === []) ]
+
+-- | The client's PTO due as the server's flight arrives: the probes are
+-- owed at Initial, and their datagram carries the client's Finished too,
+-- its first Handshake packet, which discards the Initial keys and the
+-- probes owed there as it is built. None are then owed (it was -1, which
+-- stopped the timer for good: found by 4d-ii's random seeds), and the
+-- Finished, lost, is sent again at the next PTO.
+probesDiscardInitial :: Property
+probesDiscardInitial =
+  let due = maybe (error "no timer") fst (timer clientSent)
+      (c0, _) = feedAt due [DatagramArrived path 1200] clientSent
+      (c1, o1) = feedAt due
+        [ fromServer InitialSpace 0 [Ack 0 0 [(0, 0)] Nothing, Crypto 0 "sh"]
+        , Tls [ TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)
+              , TlsSend HandshakeSpace "finished" ]
+        , Timeout ] c0
+      next = maybe (error "no timer after the probe") fst (timer c1)
+      (c2, o2) = feedAt next [Timeout] c1
+      finished os = length [ () | (HandshakeSpace, fs, _) <- sentOf os, Crypto 0 "finished" <- fs ]
+  in conjoin
+       [ counterexample "a PTO's two probes" (connProbesOwed c0 === 2)
+       , counterexample "both levels in one datagram" (map (\(l, _, _) -> l) (sentOf o1) === [InitialSpace, HandshakeSpace] .&&. length (datagramsOf o1) === 1)
+       , counterexample "the Initial space discarded" (InitialSpace `elem` connDiscarded c1)
+       , counterexample "probes owed" ((connProbesOwed c1, connProbesOwed c2) === (0, 0))
+       , finished o1 === 1
+       , counterexample "sent again at the next PTO" (next > due .&&. finished o2 >= 1) ]
 
 -- | A validated server's Initial and Handshake CRYPTO sent at 0 ms; a
 -- datagram at 1000 ms, just past the 999 ms PTO: it fires there, and

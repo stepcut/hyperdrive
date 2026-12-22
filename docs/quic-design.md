@@ -11097,3 +11097,94 @@ delivery) are not yet reached: 4d-ii's faults reach them, and their
 mutants come with it.
 
 **Suites:** shell 55, interop 23; nothing else touches the harness.
+
+### As built: part 4d-ii, the seeded faults and the grid (2026-12-22)
+
+**`LinkFaults`** is the fault model as planned, pure, one direction at a
+time (`cross`: a datagram's fate at a time). **The harness:** `Setup`
+gains `suFaults` (a seed and each direction's faults) and `suInitialRtt`;
+`Flush` gains `fStop` and `fUntil`, and a run whose next event is past
+the limit, or whose link goes quiet before `fStop` holds, is a problem.
+
+**The grid** (`LossyLinkTests`) is 15 points, each by three scenarios
+and seeds 1, 2 and 3, every run after its lossless twin. The whole group
+takes about 6 s, against the 30 s allowed. The largest fraction of its
+bound (or of the 30 s cap) that any run of a point used:
+
+| Point | n | Largest fraction | That run | Its limit |
+|---|---|---|---|---|
+| delay | 1 | 0.23 | 1.07 s | 4.65 s |
+| near-1 | 1 | 0.15 | 0.04 s | 0.26 s |
+| near-10 | 3 | 0.33 | 0.32 s | 0.96 s |
+| far-5 | 2 | 0.28 | 2.98 s | 10.63 s |
+| mid-1 | 1 | 0.54 | 2.17 s | 4.03 s |
+| mid-5 | 2 | 0.33 | 2.48 s | 7.42 s |
+| mid-10 | 3 | 0.36 | 2.50 s | 6.95 s |
+| worst | 3 | 0.33 | 9.47 s | 28.50 s |
+| jitter | 1 | 0.28 | 3.73 s | 13.35 s |
+| duplicates | 1 | 0.46 | 3.26 s | 7.03 s |
+| dsl | 1 | 0.37 | 2.05 s | 5.47 s |
+| dsl-1 | 1 | 0.56 | 3.93 s | 7.01 s |
+| queue | 1 | 0.28 | 0.39 s | 1.40 s |
+| everything | 2 | 0.47 | 4.52 s | 9.54 s |
+| scrambled | cap | 0.08 | 2.45 s | 30 s |
+
+On the fixed seeds each point must also show that its faults happened
+(losses, duplicates, overflows), and that no handshake is confirmed
+before the delays allow.
+
+**Three things the plan did not say:**
+- "Bidirectional streams" became `BothWays`: two of the client's streams
+  echoed and a unidirectional stream from each side, because the core
+  refuses a server's bidirectional stream (RFC 9114 Section 6.1).
+- `BothWays` runs with small windows (64 KiB the connection, 24 KiB a
+  stream), so that MAX_DATA and MAX_STREAM_DATA are among what is lost.
+- The `queue` point (10 Mbit/s, 10 ms, a queue of 16 full datagrams, no
+  random loss): the 1-BDP queues of the lossy points never overflow on
+  the fixed seeds, so nothing had loss from congestion alone (Fable's
+  review, M1).
+
+**The loss rate is of dense traffic:** the time limit cuts the bursts of
+sparse traffic to one datagram, so its rate is nearer q = p / (2 - p),
+5.3% at a nominal 10%.
+
+**A bug in the core, found by a random seed** (`transfer/near-10`, once
+in 8,400 runs): a client's PTO came due as the server's flight arrived,
+so probes were owed at Initial. Their datagram also carried the client's
+first Handshake packet, which discards the Initial keys, and with them
+the probes owed, while it is being built. `send` then counted that
+datagram as a probe and left -1 owed. Loss recovery's timer fires only
+when none are owed, so it never fired again: a lost Finished was not
+sent again, and the connection stalled. The count now stops at 0. A
+core test (`probesDiscardInitial`) and a link test
+(`probeDiscardsInitial`) pin it; the core one gives -1 without the fix.
+
+**Memory:** a passing run's link and records are let go before the next
+begins. Kept to the end, as first written, a seed held about 10 MB
+(`mid-5`, 40 seeds: 567 MiB), and 2,000 seeds a point, eight points at
+once, ran a 91 GB machine out of memory; now `mid-5` takes 21 MiB at 5
+seeds and at 40.
+
+**Weekly:** the `mutation` job runs 500 random seeds a point and
+scenario, whatever its other steps did.
+
+**Random seeds against the bound:** 2,000 a point and scenario, not cut
+off at the bound, all complete, and none is past it; the nearest are
+0.86 (dsl-1), 0.74 (mid-1) and 0.73 (everything). An earlier sweep of as
+many (the queue point not yet there, `near-10` stopped at its failure)
+found one past it: `both-ways/near-10/966952141` ends, every octet
+right, at 1.02 s against 0.92 s, four of the client's ACKs lost in four
+PTO rounds, one doubling more than the bound's three. That is chance,
+not a stall, so at `near-10` alone a random seed is allowed a fourth
+doubling (about 1.8 s; decided by the user, 2026-12-22); the fixed seeds
+and the other points keep the bound as planned.
+
+**Mutants:** 28 in the shell's list (the plan's four among them) and one
+in the core's, all caught. Not reached by the grid: persistent
+congestion, whose mutants are the core suite's.
+
+**Fable's review** (`fable-step4d-ii-review.md`): no error in the fix or
+the faults. Fixed from it: a run misnamed in `HYPERDRIVE_LINK_SEED`, or
+no seeds in `HYPERDRIVE_LINK_RANDOM`, passed without running anything
+(S1); the `queue` point (M1); the faults shown to happen (M2); delivery
+times in the one-seed-twice test (M3).

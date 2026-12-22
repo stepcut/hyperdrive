@@ -3,6 +3,7 @@ module Main (main) where
 import ClosingShellTests (closingShellTests)
 import HandshakeTests (handshakeTests)
 import KeyUpdateShellTests (keyUpdateShellTests)
+import LossyLinkTests (lossyLinkTests)
 import RecoveryShellTests (recoveryShellTests)
 import ShellTests (shellTests)
 import StreamShellTests (streamShellTests)
@@ -11,4 +12,4 @@ import Test.Tasty
 main :: IO ()
 main = do
   rfc9001 <- readFile "test/data/rfc9001.txt"
-  defaultMain (testGroup "hyperdrive-quic-shell" [shellTests rfc9001, handshakeTests, closingShellTests, keyUpdateShellTests, streamShellTests, recoveryShellTests])
+  defaultMain (testGroup "hyperdrive-quic-shell" [shellTests rfc9001, handshakeTests, closingShellTests, keyUpdateShellTests, streamShellTests, recoveryShellTests, lossyLinkTests])
