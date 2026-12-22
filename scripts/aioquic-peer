@@ -63,6 +63,10 @@ A server prints `port=N` first. Then, at the end, `key=value` lines and
   stops-seen   stream:code for each StopSendingReceived event
   streams-blocked-sent  each STREAMS_BLOCKED aioquic wrote, kind:limit
   packets-lost the packets aioquic declared lost
+  lost-1rtt    the numbers of the 1-RTT ones among them
+  ack-delays-sent  packet:microseconds for each 1-RTT packet with an
+               ACK that aioquic sent: the delay it put in, from its qlog
+  ack-delays-read  the same for each it received: the delay it decoded
   rcvbuf       its socket's receive buffer, asked to be 4 MiB, as
                granted
 With --log-dir: transcript.txt (every datagram each way, its size and
@@ -98,6 +102,7 @@ key_phases = {}       # QuicConnection -> its 1-RTT Key Phase after the last dat
 t_start = time.monotonic()
 streams_blocked = []  # (kind, limit) of each STREAMS_BLOCKED written
 packets_lost = [0]
+lost_1rtt = []
 
 
 def packet_types(data):
@@ -165,6 +170,7 @@ original_lost = recovery.QuicPacketRecovery._on_packets_lost
 def on_packets_lost(self, *, now, packets, space):
     packets = list(packets)
     packets_lost[0] += len(packets)
+    lost_1rtt.extend(p.packet_number for p in packets if p.packet_type == QuicPacketType.ONE_RTT)
     return original_lost(self, now=now, packets=packets, space=space)
 recovery.QuicPacketRecovery._on_packets_lost = on_packets_lost
 
@@ -222,6 +228,8 @@ class Counting(QuicConnectionProtocol):
         super().__init__(*a, **kw)
         self.cids = 0
         self.completed = False
+        # kept: the connection lets go of its trace when it ends
+        self.trace = self._quic._quic_logger
         self.ended_at = None
         self.pings = set()
 
@@ -287,6 +295,17 @@ def pairs(m):
     return ",".join(f"{k}:{v}" for k, v in sorted(m.items()))
 
 
+def ack_delays(proto, event):
+    """packet:microseconds of each 1-RTT packet's ACK, from the qlog's
+    packet_sent or packet_received events."""
+    out = []
+    for e in proto.trace._events if proto.trace is not None else ():
+        if e["name"] == "transport:" + event and e["data"]["header"]["packet_type"] == "1RTT":
+            out.extend(f"{e['data']['header']['packet_number']}:{round(1000 * f['ack_delay'])}"
+                       for f in e["data"]["frames"] if f["frame_type"] == "ack")
+    return ",".join(out)
+
+
 def stream_report(proto, rcvbuf, sent=None, reset_or_stopped=()):
     lines = []
     if sent is not None:
@@ -299,6 +318,9 @@ def stream_report(proto, rcvbuf, sent=None, reset_or_stopped=()):
     lines.append(f"stops-seen={pairs(proto.stops)}")
     lines.append(f"streams-blocked-sent={','.join(streams_blocked)}")
     lines.append(f"packets-lost={packets_lost[0]}")
+    lines.append(f"lost-1rtt={','.join(map(str, lost_1rtt))}")
+    lines.append(f"ack-delays-sent={ack_delays(proto, 'packet_sent')}")
+    lines.append(f"ack-delays-read={ack_delays(proto, 'packet_received')}")
     lines.append(f"rcvbuf={rcvbuf}")
     return lines
 
@@ -346,10 +368,26 @@ async def stream_run(proto, args):
         if all(sid in proto.fin or sid in proto.resets for sid in sent):
             break
         await asyncio.sleep(0.002)
-    # aioquic's ACK timer (1 ms) fires before its close, which carries
-    # no ACK (Fable's plan review, H2)
-    await asyncio.sleep(0.1)
+    if args.settle:
+        await settled(q, end)
+    else:
+        # aioquic's ACK timer (1 ms) fires before its close, which carries
+        # no ACK (Fable's plan review, H2)
+        await asyncio.sleep(0.1)
     return sent
+
+
+async def settled(q, end):
+    """Until, for 100 ms, nothing of ours has been in flight, no ACK owed
+    and no datagram received."""
+    since = time.monotonic()
+    while time.monotonic() < end:
+        now = time.monotonic()
+        if any(s.ack_at is not None or s.ack_eliciting_in_flight for s in q._loss.spaces):
+            since = now
+        if now - max(since, last_recv.get(id(q), 0)) >= 0.1:
+            break
+        await asyncio.sleep(0.002)
 
 
 async def key_updates(proto, n):
@@ -409,10 +447,11 @@ async def as_client(args):
                 extra.append(f"key-updates={await key_updates(proto, args.key_update)}")
             if args.streams:
                 sent = await stream_run(proto, args)
-                ours = [x[0] for x in (args.reset, args.stop, args.reset_after_fin) if x is not None]
-                extra.extend(stream_report(proto, rcvbuf, sent, ours))
             if args.wait_close is not None:
                 await wait_closed(proto, args.wait_close)
+            if args.streams:
+                ours = [x[0] for x in (args.reset, args.stop, args.reset_after_fin) if x is not None]
+                extra.extend(stream_report(proto, rcvbuf, sent, ours))
             report(proto._quic, "completed", proto.cids, extra, proto=proto)
         # leaving the context closes: APPLICATION_CLOSE, code 0 (review C1)
     except Exception as e:
@@ -465,6 +504,7 @@ def main():
     c.add_argument("--reset", type=stream_and_code)
     c.add_argument("--stop", type=stream_and_code)
     c.add_argument("--reset-after-fin", type=stream_and_code)
+    c.add_argument("--settle", action="store_true")
     s = sub.add_parser("server")
     s.add_argument("cert")
     s.add_argument("key")

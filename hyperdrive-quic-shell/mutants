@@ -589,3 +589,11 @@ why: a lost MAX_STREAMS is owed again (RFC 9000 Section 13.3; G1)
 why: a lost MAX_STREAM_DATA is owed again (RFC 9000 Section 13.3; the lossy stream tests', S6)
 - S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), isNothing (St.recvFinal r), v == St.recvAdvertised r ->
 + S.CarriedMaxStreamData sid v | Just r <- M.lookup sid (cStreams c), isNothing (St.recvFinal r), v < St.recvAdvertised r, False ->
+
+# Step 4, part 4d-iv: found by an interop run on a busy machine
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: what an entry sealed before it drained is not sent (RFC 9000 Section 10.2.2)
+- DrainingUntil _ -> pure (out o st { stOut = [] })
++ DrainingUntil _ -> pure (out o st)

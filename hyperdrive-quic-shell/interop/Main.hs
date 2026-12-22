@@ -20,18 +20,20 @@ import qualified Data.ByteString.Char8 as BC
 import Data.Char (intToDigit)
 import Data.IORef
 import qualified Data.Map.Strict as M
-import Data.List (sort)
+import Data.List (sort, (\\))
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM_, unless, when)
 import Driver
 import GHC.Clock (getMonotonicTimeNSec)
-import Harness (Pkt(..), later)
+import Harness (Pkt(..))
 import StreamCheck
-import Hyperdrive.QUIC.Connection (Conn, connCredit, connRecovery, connDiscarded, connBuffered, connKeys, connMentions, connOurId, connPeerParameters, connSpace, connState)
+import Hyperdrive.QUIC.Connection (Conn, connCredit, connHeld, connSendStop, connRecovery, connDiscarded, connBuffered, connKeys, connMentions, connOurId, connPeerParameters, connSpace, connState)
+import Hyperdrive.QUIC.Congestion (SendStop(..))
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error (TransportError(..))
 import Hyperdrive.QUIC.Frame (Frame(..))
+import qualified Hyperdrive.QUIC.Frame as F
 import Hyperdrive.QUIC.Packet (Discard(..), Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import qualified Hyperdrive.QUIC.Keys as K
 import qualified Hyperdrive.QUIC.Recovery as R
@@ -73,6 +75,11 @@ main = defaultMain $ testGroup "Interop with aioquic (step 2, parts 3.4 and 4c; 
       , testProperty "our client resets one stream and stops another: the codes, aioquic's answers (run 16)" (once (ioProperty ourResets))
       , testProperty "150 streams from aioquic's client against our 100: STREAMS_BLOCKED, our MAX_STREAMS, all back (run 17)" (once (ioProperty manyStreams))
       , testProperty "aioquic's client resets a stream after its fin was delivered: our application is not told (R15, run 18)" (once (ioProperty resetAfterFin)) ]
+  , testGroup "Streams with datagrams dropped each way (step 4, part 4d-iv)"
+      [ testProperty "aioquic's client, 4 x 128 KiB, to our echo: all recovered, every octet back (run 19)" (once (ioProperty theirStreamsDropped))
+      , testProperty "our client, 4 x 128 KiB, to aioquic's echo: all recovered, every octet back (run 20)" (once (ioProperty ourStreamsDropped))
+      , testProperty "aioquic's client resets one stream and stops another: the codes all the same (run 21)" (once (ioProperty theirResetsDropped))
+      , testProperty "our client resets one stream and stops another: the codes all the same (run 22)" (once (ioProperty ourResetsDropped)) ]
   ]
 
 hex :: B.ByteString -> String
@@ -141,7 +148,7 @@ drained threePto code ds outs states =
       [ counterexample "draining ends three PTOs after aioquic's close"
           ([ t | DrainingUntil t <- outs ] === [addDuration (dTime carrier) threePto])
       , counterexample "nothing of ours after it"
-          ([ B.length (dBytes d) | d <- ds, dWay d == Out, dEntry d > dEntry carrier ] === [])
+          ([ B.length (dBytes d) | d <- ds, dWay d == Out, dEntry d >= dEntry carrier ] === [])
       , counterexample "aioquic's close" ([ c | Closed (ClosedByPeer c _) <- outs ] === [code])
       , counterexample ("draining, then the end: " ++ show states) (endsWith Draining states) ]
     [] -> counterexample "no close from aioquic" False
@@ -197,7 +204,7 @@ quietAfterOurClose r ds = do
 -- of the 3d-iii fixes), and the driver's problems.
 withLogs :: Run -> M.Map String String -> [String] -> Property -> Property
 withLogs r rep problems p = counterexample ("logs: " ++ runLogDir r) $
-  counterexample ("aioquic's report: " ++ show (M.toList (M.filterWithKey (\k _ -> take 6 k /= "param.") rep))) $
+  counterexample ("aioquic's report: " ++ show (M.toList (M.filterWithKey (\k _ -> take 6 k /= "param." && take 10 k /= "ack-delays") rep))) $
   counterexample (unlines problems) (null problems) .&&. p
 
 ------------------------------------------------------------------------
@@ -648,18 +655,35 @@ theirWindows = ["--max-data", show (kib 64 :: Int), "--max-stream-data", show (k
 
 -- | The stream runs' time limit (Fable's plan review, M7).
 streamOpts :: App -> RunOpts
-streamOpts a = RunOpts { roApp = Just a, roLimitMs = 20000 }
+streamOpts a = RunOpts { roApp = Just a, roLimitMs = 20000, roDrops = Nothing }
 
 -- | Our connection and application when a stream run was done.
 data Snap = Snap Conn App
 
+-- | Which side closes a stream run.
+data Closer = Ours | Theirs
+  deriving (Eq)
+
 -- | A stream run's stop predicate. Each turn, @drive@ (our client's
--- commands); then, once the application's streams are done and every
--- ack-eliciting packet of ours is acknowledged, the snapshot the
--- freeing and credit checks read, and for our client the shutdown that
--- follows it (Fable's plan review, H2). It stops on our Closed.
-streamsDone :: (Run -> IO ()) -> (App -> Bool) -> Bool -> IORef (Maybe Snap) -> Peer -> Run -> IO Bool
-streamsDone drive appDone shut snap _ r = do
+-- commands); then, once the application's streams are done, every
+-- ack-eliciting packet of ours is acknowledged and no datagram has come
+-- or gone for 100 ms, the snapshot the freeing and credit checks read,
+-- and our shutdown (Fable's plan review, H2). It stops on our Closed.
+--
+-- Our side closes, server or client: aioquic's client closing 100 ms
+-- after its last stream ended was, on a busy machine, before the last
+-- of our raises were acknowledged (part 4d-iv).
+--
+-- A run with drops (part 4d-iv) is done when we owe nothing: nothing in
+-- flight, held or left to send. It waits for 500 ms without a datagram,
+-- so that aioquic, whose own PTO is well within that, has found every
+-- loss of its own too.
+--
+-- Run 18 is aioquic's to close, so that our server drains with streams
+-- just freed ('Theirs'): the snapshot is taken as the last of ours is
+-- acknowledged, and nothing is asked of our side.
+streamsDone :: Closer -> (Run -> IO ()) -> (App -> Bool) -> IORef (Maybe Snap) -> Peer -> Run -> IO Bool
+streamsDone closer drive appDone snap _ r = do
   drive r
   taken <- isJust <$> readIORef snap
   unless taken $ do
@@ -668,9 +692,15 @@ streamsDone drive appDone shut snap _ r = do
     case (ma, mc) of
       (Just a, Just c) | appDone a, connState c == Confirmed -> do
         ds <- runDgrams r
-        when (null (unacknowledged ds)) $ do
+        newest <- runNewest r
+        Time now <- Time <$> getMonotonicTimeNSec
+        let lossy = isJust (runDrops r)
+            Time latest = maybe (Time 0) dTime newest
+            owesNothing = S.bytesInFlight (connSpace ApplicationSpace c) == 0 && connHeld c == (0, 0) && connSendStop c == Drained
+            quiet ms = now >= latest + ms * 1000000
+        when (if lossy then owesNothing && quiet 500 else null (unacknowledged ds) && (closer == Theirs || quiet 100)) $ do
           writeIORef snap (Just (Snap c a))
-          when shut $ shutdownNow r 0x100 "bye"
+          when (closer == Ours) $ shutdownNow r 0x100 "bye"
       _ -> pure ()
   closed r
 
@@ -694,10 +724,12 @@ framesOf w ds = [ f | d <- ds, dWay d == w, p <- dPkts d, Just fs <- [pkFrames p
 -- the run was done with every packet of ours acknowledged; aioquic's,
 -- no packet number missing and none it declared lost. On a run with
 -- loss either way, the run fails as loss and nothing else is examined.
+-- A run with drops says instead that what was lost is what was dropped
+-- and that it was recovered ('lossRecovered').
 -- Then: aioquic's packets acknowledged by ours, both directions within
 -- the limits each side sent, at the snapshot every stream freed and all
--- credit back, no misuse, and 'common'. The receive buffers, aioquic's
--- probes and the run's length are labelled.
+-- credit back, no misuse, the ACK delays both ways, and 'common'. The
+-- receive buffers, aioquic's probes and the run's length are labelled.
 streamRun :: Run -> Peer -> TransportParameters -> [Word64] -> IORef (Maybe Snap)
           -> ([Dgram] -> [Output] -> M.Map String String -> Property) -> IO Property
 streamRun r peer ours sids snapRef check = do
@@ -707,6 +739,7 @@ streamRun r peer ours sids snapRef check = do
   problems <- runProblems r
   mc <- connNow r
   turn <- runLongestTurn r
+  ourLosses <- ourLost r
   live <- finish r peer
   rep <- peerReport peer
   let missing = theirMissing ds
@@ -714,6 +747,19 @@ streamRun r peer ours sids snapRef check = do
       lost = M.lookup "packets-lost" rep
       unacked = unacknowledged ds
       closeTimes = [ dTime d | d <- ds, any (any isClose . fromMaybe [] . pkFrames) (dPkts d) ]
+      came = delivered ds
+      lossy = isJust (runDrops r)
+      delays k = M.fromList [ (read a, read (drop 1 b)) | v <- maybe [] (splitOn ',') (M.lookup k rep), (a, b@(_ : _)) <- [break (== ':') v] ]
+      -- 3, the default: aioquic 1.3.0 reads every peer's field with 3,
+      -- whatever exponent it was sent (it assigns its
+      -- _remote_ack_delay_exponent to itself), so @decoded@ below would
+      -- fail for aioquic's reason were ours another
+      ourScale = fromIntegral (tpAckDelayExponent ours)
+      (ourDelays, ourDelaysWrong) = ourAckDelays ourScale ds
+      (theirDelays, theirDelaysWrong) = theirAckDelays (maybe 3 (fromIntegral . tpAckDelayExponent) theirs) (delays "ack-delays-sent") ds
+      -- as aioquic decoded ours, by its account
+      decoded = [ (pn, us, v * 2 ^ ourScale) | d <- ds, dWay d == Out, Pkt ApplicationSpace (Just pn) (Just fs) <- dPkts d
+                                             , Ack { ackDelay = v } <- fs, Just us <- [M.lookup pn (delays "ack-delays-read")] ]
       stopAt = case closeTimes of
         t : _ -> t
         [] -> maybe (Time 0) dTime (listToMaybe (reverse ds))
@@ -733,32 +779,70 @@ streamRun r peer ours sids snapRef check = do
             [ counterexample "streams our connection still names" ([ (sid, ms) | sid <- sids, let ms = connMentions sid c, not (null ms) ] === [])
             , counterexample "our credit (received, credited)" (got === credited)
             , counterexample "the application's misuses" (misuses a === []) ]
-  -- an allowance reaching aioquic's 100 ms close delay leaves its last
+  -- an allowance reaching the 100 ms before our close leaves its last
   -- exchange unchecked: said, not silent (Fable's review of the audit's
   -- fixes, L6)
-  pure $ classify (allowance >= 100000000) "acknowledgement check vacuous: allowance at or past aioquic's 100 ms close delay"
+  pure $ classify (allowance >= 100000000) "acknowledgement check vacuous: allowance at or past the 100 ms before our close"
        $ label info $ withLogs r rep problems $
     if isNothing lost
       then counterexample ("no stream report from aioquic: handshake " ++ fromMaybe "?" (M.lookup "handshake" rep)
                            ++ maybe "" (", " ++) (M.lookup "error" rep) ++ " (see its peer-stderr.txt)") False
-    else if missing > 0 || lost /= Just "0"
+    else if not lossy && (missing > 0 || lost /= Just "0")
       then counterexample ("loss: " ++ show missing ++ " of aioquic's packet numbers missing, aioquic declared "
                            ++ fromMaybe "?" lost ++ " lost") False
+    else if not lossy && not (null ourLosses)
+      then counterexample ("loss: ours declared lost, with none dropped: " ++ show ourLosses) False
       else conjoin
         [ atSnap
+        , if lossy then lossRecovered ds ourLosses rep else property True
+        , counterexample "our ACKs' delays" (ourDelays > 0 .&&. ourDelaysWrong === [])
+        , counterexample "aioquic's ACKs' delays" (theirDelays > 0 .&&. theirDelaysWrong === [])
+        , counterexample "our ACKs' delays, as aioquic decoded them" (not (null decoded) .&&. [ x | x@(_, us, v) <- decoded, us /= v ] === [])
         , counterexample ("aioquic's packets we never acknowledged (allowance " ++ show (allowance `div` 1000000) ++ " ms)")
-            (unacknowledgedTheirs allowance stopAt ds === [])
+            (unacknowledgedTheirs allowance stopAt came === [])
         , counterexample "the wire check, both ways" (wire === [])
-        , counterexample "no MAX_STREAM_DATA of ours once a stream's final size reached us" (raisesAfterFinal ds === [])
+        , counterexample "no MAX_STREAM_DATA of ours once a stream's final size reached us" (raisesAfterFinal came === [])
         , counterexample "no ProtocolMisuse" ([ m | ProtocolMisuse m <- outs ] === [])
         , check ds outs rep
         , common [] live outs ]
 
+-- | What a run with drops lost, and that it was sent again (step 4,
+-- part 4d-iv). Datagrams with something ack-eliciting dropped each way;
+-- the numbers missing from aioquic's, those dropped, beyond as many as
+-- we could not read; the 1-RTT packets aioquic declared lost, all of
+-- them dropped, and every ack-eliciting one dropped among them; the
+-- same of ours, by our own account; none of ours dropped is
+-- acknowledged; and what ours carried, acknowledged after the drop in
+-- another packet.
+lossRecovered :: [Dgram] -> [Word64] -> M.Map String String -> Property
+lossRecovered ds ourLosses rep =
+  let theirs = droppedPackets In ds
+      ours = droppedPackets Out ds
+      gaps = theirGaps (delivered ds)
+      unread = length [ () | d <- ds, dWay d == In, Pkt _ Nothing _ <- dPkts d ]
+      declared = maybe [] (map read . filter (not . null) . splitOn ',') (M.lookup "lost-1rtt" rep) :: [Word64]
+      eliciting ps = [ pn | (pn, fs) <- ps, any S.isAckEliciting fs ]
+      acked = ackedBy In (delivered ds)
+  in label ("dropped: ours " ++ show (length ours, length (eliciting ours)) ++ ", aioquic's " ++ show (length theirs, length (eliciting theirs)) ++ " (packets, ack-eliciting)")
+     $ counterexample ("dropped: ours " ++ show (map fst ours) ++ ", aioquic's " ++ show (map fst theirs)) $ conjoin
+    [ counterexample "something ack-eliciting dropped each way" (not (null (eliciting ours)) .&&. not (null (eliciting theirs)))
+    , counterexample "every one of aioquic's dropped is missing" (map fst theirs \\ gaps === [])
+    , counterexample "nothing else is" (let more = gaps \\ map fst theirs in counterexample (show (more, unread)) (length more <= unread))
+    , counterexample "aioquic declared lost only what was dropped" (declared \\ map fst theirs === [])
+    , counterexample "and all of it that was ack-eliciting" (eliciting theirs \\ declared === [])
+    , counterexample "we declared lost only what was dropped" (ourLosses \\ map fst ours === [])
+    , counterexample "and all of it that was ack-eliciting" (eliciting ours \\ ourLosses === [])
+    , counterexample "none of ours dropped was acknowledged" (filter (covers acked) (map fst ours) === [])
+    , counterexample "what ours carried went again, and was acknowledged" (notResent ds === []) ]
+
 -- | The loss witnesses on made-up records: a packet of aioquic's
 -- numbered one past a gap, missing one; a packet of ours, ack-eliciting,
 -- that no ACK covers; a packet of aioquic's, ack-eliciting and long
--- before the end, that none of ours covers; and a MAX_STREAM_DATA of
--- ours after a stream's fin reached us (Fable's audit of part 3d, L5).
+-- before the end, that none of ours covers; a MAX_STREAM_DATA of ours
+-- after a stream's fin reached us (Fable's audit of part 3d, L5); and
+-- ACKs of aioquic's whose delay we read as more than it says it was, as
+-- less, and as it says but longer than our packet had been gone
+-- (Fable's review of part 4d-iv, L5).
 -- Each made-up packet is named, whatever else is (the real records are
 -- judged elsewhere, with their allowances).
 witnessesBite :: [Dgram] -> Property
@@ -767,31 +851,44 @@ witnessesBite ds =
       theirTop = maximum (0 : numbers In)
       ourTop = maximum (0 : numbers Out)
       Time end = maybe (Time 0) dTime (listToMaybe (reverse ds))
-      made w t n = Dgram w (Time t) 0 B.empty [Pkt ApplicationSpace (Just n) (Just [Ping])] 0 []
+      made w t n = Dgram w (Time t) 0 B.empty [Pkt ApplicationSpace (Just n) (Just [Ping])] 0 [] False
+      -- an ACK read as this many microseconds, and aioquic's account of
+      -- it, 10 s after what it acknowledges went
+      delayed v us = snd (theirAckDelays 3 (M.singleton 0 us)
+        [made Out 0 0, Dgram In (Time 10000000000) 0 B.empty [Pkt ApplicationSpace (Just 0) (Just [Ack 0 (v `div` 8) [(0, 0)] Nothing])] 0 [] False])
   in conjoin
     [ counterexample "a gap in aioquic's numbers, counted" (theirMissing (ds ++ [made In end (theirTop + 2)]) === 1)
     , counterexample "a packet of ours unacknowledged, named"
         ((ourTop + 1) `elem` map fst (unacknowledged (ds ++ [made Out end (ourTop + 1)])))
     , counterexample "a MAX_STREAM_DATA of ours after a stream's fin reached us, named"
-        (not (null (raisesAfterFinal (ds ++ [ Dgram Out (Time end) 0 B.empty [Pkt ApplicationSpace (Just (ourTop + 1)) (Just [MaxStreamData sid 1])] 0 []
+        (not (null (raisesAfterFinal (ds ++ [ Dgram Out (Time end) 0 B.empty [Pkt ApplicationSpace (Just (ourTop + 1)) (Just [MaxStreamData sid 1])] 0 [] False
                                              | sid <- take 1 [ s' | d <- ds, dWay d == In, p <- dPkts d, Just fs <- [pkFrames p], Stream s' _ _ True <- fs ] ]))))
+    , counterexample "ACK delays right, over, under and too long: named but the first"
+        (map (length . uncurry delayed) [(1000000, 1000007), (1000000, 0), (0, 1000000), (20000000, 20000000)] === [0, 1, 1, 1])
     , counterexample "a packet of aioquic's we never acknowledged, named"
         ((theirTop + 1000) `elem` unacknowledgedTheirs (ackAllowance 0) (Time (end + 1000000000)) (made In 0 (theirTop + 1000) : ds)) ]
 
 -- | aioquic's client to our echo server.
 theirStreamsRun :: String -> [Word64] -> [String] -> IO (Run, Peer, IORef (Maybe Snap))
-theirStreamsRun name sids more = do
+theirStreamsRun = theirStreamsRunWith Ours Nothing
+
+-- | Given who closes and, with drops, a seed.
+theirStreamsRunWith :: Closer -> Maybe Word64 -> String -> [Word64] -> [String] -> IO (Run, Peer, IORef (Maybe Snap))
+theirStreamsRunWith closer seed name sids more = do
   sc <- serverConfigParams streamWindows "ec" (Just "TLS_AES_128_GCM_SHA256")
   snap <- newIORef Nothing
-  (r, peer) <- runServerWith (streamOpts (newApp Server Echo 16384)) name sc
-    (\dir port -> startPeer dir (PeerClient port "test/data/ec.pem" (Just "TLS_AES_128_GCM_SHA256") (theirWindows ++ more)))
-    (streamsDone (\_ -> pure ()) (released sids) False snap)
+  (r, peer) <- runServerWith (streamOpts (newApp Server Echo 16384)) { roDrops = dropping (released sids) <$> seed } name sc
+    (\dir port -> startPeer dir (PeerClient port "test/data/ec.pem" (Just "TLS_AES_128_GCM_SHA256") (theirWindows ++ (if closer == Ours then ["--wait-close", "15"] else ["--settle"]) ++ more)))
+    (streamsDone closer (\_ -> pure ()) (released sids) snap)
   pure (r, peer, snap)
 
 -- | Our client to aioquic's echo server: @start@ once confirmed, then
 -- @drive@ each turn.
 ourStreamsRun :: String -> (Run -> IO ()) -> (Run -> IO ()) -> (App -> Bool) -> IO (Run, Peer, IORef (Maybe Snap))
-ourStreamsRun name start' drive appDone = do
+ourStreamsRun = ourStreamsRunWith Nothing
+
+ourStreamsRunWith :: Maybe Word64 -> String -> (Run -> IO ()) -> (Run -> IO ()) -> (App -> Bool) -> IO (Run, Peer, IORef (Maybe Snap))
+ourStreamsRunWith seed name start' drive appDone = do
   cc <- clientConfigParams streamWindows ["hq-interop"]
   snap <- newIORef Nothing
   started <- newIORef False
@@ -802,11 +899,16 @@ ourStreamsRun name start' drive appDone = do
           Just c | not s, connState c == Confirmed -> writeIORef started True >> start' r
           _ -> pure ()
         drive r
-  (r, peer) <- runClientWith (streamOpts (newApp Client Echo 16384)) name cc
+  (r, peer) <- runClientWith (streamOpts (newApp Client Echo 16384)) { roDrops = dropping appDone <$> seed } name cc
     (\dir -> startPeer dir (PeerServer "test/data/ec.pem" "test/data/ec.key" (Just "TLS_AES_128_GCM_SHA256") False
                                        (["--echo", "--wait-close", "15"] ++ theirWindows)))
-    (streamsDone go appDone True snap)
+    (streamsDone Ours go appDone snap)
   pure (r, peer, snap)
+
+-- | One datagram in ten dropped, each way, until the application is
+-- done.
+dropping :: (App -> Bool) -> Word64 -> Drops
+dropping done seed = Drops { drRate = 0.1, drSeed = seed, drDone = done }
 
 fourStreams :: [Word64]
 fourStreams = [0, 4, 8, 12]
@@ -825,7 +927,7 @@ theirStreams = do
     let ours = framesOf Out ds
         theirs = framesOf In ds
     in conjoin
-      [ says rep "streams-ok" "4", says rep "streams-bad" ""
+      [ says rep "streams-ok" "4", says rep "streams-bad" "", says rep "terminated" "0x100,none,bye"
       , witnessesBite ds
       , conjoin [ counterexample ("our MAX_STREAM_DATA on " ++ show sid) (halfSteps (kib 16) [ v | MaxStreamData s v <- ours, s == sid ]) | sid <- fourStreams ]
       , counterexample "our MAX_DATA" (halfSteps (kib 64) [ v | MaxData v <- ours ])
@@ -853,7 +955,7 @@ ourStreams = do
   mc <- connNow r
   streamRun r peer streamWindows fourStreams snap $ \ds outs rep ->
     let theirs = framesOf In ds
-        madeUp = Dgram Out (Time 0) 0 B.empty [Pkt ApplicationSpace (Just 0) (Just [Stream 0 (kib (kib 1024)) "x" False])] 0 []
+        madeUp = Dgram Out (Time 0) 0 B.empty [Pkt ApplicationSpace (Just 0) (Just [Stream 0 (kib (kib 1024)) "x" False])] 0 [] False
     in conjoin
       [ counterexample "echoes wrong (stream, octets back)" (maybe [] (`wrongEchoes` sent) a === [])
       , ourBlocked ds
@@ -902,7 +1004,7 @@ theirResets = do
     let ours = framesOf Out ds
         theirs = framesOf In ds
     in conjoin
-      [ says rep "streams-ok" "2", says rep "streams-bad" ""
+      [ says rep "streams-ok" "2", says rep "streams-bad" "", says rep "terminated" "0x100,none,bye"
       , says rep "resets-seen" "4:0,8:9", says rep "stops-seen" ""
       , counterexample "aioquic's reset" ([ () | StreamResetByPeer (StreamId 4) 7 <- outs ] === [()])
       , counterexample "aioquic's STOP_SENDING" ([ () | StreamStopSending (StreamId 8) 9 <- outs ] === [()])
@@ -928,7 +1030,28 @@ theirResets = do
 -- holds it to.
 ourResets :: IO Property
 ourResets = do
-  let whole = [(0, kib 128), (12, kib 128)]
+  (r, peer, snap) <- ourResetsRun Nothing "resets-client"
+  a <- runApp r
+  streamRun r peer streamWindows fourStreams snap $ \ds outs rep ->
+    let ours = framesOf Out ds
+        theirs = framesOf In ds
+    in conjoin
+      [ counterexample "echoes wrong (stream, octets back)" (maybe [] (`wrongEchoes` resetsWhole) a === [])
+      , says rep "resets-seen" "4:7", says rep "stops-seen" "8:9"
+      , counterexample "aioquic's resets" (sort [ (sid, code) | StreamResetByPeer (StreamId sid) code <- outs ] === [(4, 7), (8, 0)])
+      , counterexample "our RESET_STREAM on 4, final size from 64 to 128 KiB"
+          (let rs = [ (code, f) | ResetStream 4 code f <- ours ] in counterexample (show rs) (map fst rs == [7] && all (\(_, f) -> f >= kib 64 && f <= kib 128) rs))
+      , counterexample "aioquic's RESET_STREAMs" (sort [ (sid, code) | ResetStream sid code _ <- theirs ] === [(4, 7), (8, 0)])
+      , ourBlocked ds
+      , says rep "terminated" "0x100,none,bye" ]
+
+-- | The streams run 16 leaves whole.
+resetsWhole :: [(Word64, Int)]
+resetsWhole = [(0, kib 128), (12, kib 128)]
+
+ourResetsRun :: Maybe Word64 -> String -> IO (Run, Peer, IORef (Maybe Snap))
+ourResetsRun seed name = do
+  let whole = resetsWhole
       put r sid n fin = appCommand r (Put (StreamId sid) (payload sid n) fin)
   resetDone <- newIORef False
   let start' r = do
@@ -948,20 +1071,7 @@ ourResets = do
         && fmap slResetByPeer (streamLog (StreamId 4) a) == Just (Just 7)
         && fmap slResetByPeer (streamLog (StreamId 8) a) == Just (Just 0)
         && fmap slAcknowledged (streamLog (StreamId 8) a) == Just (kib 128)
-  (r, peer, snap) <- ourStreamsRun "resets-client" start' drive appDone
-  a <- runApp r
-  streamRun r peer streamWindows fourStreams snap $ \ds outs rep ->
-    let ours = framesOf Out ds
-        theirs = framesOf In ds
-    in conjoin
-      [ counterexample "echoes wrong (stream, octets back)" (maybe [] (`wrongEchoes` whole) a === [])
-      , says rep "resets-seen" "4:7", says rep "stops-seen" "8:9"
-      , counterexample "aioquic's resets" (sort [ (sid, code) | StreamResetByPeer (StreamId sid) code <- outs ] === [(4, 7), (8, 0)])
-      , counterexample "our RESET_STREAM on 4, final size from 64 to 128 KiB"
-          (let rs = [ (code, f) | ResetStream 4 code f <- ours ] in counterexample (show rs) (map fst rs == [7] && all (\(_, f) -> f >= kib 64 && f <= kib 128) rs))
-      , counterexample "aioquic's RESET_STREAMs" (sort [ (sid, code) | ResetStream sid code _ <- theirs ] === [(4, 7), (8, 0)])
-      , ourBlocked ds
-      , says rep "terminated" "0x100,none,bye" ]
+  ourStreamsRunWith seed name start' drive appDone
 
 ------------------------------------------------------------------------
 -- Run 17: more streams than our count
@@ -980,7 +1090,7 @@ manyStreams = do
         ours = framesOf Out ds
         blocked = M.lookup "streams-blocked-sent" rep
     in conjoin
-      [ says rep "streams-ok" "150", says rep "streams-bad" ""
+      [ says rep "streams-ok" "150", says rep "streams-bad" "", says rep "terminated" "0x100,none,bye"
       , counterexample ("aioquic's STREAMS_BLOCKED, by its count: " ++ show blocked)
           (maybe False (\v -> not (null v) && all (== "bidi:100") (splitOn ',' v)) blocked)
       , counterexample "aioquic's STREAMS_BLOCKED, read back"
@@ -1001,17 +1111,83 @@ splitOn c s' = case break (== c) s' of
 -- reset is not told (R15) and our echo goes on to its fin: both streams
 -- come back whole (Fable's audit of part 3d, L5).
 --
+-- aioquic closes this one, once it has nothing in flight and no ACK to
+-- send: our server drains just after its streams, as it did in the runs
+-- that found an ACK sent on draining (part 4d-iv).
+--
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-3.2
 -- # A RESET_STREAM signal might be suppressed or withheld
 -- # if stream data is completely received and is buffered to be read by
 -- # the application.
 resetAfterFin :: IO Property
 resetAfterFin = do
-  (r, peer, snap) <- theirStreamsRun "reset-after-fin-server" [0, 4]
+  (r, peer, snap) <- theirStreamsRunWith Theirs Nothing "reset-after-fin-server" [0, 4]
     ["--streams", "2", "--size", "1024", "--reset-after-fin", "0:7"]
+  states <- runStates r
+  pto3 <- threePtoOf True r
   streamRun r peer streamWindows [0, 4] snap $ \ds outs rep ->
     let theirs = framesOf In ds
     in conjoin
       [ says rep "streams-ok" "2", says rep "streams-bad" ""
       , counterexample "aioquic's RESET_STREAM on 0, at its final size" ([ (code, f) | ResetStream 0 code f <- theirs ] === [(7, 1024)])
-      , counterexample "not told" ([ () | StreamResetByPeer (StreamId 0) _ <- outs ] === []) ]
+      , counterexample "not told" ([ () | StreamResetByPeer (StreamId 0) _ <- outs ] === [])
+      , drained pto3 (ApplicationCode 0) ds outs states ]
+
+------------------------------------------------------------------------
+-- Runs 19-22: datagrams dropped each way (step 4, part 4d-iv)
+
+-- | Run 13 with drops. What loss changes is not asked for: how often a
+-- limit is sent. Every octet comes back, what was dropped was found lost
+-- and sent again ('lossRecovered'), and the witness bites. A made-up
+-- packet of ours, dropped before all the rest, whose data and limits
+-- never went, is named; one range in it is ours but for its last four
+-- octets. So is one dropped after all the rest, whose octet went and was
+-- acknowledged, but before the drop.
+theirStreamsDropped :: IO Property
+theirStreamsDropped = do
+  (r, peer, snap) <- theirStreamsRunWith Ours (Just 19) "streams-server-drops" fourStreams ["--streams", "4", "--size", show (kib 128 :: Int)]
+  streamRun r peer streamWindows fourStreams snap $ \ds _ rep ->
+    let never = [ Stream 0 (kib 1024) "x" False, Stream 0 (kib 128 - 4) "12345678" False, Stream 5 0 B.empty True, MaxData maxBound, MaxStreamData 1 1, MaxStreams Bidirectional maxBound
+                , ResetStream 1 0 0, F.StopSending 1 0 ]
+        before = [Stream 0 0 "x" False]
+        madeUp fs = Dgram Out (Time 0) 0 B.empty [Pkt ApplicationSpace (Just maxBound) (Just fs)] 0 [] True
+    in conjoin
+      [ says rep "streams-ok" "4", says rep "streams-bad" "", says rep "terminated" "0x100,none,bye"
+      , counterexample "what a made-up dropped packet carried, named" (map snd (notResent (madeUp never : ds)) === never)
+      , counterexample "what one dropped at the end carried, acknowledged only before, named" (map snd (notResent (ds ++ [madeUp before])) === before)
+      , counterexample "and not when dropped at the start" (map snd (notResent (madeUp before : ds)) === []) ]
+
+-- | Run 14 with drops.
+ourStreamsDropped :: IO Property
+ourStreamsDropped = do
+  let sent = [ (sid, kib 128) | sid <- fourStreams ]
+  (r, peer, snap) <- ourStreamsRunWith (Just 20) "streams-client-drops"
+    (\r -> forM_ sent $ \(sid, n) -> appCommand r (Put (StreamId sid) (payload sid n) True))
+    (\_ -> pure ()) (echoedWhole sent)
+  a <- runApp r
+  streamRun r peer streamWindows fourStreams snap $ \_ _ rep -> conjoin
+    [ counterexample "echoes wrong (stream, octets back)" (maybe [] (`wrongEchoes` sent) a === [])
+    , says rep "terminated" "0x100,none,bye" ]
+
+-- | Run 15 with drops: each reset and stop told once, with its code. Our
+-- echo may have sent some of 8 before aioquic's STOP_SENDING arrives.
+theirResetsDropped :: IO Property
+theirResetsDropped = do
+  (r, peer, snap) <- theirStreamsRunWith Ours (Just 21) "resets-server-drops" fourStreams
+    ["--streams", "4", "--size", show (kib 128 :: Int), "--reset", "4:7", "--stop", "8:9"]
+  streamRun r peer streamWindows fourStreams snap $ \_ outs rep -> conjoin
+    [ says rep "streams-ok" "2", says rep "streams-bad" "", says rep "terminated" "0x100,none,bye"
+    , says rep "resets-seen" "4:0,8:9", says rep "stops-seen" ""
+    , counterexample "aioquic's reset" ([ () | StreamResetByPeer (StreamId 4) 7 <- outs ] === [()])
+    , counterexample "aioquic's STOP_SENDING" ([ () | StreamStopSending (StreamId 8) 9 <- outs ] === [()]) ]
+
+-- | Run 16 with drops.
+ourResetsDropped :: IO Property
+ourResetsDropped = do
+  (r, peer, snap) <- ourResetsRun (Just 22) "resets-client-drops"
+  a <- runApp r
+  streamRun r peer streamWindows fourStreams snap $ \_ outs rep -> conjoin
+    [ counterexample "echoes wrong (stream, octets back)" (maybe [] (`wrongEchoes` resetsWhole) a === [])
+    , says rep "resets-seen" "4:7", says rep "stops-seen" "8:9"
+    , counterexample "aioquic's resets" (sort [ (sid, code) | StreamResetByPeer (StreamId sid) code <- outs ] === [(4, 7), (8, 0)])
+    , says rep "terminated" "0x100,none,bye" ]

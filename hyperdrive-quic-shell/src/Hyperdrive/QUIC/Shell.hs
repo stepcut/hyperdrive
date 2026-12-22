@@ -304,7 +304,13 @@ handle now outs st0 = go outs st0
       ToEndpoint _ -> pure (out o st)
       Dropped _ -> pure (out o st)
       ClosingUntil _ -> pure (out o st)
-      DrainingUntil _ -> pure (out o st)
+      -- and what this entry sealed before it, an ACK whose delay had
+      -- passed, is not sent: the caller would send it from draining
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
+      -- # While otherwise identical to the closing state, an
+      -- # endpoint in the draining state MUST NOT send any packets.
+      DrainingUntil _ -> pure (out o st { stOut = [] })
       -- the application's (step 3), passed on
       StreamOpened _ -> pure (out o st)
       StreamData {} -> pure (out o st)

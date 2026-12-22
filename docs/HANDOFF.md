@@ -117,8 +117,13 @@ fixed; Fable reviewed the build (`fable-step4d-ii-review.md`). **Part
 losses chosen by hand, 4c's owed shell tests), 3d-i's stream tests on a
 lossy link, control frames lost by hand, and core tests for 4b-i's
 surviving mutant and 4c-i's G4; Fable reviewed it
-(`fable-step4d-iii-review.md`), all taken. Next is 4d-iv (aioquic's
-drops), then 4d-v (ngtcp2's timerless case).
+(`fable-step4d-iii-review.md`), all taken. **Part 4d-iv is
+built** (2026-12-22): interop runs 19 to 22, a tenth of the datagrams
+dropped each way, what was lost shown to be recovered; the ACK Delay
+check on every stream run; our side now closes every stream run but
+18. Fable reviewed it (`fable-step4d-iv-review.md`). The runs found a bug in the shell, fixed: an ACK sealed in the entry that
+then drained was given to the caller to send. Next is 4d-v (ngtcp2's
+timerless case).
 
 **Owed, to run when the sources are quiet:** the full core mutation
 run (`--only Connection.hs --only Space.hs`, about two to three hours at
@@ -131,7 +136,7 @@ and re-anchored mutants, all caught.
    pacing, the count backstop, `rAdvertised`), 4d-i (done, the event
    queue), 4d-ii (done, the seeded faults and the grid), 4d-iii
    (done, the handshake cases and 3d-i's tests on the lossy link),
-   4d-iv and 4d-v (aioquic's drops, ngtcp2's timerless case), 4e
+   4d-iv (done, aioquic's drops), 4d-v (ngtcp2's timerless case), 4e
    (path MTU's core half).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner, step 7
@@ -140,8 +145,18 @@ and re-anchored mutants, all caught.
    peer), step 8 benchmarks against Kazu's stack and tokio-quiche.
 
 **Open, small:**
-- A handshake failure of the interop suite, once in about 290 runs,
-  unexplained.
+- A handshake failure of the interop suite, once in about 290 runs
+  (part 3d-iii): probably the shell's ACK sent on draining, fixed in
+  4d-iv, which failed runs 1 and 2 the same way; its output was not
+  kept, so this is not certain.
+- Interop runs 9 and 10 (idle) expect the end at 1 s; with every core
+  busy the round trip can reach 180 ms, and three PTOs, which RFC 9000
+  Section 10.1 makes the least idle timeout, pass 1 s. One failure in 8
+  such passes, both sides ending late as they should. The runs should
+  allow for three PTOs.
+- Our ACKs drop the oldest range past 64 (`maxAckRanges`), whether or
+  not an ACK carrying it was acknowledged (RFC 9000 Section 13.2.4). The
+  lossy interop runs stay under it; a longer or lossier one may not.
 - The CI log upload is untried until a run fails.
 
 **Other candidates the user has been offered (2026-12-09):**

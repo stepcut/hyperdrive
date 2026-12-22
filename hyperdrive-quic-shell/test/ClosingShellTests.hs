@@ -21,6 +21,7 @@ import Test.Tasty.QuickCheck (testProperty)
 closingShellTests :: TestTree
 closingShellTests = testGroup "Closing between two shells (step 2, part 4b)"
   [ testProperty "the client closes after confirmation: the server drains, sends nothing" (once clientCloses)
+  , testProperty "the client's close read as the server's ACK is due: the ACK, sealed before it, is not sent" (once closeAsAckDue)
   , testProperty "the server closes after its first flight: Initial, Handshake and 1-RTT; the client drains on the Initial" (once serverClosesEarly)
   , testProperty "both close at once: each drains on the other's close, keeping its end" (once bothClose)
   , testProperty "silence: both end with the idle timeout, sending nothing" (once idle)
@@ -62,6 +63,39 @@ clientCloses = ioProperty $ do
     , [ u | DrainingUntil u <- so ] === [later t threePtoConfirmed]
     , closedWith co === [ClosedByUs (ApplicationCode 0x100) "bye"]
     , closedWith so === [ClosedByPeer (ApplicationCode 0x100) "bye"]
+    , ok ]
+
+-- | The server owes an ACK whose delay has passed when the client's
+-- close arrives: the step for the datagram sends it, and the next, in
+-- the same entry, drains. What was sealed first is not given to the
+-- caller, who would send it from the draining state (step 4, part
+-- 4d-iv: an interop run on a busy machine).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
+-- # While otherwise identical to the closing state, an
+-- # endpoint in the draining state MUST NOT send any packets.
+closeAsAckDue :: Property
+closeAsAckDue = ioProperty $ do
+  l <- start defaultSetup
+  flush l
+  inputAt l TheClient (Probe 1)
+  deliverAll l TheServer
+  owed <- held l TheClient
+  n <- mark l
+  inputAt l TheClient (Shutdown 0x100 "bye")
+  before <- timerAt l TheServer
+  now <- linkNow l
+  advance l 25
+  deliverAll l TheServer
+  so <- outputsOf l TheServer
+  fromServer <- sentSince l TheServer n
+  flush l
+  ok <- linkOk l
+  pure $ conjoin
+    [ counterexample "the ACK waits for its delay" (owed === [])
+    , counterexample "due within the 25 ms" (maybe False (\t -> t > now && t <= later now 25) before)
+    , counterexample "the server drains" (length [ () | DrainingUntil _ <- so ] === 1)
+    , counterexample "and sends nothing" (map rPkts fromServer === [])
     , ok ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3

@@ -11256,3 +11256,82 @@ firing (C1); the control frames above (G1); the reversal shown (G2); the
 server's own PTO pinned as what sends its flight again (G3); 4d-ii's
 check that no handshake is confirmed sooner than the delays allow is now
 two round trips, not one (S4).
+
+### As built: part 4d-iv, aioquic's drops (2026-12-22)
+
+**The drops** (`Drops` in the interop driver): one datagram in ten, each
+way, in 4d-ii's bursts of one to three within a millisecond, by a seed.
+Only datagrams wholly of 1-RTT packets with no close, once our side is
+confirmed and until the application is done. A dropped datagram is
+recorded with its packets and marked; one of ours goes no further than
+the record, one of aioquic's never reaches our shell.
+
+**Runs 19 to 22** are runs 13 to 16 (streams echoed, each side the
+client; resets and stops, each side the client) with drops, asking only
+what loss cannot change. The loss witness (`lossRecovered`):
+- something ack-eliciting was dropped each way;
+- the numbers missing from aioquic's packets are those dropped, and no
+  more besides than we could not read;
+- the 1-RTT packets aioquic declared lost, which the peer now reports by
+  number, are all among those dropped, and every ack-eliciting one
+  dropped is among them (stronger than the plan's "at least", for which
+  a count would have done);
+- the same of ours, by our own account: what we declared lost was all
+  dropped, and every ack-eliciting packet dropped was declared lost. The
+  runs with no drops require that we declared nothing lost;
+- none of ours dropped was acknowledged;
+- what each of ours dropped carried is in a packet whose acknowledgement
+  came after the drop (`notResent`): STREAM ranges and fins, limits (or later
+  ones), RESET_STREAM, STOP_SENDING, HANDSHAKE_DONE. Exempt: a stream we
+  reset, a limit or STOP_SENDING for a stream whose final size reached
+  us, and the BLOCKED frames, which go again only while true. Run 19
+  shows it bites, on made-up packets.
+
+The plan had that packet be a later one. That would be wrong: when
+aioquic's ACK is dropped, our PTO's probe repeats a packet that did
+arrive, and if the probe is dropped too, the next ACK settles both and
+nothing goes again. A copy acknowledged before the drop does not count.
+
+In 16 passes of runs 19 to 22, eight with every core kept busy, from 35
+to 64 of our packets were dropped a run and from 17 to 61 of aioquic's,
+at least 9 of them ack-eliciting each way. The runs took 0.9 to 2.4 s on
+the quiet machine and up to 7.2 s on the busy one, of the 20 s limit.
+
+They are done when we owe nothing and no datagram has come or gone for
+500 ms, so that aioquic has found its own last losses.
+
+**Our side closes every stream run now but 18,** 100 ms after the last
+datagram. aioquic's client used to close 100 ms after its last stream
+ended; with four more runs beside them, runs 13 and 17 were still having
+their last MAX_STREAMS acknowledged at that point and failed. Run 18
+keeps aioquic's close, so that our server still drains with streams just
+freed; its client now closes once it has had nothing in flight, no ACK
+to send and no datagram for 100 ms (`--settle`), and the run checks how
+we drain.
+
+**The ACK Delay check** (3.4's G4), on every stream run:
+- ours, decoded, is the time from the largest's arrival to the ACK's
+  sending, to the field's unit of 8 µs. The plan allowed the longest
+  turn; the driver gives the core the times it records, so nothing need
+  be allowed, and a delay of zero is caught too;
+- ours again, as aioquic decoded them, by its qlog. This holds because
+  our exponent is the default 3: aioquic 1.3.0 reads every peer's field
+  with 3, whatever exponent it was sent;
+- aioquic's, as we read the field, is what its qlog says it put in, and
+  at most the time from our sending the largest to the ACK's arrival.
+
+**A bug in the shell, found by these runs on a busy machine.** An ACK's
+delay had passed when the peer's close arrived. The step for the
+datagram sealed the ACK, the next step, in the same entry, drained, and
+the caller was given the ACK to send, from the draining state, where
+RFC 9000 Section 10.2.2 allows nothing. The shell now drops what an
+entry sealed before it drained. `closeAsAckDue` failed before the fix.
+It failed handshake runs 1 and 2, the driver no longer having the key to
+read the packet back, and may be the handshake failure seen once in 290
+runs in part 3d-iii, whose output was not kept.
+
+**Checked:** 23 interop mutants, 12 of them new here, and the shell
+fix's mutant, all caught. Fable reviewed the build
+(`fable-step4d-iv-review.md`) and found no error; all taken but one.
+Clearing what is sealed at `Closed` as well as on draining was left out:
+no entry can seal a datagram and then end, so no test could show it.

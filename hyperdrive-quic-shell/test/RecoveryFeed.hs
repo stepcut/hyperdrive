@@ -64,12 +64,12 @@ module RecoveryFeed
   , feedObserver
   , feedProblems
   , feedCounts
+  , feedLost
   , sealedThenDiscarded
   , Counts(..)
   , diffView
   ) where
 
-import Control.Monad (unless)
 import Data.Bits (shiftR, testBit)
 import qualified Data.ByteString as B
 import Data.IORef
@@ -112,6 +112,7 @@ data F = F
   , fDone     :: !Bool
   , fProblems :: ![String]
   , fCounts   :: !Counts
+  , fLost     :: ![(M.Space, Integer)]  -- ^ the packets declared lost, newest first
   , fSent     :: !Bool               -- ^ a 'Transmit' since the harness last asked ('sealedThenDiscarded')
   , fSealedThenDiscarded :: !Bool    -- ^ and a 'KeysDiscard' after it
   }
@@ -120,7 +121,7 @@ data F = F
 newFeed :: Duration -> IO Feed
 newFeed rtt = Feed <$> newIORef F
   { fModel = M.initialize (dur rtt) windowDatagram, fPrev = Nothing, fInitial = dur rtt, fOwed = [], fDone = False
-  , fProblems = [], fCounts = Counts 0 0 0 0, fSent = False, fSealedThenDiscarded = False }
+  , fProblems = [], fCounts = Counts 0 0 0 0, fLost = [], fSent = False, fSealedThenDiscarded = False }
 
 -- | The datagram size the core reckons its window in (its
 -- 'maxDatagram', until part 4e).
@@ -141,6 +142,10 @@ feedProblems (Feed ref) = reverse . fProblems <$> readIORef ref
 
 feedCounts :: Feed -> IO Counts
 feedCounts (Feed ref) = fCounts <$> readIORef ref
+
+-- | The packets declared lost, newest first.
+feedLost :: Feed -> IO [(M.Space, Integer)]
+feedLost (Feed ref) = fLost <$> readIORef ref
 
 feedObserver :: Feed -> Observer
 feedObserver (Feed ref) now i c outs = do
@@ -226,7 +231,7 @@ observe f0 now i post outs
             , cLost = cLost (fCounts f0) + sum (map (length . snd) (sLost seen'))
             , cSamples = cSamples (fCounts f0) + sSamples seen }
           owed = fOwed f0 ++ concatMap snd (sFired seen)
-          f1 = f0 { fModel = m5, fPrev = Just post, fCounts = counts, fOwed = if null datagrams then owed else [] }
+          f1 = f0 { fModel = m5, fPrev = Just post, fCounts = counts, fLost = [ (s, pn) | (s, pns) <- sLost seen', pn <- pns ] ++ fLost f0, fOwed = if null datagrams then owed else [] }
       in if connState post >= Closing then f1 { fDone = True }
          else check f1 (promises owed)
   where

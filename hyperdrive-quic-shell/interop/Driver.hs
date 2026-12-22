@@ -23,6 +23,10 @@
 -- its own entry point. Over a run's records, both directions are held
 -- to the limits each side sent ('wireProblems'), and the loss
 -- witnesses say whether every packet each way arrived.
+--
+-- A run may drop datagrams, chosen by a seed, each way ('Drops', step
+-- 4, part 4d-iv): what was dropped is recorded with its packets, and
+-- marked.
 module Driver
   ( -- * The peer
     Peer
@@ -37,6 +41,8 @@ module Driver
   , Run
   , RunOpts(..)
   , defaultRunOpts
+  , Drops(..)
+  , runDrops
   , runServer
   , runClient
   , runServerWith
@@ -48,6 +54,7 @@ module Driver
   , runShell
   , runOutputs
   , runDgrams
+  , runNewest
   , runProblems
   , runStates
   , runLogDir
@@ -57,10 +64,19 @@ module Driver
   , finish
     -- * What a run's records show
   , unacknowledged
+  , ackedBy
+  , covers
   , unacknowledgedTheirs
   , ackAllowance
   , runLongestTurn
   , theirMissing
+  , delivered
+  , theirGaps
+  , ourLost
+  , droppedPackets
+  , notResent
+  , ourAckDelays
+  , theirAckDelays
   , theirProbes
   , wireProblems
   , raisesAfterFinal
@@ -86,14 +102,16 @@ import Data.IORef
 import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
 import Data.List (sortOn)
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
+import LinkFaults (Fate(..), Faults(..), LinkWay, Loss(..), cross, newLinkWay, noFaults)
 import Harness (End(..), Pkt(..), Rec(Rec), levelOfHeader, load, openCopy, streamLimitProblems)
-import RecoveryFeed (Counts(..), Feed, feedCounts, feedObserver, feedProblems, newFeed)
+import RecoveryFeed (Counts(..), Feed, feedCounts, feedLost, feedObserver, feedProblems, newFeed)
 import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connReceived, connSpace, connState, connValidated)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
+import qualified Hyperdrive.QUIC.Frame as F
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Discard(..), Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import qualified Hyperdrive.QUIC.Space as S
@@ -253,7 +271,9 @@ data Way = Out | In
 -- | A datagram: which way, when, from which entry point, its packets
 -- read back, how many octets of padding followed them, and (for one
 -- received) the 1-RTT packet numbers the core had received once
--- 'receive' returned.
+-- 'receive' returned; and whether the driver dropped it (part 4d-iv):
+-- one of ours sealed and never sent, one of aioquic's never given to
+-- our shell.
 data Dgram = Dgram
   { dWay     :: !Way
   , dTime    :: !Time
@@ -262,6 +282,7 @@ data Dgram = Dgram
   , dPkts    :: ![Pkt]
   , dPadding :: !Int
   , dOneRtt  :: ![(Word64, Word64)]
+  , dDropped :: !Bool
   } deriving (Show)
 
 data Role' = OurServer | OurClient
@@ -290,6 +311,8 @@ data Run = Run
   , rLimit     :: Word64                                   -- ^ the run's time limit, in milliseconds
   , rRcvBuf    :: Int                                      -- ^ our socket's receive buffer, as granted
   , rTurn      :: IORef Word64                             -- ^ the longest gap between the loop's turns, in nanoseconds
+  , rDrops     :: Maybe Drops
+  , rLoss      :: IORef (LinkWay, LinkWay)                 -- ^ what is dropped going out, and coming in (part 4d-iv)
   , rFeed      :: Feed                                     -- ^ RFC 9002 Appendix A beside our shell (step 4, part 4a-iii)
   }
 
@@ -298,10 +321,24 @@ data Run = Run
 data RunOpts = RunOpts
   { roApp     :: Maybe App
   , roLimitMs :: Word64
+  , roDrops   :: Maybe Drops
+  }
+
+-- | Datagrams dropped each way (step 4, part 4d-iv): a fraction, in
+-- bursts of one to three within a millisecond ('LinkFaults'), so that
+-- none spans a PTO. Only 1-RTT datagrams, once our connection is
+-- confirmed, and until the application is done: every one of aioquic's
+-- dropped is then followed by one that arrives, which shows the gap
+-- (Fable's re-review of 4d's plan, G6). The seed fixes the draws; which
+-- datagrams meet them is the run's timing.
+data Drops = Drops
+  { drRate :: Double
+  , drSeed :: Word64
+  , drDone :: App -> Bool
   }
 
 defaultRunOpts :: RunOpts
-defaultRunOpts = RunOpts Nothing 10000
+defaultRunOpts = RunOpts Nothing 10000 Nothing
 
 runIsServer :: Run -> Bool
 runIsServer r = rRole r == OurServer
@@ -310,6 +347,9 @@ runIsServer r = rRole r == OurServer
 -- reports twice what it holds for data).
 runRcvBuf :: Run -> Int
 runRcvBuf = rRcvBuf
+
+runDrops :: Run -> Maybe Drops
+runDrops = rDrops
 
 runApp :: Run -> IO (Maybe App)
 runApp = readIORef . rApp
@@ -344,6 +384,10 @@ runOutputs r = reverse <$> readIORef (rOuts r)
 
 runDgrams :: Run -> IO [Dgram]
 runDgrams r = reverse <$> readIORef (rDgrams r)
+
+-- | The newest datagram's record.
+runNewest :: Run -> IO (Maybe Dgram)
+runNewest r = listToMaybe <$> readIORef (rDgrams r)
 
 runLogDir :: Run -> FilePath
 runLogDir = rLogDir
@@ -397,6 +441,7 @@ newRun opts role name = do
     <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
     <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef Nothing <*> newIORef [] <*> pure dir
     <*> newIORef (roApp opts) <*> pure (roLimitMs opts) <*> pure rcvbuf <*> newIORef 0
+    <*> pure (roDrops opts) <*> newIORef (let s = maybe 0 drSeed (roDrops opts) in (newLinkWay noFaults (2 * s), newLinkWay noFaults (2 * s + 1)))
     <*> newFeed (csInitialRtt (interopSettings q13))
 
 addressOf :: SockAddr -> IO Address
@@ -540,14 +585,42 @@ recvWithin sock us = do
 withShell :: Run -> (Shell -> IO ()) -> IO ()
 withShell r act = readIORef (rShell r) >>= maybe (pure ()) act
 
+-- | Whether to drop a datagram, given our connection and the packets
+-- read from it ('Drops'). One with a close is never dropped.
+drops :: Run -> Way -> Time -> Conn -> [Pkt] -> Int -> IO Bool
+drops r way now c pkts size = do
+  app <- readIORef (rApp r)
+  case rDrops r of
+    Just dr | connState c == Confirmed, not (null pkts), all plain pkts -> do
+      (out, inn) <- readIORef (rLoss r)
+      let f = noFaults { faLoss = LossRate (drRate dr) }
+          (fate, w) = cross f now size (if way == Out then out else inn)
+      writeIORef (rLoss r) (if way == Out then (w, inn) else (out, w))
+      -- asked last: whether every echo is whole takes long to say
+      pure (fate == Lost && maybe True (not . drDone dr) app)
+    _ -> pure False
+  where
+    plain p = pkLevel p == ApplicationSpace && maybe False (not . any isClose) (pkFrames p)
+    isClose f = case f of
+      ConnectionClose {} -> True
+      _ -> False
+
 -- | A datagram from the peer: read back with the keys before 'receive'
--- and, for what that could not read, after it.
+-- and, for what that could not read, after it. One the driver drops is
+-- recorded and goes no further.
 received :: Run -> Time -> SockAddr -> ByteString -> IO ()
 received r now from d = withShell r $ \sh -> do
-  path <- pathFor r from
-  n <- readIORef (rEntry r)
   c0 <- shellConn sh
   before <- readBack r True In sh c0 d
+  gone <- drops r In now c0 (fst before) (B.length d)
+  n <- readIORef (rEntry r)
+  if gone then modifyIORef (rDgrams r) (Dgram In now n d (fst before) (snd before) [] True :)
+          else taken r now from d sh n c0 before
+
+-- | One the driver lets through.
+taken :: Run -> Time -> SockAddr -> ByteString -> Shell -> Int -> Conn -> ([Pkt], Int) -> IO ()
+taken r now from d sh n c0 before = do
+  path <- pathFor r from
   sent <- receive sh now path d
   c1 <- shellConn sh
   after <- readBack r False In sh c1 d
@@ -558,7 +631,7 @@ received r now from d = withShell r $ \sh -> do
   unless (connState c0 >= Closing) $
     forM_ pkts $ \p -> when (isNothing (pkFrames p) && not (pkLevel p `M.member` discarded)) $
       problem r ("a packet from aioquic not read: " ++ show (pkLevel p))
-  modifyIORef (rDgrams r) (Dgram In now n d pkts pad (S.receivedRanges (connSpace ApplicationSpace c1)) :)
+  modifyIORef (rDgrams r) (Dgram In now n d pkts pad (S.receivedRanges (connSpace ApplicationSpace c1)) False :)
   entryPoint r now sent
   where
     merge (ps, pad) (qs, _) = (zipWith (\p q -> if isNothing (pkFrames p) then q else p) ps qs, pad)
@@ -605,8 +678,9 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
         eliciting = any (any S.isAckEliciting . fromMaybe [] . pkFrames) initials
     when (not (null initials) && B.length d < 1200 && (rRole r == OurClient || eliciting)) $
       problem r ("an Initial in " ++ show (B.length d) ++ " octets")
-    modifyIORef (rDgrams r) (Dgram Out now n d pkts 0 [] :)
-    maybe (problem r "nowhere to send") (\a -> () <$ NB.sendTo (rSock r) d a) dest
+    gone <- drops r Out now c pkts (B.length d)
+    modifyIORef (rDgrams r) (Dgram Out now n d pkts 0 [] gone :)
+    maybe (problem r "nowhere to send") (\a -> unless gone (() <$ NB.sendTo (rSock r) d a)) dest
   forM_ (connDiscarded c) $ \lvl -> modifyIORef (rDiscarded r) (M.insertWith (\_ old -> old) lvl n)
   when (rRole r == OurServer && not (connValidated c)) $ do
     ds <- readIORef (rDgrams r)
@@ -733,6 +807,10 @@ isKeyOutput o = case o of
 runStates :: Run -> IO [State]
 runStates r = reverse <$> readIORef (rStates r)
 
+-- | The packets of ours declared lost, of any level.
+ourLost :: Run -> IO [Word64]
+ourLost r = map (fromIntegral . snd) <$> feedLost (rFeed r)
+
 runProblems :: Run -> IO [String]
 runProblems r = do
   ps <- reverse <$> readIORef (rProblems r)
@@ -795,6 +873,9 @@ covering rs = Covered (M.fromList (merge (sortOn fst rs)))
 covers :: Covered -> Word64 -> Bool
 covers (Covered m) n = maybe False (\(_, b) -> n <= b) (M.lookupLE n m)
 
+coversAll :: Covered -> Word64 -> Word64 -> Bool
+coversAll (Covered m) a z = maybe False (\(_, b) -> z <= b) (M.lookupLE a m)
+
 -- | The 1-RTT ACK ranges in the datagrams one way.
 ackedBy :: Way -> [Dgram] -> Covered
 ackedBy w ds = covering [ rg | d <- ds, dWay d == w, Pkt ApplicationSpace _ (Just fs) <- dPkts d, Ack { ackRanges = rs } <- fs, rg <- rs ]
@@ -843,14 +924,111 @@ ackAllowance longestTurn = max 40000000 (20000000 + longestTurn)
 -- Handshake stragglers, long before the end; Fable's review of the
 -- build, L5).
 theirMissing :: [Dgram] -> Int
-theirMissing ds =
-  let ins = [ p | d <- ds, dWay d == In, p <- dPkts d ]
-      known = [ n | Pkt _ (Just n) _ <- ins ]
-      unread = length [ () | Pkt _ Nothing _ <- ins ]
-      distinct = M.size (M.fromList [ (n, ()) | n <- known ])
-  in case known of
-       [] -> 0
-       _ -> max 0 (fromIntegral (maximum known - minimum known + 1) - distinct - unread)
+theirMissing ds = max 0 (length (theirGaps ds) - length [ () | d <- ds, dWay d == In, Pkt _ Nothing _ <- dPkts d ])
+
+-- | The packet numbers between the least and the greatest of aioquic's
+-- that we read and are not among them.
+theirGaps :: [Dgram] -> [Word64]
+theirGaps ds =
+  let known = Set.toAscList (Set.fromList [ n | d <- ds, dWay d == In, Pkt _ (Just n) _ <- dPkts d ])
+  in concat (zipWith (\a b -> [a + 1 .. b - 1]) known (drop 1 known))
+
+-- | The datagrams the driver did not drop.
+delivered :: [Dgram] -> [Dgram]
+delivered = filter (not . dDropped)
+
+-- | The packets the driver dropped one way, with their frames.
+droppedPackets :: Way -> [Dgram] -> [(Word64, [Frame])]
+droppedPackets w ds = [ (pn, fs) | d <- ds, dWay d == w, dDropped d, Pkt _ (Just pn) (Just fs) <- dPkts d ]
+
+-- | What our dropped packets carried that did not go again: that no
+-- packet carries whose first acknowledgement came to us after the drop
+-- (part 4d-iv; Fable's review of 4d's plan, G10). A copy acknowledged
+-- before the drop does not count. One sent before it and acknowledged
+-- after does: a PTO's probe repeats a packet whose ACK was dropped, and
+-- that probe dropped in turn, the ACK of the first settles both. Each
+-- STREAM range and fin, unless we reset the stream; each
+-- limit, or a later one, a stream's unless its final size reached us;
+-- each RESET_STREAM; each STOP_SENDING, with the same exception; and
+-- HANDSHAKE_DONE. The BLOCKED frames go again only while they are true,
+-- and are not asked for. NEW_CONNECTION_ID, RETIRE_CONNECTION_ID and
+-- NEW_TOKEN our core does not send yet; when it does (step 5), they go
+-- again too, and belong above the last case of @again@.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.3
+-- # Instead, the information that might be carried in frames is
+-- # sent again in new frames as needed.
+notResent :: [Dgram] -> [(Word64, Frame)]
+notResent ds = [ (pn, f) | (i, d) <- indexed, (pn, fs) <- droppedPackets Out [d]
+                         , let again = goneAgain [ g | (k, gs) <- carried, k > i, g <- gs ], f <- fs, not (again f) ]
+  where
+    indexed = zip [0 :: Int ..] ds
+    sent = [ (pn, fs) | d <- ds, dWay d == Out, Pkt ApplicationSpace (Just pn) (Just fs) <- dPkts d ]
+    -- each packet of ours acknowledged: where in the records that first
+    -- reached us, and its frames
+    carried = [ (k, fs) | (pn, fs) <- sent, Just k <- [M.lookup pn firstAcked] ]
+    firstAcked = snd (foldl' ackIn (Set.fromList (map fst sent), M.empty)
+      [ (k, rg) | (k, d) <- indexed, dWay d == In, not (dDropped d), Pkt ApplicationSpace _ (Just fs) <- dPkts d, Ack { ackRanges = rs } <- fs, rg <- rs ])
+    ackIn (left, m) (k, (a, b)) =
+      let (below, rest) = Set.partition (< a) left
+          (now, above) = Set.partition (<= b) rest
+      in (Set.union below above, foldl' (\m' pn -> M.insert pn k m') m (Set.toList now))
+    reset = Set.fromList [ sid | d <- ds, dWay d == Out, p <- dPkts d, ResetStream sid _ _ <- fromMaybe [] (pkFrames p) ]
+    final = Set.fromList (concat [ [ sid | Stream sid _ _ True <- fs ] ++ [ sid | ResetStream sid _ _ <- fs ]
+                                 | d <- delivered ds, dWay d == In, p <- dPkts d, Just fs <- [pkFrames p] ])
+    size = fromIntegral . B.length
+    goneAgain ours = \f -> case f of
+      Stream sid off x fin -> Set.member sid reset
+        || ((B.null x || maybe False (\c -> coversAll c off (off + size x - 1)) (M.lookup sid ranges)) && (not fin || Set.member sid fins))
+      MaxData v -> or [ w >= v | MaxData w <- ours ]
+      MaxStreamData sid v -> Set.member sid final || or [ w >= v | MaxStreamData s w <- ours, s == sid ]
+      MaxStreams k v -> or [ w >= v | MaxStreams k' w <- ours, k' == k ]
+      ResetStream {} -> f `elem` ours
+      F.StopSending sid _ -> Set.member sid final || f `elem` ours
+      HandshakeDone -> f `elem` ours
+      _ -> True
+      where
+        ranges = M.map covering (M.fromListWith (++) [ (sid, [(off, off + size x - 1)]) | Stream sid off x _ <- ours, not (B.null x) ])
+        fins = Set.fromList [ sid | Stream sid _ _ True <- ours ]
+
+-- | Our 1-RTT ACKs whose delay, decoded with our exponent, is not the
+-- time from their largest packet's arrival to their sending, to the
+-- field's unit; and how many were looked at. The driver gives the core
+-- the times it records, so nothing is allowed for its turns (part 3.4's
+-- G4, part 4d-iv).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.5
+-- # An endpoint measures the delays intentionally introduced between the
+-- # time the packet with the largest packet number is received and the
+-- # time an acknowledgment is sent.
+ourAckDelays :: Word64 -> [Dgram] -> (Int, [String])
+ourAckDelays scale ds = (length checked, concat checked)
+  where
+    arrivals = M.fromListWith min [ (pn, dTime d) | d <- delivered ds, dWay d == In, Pkt ApplicationSpace (Just pn) _ <- dPkts d ]
+    unit = 2 ^ scale
+    checked = [ [ "our ACK of " ++ show l ++ " says " ++ show (v * unit) ++ " us, held " ++ show held ++ " us" | held < v * unit || held >= (v + 1) * unit ]
+              | d <- ds, dWay d == Out, Pkt ApplicationSpace _ (Just fs) <- dPkts d, Ack { ackLargest = l, ackDelay = v } <- fs
+              , let held = maybe 0 (\t -> micros t (dTime d)) (M.lookup l arrivals) ]
+
+-- | aioquic's 1-RTT ACKs, given its exponent and the delay it put in
+-- each packet by its own account: our reading of the field is not that
+-- delay, or it is more than the time from our sending the largest to
+-- the ACK's arrival; and how many were looked at. Not equality: the
+-- field is aioquic's delay in microseconds cut to a multiple of 8
+-- (@int(delay * 1000000) >> 3@), while its account is the delay uncut,
+-- rounded to a microsecond by scripts/aioquic-peer.
+theirAckDelays :: Word64 -> M.Map Word64 Word64 -> [Dgram] -> (Int, [String])
+theirAckDelays scale said ds = (length checked, concat checked)
+  where
+    sent = M.fromListWith min [ (pn, dTime d) | d <- ds, dWay d == Out, Pkt ApplicationSpace (Just pn) _ <- dPkts d ]
+    unit = 2 ^ scale
+    checked = [ [ "aioquic's ACK in " ++ show pn ++ " read as " ++ show (v * unit) ++ " us, by its account " ++ show us ++ ", at most " ++ show most
+                | maybe True (\u -> u + 1 < v * unit || u > (v + 1) * unit) us || maybe True (v * unit >) most ]
+              | d <- ds, dWay d == In, Pkt ApplicationSpace (Just pn) (Just fs) <- dPkts d, Ack { ackLargest = l, ackDelay = v } <- fs
+              , let us = M.lookup pn said; most = (\t -> micros t (dTime d)) <$> M.lookup l sent ]
+
+micros :: Time -> Time -> Word64
+micros (Time a) (Time b) = (b - min a b) `div` 1000
 
 -- | aioquic's 1-RTT packets of a PING with nothing else ack-eliciting:
 -- its probes.

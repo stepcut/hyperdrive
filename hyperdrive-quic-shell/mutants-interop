@@ -53,8 +53,8 @@ why: the driver holds both directions to the limits each side sent: run 14's mad
 # shown to bite by run 13's made-up records
 
 why: aioquic's missing packet numbers are counted
-- _ -> max 0 (fromIntegral (maximum known - minimum known + 1) - distinct - unread)
-+ _ -> 0
+- in concat (zipWith (\a b -> [a + 1 .. b - 1]) known (drop 1 known))
++ in [ n | False, n <- known ]
 
 why: a packet of ours is acknowledged only by an ACK of aioquic's: with all taken as acknowledged, runs 13, 15 and 17 snapshot too early and fail on the streams our connection still names, before run 13's made-up record (which would catch it alone) is looked at
 - let acked = ackedBy In ds
@@ -67,3 +67,60 @@ why: a packet of aioquic's is acknowledged only by an ACK of ours
 why: no MAX_STREAM_DATA of ours once a stream's final size reached us: run 13's made-up record is named (Fable's audit of part 3d, L5)
 - Out -> [ "our MAX_STREAM_DATA on stream " ++ show sid ++ " after its final size reached us" | MaxStreamData sid _ <- fs, Set.member sid known ]
 + Out -> [ "our MAX_STREAM_DATA on stream " ++ show sid ++ " after its final size reached us" | MaxStreamData sid _ <- fs, False ]
+
+# Step 4, part 4d-iv: datagrams dropped each way (runs 19-22), and the
+# ACK delays (every stream run)
+
+why: a datagram of ours the driver drops is not sent: sent, aioquic acknowledges it
+- (\a -> unless gone (() <$ NB.sendTo (rSock r) d a)) dest
++ (\a -> () <$ NB.sendTo (rSock r) d a) dest
+
+why: a datagram of aioquic's the driver drops does not reach our shell: given to it, aioquic does not find it lost
+- if gone then modifyIORef (rDgrams r) (Dgram In now n d (fst before) (snd before) [] True :)
++ if gone then modifyIORef (rDgrams r) (Dgram In now n d (fst before) (snd before) [] True :) >> taken r now from d sh n c0 before
+
+why: what our dropped packets carried is looked for in packets acknowledged later: run 19's made-up packet is named
+- f <- fs, not (again f) ]
++ f <- fs, False, not (again f) ]
+
+why: a copy acknowledged before the drop is not the frame going again: run 19's made-up packet at the end is named
+- (k, gs) <- carried, k > i, g <- gs
++ (k, gs) <- carried, k > i || True, g <- gs
+
+why: a dropped range is all of it sent again, not its start: run 19's made-up range, four octets past the stream's end, is named
+- coversAll (Covered m) a z = maybe False (\(_, b) -> z <= b) (M.lookupLE a m)
++ coversAll (Covered m) a z = maybe False (\(_, b) -> min a z <= b) (M.lookupLE a m)
+
+why: aioquic's ACK Delay read as more than its account: run 13's made-up ACK
+- u + 1 < v * unit || u > (v + 1) * unit
++ u > (v + 1) * unit
+
+why: aioquic's ACK Delay read as less than its account: run 13's made-up ACK
+- || u > (v + 1) * unit) us
++ || False && u > 0) us
+
+why: aioquic's ACK Delay is at most the time our packet had been gone: run 13's made-up ACK
+- us || maybe True (v * unit >) most ]
++ us || maybe True (const False) most ]
+
+file: interop/Main.hs
+
+why: the numbers missing are looked for among what reached us: a dropped datagram's record would fill its own gap (Fable's re-review of 4d's plan, G6)
+- gaps = theirGaps (delivered ds)
++ gaps = theirGaps ds
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Space.hs
+
+why: our ACKs say how long the largest was held (part 3.4's G4)
+- delay = (ns `div` 1000) `div` (2 ^ ackExponent)
++ delay = 0 * ns * 2 ^ ackExponent
+
+why: and no longer than that
+- delay = (ns `div` 1000) `div` (2 ^ ackExponent)
++ delay = (ns `div` 1000) `div` (2 ^ ackExponent) + 1
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: a stream's range lost is owed again: runs 19 to 22 never finish
+- let s' = St.sendLost off len fin s
++ let s' = (off, len, fin) `seq` s
