@@ -20,12 +20,21 @@ module Hyperdrive.QUIC.PathMtu
   , probeAcked
   , probeLost
   , maxProbeLosses
+    -- * A path that shrinks
+  , fall
+  , fallRest
+  , largeAcked
+  , lossEvent
+  , maxBursts
+  , maxPtos
+  , refused
   ) where
 
 import Data.Bits (shiftR)
 import Data.List (nub)
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Connection.Types (IP(..))
+import Hyperdrive.QUIC.Time
 
 data PathMtu = PathMtu
   { pmSize   :: !Int                     -- ^ the largest datagram we send, probes aside
@@ -33,6 +42,9 @@ data PathMtu = PathMtu
   , pmLosses :: !Int                     -- ^ probes of the first of them lost
   , pmOut    :: !(Maybe (Word64, Int))   -- ^ the probe in flight: its number and size
   , pmFrom   :: !Word64                  -- ^ an ACK of a probe numbered below this says nothing
+  , pmSearchAt   :: !(Maybe Time)        -- ^ after a fall: no probe before this
+  , pmBursts     :: !Int                 -- ^ loss events in a row of nothing but packets above 1200 ('lossEvent')
+  , pmLargeAcked :: !(Maybe Word64)      -- ^ the newest packet above 1200 acknowledged
   } deriving (Eq, Show)
 
 -- | A path not yet searched.
@@ -42,7 +54,8 @@ data PathMtu = PathMtu
 -- # [DPLPMTUD]) to be consistent with QUIC's smallest allowed maximum
 -- # datagram size.
 newPathMtu :: PathMtu
-newPathMtu = PathMtu { pmSize = minDatagram, pmList = [], pmLosses = 0, pmOut = Nothing, pmFrom = 0 }
+newPathMtu = PathMtu { pmSize = minDatagram, pmList = [], pmLosses = 0, pmOut = Nothing, pmFrom = 0
+                    , pmSearchAt = Nothing, pmBursts = 0, pmLargeAcked = Nothing }
 
 -- | The smallest allowed maximum datagram size, which every path QUIC
 -- runs on carries.
@@ -70,10 +83,10 @@ search :: [Int] -> Word64 -> PathMtu -> PathMtu
 search sizes from pm = pm { pmList = foldr seq sizes sizes, pmLosses = 0, pmOut = Nothing, pmFrom = from }
 
 -- | The size of the probe that may go now: none while one is in flight,
--- or once the search has ended.
-nextProbe :: PathMtu -> Maybe Int
-nextProbe pm = case (pmOut pm, pmList pm) of
-  (Nothing, size : _) -> Just size
+-- once the search has ended, or for a while after a fall.
+nextProbe :: Time -> PathMtu -> Maybe Int
+nextProbe now pm = case (pmOut pm, pmList pm) of
+  (Nothing, size : _) | maybe True (<= now) (pmSearchAt pm) -> Just size
   _ -> Nothing
 
 probeSent :: Word64 -> Int -> PathMtu -> PathMtu
@@ -99,3 +112,52 @@ probeLost pn pm
 -- | The losses that give a size up (DPLPMTUD's MAX_PROBES, 3).
 maxProbeLosses :: Int
 maxProbeLosses = 3
+
+------------------------------------------------------------------------
+-- A path that shrinks (docs/quic-design.md, "Plan: part 4e", P2)
+
+-- | The path no longer carries the size found: 1200 again, and a new
+-- search of the sizes, from the path's next packet number, after
+-- 'fallRest'.
+fall :: Time -> [Int] -> Word64 -> PathMtu -> PathMtu
+fall now sizes from pm =
+  (search sizes from pm) { pmSize = minDatagram, pmSearchAt = Just $! addDuration now fallRest, pmBursts = 0 }
+
+-- | How long after a fall no probe goes: 60 s, as quinn's and
+-- s2n-quic's.
+fallRest :: Duration
+fallRest = milliseconds 60000
+
+-- | A packet above 1200 acknowledged, a probe or not, declared lost
+-- before or not: one newer than any before it says that the path still
+-- carries such packets.
+largeAcked :: Word64 -> PathMtu -> PathMtu
+largeAcked pn pm
+  | maybe True (pn >) (pmLargeAcked pm) = pm { pmLargeAcked = Just pn, pmBursts = 0 }
+  | otherwise = pm
+
+-- | The packets one event declared lost, by number and size: those in
+-- flight, path MTU probes aside. All above 1200, and one of them newer
+-- than any such acknowledged: a sign that the path has shrunk, and
+-- 'maxBursts' of them in a row are taken for it. Any other loss breaks
+-- the row; an event with no such packet says nothing. Only the
+-- connection falls ('fall').
+lossEvent :: [(Word64, Int)] -> PathMtu -> PathMtu
+lossEvent lost pm
+  | pmSize pm <= minDatagram || null lost = pm
+  | all ((> minDatagram) . snd) lost, any (\(pn, _) -> maybe True (pn >) (pmLargeAcked pm)) lost = pm { pmBursts = pmBursts pm + 1 }
+  | otherwise = pm { pmBursts = 0 }
+
+-- | The loss events in a row that are a fall.
+maxBursts :: Int
+maxBursts = 4
+
+-- | The PTOs in a row, with no ACK between, that are a fall (lsquic's).
+maxPtos :: Int
+maxPtos = 3
+
+-- | The socket refused a datagram of this size: no size from it up is
+-- tried in this search, and a probe in flight of one is over.
+refused :: Int -> PathMtu -> PathMtu
+refused size pm = pm { pmList = foldr seq smaller smaller, pmLosses = 0, pmOut = if maybe False ((>= size) . snd) (pmOut pm) then Nothing else pmOut pm }
+  where smaller = filter (< size) (pmList pm)

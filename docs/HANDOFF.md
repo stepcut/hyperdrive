@@ -130,9 +130,11 @@ That ends 4d. **Part 4e-i is built** (2026-12-23): path MTU probes, five
 sizes to try, largest first, once the handshake is confirmed and 30
 packet numbers used; a probe's loss is no sign of congestion. Off by
 default (`csMaxDatagram` is 1200) until step 6; the shell tests run with
-1472. Fable reviewed it (`fable-step4e-i-review.md`). Next are 4e-ii (a
-datagram the socket refuses, and the fall to 1200 when the path shrinks)
-and 4e-iii (the lossy link's MTU, aioquic, allocation).
+1472. Fable reviewed it (`fable-step4e-i-review.md`). **Part 4e-ii is
+built** (2026-12-23): `SendFailed`, for a datagram the socket refused, and
+the fall to 1200 when the path shrinks (three PTOs in a row, or four loss
+events of large packets alone); 60 s later the search starts again.
+Fable reviewed it (`fable-step4e-ii-review.md`). Next is 4e-iii (the lossy link's MTU, aioquic, allocation).
 
 **Owed, to run when the sources are quiet:** the full core mutation
 run (`--only Connection.hs --only Space.hs`, about two to three hours at
@@ -146,7 +148,7 @@ and re-anchored mutants, all caught.
    queue), 4d-ii (done, the seeded faults and the grid), 4d-iii
    (done, the handshake cases and 3d-i's tests on the lossy link),
    4d-iv (done, aioquic's drops), 4d-v (done, ngtcp2's timerless case), 4e
-   (path MTU's core half: 4e-i done, 4e-ii and 4e-iii next).
+   (path MTU's core half: 4e-i and 4e-ii done, 4e-iii next).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s

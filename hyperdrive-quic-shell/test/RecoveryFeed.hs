@@ -27,8 +27,14 @@
 --   ack-eliciting from its frames, in flight if ack-eliciting or padded
 --   (RFC 9002 Section 2); whether it is a path MTU probe from
 --   'connPathMtu' (part 4e: a wire's view cannot tell);
--- * a new datagram size, from 'connPathMtu' after the step: after the
---   packet's ACKs, one of which must have acknowledged a probe.
+-- * a datagram the socket refused ('SendFailed'): its packets never
+--   sent;
+-- * a new datagram size, from 'connPathMtu' after the step. A larger one
+--   after the packet's ACKs, one of which must have acknowledged a probe
+--   of it; 1200 again after the event that is a sign of a path that has
+--   shrunk (part 4e-ii): the third PTO in a row, where the model falls by
+--   itself; a loss of a packet above 1200, on the timer or an ACK; a
+--   refused datagram.
 --
 -- What A asks of the endpoint is the connection's, never its loss
 -- recovery's: 'connState' (confirmation, and half of
@@ -57,7 +63,9 @@
 --   Initial keys (RFC 9001 Section 4.9; G2);
 -- * the 'Deadline' is no later than the model's timer, when no probe is
 --   owed (G4);
--- * our own packets' frames decode.
+-- * our own packets' frames decode;
+-- * no datagram is larger than the path's size after the step but its
+--   probe, which is alone in it (part 4e).
 --
 -- The first difference or broken promise is reported, and nothing more
 -- is compared; nor once the connection closes.
@@ -224,7 +232,8 @@ observe :: F -> Integer -> Input -> Conn -> [Output] -> F
 observe f0 now i post outs
   | bState b >= Closing = f0 { fDone = True }
   | otherwise =
-      let (fired, m1) = expire (fModel f0)
+      let (fired, m0) = expire (fModel f0)
+          m1 = fallAtTimer fired m0
           (m2, seen) = input' m1 noneSeen { sFired = [(fired, probeLevels (bEnv b 0) fired (fModel f0))] }
           m3 = foldl discard m2 early
           (m4, _) = foldl send (m3, sentTotal) (zip [0 :: Int ..] datagrams)
@@ -238,7 +247,7 @@ observe f0 now i post outs
           f1 = f0 { fModel = m5, fPrev = Just post, fCounts = counts, fLost = [ (s, pn) | (s, pns) <- sLost seen', pn <- pns ] ++ fLost f0, fOwed = if null datagrams then owed else []
                   , fMtuProbes = [ (oNumber o, oSize o) | [o] <- datagrams, isProbe o ] ++ fMtuProbes f0 }
       in if connState post >= Closing then f1 { fDone = True }
-         else check f1 (promises owed ++ unproven)
+         else check f1 (promises owed ++ unproven (map fst (sFired seen)) (sLost seen'))
   where
     b = before post (fPrev f0)
     -- the allowance at a point of the step: after it, with what was
@@ -273,16 +282,21 @@ observe f0 now i post outs
               [] -> fInitial f0
               ts -> max (dur R.retryRttFloor) (now - minimum ts)
         in (M.initialize rtt windowDatagram, seen)
+      SendFailed pkts _ -> resized (foldl (\mm (lvl, pn) -> M.onPacketUnsent (bEnv b (allowanceAfter sentTotal)) now (toInteger pn) (toSpace lvl) mm) m pkts, seen)
       _ -> (m, seen)
 
-    -- the size changes only on an ACK of a probe of the new one, and
-    -- upwards (Fable's review of 4e-i, 2)
-    unproven =
+    -- the size goes up only on an ACK of a probe of the new one (Fable's
+    -- review of 4e-i, 2), and down only to 1200, on a sign
+    unproven fires lost =
       [ "the datagram size went from " ++ show old ++ " to " ++ show new ++ ", and no probe of it was acknowledged"
-      | new /= old, new < old || null [ () | (pn, size) <- fMtuProbes f0, toInteger size == new, any (covers pn) ackedNow ] ]
+      | new > old, null [ () | (pn, size) <- fMtuProbes f0, toInteger size == new, any (covers pn) ackedNow ] ]
+      ++ [ "the datagram size went from " ++ show old ++ " to " ++ show new ++ " with no sign of a smaller path"
+         | new < old, new /= windowDatagram || not (thirdPto || any (uncurry anyLarge) lost || refusedNow) ]
       where
         old = M.max_datagram_size (fModel f0)
-        new = toInteger (pmSize (connPathMtu post))
+        new = sizeAfter
+        thirdPto = or [ M.pto_count (fModel f0) >= 2 | M.Probed _ <- fires ]
+        refusedNow = or [ toInteger size <= old | SendFailed _ size <- [i] ]
         covers pn (lo, hi) = toInteger lo <= pn && pn <= toInteger hi
         ackedNow = case i of
           PacketOpened _ op payload -> rangesOf op payload
@@ -291,9 +305,20 @@ observe f0 now i post outs
         rangesOf op payload = [ r | opLevel op == ApplicationSpace, Right fs <- [decodeFrames OneRtt payload], Ack _ _ rs _ <- fs, r <- rs ]
 
     resized (m, seen)
-      | size /= M.max_datagram_size m = (M.onMtuChanged size m, seen)
+      | sizeAfter /= M.max_datagram_size m = (M.onMtuChanged sizeAfter m, seen)
       | otherwise = (m, seen)
-      where size = toInteger (pmSize (connPathMtu post))
+    sizeAfter = toInteger (pmSize (connPathMtu post))
+
+    -- 1200 again before the input: at the third PTO in a row, whatever
+    -- the core did; at a loss of a large packet, if the core did
+    fallAtTimer fired m = case fired of
+      M.Probed _ | M.pto_count m >= 3, M.max_datagram_size m > windowDatagram -> M.onMtuChanged windowDatagram m
+      M.LostOnTimer s pns | sizeAfter < M.max_datagram_size m, anyLarge s pns -> M.onMtuChanged windowDatagram m
+      _ -> m
+
+    -- whether any of these packets, tracked before the step, was above 1200
+    anyLarge s pns = or [ M.sent_bytes p > windowDatagram && not (M.is_mtu_probe p)
+                        | pn <- pns, Just p <- [Map.lookup pn =<< Map.lookup s (M.sent_packets (fModel f0))] ]
 
     opened at op payload m seen = case decodeFrames (typeOf (opLevel op)) payload of
       Left _ -> (m, seen)
@@ -337,6 +362,9 @@ observe f0 now i post outs
          | connRole post == Server, openedAt HandshakeSpace, not refused, InitialSpace `notElem` connDiscarded post ]
       ++ [ "a client that sent a Handshake packet kept its Initial keys"
          | connRole post == Client, any hasHandshake datagrams, InitialSpace `notElem` connDiscarded post ]
+      ++ [ "sent " ++ show n ++ " octets on a path of " ++ show sizeAfter ++ ", and no probe"
+         | ps <- datagrams, let n = sum (map oSize ps), toInteger n > sizeAfter
+         , not (case ps of { [o] -> isProbe o && fmap snd (pmOut (connPathMtu post)) == Just n; _ -> False }) ]
       ++ [ "our " ++ show (oLevel o) ++ " packet " ++ show (oNumber o) ++ " does not decode" | o <- concat datagrams, not (oDecoded o) ]
     openedAt k = case i of
       PacketOpened _ op _ -> opLevel op == k

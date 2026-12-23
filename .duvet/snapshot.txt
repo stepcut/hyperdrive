@@ -1780,13 +1780,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD,implementation,test]:    packets that are not sent in a PMTU probe SHOULD be sized to fit
     TEXT[!SHOULD,implementation,test]:    within the maximum datagram size to avoid the datagram being
     TEXT[!SHOULD,implementation,test]:    fragmented or dropped [RFC8085].
-    TEXT[!MUST]:    If a QUIC endpoint determines that the PMTU between any pair of local
-    TEXT[!MUST]:    and remote IP addresses cannot support the smallest allowed maximum
-    TEXT[!MUST]:    datagram size of 1200 bytes, it MUST immediately cease sending QUIC
-    TEXT[!MUST]:    packets, except for those in PMTU probes or those containing
-    TEXT[!MUST]:    CONNECTION_CLOSE frames, on the affected path.
-    TEXT[!MAY]: An endpoint MAY
-    TEXT[!MAY]:    terminate the connection if an alternative path cannot be found.
+    TEXT[!MUST,implementation]:    If a QUIC endpoint determines that the PMTU between any pair of local
+    TEXT[!MUST,implementation]:    and remote IP addresses cannot support the smallest allowed maximum
+    TEXT[!MUST,implementation]:    datagram size of 1200 bytes, it MUST immediately cease sending QUIC
+    TEXT[!MUST,implementation]:    packets, except for those in PMTU probes or those containing
+    TEXT[!MUST,implementation]:    CONNECTION_CLOSE frames, on the affected path.
+    TEXT[!MAY,implementation]: An endpoint MAY
+    TEXT[!MAY,implementation]:    terminate the connection if an alternative path cannot be found.
     TEXT[!SHOULD]:    QUIC implementations that implement any kind of PMTU discovery
     TEXT[!SHOULD]:    therefore SHOULD maintain a maximum datagram size for each
     TEXT[!SHOULD]:    combination of local and remote IP addresses.
@@ -3162,10 +3162,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!MAY,implementation]:    number spaces or an implementation that cannot compare send times
     TEXT[!MAY,implementation]:    across packet number spaces MAY use state for just the packet number
     TEXT[!MAY,implementation]:    space that was acknowledged.
-    TEXT[!MUST,implementation]:    When persistent congestion is declared, the sender's congestion
-    TEXT[!MUST,implementation]:    window MUST be reduced to the minimum congestion window
-    TEXT[!MUST,implementation]:    (kMinimumWindow), similar to a TCP sender's response on an RTO
-    TEXT[!MUST,implementation]:    [RFC5681].
+    TEXT[!MUST,implementation,test]:    When persistent congestion is declared, the sender's congestion
+    TEXT[!MUST,implementation,test]:    window MUST be reduced to the minimum congestion window
+    TEXT[!MUST,implementation,test]:    (kMinimumWindow), similar to a TCP sender's response on an RTO
+    TEXT[!MUST,implementation,test]:    [RFC5681].
 
   SECTION: [Pacing](#section-7.7)
     TEXT[!SHOULD,implementation]:    A sender SHOULD pace sending of all in-flight packets based on input

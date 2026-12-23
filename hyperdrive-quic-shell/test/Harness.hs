@@ -54,6 +54,7 @@ module Harness
   , newLinkOver
   , clearFaults
   , tallies
+  , socketTakes
   , watch
   , feedsOf
   , start
@@ -109,13 +110,12 @@ import Foreign.ForeignPtr (mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (castPtr, plusPtr)
 import Hyperdrive.QUIC.Congestion (SendStop(..))
-import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connHeld, connKeys, connPathMtu, connPeerId, connPeerParameters, connReceived, connSendStop, connSpace, connState, connValidated)
+import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connHeld, connKeys, connPeerId, connPeerParameters, connReceived, connSendStop, connSpace, connState, connValidated)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error (TransportError)
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), decodePacketNumber, parseDatagram, shortHeader)
-import Hyperdrive.QUIC.PathMtu (PathMtu(..))
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Shell
@@ -332,6 +332,8 @@ data Link = Link
                                                         --   entry discarded: not read back (step 4, part 4b-ii)
   , lSeq       :: IORef Word64                          -- ^ the next datagram's sequence number in the queue (4d-i)
   , lFaults    :: IORef (M.Map End (Faults, LinkWay)) -- ^ what the link does to what each side sends; none, nothing (4d-ii)
+  , lSocket    :: IORef (M.Map End Int)               -- ^ the largest datagram each side's socket takes; none, any (4e-ii)
+  , lRefused   :: IORef [(End, [(Level, Word64)], Int)] -- ^ those it refused, not yet told: newest first ('tellRefused')
   }
 
 shellOf :: Link -> End -> Shell
@@ -367,6 +369,7 @@ newLinkOver faults now initialId server client firstSent = do
          <*> newIORef 0
          <*> newIORef (M.fromList [ x | Just (seed, s, c) <- [faults], x <- [ (TheServer, (s, newLinkWay s (2 * seed)))
                                                                          , (TheClient, (c, newLinkWay c (2 * seed + 1))) ] ])
+         <*> newIORef M.empty <*> newIORef []
   record l TheClient firstSent
   pure l
 
@@ -432,18 +435,15 @@ record l e (dgrams, outs) = do
             else do
               when closedBefore $ problem l (show e ++ " sent something other than its close after closing")
               readBack l e c d (gen /= before) seenCurrent discardAfterSend
-    -- none larger than the path carries but its probe, which is alone in
-    -- its datagram, nor any than the peer takes (part 4e)
-    let mtu = connPathMtu c
-        probe = case (pmOut mtu, pkts) of
-          (Just (pn, size), [p]) -> pkNumber p == Just pn && size == B.length d
-          _ -> False
-    when (B.length d > pmSize mtu && not probe) $
-      problem l (show e ++ " sent " ++ show (B.length d) ++ " octets on a path of " ++ show (pmSize mtu) ++ ", and no probe")
+    -- none larger than the peer takes (part 4e); the path's size is
+    -- judged at each step, by the model watching the side
     when (maybe False ((< fromIntegral (B.length d)) . tpMaxUdpPayloadSize) (connPeerParameters c)) $
       problem l (show e ++ " sent " ++ show (B.length d) ++ " octets, past its peer's max_udp_payload_size")
     modifyIORef (lRecs l) (Rec e now n d pkts :)
-    transmit l now e d
+    refusing <- maybe False (B.length d >) . M.lookup e <$> readIORef (lSocket l)
+    if refusing
+      then modifyIORef (lRefused l) ((e, [ (pkLevel p, pn) | p <- pkts, Just pn <- [pkNumber p] ], B.length d) :)
+      else transmit l now e d
   -- only a change is kept, forced, so no entry holds its 'Conn' (Fable's
   -- review of the 3d-i fixes, M3 and L1)
   let ds = connDiscarded c
@@ -579,6 +579,13 @@ transmit l now e d = do
 -- What is in flight still arrives when it would have.
 clearFaults :: Link -> IO ()
 clearFaults l = writeIORef (lFaults l) M.empty
+
+-- | A side's socket refuses a datagram larger than this from now on, as
+-- one that may not be fragmented (EMSGSIZE); none, takes any. The side
+-- is told of each refusal after the entry that sent it ('feedInputs';
+-- step 4, part 4e-ii).
+socketTakes :: Link -> End -> Maybe Int -> IO ()
+socketTakes l e n = modifyIORef (lSocket l) (M.alter (const n) e)
 
 -- | What the faults did to what the server and the client sent.
 tallies :: Link -> IO [(End, Tally)]
@@ -755,9 +762,13 @@ deliverNext f l = do
     Nothing -> pure False
 
 -- | Inputs at a side, and its application's answers to what they give,
--- until it has none.
+-- until it has none; and the datagrams the socket refused, told in the
+-- order sent.
 feedInputs :: Flush -> Link -> End -> [Input] -> IO ()
-feedInputs f l e = mapM_ (\i -> inputOuts l e i >>= fApp f e >>= feedInputs f l e)
+feedInputs f l e is = do
+  mapM_ (\i -> inputOuts l e i >>= fApp f e >>= feedInputs f l e) is
+  refused <- atomicModifyIORef' (lRefused l) (\rs -> ([], reverse rs))
+  mapM_ (\(e', pkts, size) -> inputOuts l e' (SendFailed pkts size) >>= fApp f e' >>= feedInputs f l e') refused
 
 records :: Link -> IO [Rec]
 records l = reverse <$> readIORef (lRecs l)

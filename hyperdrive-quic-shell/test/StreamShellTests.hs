@@ -44,6 +44,7 @@ streamShellTests = testGroup "Streams between two shells (step 3, part 3d-i)"
   [ testProperty "the wire check, on made-up records: each limit mapped, raises read in order, the connection's, a reset's final size, stream counts, nothing after a reset, BLOCKED values, a unidirectional stream's direction" (once wireCheck)
   , testProperty "the client's streams echoed: every octet back once and in order, every stream freed at both ends, all credit back" (withMaxSuccess 3 (noShrinking echoes))
   , testProperty "both roles open: the client's streams echoed, each side's unidirectional streams read" (once bothOpen)
+  , testProperty "sockets that refuse large datagrams: the search passes over them; a path that shrinks falls to 1200" (once sockets)
   , testProperty "windows of every size apart: on the wire, no frame past a limit, one STREAM_DATA_BLOCKED a limit, credit at half" (once asymmetric)
   , testProperty "250 streams against 100: held, then opened as MAX_STREAMS comes, all echoed" (once manyStreams)
   , testProperty "reordered and duplicated: the echoes exact" (once reordered)
@@ -255,6 +256,41 @@ bothOpen = ioProperty $ do
     , counterexample "the client's unidirectional streams, at the server" (wrongEchoes sa cUni === [])
     , counterexample "the server's, at the client" (wrongEchoes ca sUni === [])
     , counterexample "each path's MTU found, by a probe (step 4, part 4e-i)" (sizes === [1472, 1472])
+    , ended, linked ]
+
+-- | Sockets that refuse datagrams over 1300 octets from the start, then
+-- over 1200 in the middle of a transfer (step 4, part 4e-ii): the search
+-- passes over the sizes refused and finds 1252, at once and with nothing
+-- lost; then each side falls to 1200, and what the refused datagrams
+-- carried arrives.
+sockets :: Property
+sockets = ioProperty $ do
+  r <- running defaultSetup Echo Echo 16384
+  let l = runLink r
+      both n = mapM_ (\e -> socketTakes l e (Just n)) [TheServer, TheClient]
+      sizesNow = mapM (fmap (pmSize . connPathMtu) . connOf l) [TheServer, TheClient]
+      first = [ (clientBidi i, kib 60) | i <- [0 .. 3] ]
+      second = [ (clientBidi i, kib 60) | i <- [4 .. 7] ]
+      put = mapM_ (\(sid, n) -> cmd r TheClient (Put (StreamId sid) (payload sid n) True))
+      refusals = length . filter (> 1200) . map (B.length . rBytes) <$> records l
+  both 1300
+  put first
+  settle r
+  found <- sizesNow
+  both 1200
+  before <- refusals
+  put second
+  settle r
+  after <- refusals
+  fallen <- sizesNow
+  ca <- appOf r TheClient
+  ended <- allEnded r (map fst (first ++ second))
+  linked <- linkOk l
+  pure $ conjoin
+    [ counterexample "found" (found === [1252, 1252])
+    , counterexample "refused once it shrank" (property (after > before))
+    , counterexample "fallen" (fallen === [1200, 1200])
+    , counterexample "echoes" (wrongEchoes ca (first ++ second) === [])
     , ended, linked ]
 
 ------------------------------------------------------------------------

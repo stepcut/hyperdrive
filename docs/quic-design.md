@@ -11473,7 +11473,8 @@ s2n-quic's; `pmSearchAt` is only read when a probe is considered, so it
 arms no timer). The fall itself leaves the window. After the PTO's sign,
 though, the next ACK finds losses over 7 x PTO, more than persistent
 congestion's 3, and the window collapses to 2 x 1200; that is Section
-7.6.2's MUST (F7).
+7.6.2's MUST (F7). (As built: only when the data lost was sent over some
+time; see below.)
 
 **P3. When a probe goes.** At the start of a send, after a PTO's probes
 and before the datagrams of what is owed, if: confirmed; the space's next
@@ -11623,3 +11624,37 @@ Left for later:
   The feeder's check, which allows raises only, must allow the fall.
 - 4e-iii: `LinkFaults.fullDatagram` and the Mathis bound still take 1200;
   take the link's MTU.
+
+**As built, 4e-ii (2026-12-23).** `PathMtu.fall`, `lossEvent`,
+`largeAcked` and `refused` hold the rules; `Connection.fallBack` is the
+fall, reached from `recover` (the third PTO), `mtuLost` (the fourth loss
+event) and `sendFailed`. What the plan left open, or has otherwise:
+- A loss event of large packets, none newer than the last large packet
+  acknowledged, ends the row, as every loss that is no sign does.
+- A refusal at 1200 or less closes at once. The packets are not
+  un-recorded first, since nothing reads the records after a close.
+- A refusal cuts the list to the sizes below it in every case, and ends
+  a probe in flight that is not smaller. So the second refusal of a batch
+  sent before the fall gives up nothing it should not.
+- An ACK in a refused packet is not owed again, as in a lost one: the
+  next ACK covers what it did, when one is next due. If the peer has
+  nothing more to send, that costs it a PTO. Owing it again needs a flag
+  on every sent packet's record, too much for so rare a case.
+- "The next ACK finds persistent congestion" holds when the data lost was
+  sent over some time. Data sent all at one instant is lost over exactly
+  three PTOs, and Section 7.6.1 asks for more; the window is then halved,
+  as for any loss.
+- The feeder judges each datagram by the size after its step, not the
+  shell's whole entry; the harness keeps only the check of the peer's
+  limit. The model falls by itself at the third PTO, whatever the core
+  did, and follows the core elsewhere only with a sign it saw.
+- The harness has a socket that refuses (`socketTakes`): "sockets that
+  refuse large datagrams" runs a transfer at 1300 octets, then at 1200.
+- The random comparison acknowledges the newest packet alone at times.
+  Un-sent packets break up runs of lost numbers, and persistent
+  congestion had become too rare for its coverage check.
+
+Fable reviewed the build (`~/src/quic-survey/fable-step4e-ii-review.md`)
+and found nothing wrong in the core. Three mutants it expected to survive
+did; each has a test now. Two more tests come from its reading: the burst
+sign's data sent again once at 1200, and a lost probe's ACK after a fall.

@@ -477,6 +477,7 @@ input' now input = case input of
   -- first acknowledgement of a PING carrying it (the number is echoed,
   -- not checked; R G7)
   Probe n -> modify (\c -> c { cPing = if n `elem` cPing c then cPing c else cPing c ++ [n], cPingsOut = Set.insert n (cPingsOut c) })
+  SendFailed pkts size -> unlessClosing (sendFailed now pkts size)
   StreamConsumed (StreamId sid) n -> do
     c <- get
     case M.lookup sid (cStreams c) of
@@ -1049,7 +1050,9 @@ recover event = do
     -- # ack-eliciting packets to avoid an expensive consecutive PTO
     -- # expiration due to a single lost datagram or to transmit data from
     -- # multiple packet number spaces.
-    R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = lvls })
+    --
+    -- The third in a row falls to 1200 first, so its probes are of that.
+    R.ProbeFired lvls -> modify (\c' -> (if R.ptoCount r >= PM.maxPtos then fallBack c' else c') { cProbes = 2, cProbeSpaces = lvls })
     -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.2.1
     -- # When the PTO fires, the client MUST send a Handshake packet if it
     -- # has Handshake keys, otherwise it MUST send an Initial packet in a UDP
@@ -1814,26 +1817,73 @@ lostRecords lvl lost = recordsAgain lvl [ p | p <- lost, not (S.sentTaken p) ] .
 
 -- | The path MTU probes among packets acknowledged, late or not: a
 -- larger size is the congestion controller's too, after what the ACK
--- did to the window at the old one.
+-- did to the window at the old one. And the packets above 1200, which
+-- say that the path has not shrunk: before the losses the same ACK
+-- declares ('mtuLost').
 mtuAcked :: [S.SentPacket] -> Conn -> Conn
 mtuAcked acked c
   | pmSize pm == pmSize (cPathMtu c) = c { cPathMtu = pm }
   | otherwise = c { cPathMtu = pm, cRecovery = R.onMtu (pmSize pm) (cRecovery c) }
-  where pm = foldl' (\m (pn, size) -> PM.probeAcked pn size m) (cPathMtu c)
+  where pm = foldl' (\m (pn, size) -> PM.probeAcked pn size m) large
                [ (S.sentNumber p, size) | p <- acked, S.CarriedMtuProbe size <- S.sentCarried p ]
+        large = foldl' (flip PM.largeAcked) (cPathMtu c) [ S.sentNumber p | p <- acked, S.sentSize p > PM.minDatagram ]
 
--- | The path MTU probe among packets declared lost.
+-- | The path MTU probe among packets that one event declared lost; and
+-- the others in flight, whose sizes may say that the path has shrunk.
 mtuLost :: [S.SentPacket] -> Conn -> Conn
-mtuLost lost c = c { cPathMtu = foldl' (flip PM.probeLost) (cPathMtu c) [ S.sentNumber p | p <- lost, S.isMtuProbe p ] }
+mtuLost lost c
+  | PM.pmBursts pm >= PM.maxBursts = fallBack c { cPathMtu = pm }
+  | otherwise = c { cPathMtu = pm }
+  where pm = PM.lossEvent [ (S.sentNumber p, S.sentSize p) | p <- lost, S.sentInFlight p, not (S.isMtuProbe p) ]
+               (foldl' (flip PM.probeLost) (cPathMtu c) [ S.sentNumber p | p <- lost, S.isMtuProbe p ])
+
+-- | The path has shrunk: datagrams of 1200 again, if they were larger,
+-- and a new search later (docs/quic-design.md, "Plan: part 4e", P2). The
+-- window stays: what was lost has had its response.
+fallBack :: Conn -> Conn
+fallBack c
+  | pmSize (cPathMtu c) <= PM.minDatagram = c
+  | otherwise = c { cPathMtu = PM.fall (cNow c) (mtuSizes c) (S.nextPacketNumber (spaceOf ApplicationSpace c)) (cPathMtu c)
+                  , cRecovery = R.onMtu PM.minDatagram (cRecovery c) }
+
+-- | The sizes a search of the connection's path tries.
+mtuSizes :: Conn -> [Int]
+mtuSizes c = PM.probeSizes (addrIP (pathRemote (cPath c)))
+               (maybe 0 tpMaxUdpPayloadSize (cPeerParams c)) (csMaxDatagram (cSettings c))
+
+-- | The socket refused a datagram for its size. Its packets were never
+-- sent: they leave the records and flight, and what they carried is owed
+-- again; a packet with no record any more is passed over. The pacer's
+-- tokens, the burst's room, the amplification count and the idle timer
+-- keep what was spent. Then the size: one above the path's own, a
+-- probe's, is given up; one within it is a path that has shrunk; and one
+-- of 1200 or less is a path that cannot carry QUIC.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-14.2
+-- # If a QUIC endpoint determines that the PMTU between any pair of local
+-- # and remote IP addresses cannot support the smallest allowed maximum
+-- # datagram size of 1200 bytes, it MUST immediately cease sending QUIC
+-- # packets, except for those in PMTU probes or those containing
+-- # CONNECTION_CLOSE frames, on the affected path.  An endpoint MAY
+-- # terminate the connection if an alternative path cannot be found.
+sendFailed :: Time -> [(Level, Word64)] -> Int -> S ()
+sendFailed now pkts size
+  | size <= PM.minDatagram = closeUs noViablePath Nothing "a datagram of 1200 octets or less refused"
+  | otherwise = modify (cut . shrunk . \c -> foldl' unsent c pkts)
+  where
+    unsent c (lvl, pn)
+      | Just (p, sp) <- S.unrecord now pn (spaceOf lvl c) =
+        let c' = setSpace lvl sp c
+        in recordsAgain lvl [ p | not (S.sentTaken p) ] c' { cRecovery = R.onPacketUnsent (recoveryContext c') now (cSpaces c') (cRecovery c') }
+      | otherwise = c
+    shrunk c = if size <= pmSize (cPathMtu c) then fallBack c else c
+    cut c = c { cPathMtu = PM.refused size (cPathMtu c) }
 
 -- | The handshake is confirmed, and the search for the path's datagram
 -- size starts (Q12).
 confirm :: Conn -> Conn
 confirm c = c { cState = Confirmed, cConfirmedAt = Just (cNow c)
-              , cPathMtu = PM.search sizes (S.nextPacketNumber (spaceOf ApplicationSpace c)) (cPathMtu c) }
-  where
-    sizes = PM.probeSizes (addrIP (pathRemote (cPath c)))
-              (maybe 0 tpMaxUdpPayloadSize (cPeerParams c)) (csMaxDatagram (cSettings c))
+              , cPathMtu = PM.search (mtuSizes c) (S.nextPacketNumber (spaceOf ApplicationSpace c)) (cPathMtu c) }
 
 -- | What packets carried, owed again from the state now, as
 -- 'lostRecords' has it: for a lost packet, a probe's content and the
@@ -2427,8 +2477,8 @@ accounted now paced built dg = do
 -- | A path MTU probe, if one may go (docs/quic-design.md, "Plan: part
 -- 4e", P3): the handshake is confirmed (the search's sizes are none
 -- before), 'csMtuProbeAfter' application packet numbers are used, no
--- probe is in flight, no PTO has expired since the last ACK, and the
--- window, the pacer or the burst limit, and the count backstop admit its
+-- probe is in flight, no PTO has expired since the last ACK, none of the
+-- 60 s after a fall is left, and the window, the pacer or the burst limit, and the count backstop admit its
 -- own size. One held back is not owed: it waits for a later send, and no
 -- timer.
 --
@@ -2442,7 +2492,7 @@ accounted now paced built dg = do
 mtuProbe :: Time -> S (Maybe OutDatagram)
 mtuProbe now = do
   c <- get
-  case PM.nextProbe (cPathMtu c) of
+  case PM.nextProbe now (cPathMtu c) of
     Just size | S.nextPacketNumber (spaceOf ApplicationSpace c) >= csMtuProbeAfter (cSettings c)
               , R.ptoCount (cRecovery c) == 0
               , windowRoom size c, paceRoom size c, recordRoom c -> do

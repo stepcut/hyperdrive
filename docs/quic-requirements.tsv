@@ -364,8 +364,8 @@ rfc9000	section-14.1	6	MUST	COVERED Q10	"three times what was received from the 
 rfc9000	section-14.2	1	SHOULD	COVERED Q12	DPLPMTUD: "probes of a fixed list, the largest first"
 rfc9000	section-14.2	2	SHOULD	COVERED Q12	1200 until probes succeed
 rfc9000	section-14.2	3	SHOULD	MECHANICAL	non-probe packets within the current size
-rfc9000	section-14.2	4	MUST	GAP	what happens when even 1200 cannot be sent (e.g. EMSGSIZE on a non-probe 1200 datagram); see GAP-7
-rfc9000	section-14.2	5	MAY	MECHANICAL	follows from GAP-7's answer; idle timeout ends it otherwise
+rfc9000	section-14.2	4	MUST	COVERED 4e-ii	a datagram of 1200 or less refused by the socket (`SendFailed`) closes with NO_VIABLE_PATH; one dropped on the way looks like loss, and the idle timeout ends it
+rfc9000	section-14.2	5	MAY	COVERED 4e-ii	terminated: NO_VIABLE_PATH, there being no other path (step 5's migration is the peer's)
 rfc9000	section-14.2	6	SHOULD	GAP	PMTU per local/remote address pair, and its fate on migration (Q14 resets congestion state but says nothing of datagram size); see GAP-8
 rfc9000	section-14.2	7	MAY	COVERED Q12	conservative fixed list, "up to Ethernet's maximum"
 rfc9000	section-14.2.1	1	MUST	COVERED Q12	ICMP ignored: "a forged ICMP message cannot shrink our size"

@@ -41,7 +41,8 @@
 --   congestion event (RFC 9000 Section 14.4) and neither end of a
 --   persistent congestion period; lost, it does not break the period's
 --   run of numbers. 'onMtuChanged' is ours: Appendix B leaves open how
---   max_datagram_size changes.
+--   max_datagram_size changes. So is 'onPacketUnsent', a packet the
+--   socket refused after OnPacketSent: the pseudocode has no such event.
 module RecoveryModel
   ( Model(..)
   , SentP(..)
@@ -51,6 +52,7 @@ module RecoveryModel
   , Fire(..)
   , initialize
   , onPacketSent
+  , onPacketUnsent
   , onDatagramReceived
   , onAckReceived
   , onLossDetectionTimeout
@@ -244,6 +246,17 @@ inPersistentCongestion env first conf lost_packets m =
     numbers = map packet_number lost_packets
     candidates = [ p | p <- lost_packets, ack_eliciting p, not (is_mtu_probe p), time_sent p > first, time_sent p > conf ]
     duration = (smoothed_rtt m + max (4 * rttvar m) kGranularity + max_ack_delay env) * kPersistentCongestionThreshold
+
+-- | A packet recorded as sent that never left: out of sent_packets and
+-- of bytes_in_flight, no loss and no acknowledgement, and the timer set
+-- again; time_of_last_ack_eliciting_packet stays. One no longer in
+-- sent_packets changes nothing.
+onPacketUnsent :: Env -> Integer -> Integer -> Space -> Model -> Model
+onPacketUnsent env now pn pn_space m = case M.lookup pn =<< M.lookup pn_space (sent_packets m) of
+  Nothing -> m
+  Just p -> setLossDetectionTimer env now m
+    { bytes_in_flight = if in_flight p then bytes_in_flight m - sent_bytes p else bytes_in_flight m
+    , sent_packets = M.adjust (M.delete pn) pn_space (sent_packets m) }
 
 -- | The path's datagram size changed: the window at least the new
 -- minimum.

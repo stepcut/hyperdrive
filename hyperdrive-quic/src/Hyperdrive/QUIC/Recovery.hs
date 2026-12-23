@@ -25,6 +25,7 @@ module Hyperdrive.QUIC.Recovery
   , TimerMode(..)
     -- * Events
   , onPacketSent
+  , onPacketUnsent
   , onAckReceived
   , AckOutcome(..)
   , onTimeout
@@ -182,6 +183,13 @@ onPacketSent :: Context -> Time -> SpaceKind -> Bool -> Bool -> Spaces -> Recove
 onPacketSent ctx now k elicits inFlight sps r
   | not inFlight = r
   | otherwise = setTimer ctx now sps (if elicits then r { rLastEliciting = setIn k (Just now) (rLastEliciting r) } else r)
+
+-- | A packet recorded as sent never left, its record already out of its
+-- space ('S.unrecord'): the timer again. The time of the last
+-- ack-eliciting packet stays, so a PTO can only be late, by the time from
+-- the last such packet that did leave.
+onPacketUnsent :: Context -> Time -> Spaces -> Recovery -> Recovery
+onPacketUnsent = setTimer
 
 -- | What an ACK did: the packets newly acknowledged ('ackedSent'), those
 -- acknowledged after being declared lost ('ackedLost'), and those it

@@ -91,6 +91,7 @@ data Event
   | RetryIn                             -- ^ a client's Retry: A.4 again, with its round trip (4a-ii)
   | SendProbe Int                       -- ^ a path MTU probe of this size (4e)
   | MtuTo Int                           -- ^ the path's datagram size changes (4e)
+  | Unsent SpaceKind Word64             -- ^ a packet recorded as sent never left (4e-ii)
   | StopAt SendStop                     -- ^ why the connection's last send stopped: the application-limited verdict (4c)
   deriving (Show)
 
@@ -163,6 +164,12 @@ apply w ev = case ev of
         w1 = w { wSpaces = S.withSpace ApplicationSpace (S.packetSentCarrying (now' w) True Nothing size [CarriedMtuProbe size] sp) (wSpaces w) }
     in Right w1 { wRec = R.onPacketSent (ctx w1) (now' w1) ApplicationSpace True True (wSpaces w1) (wRec w1)
                 , wModel = M.onPacketSent True (env w1) (toInteger (wNow w1)) (toInteger (S.nextPacketNumber sp)) M.ApplicationData True True (toInteger size) (wModel w1) }
+  Unsent k pn -> case S.unrecord (now' w) pn (S.spaceIn k (wSpaces w)) of
+    Nothing -> Right w { wModel = M.onPacketUnsent (env w) (toInteger (wNow w)) (toInteger pn) (toSpace k) (wModel w) }
+    Just (_, sp) ->
+      let w1 = w { wSpaces = S.withSpace k sp (wSpaces w) }
+      in Right w1 { wRec = R.onPacketUnsent (ctx w1) (now' w1) (wSpaces w1) (wRec w1)
+                  , wModel = M.onPacketUnsent (env w1) (toInteger (wNow w1)) (toInteger pn) (toSpace k) (wModel w1) }
   MtuTo size -> Right w { wRec = R.onMtu size (wRec w), wModel = M.onMtuChanged (toInteger size) (wModel w) }
   AckOf k pns delay ->
     let w1 = w { wHsAcked = wHsAcked w || k == HandshakeSpace }
@@ -238,6 +245,8 @@ eventLabels w w' ev =
   ++ [ "a lost path MTU probe" | not (null lostProbes) ]
   ++ [ "a path MTU probe lost alone" | not (null lostProbes), length lostNow == length lostProbes ]
   ++ [ "a new datagram size raised the window" | MtuTo _ <- [ev], grew ]
+  ++ [ "a packet in flight that never left" | Unsent {} <- [ev], M.bytes_in_flight (wModel w') < M.bytes_in_flight (wModel w) ]
+  ++ [ "the timer changed by a packet that never left" | Unsent {} <- [ev], M.loss_detection_timer (wModel w') /= M.loss_detection_timer (wModel w) ]
   ++ [ "an application-limited ACK" | AckOf {} <- [ev], wStop w `elem` [Drained, Allowance] ]
   where
     -- the octets the ACK newly acknowledged, so what else left flight was lost
@@ -252,6 +261,7 @@ eventLabels w w' ev =
     dropped s = case ev of
       DropSpace k -> s /= toSpace k
       RetryIn -> False
+      Unsent {} -> False
       _ -> True
     ackedNow s pn = case ev of
       AckOf k pns _ -> s == toSpace k && pn `elem` map toInteger pns
@@ -287,7 +297,7 @@ compareFired w fired mFired = case (fired, mFired) of
 -- | An event that makes sense in the world.
 genEvent :: World -> Gen Event
 genEvent w = frequency $
-  [ (6, genSend) | not (null open) ]
+  [ (6, frequency ((9, genSend) : [ (1, genUnsent) | not (null sentIn) ])) | not (null open) ]
   ++ [ (5, genAck) | not (null sentIn) ]
   ++ [ (3, Wait <$> elements [0, 100000, 1000000, 5000000, 20000000, 100000000]) ]
   -- long silences, so persistent congestion is reached (4c)
@@ -314,6 +324,8 @@ genEvent w = frequency $
       padded <- if el then pure False else arbitrary
       size <- elements [40, 300, 1200]
       Send k el padded size <$> arbitrary
+    -- the socket refuses one just sent: the newest of a space
+    genUnsent = (\k -> Unsent k (S.nextPacketNumber (S.spaceIn k (wSpaces w)) - 1)) <$> elements sentIn
     genAck = do
       k <- elements sentIn
       let next = S.nextPacketNumber (S.spaceIn k (wSpaces w))
@@ -321,7 +333,8 @@ genEvent w = frequency $
       -- a peer acknowledges no number we skipped (that is 'ackOfSkipped')
       let skipped = S.skippedNumbers (S.spaceIn k (wSpaces w))
           candidates = [ pn | pn <- [if next > 12 then next - 12 else 0 .. next - 1], pn `notElem` skipped ]
-      pns <- if null candidates then pure [] else vectorOf n (elements candidates)
+      -- at times the newest alone, so persistent congestion is reached
+      pns <- if null candidates then pure [] else frequency [(5, vectorOf n (elements candidates)), (1, pure [last candidates])]
       if null pns then pure (Wait 0) else AckOf k pns <$> elements [0, 1000000, 10000000, 30000000]
 
 -- | A world: a server or a client, the initial RTT, a server's address
@@ -369,7 +382,8 @@ prop_model = checkCoverage $ forAllBlind genWorld $ \w0 -> forAll (choose (1, 12
       , (5, "a server held by the limit"), (20, "a second RTT sample"), (5, "a Retry"), (5, "a loss across a skip")
       , (20, "the window grew in slow start"), (2, "the window grew in congestion avoidance"), (10, "a congestion event")
       , (1, "persistent congestion"), (5, "a lost path MTU probe"), (2, "a path MTU probe lost alone")
-      , (1, "a new datagram size raised the window"), (10, "an application-limited ACK") ]
+      , (1, "a new datagram size raised the window")
+      , (10, "a packet in flight that never left"), (5, "the timer changed by a packet that never left"), (10, "an application-limited ACK") ]
 
 ------------------------------------------------------------------------
 -- The connection

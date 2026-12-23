@@ -277,6 +277,10 @@ data Input
   | Tls ![TlsEvent]
   | KeysDerived !KeyId !KeyId                         -- ^ the old, the next
   | Timeout
+  | SendFailed ![(Level, Word64)] !Int                -- ^ the socket refused a datagram for its size (EMSGSIZE): its
+                                                      --   packets' levels and numbers, and its size. They are sent
+                                                      --   again in smaller datagrams, or, refused at 1200 or under,
+                                                      --   the connection closes (4e-ii)
   | Shutdown !Word64 !ByteString                      -- ^ an application close (0x1d): its code and reason
   | StreamSend !StreamId ![ByteString] !Bool          -- ^ octets to send on a stream, and whether they end it:
                                                       --   answered by one 'StreamWritable', unless they end it

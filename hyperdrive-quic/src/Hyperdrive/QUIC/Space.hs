@@ -40,6 +40,7 @@ module Hyperdrive.QUIC.Space
   , elicitingInFlight
   , sentUpTo
   , declareLost
+  , unrecord
   , pruneLost
   , lostPackets
   , maxLost
@@ -455,6 +456,26 @@ declareLost now pns sp =
         , spForgettable = foldr Set.delete (spForgettable sp) [ sentNumber p | p <- M.elems gone, not (sentInFlight p) ]
         , spInFlight = spInFlight sp - sum (map sentSize lostOut)
         , spElicitingInFlight = spElicitingInFlight sp - length (filter sentAckEliciting lostOut) }
+
+-- | A packet recorded as sent that never left (the socket refused its
+-- datagram): out of the sent packets and out of flight, neither
+-- acknowledged nor lost, and its number with those skipped, so an ACK
+-- of it is an error for as long as one of a skipped number is. Its
+-- record; none if it is no longer tracked.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.1
+-- # An endpoint SHOULD treat receipt of an acknowledgment for a packet it
+-- # did not send as a connection error of type PROTOCOL_VIOLATION, if it
+-- # is able to detect the condition.
+unrecord :: Time -> Word64 -> Space -> Maybe (SentPacket, Space)
+unrecord now pn sp = case M.lookup pn (spSent sp) of
+  Nothing -> Nothing
+  Just p -> Just (p, sp
+    { spForgettable = Set.delete pn (spForgettable sp)
+    , spSent = M.delete pn (spSent sp)
+    , spSkipped = M.insert pn now (spSkipped sp)
+    , spInFlight = if sentInFlight p then spInFlight sp - sentSize p else spInFlight sp
+    , spElicitingInFlight = if sentInFlight p && sentAckEliciting p then spElicitingInFlight sp - 1 else spElicitingInFlight sp })
 
 -- | Lost packets' records and skipped numbers past their lifetime
 -- forgotten: kept until that long after they were declared lost or

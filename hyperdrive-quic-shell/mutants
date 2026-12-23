@@ -371,12 +371,12 @@ why: loss recovery is told whether the Handshake keys are there, for the anti-de
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
 
 why: a PTO probes every space with ack-eliciting packets in flight; the model's probe level must see an ack-eliciting packet (G1)
-- R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = lvls })
-+ R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = take 1 lvls })
+- R.ProbeFired lvls -> modify (\c' -> (if R.ptoCount r >= PM.maxPtos then fallBack c' else c') { cProbes = 2, cProbeSpaces = lvls })
++ R.ProbeFired lvls -> modify (\c' -> (if R.ptoCount r >= PM.maxPtos then fallBack c' else c') { cProbes = 2, cProbeSpaces = take 1 lvls })
 
 why: a PTO's probes are ack-eliciting packets at the levels it names, not whatever is owed (G1)
-- R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = lvls })
-+ R.ProbeFired lvls -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = [] })
+- R.ProbeFired lvls -> modify (\c' -> (if R.ptoCount r >= PM.maxPtos then fallBack c' else c') { cProbes = 2, cProbeSpaces = lvls })
++ R.ProbeFired lvls -> modify (\c' -> (if R.ptoCount r >= PM.maxPtos then fallBack c' else c') { cProbes = 2, cProbeSpaces = [] })
 
 why: a client discards its Handshake keys at confirmation (RFC 9001 Section 4.9.2; G2)
 -     discardLevel HandshakeSpace   -- the client's, at confirmation
@@ -609,5 +609,5 @@ why: a size the feeder sees no probe acknowledged for is reported
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
 
 why: probes are sent beside a shell
-- case PM.nextProbe (cPathMtu c) of
+- case PM.nextProbe now (cPathMtu c) of
 + case Nothing of
