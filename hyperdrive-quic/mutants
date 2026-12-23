@@ -819,8 +819,8 @@ why: a server confirms when TLS completes (RFC 9001 Section 4.1.2)
 + when False $ do
 
 why: a server sends HANDSHAKE_DONE once it confirms (RFC 9001 Section 4.1.2)
-- modify (\c' -> c' { cState = Confirmed, cConfirmedAt = Just (cNow c'), cTlsFreed = True, cSendDone = True })
-+ modify (\c' -> c' { cState = Confirmed, cConfirmedAt = Just (cNow c'), cTlsFreed = True })
+- modify (\c' -> (confirm c') { cTlsFreed = True, cSendDone = True })
++ modify (\c' -> (confirm c') { cTlsFreed = True })
 
 why: a TLS alert closes with 0x0100 + alert (RFC 9001 Section 4.8)
 - TlsAlert a -> closeUs (cryptoError a) (Just 0x06) "TLS alert"
@@ -897,7 +897,7 @@ why: an ACK delayed in 1-RTT is due when its time comes
 + S.AckAt t -> t < now
 
 why: an ack-eliciting Initial needs room for 1200 octets (the step 2 survey, Q1)
-- initialCrypto = budget >= maxDatagram
+- initialCrypto = budget >= minDatagram
 + initialCrypto = True
 
 why: octets sent are counted
@@ -979,8 +979,8 @@ why: likewise for Handshake packets
 + HandshakeSpace -> longHeader Handshake peer ours B.empty pnLen pn (len - pnLen)
 
 why: a send's key actions follow its Transmit, which may hold an Initial sealed with the keys discarded (part 3.3c review C1)
-- (sent, keyActions) <- held (datagrams before [])
-+ (sent, keyActions) <- (\d -> (d, [])) <$> datagrams before []
+- (sent, keyActions) <- held (datagrams before False [])
++ (sent, keyActions) <- (\d -> (d, [])) <$> datagrams before False []
 
 why: a Probe's PING makes its packet ack-eliciting
 - owedEliciting = done || ping || not (B.null cryptoBytes)
@@ -1123,8 +1123,8 @@ why: a packet processed restarts the idle timer (RFC 9000 Section 10.1)
 + modify (const c')
 
 why: only the first ack-eliciting packet after a receipt restarts the idle timer (RFC 9000 Section 10.1)
-- when (any bEliciting built && not (cElicitingSent c)) $
-+ when (any bEliciting built) $
+- when (eliciting && not (cElicitingSent c)) $
++ when eliciting $
 
 why: the idle timeout and the handshake's deadline close silently (RFC 9000 Section 10.1; part 5)
 - | st < Closing, (t, r) : _ <- timers, now >= t -> end r
@@ -1256,11 +1256,11 @@ why: a datagram's size counts each packet's 16-octet tag
 - datagramSize (OutDatagram ps) = sum [ B.length (outHeader p) + B.length (outPayload p) + 16 | p <- ps ]
 + datagramSize (OutDatagram ps) = sum [ B.length (outHeader p) + B.length (outPayload p) | p <- ps ]
 
-file: src/Hyperdrive/QUIC/Connection.hs
+file: src/Hyperdrive/QUIC/PathMtu.hs
 
 why: we send datagrams of 1200 octets at most
-- maxDatagram = 1200
-+ maxDatagram = 1252
+- newPathMtu = PathMtu { pmSize = minDatagram, pmList
++ newPathMtu = PathMtu { pmSize = 1252, pmList
 
 file: src/Hyperdrive/QUIC/TransportParameters.hs
 
@@ -1853,8 +1853,8 @@ why: a stream answered stays waiting, and every later ACK answers it again (R12)
 + c' = c
 
 why: acknowledgements not given to the streams
-- (c1, outs) = streamsAcked lvl newly acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
-+ (c1, outs) = (c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }, [])
+- (c1, outs) = streamsAcked lvl newly acked $ mtuAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
++ (c1, outs) = (mtuAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }, [])
 
 why: the connection's limit ignored (RFC 9000 Section 4.1)
 - could = min (St.sendAvailable s) credit
@@ -2766,7 +2766,7 @@ why: the amplification limit judges each probe (R G9)
 + , R.ctxCanProbe = \_ -> True }
 
 why: an Initial probe is padded to 1200 (RFC 9000 Section 14.1)
-- | lvl == InitialSpace = maxDatagram
+- | lvl == InitialSpace = minDatagram
 + | lvl == InitialSpace = 600
 
 why: loss detection's timer fires
@@ -2794,16 +2794,16 @@ why: discarding keys resets loss recovery's timer (A.11)
 + modify (\c' -> c' { cRecovery = cRecovery c'
 
 why: a late ACK acts on what the lost packet carried (RFC 9000 Section 13.3)
-- (c1, outs) = streamsAcked lvl newly acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
-+ (c1, outs) = streamsAcked lvl newly newly c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
+- (c1, outs) = streamsAcked lvl newly acked $ mtuAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
++ (c1, outs) = streamsAcked lvl newly newly $ mtuAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
 
 why: a padded packet's record is padded (R C5)
 - when padded $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
 + when False $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
 
 why: loss recovery is told a padded packet is in flight (A.5)
-- let inFlight = bEliciting b || (padded && bNumber b == bNumber lastB && bLevel b == bLevel lastB)
-+ let inFlight = bEliciting b
+- bEliciting b || (padded && bNumber b == bNumber lastB && bLevel b == bLevel lastB)
++ bEliciting b
 
 why: a probe's packet is ack-eliciting (RFC 9002 Section 6.2.4)
 - probePing = if probe && not owedEliciting then encodeFrame F.Ping else B.empty
@@ -2890,7 +2890,7 @@ why: none asked for with skipping off
 + | cState c < Closing = max 0 (entropyKept - B.length (cEntropy c))
 
 why: the number due is skipped when a 1-RTT packet is numbered
-- skipping = lvl == ApplicationSpace && S.skipDue sp0
+- skipping = lvl == ApplicationSpace && S.skipDue sp
 + skipping = False
 
 why: the next skip is drawn once one is taken
@@ -3180,7 +3180,7 @@ why: CRYPTO owed is a probe's content, before an old packet's records
 + False
 
 why: stream data the limits allow is a probe's content, before an old packet's records
-- || let (_, ranges, _) = streamFrames maxDatagram c in not (null ranges)))
+- || let (_, ranges, _) = streamFrames (maxDatagram c) c in not (null ranges)))
 + ))
 
 why: a packet whose records a probe took owes nothing more when lost: no third copy
@@ -3340,8 +3340,8 @@ why: the verdict on the window the ACK's losses left (B.5 after B.8; Fable's rev
 + limited = applicationLimited (ctxSendStop ctx) before (rCongestion r)
 
 why: the congestion event is at the newest lost packet in flight (B.8; C10)
-- let cc1 = case [ sentAt p | p <- lost, sentInFlight p ] of
-+ let cc1 = case [ sentAt p | p <- lost ] of
+- let cc1 = case [ sentAt p | p <- lost, sentInFlight p, not (S.isMtuProbe p) ] of
++ let cc1 = case [ sentAt p | p <- lost, not (S.isMtuProbe p) ] of
 
 why: the newest lost packet, not the oldest
 - ts -> CC.onCongestionEvent now (maximum ts) (rCongestion r)
@@ -3356,16 +3356,16 @@ why: persistent congestion restarts the RTT estimate (s2n-quic's; Section 5.2's 
 + then r { rCongestion = CC.onPersistentCongestion cc1 }
 
 why: its ends are ack-eliciting packets sent after the first sample and after confirmation
-- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > first, sentAt p > conf ] of
-+ spans first conf run = case [ sentAt p | p <- run, sentAt p > first, sentAt p > conf ] of
+- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
++ spans first conf run = case [ sentAt p | p <- run, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
 
 why: only packets sent after the first RTT sample count (Section 7.6.2)
-- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > first, sentAt p > conf ] of
-+ spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > conf ] of
+- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
++ spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > conf ] of
 
 why: only packets sent after confirmation count (C3)
-- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > first, sentAt p > conf ] of
-+ spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > first ] of
+- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
++ spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first ] of
 
 why: the span exceeds the duration (C4)
 - ts@(_ : _ : _) -> let Time a = minimum ts; Time b = maximum ts in toInteger b - toInteger a > toInteger period
@@ -3394,24 +3394,24 @@ why: the loss timer's losses are a congestion event too (B.8 from A.9)
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: a whole datagram must fit the window, with the RFC's equality admitted (quinn's rule, S1)
-- windowRoom c = inFlightAll c + maxDatagram <= CC.ccWindow (R.congestion (cRecovery c))
-+ windowRoom c = inFlightAll c + maxDatagram < CC.ccWindow (R.congestion (cRecovery c))
+- windowRoom size c = inFlightAll c + size <= CC
++ windowRoom size c = inFlightAll c + size < CC
 
 why: a probe datagram is not held by the window (Section 7.5)
-- elicitOk = not (null probe) || (windowRoom c && paceRoom c && recordRoom c)
-+ elicitOk = windowRoom c && paceRoom c && recordRoom c
+- elicitOk = not (null probe) || (windowRoom (maxDatagram c) c && paceRoom (maxDatagram c) c && recordRoom c)
++ elicitOk = windowRoom (maxDatagram c) c && paceRoom (maxDatagram c) c && recordRoom c
 
 why: the window holds ack-eliciting content
-- elicitOk = not (null probe) || (windowRoom c && paceRoom c && recordRoom c)
-+ elicitOk = not (null probe) || (paceRoom c && recordRoom c)
+- elicitOk = not (null probe) || (windowRoom (maxDatagram c) c && paceRoom (maxDatagram c) c && recordRoom c)
++ elicitOk = not (null probe) || (paceRoom (maxDatagram c) c && recordRoom c)
 
 why: a send held by the window says so: the verdict depends on it
-- | not (windowRoom c) = Window
+- | not (windowRoom (maxDatagram c) c) = Window
 + | False = Window
 
 why: the confirmation time is recorded: persistent congestion's gate (C3)
-- modify (\c' -> c' { cState = Confirmed, cConfirmedAt = Just (cNow c'), cTlsFreed = True, cSendDone = True })
-+ modify (\c' -> c' { cState = Confirmed, cTlsFreed = True, cSendDone = True })
+- confirm c = c { cState = Confirmed, cConfirmedAt = Just (cNow c)
++ confirm c = c { cState = Confirmed
 
 why: under a hold, no PING after the ACK-only run (C6)
 - probe = (probing && cryptoAllowed) || (elicitOk && lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
@@ -3426,8 +3426,8 @@ why: under a hold, a Probe's PING waits (re-review G2)
 + appPing = not (null (cPing c)) && cryptoAllowed && Just lvl == highestWritable c
 
 why: a test's initial window is used (csInitialWindow)
-- congestionFor st = maybe id (\w cc -> cc { CC.ccWindow = w }) (csInitialWindow st) (CC.newReno maxDatagram)
-+ congestionFor _ = CC.newReno maxDatagram
+- congestionFor st = maybe id (\w cc -> cc { CC.ccWindow = w }) (csInitialWindow st) (CC.newReno minDatagram)
++ congestionFor _ = CC.newReno minDatagram
 
 why: a MAX_STREAM_DATA sent raises the limit the peer is judged against
 - S.CarriedMaxStreamData s v -> c { cStreamDataDue = Set.delete s (cStreamDataDue c), cStreams = M.adjust (St.recvAdvertise v) s (cStreams c) }
@@ -3458,7 +3458,7 @@ why: the window counts every space's bytes in flight (C3)
 + inFlightAll c = sum [ S.bytesInFlight (spaceOf l c) | l <- [ApplicationSpace] ]
 
 why: a send stopped by the amplification allowance says so (G1)
-- | allowance c < maxDatagram = Allowance
+- | allowance c < maxDatagram c = Allowance
 + | False = Allowance
 
 # Step 4, part 4c-ii: the pacer and the burst limit
@@ -3512,16 +3512,16 @@ why: the wait is for the bucket's capacity, not a datagram's tokens
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: the pacer and the burst limit hold ack-eliciting content
-- elicitOk = not (null probe) || (windowRoom c && paceRoom c && recordRoom c)
-+ elicitOk = not (null probe) || (windowRoom c && recordRoom c)
+- elicitOk = not (null probe) || (windowRoom (maxDatagram c) c && paceRoom (maxDatagram c) c && recordRoom c)
++ elicitOk = not (null probe) || (windowRoom (maxDatagram c) c && recordRoom c)
 
 why: an ack-eliciting datagram spends the pacer's tokens and counts in the burst; a probe does neither (decided)
-- when (null probe && any bEliciting built) $ modify $ \c' ->
-+ when (any bEliciting built) $ modify $ \c' ->
+- when (paced && eliciting) $ modify $ \c' ->
++ when eliciting $ modify $ \c' ->
 
 why: a datagram of ACKs alone is not paced (RFC 9002 Section 7.7)
-- when (null probe && any bEliciting built) $ modify $ \c' ->
-+ when (null probe) $ modify $ \c' ->
+- when (paced && eliciting) $ modify $ \c' ->
++ when paced $ modify $ \c' ->
 
 why: each send starts its burst again
 - modify (\c' -> c' { cRecovery = R.pacerRefill now (cRecovery c'), cBurstSent = 0 })
@@ -3532,23 +3532,23 @@ why: each send refills the pacer
 + modify (\c' -> c' { cBurstSent = 0 })
 
 why: the burst limit is the initial window, or a test's larger one
-- burstLimit c = max (CC.initialWindow maxDatagram) (CC.ccWindow (congestionFor (cSettings c)))
-+ burstLimit c = CC.initialWindow maxDatagram
+- burstLimit c = max (CC.initialWindow (maxDatagram c)) (CC.ccWindow (congestionFor (cSettings c)))
++ burstLimit c = CC.initialWindow (maxDatagram c)
 
 why: a whole datagram's tokens
-- | pacing c = R.pacerTokens (cRecovery c) >= maxDatagram
+- | pacing c = R.pacerTokens (cRecovery c) >= size
 + | pacing c = R.pacerTokens (cRecovery c) > 0
 
 why: a whole datagram within the burst
-- | otherwise = cBurstSent c + maxDatagram <= burstLimit c
+- | otherwise = cBurstSent c + size <= burstLimit c
 + | otherwise = cBurstSent c <= burstLimit c
 
 why: a send held by the pacer or the burst limit says which
-- | not (paceRoom c) = if pacing c then Pacer else Burst
-+ | not (paceRoom c) = Drained
+- | not (paceRoom (maxDatagram c) c) = if pacing c then Pacer else Burst
++ | not (paceRoom (maxDatagram c) c) = Drained
 
 why: held by the pacer, the Deadline when the bucket holds a burst
-- Pacer -> Just (R.pacerReadyAt now (max maxDatagram (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
+- Pacer -> Just (R.pacerReadyAt now (max (maxDatagram c) (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
 + Pacer -> Nothing
 
 why: held by the burst limit, the Deadline 1 ms on
@@ -3580,7 +3580,7 @@ why: the clock going backwards refills nothing (G6)
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: the pacer's wait is bounded by the window's room (C1)
-- Pacer -> Just (R.pacerReadyAt now (max maxDatagram (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
+- Pacer -> Just (R.pacerReadyAt now (max (maxDatagram c) (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
 + Pacer -> Just (R.pacerReadyAt now (R.pacerCapacity (cRecovery c)) (cRecovery c))
 
 # Step 4, part 4c-iii: the count backstop
@@ -3594,8 +3594,8 @@ why: packets not in flight (the forgettable ones) are not counted
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: the backstop holds ack-eliciting content
-- elicitOk = not (null probe) || (windowRoom c && paceRoom c && recordRoom c)
-+ elicitOk = not (null probe) || (windowRoom c && paceRoom c)
+- elicitOk = not (null probe) || (windowRoom (maxDatagram c) c && paceRoom (maxDatagram c) c && recordRoom c)
++ elicitOk = not (null probe) || (windowRoom (maxDatagram c) c && paceRoom (maxDatagram c) c)
 
 why: a send held by the backstop says so
 - | not (recordRoom c) = Records
@@ -3622,8 +3622,8 @@ why: a backstop hold sets no pacer's Deadline: it waits for an ACK (G2)
 + paceAt now st c = case (if st == Records then Burst else st) of
 
 why: held by the window and the count at once, the window's stop (G3)
-- | not (windowRoom c) = Window
-+ | not (windowRoom c) = if recordRoom c then Window else Records
+- | not (windowRoom (maxDatagram c) c) = Window
++ | not (windowRoom (maxDatagram c) c) = if recordRoom c then Window else Records
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -3632,8 +3632,8 @@ why: a client's first Handshake packet discards the probes owed at Initial as it
 + when probing $ modify (\c' -> c' { cProbes = if isJust d then cProbes c' - 1 else 0 })
 
 why: a probe is held by the amplification allowance, if not by the window (step 4, part 4d-iii, 4c's owed test)
-- let budget = min maxDatagram (allowance c)
-+ let budget = if null probe then min maxDatagram (allowance c) else maxDatagram
+- let budget = min (maxDatagram c) (allowance c)
++ let budget = if null probe then min (maxDatagram c) (allowance c) else maxDatagram c
 
 why: a fin alone owed again waits for a packet with room for its frame (Fable's review of 4b-i, E1; 4d-iii)
 - in case (if dataRoom < 0 then Nothing else St.sendSlice dataRoom s) of
@@ -3642,3 +3642,173 @@ why: a fin alone owed again waits for a packet with room for its frame (Fable's 
 why: a PING due stays due under the window's hold: the count does not start again without it (Fable's review of 4d-iii, S3)
 - , cAckOnlyRun = if lvl /= ApplicationSpace then cAckOnlyRun c' else if eliciting then 0 else cAckOnlyRun c' + 1
 + , cAckOnlyRun = if lvl /= ApplicationSpace then cAckOnlyRun c' else if eliciting || not elicitOk then 0 else cAckOnlyRun c' + 1
+
+# Path MTU probes (step 4, part 4e-i)
+
+file: src/Hyperdrive/QUIC/PathMtu.hs
+
+why: the peer's limit bounds the sizes tried
+- limit = min ours (fromIntegral (min peer 65527))
++ limit = ours
+
+why: our limit bounds the sizes tried
+- limit = min ours (fromIntegral (min peer 65527))
++ limit = fromIntegral (min peer 65527)
+
+why: an IPv4-mapped address is reached over IPv4
+- IPv6 0 lo | lo `shiftR` 32 == 0xffff -> 28
++ IPv6 0 lo | lo `shiftR` 32 == 0xffff -> 48
+
+why: an address is mapped by its high half too
+- IPv6 0 lo | lo `shiftR` 32 == 0xffff -> 28
++ IPv6 _ lo | lo `shiftR` 32 == 0xffff -> 28
+
+why: 1200 itself is no gain
+- s > minDatagram ]
++ s >= minDatagram ]
+
+why: sizes past a limit are tried at it once, not each
+- probeSizes ip peer ours = nub [
++ probeSizes ip peer ours = id [
+
+why: the sizes are forced: a lazy list holds the peer's parameters
+- pmList = foldr seq sizes sizes
++ pmList = sizes
+
+why: a probe sent before a search says nothing in it
+- pmOut = Nothing, pmFrom = from }
++ pmOut = Nothing, pmFrom = 0 }
+
+why: one probe in flight at a time
+- (Nothing, size : _) -> Just size
++ (_, size : _) -> Just size
+
+why: a smaller size acknowledged later does not lower a larger
+- pmSize = max size (pmSize pm)
++ pmSize = size
+
+why: an acknowledged size ends the search
+- (pmSize pm), pmList = [], pmLosses = 0
++ (pmSize pm), pmList = pmList pm, pmLosses = 0
+
+why: a late ACK leaves the probe in flight
+- if fmap fst (pmOut pm) == Just pn then Nothing else pmOut pm
++ Nothing
+
+why: each size has its own three losses
+- gone { pmList = drop 1 (pmList pm), pmLosses = 0 }
++ gone { pmList = drop 1 (pmList pm) }
+
+why: only the probe's own loss counts
+- | fmap fst (pmOut pm) /= Just pn = pm
++ | null (pmOut pm) = pm
+
+why: three losses give a size up
+- maxProbeLosses = 3
++ maxProbeLosses = 2
+
+file: src/Hyperdrive/QUIC/Congestion.hs
+
+why: the window is at least the new size's minimum
+- ccWindow = max (ccWindow c) (minimumWindow mds) }
++ ccWindow = ccWindow c }
+
+why: a new size does not raise the window to its initial one (4e, decided)
+- ccWindow = max (ccWindow c) (minimumWindow mds) }
++ ccWindow = max (ccWindow c) (initialWindow mds) }
+
+why: the window grows and stops by the new size
+- onMtu mds c = c { ccMds = mds,
++ onMtu mds c = c {
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: a path MTU probe's loss is no congestion event (RFC 9000 Section 14.4)
+- p <- lost, sentInFlight p, not (S.isMtuProbe p) ] of
++ p <- lost, sentInFlight p ] of
+
+why: a path MTU probe is no end of a persistent congestion period (4e)
+- sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first
++ sentAckEliciting p, sentAt p > first
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a probe goes once 30 packet numbers are used (4e, P3)
+- S.nextPacketNumber (spaceOf ApplicationSpace c) >= csMtuProbeAfter (cSettings c)
++ S.nextPacketNumber (spaceOf ApplicationSpace c) + 1 >= csMtuProbeAfter (cSettings c)
+
+why: no path MTU probe while a PTO has expired (4e, P3)
+- , R.ptoCount (cRecovery c) == 0
++ , True
+
+why: the window admits the path MTU probe's own size
+- , windowRoom size c, paceRoom size c, recordRoom c -> do
++ , windowRoom (maxDatagram c) c, paceRoom size c, recordRoom c -> do
+
+why: the pacer admits the path MTU probe's own size
+- , windowRoom size c, paceRoom size c, recordRoom c -> do
++ , windowRoom size c, paceRoom (maxDatagram c) c, recordRoom c -> do
+
+why: the count backstop holds a path MTU probe
+- , windowRoom size c, paceRoom size c, recordRoom c -> do
++ , windowRoom size c, paceRoom size c -> do
+
+why: a path MTU probe is held by the confidentiality limit (RFC 9001 Section 6.6)
+- if allowed then sized size else pure Nothing
++ if allowed || size > 0 then sized size else pure Nothing
+
+why: a path MTU probe counts toward the confidentiality limit
+- { cKeys = K.sealed (cKeys c'), cAckOnlyRun = 0
++ { cAckOnlyRun = 0
+
+why: a path MTU probe's skipped number is followed by a new draw
+- when skipping $ modify drawSkip
++ when False $ modify drawSkip
+
+why: a path MTU probe spends the pacer's tokens and the burst
+- accounted now True [(b, True)] dg
++ accounted now False [(b, True)] dg
+
+why: a path MTU probe acknowledged is the path's size
+- foldl' (\m (pn, size) -> PM.probeAcked pn size m) (cPathMtu c)
++ foldl' (\m (_, _) -> m) (cPathMtu c)
+
+why: a new datagram size is the congestion controller's too
+- cPathMtu = pm, cRecovery = R.onMtu (pmSize pm) (cRecovery c) }
++ cPathMtu = pm }
+
+why: a path MTU probe lost is given to the search
+- not (S.sentTaken p) ] . mtuLost lost
++ not (S.sentTaken p) ]
+
+why: the search starts with our own limit
+- (csMaxDatagram (cSettings c))
++ 1472
+
+why: the search starts with the peer's limit
+- (maybe 0 tpMaxUdpPayloadSize (cPeerParams c))
++ 65527
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a path MTU probe ends a run of packets of ACKs alone (4e)
+- { cKeys = K.sealed (cKeys c'), cAckOnlyRun = 0
++ { cKeys = K.sealed (cKeys c')
+
+why: loss recovery is told a path MTU probe is in flight
+- accounted now True [(b, True)] dg
++ accounted now True [(b, False)] dg
+
+why: a path MTU probe is ack-eliciting and in flight in its space's records
+- (S.packetSentCarrying now True (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c'
++ (S.packetSentCarrying now False (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c'
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: a PTO's probe takes nothing from a path MTU probe (4e)
+- && not (null (sentCarried p)) && not (isMtuProbe p)
++ && not (null (sentCarried p))
+
+why: a path MTU probe is known by what it carries
+- [CarriedMtuProbe _] -> True
++ [CarriedMtuProbe _] -> False

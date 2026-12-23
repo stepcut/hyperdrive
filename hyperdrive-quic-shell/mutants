@@ -531,7 +531,7 @@ why: a Retry's token goes with a probe's Initial too (RFC 9000 Section 17.2.5.3;
 + token = if cRole c == Client && cProbes c == 0 then cToken c else B.empty
 
 why: the burst limit binds beside a shell (4d-iii)
-- | otherwise = cBurstSent c + maxDatagram <= burstLimit c
+- | otherwise = cBurstSent c + size <= burstLimit c
 + | otherwise = True
 
 why: what the burst limit held goes 1 ms on, with no ACK (4d-iii)
@@ -597,3 +597,17 @@ file: src/Hyperdrive/QUIC/Shell.hs
 why: what an entry sealed before it drained is not sent (RFC 9000 Section 10.2.2)
 - DrainingUntil _ -> pure (out o st { stOut = [] })
 + DrainingUntil _ -> pure (out o st)
+
+# Path MTU probes (step 4, part 4e-i)
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/PathMtu.hs
+
+why: a size the feeder sees no probe acknowledged for is reported
+- pmSize = max size (pmSize pm), pmList
++ pmSize = max size (pmSize pm) - 1, pmList
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: probes are sent beside a shell
+- case PM.nextProbe (cPathMtu c) of
++ case Nothing of

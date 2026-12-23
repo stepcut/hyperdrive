@@ -25,7 +25,10 @@
 --   Initial too (a PTO's probes in both);
 -- * each packet sent: its level, number and size from the 'Transmit',
 --   ack-eliciting from its frames, in flight if ack-eliciting or padded
---   (RFC 9002 Section 2).
+--   (RFC 9002 Section 2); whether it is a path MTU probe from
+--   'connPathMtu' (part 4e: a wire's view cannot tell);
+-- * a new datagram size, from 'connPathMtu' after the step: after the
+--   packet's ACKs, one of which must have acknowledged a probe.
 --
 -- What A asks of the endpoint is the connection's, never its loss
 -- recovery's: 'connState' (confirmation, and half of
@@ -82,6 +85,7 @@ import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (PacketType(..))
+import Hyperdrive.QUIC.PathMtu (PathMtu(..), minDatagram)
 import Hyperdrive.QUIC.Congestion (SendStop)
 import qualified Hyperdrive.QUIC.Congestion as CC
 import qualified Hyperdrive.QUIC.Recovery as R
@@ -113,6 +117,7 @@ data F = F
   , fProblems :: ![String]
   , fCounts   :: !Counts
   , fLost     :: ![(M.Space, Integer)]  -- ^ the packets declared lost, newest first
+  , fMtuProbes :: ![(Integer, Int)]  -- ^ the path MTU probes sent, number and size
   , fSent     :: !Bool               -- ^ a 'Transmit' since the harness last asked ('sealedThenDiscarded')
   , fSealedThenDiscarded :: !Bool    -- ^ and a 'KeysDiscard' after it
   }
@@ -121,21 +126,20 @@ data F = F
 newFeed :: Duration -> IO Feed
 newFeed rtt = Feed <$> newIORef F
   { fModel = M.initialize (dur rtt) windowDatagram, fPrev = Nothing, fInitial = dur rtt, fOwed = [], fDone = False
-  , fProblems = [], fCounts = Counts 0 0 0 0, fLost = [], fSent = False, fSealedThenDiscarded = False }
+  , fProblems = [], fCounts = Counts 0 0 0 0, fLost = [], fMtuProbes = [], fSent = False, fSealedThenDiscarded = False }
 
--- | The datagram size the core reckons its window in (its
--- 'maxDatagram', until part 4e).
+-- | The datagram size the core reckons its window in at first.
 windowDatagram :: Integer
-windowDatagram = 1200
+windowDatagram = toInteger minDatagram
 
 -- | The core's application-limited predicate, for the model: on the stop
 -- reason before the step and the model's own bytes in flight before the
--- ACK and window after its losses, so after the step's 'expire' as the
--- core judges it (Fable's review of 4c-i, C1).
-limitedFor :: SendStop -> Integer -> Integer -> Maybe Integer -> Bool
-limitedFor st b w ss = R.applicationLimited st (fromInteger b)
+-- ACK, window after its losses and datagram size, so after the step's
+-- 'expire' as the core judges it (Fable's review of 4c-i, C1).
+limitedFor :: Integer -> SendStop -> Integer -> Integer -> Maybe Integer -> Bool
+limitedFor mds st b w ss = R.applicationLimited st (fromInteger b)
   (CC.NewReno { CC.ccWindow = fromInteger w, CC.ccSsthresh = fromInteger <$> ss, CC.ccRecoveryFrom = Nothing
-              , CC.ccMds = fromInteger windowDatagram, CC.ccPending = 0 })
+              , CC.ccMds = fromInteger mds, CC.ccPending = 0 })
 
 feedProblems :: Feed -> IO [String]
 feedProblems (Feed ref) = reverse . fProblems <$> readIORef ref
@@ -231,9 +235,10 @@ observe f0 now i post outs
             , cLost = cLost (fCounts f0) + sum (map (length . snd) (sLost seen'))
             , cSamples = cSamples (fCounts f0) + sSamples seen }
           owed = fOwed f0 ++ concatMap snd (sFired seen)
-          f1 = f0 { fModel = m5, fPrev = Just post, fCounts = counts, fLost = [ (s, pn) | (s, pns) <- sLost seen', pn <- pns ] ++ fLost f0, fOwed = if null datagrams then owed else [] }
+          f1 = f0 { fModel = m5, fPrev = Just post, fCounts = counts, fLost = [ (s, pn) | (s, pns) <- sLost seen', pn <- pns ] ++ fLost f0, fOwed = if null datagrams then owed else []
+                  , fMtuProbes = [ (oNumber o, oSize o) | [o] <- datagrams, isProbe o ] ++ fMtuProbes f0 }
       in if connState post >= Closing then f1 { fDone = True }
-         else check f1 (promises owed)
+         else check f1 (promises owed ++ unproven)
   where
     b = before post (fPrev f0)
     -- the allowance at a point of the step: after it, with what was
@@ -260,8 +265,8 @@ observe f0 now i post outs
       DatagramArrived _ _ ->
         let (fired6, m') = M.onDatagramReceived (bEnv b (allowanceAfter sentTotal)) now m
         in (m', seen { sFired = (fired6, probeLevels (bEnv b 0) fired6 m) : sFired seen })
-      PacketOpened _ op payload | not refused -> opened now op payload m seen
-      PacketOpenedAt arrival _ op payload | not refused -> opened (time arrival) op payload m seen
+      PacketOpened _ op payload | not refused -> resized (opened now op payload m seen)
+      PacketOpenedAt arrival _ op payload | not refused -> resized (opened (time arrival) op payload m seen)
       RetryReceived _ _ | any isInitialKeys outs ->
         let sentTimes = [ M.time_sent p | p <- Map.elems (Map.findWithDefault Map.empty M.Initial (M.sent_packets m)) ]
             rtt = case sentTimes of
@@ -269,6 +274,26 @@ observe f0 now i post outs
               ts -> max (dur R.retryRttFloor) (now - minimum ts)
         in (M.initialize rtt windowDatagram, seen)
       _ -> (m, seen)
+
+    -- the size changes only on an ACK of a probe of the new one, and
+    -- upwards (Fable's review of 4e-i, 2)
+    unproven =
+      [ "the datagram size went from " ++ show old ++ " to " ++ show new ++ ", and no probe of it was acknowledged"
+      | new /= old, new < old || null [ () | (pn, size) <- fMtuProbes f0, toInteger size == new, any (covers pn) ackedNow ] ]
+      where
+        old = M.max_datagram_size (fModel f0)
+        new = toInteger (pmSize (connPathMtu post))
+        covers pn (lo, hi) = toInteger lo <= pn && pn <= toInteger hi
+        ackedNow = case i of
+          PacketOpened _ op payload -> rangesOf op payload
+          PacketOpenedAt _ _ op payload -> rangesOf op payload
+          _ -> []
+        rangesOf op payload = [ r | opLevel op == ApplicationSpace, Right fs <- [decodeFrames OneRtt payload], Ack _ _ rs _ <- fs, r <- rs ]
+
+    resized (m, seen)
+      | size /= M.max_datagram_size m = (M.onMtuChanged size m, seen)
+      | otherwise = (m, seen)
+      where size = toInteger (pmSize (connPathMtu post))
 
     opened at op payload m seen = case decodeFrames (typeOf (opLevel op)) payload of
       Left _ -> (m, seen)
@@ -279,7 +304,7 @@ observe f0 now i post outs
         let env = bEnv b (bAllowance b)
             ackDelay = dur (R.decodeAckDelay (fromIntegral (bExponent b)) delay)
             (lost, m') = M.onAckReceived env at (toSpace lvl) (toInteger largest)
-                           [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] ackDelay (limitedFor (bStop b)) m
+                           [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] ackDelay (limitedFor (M.max_datagram_size m) (bStop b)) m
         in (m', seen { sLost = sLost seen ++ [ (toSpace lvl, lost) | not (null lost) ]
                      , sSamples = sSamples seen + M.samples m' - M.samples m })
       _ -> (m, seen)
@@ -294,12 +319,12 @@ observe f0 now i post outs
     send (m, remaining) (n, ps) =
       let remaining' = remaining - sum (map oSize ps)
           env = postEnv (allowanceAfter remaining')
-          m' = foldl (\mm o -> M.onPacketSent env now (oNumber o) (toSpace (oLevel o)) (oEliciting o) (oInFlight o) (toInteger (oSize o)) mm) m ps
+          m' = foldl (\mm o -> M.onPacketSent (isProbe o) env now (oNumber o) (toSpace (oLevel o)) (oEliciting o) (oInFlight o) (toInteger (oSize o)) mm) m ps
           firstHandshake = hasHandshake ps && not (any hasHandshake (take n datagrams))
       in (if lateInitial && firstHandshake then M.onPacketNumberSpaceDiscarded env now M.Initial m' else m', remaining')
 
     hasHandshake = any ((== HandshakeSpace) . oLevel)
-
+    isProbe o = oLevel o == ApplicationSpace && fmap (toInteger . fst) (pmOut (connPathMtu post)) == Just (oNumber o)
 
     -- what the step promised, beside what A computes
     promises owed =
@@ -377,7 +402,12 @@ diffView a z =
       , ("timer", show (vTimer a), show (vTimer z))
       , ("at the limit", show (vBlocked a), show (vBlocked z))
       , ("bytes in flight", show (vInFlight a), show (vInFlight z))
-      , ("outstanding in flight", show (vOutstanding a), show (vOutstanding z)) ]
+      , ("outstanding in flight", show (vOutstanding a), show (vOutstanding z))
+      , ("congestion window", show (vWindow a), show (vWindow z))
+      , ("ssthresh", show (vSsthresh a), show (vSsthresh z))
+      , ("recovery period", show (vRecovery a), show (vRecovery z))
+      , ("avoidance's remainder", show (vPending a), show (vPending z))
+      , ("datagram size", show (vDatagram a), show (vDatagram z)) ]
   , x /= y ]
 
 isInitialKeys :: Output -> Bool

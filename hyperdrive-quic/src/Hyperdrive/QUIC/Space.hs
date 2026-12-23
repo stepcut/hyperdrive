@@ -46,6 +46,7 @@ module Hyperdrive.QUIC.Space
   , forgetSent
   , sentPackets
   , takeOldest
+  , isMtuProbe
     -- * Skipped packet numbers
   , skipDue
   , skipNumber
@@ -292,6 +293,7 @@ data Carried
   | CarriedHandshakeDone
   | CarriedCrypto !Word64 !Word64                 -- ^ CRYPTO at the space's level, its offset and length (step 4, part 4b)
   | CarriedPing !Word64                           -- ^ the application's PING, its number ('Probe', part 4b-ii)
+  | CarriedMtuProbe !Int                          -- ^ a path MTU probe, its datagram's size (4e): owed again never
   deriving (Eq, Show)
 
 nextPacketNumber :: Space -> Word64
@@ -472,9 +474,16 @@ sentPackets :: Space -> [SentPacket]
 sentPackets = M.elems . spSent
 
 -- | Whether a packet's records may be taken: in flight, ack-eliciting,
--- carrying something, and not taken already.
+-- carrying something, and not taken already; not a path MTU probe,
+-- which has nothing to send again.
 takeable :: SentPacket -> Bool
-takeable p = sentInFlight p && sentAckEliciting p && not (sentTaken p) && not (null (sentCarried p))
+takeable p = sentInFlight p && sentAckEliciting p && not (sentTaken p) && not (null (sentCarried p)) && not (isMtuProbe p)
+
+-- | Whether a packet is a path MTU probe.
+isMtuProbe :: SentPacket -> Bool
+isMtuProbe p = case sentCarried p of
+  [CarriedMtuProbe _] -> True
+  _ -> False
 
 -- | The oldest packet in flight below a number whose records may be
 -- taken, marked taken: its records are owed again by the caller, for a

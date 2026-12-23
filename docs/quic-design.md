@@ -11402,3 +11402,224 @@ MAX_DATA; a packet already acknowledged never chosen to be lost. One
 mutant could not be caught here, a lost range starting too early, as the
 ACK that shows the loss also acknowledges all before it. It showed a gap
 in the core's own tests, which now have a test and that mutant.
+
+### Plan: part 4e, path MTU probing, the core's half (2026-12-22; revised after Fable's review and a survey)
+
+Decided before (Q12; "Decided by the user (2026-12-16)", 11): probes of a
+fixed list after confirmation, largest first, each at the smaller of its
+size and the peer's max_udp_payload_size; three losses fail a size; no
+congestion response to a probe's loss; the windows recalculated at a new
+size. This section settles what those leave open. P1 to P4 are for the
+user. The survey of nine stacks is `~/src/quic-survey/notes/step4e-pmtu-survey.md`;
+Fable's review is `~/src/quic-survey/fable-step4e-plan-review.md` (F1 to
+F19 below), and its second review, of this revision, is
+`~/src/quic-survey/fable-step4e-plan-rereview.md` (its findings are in).
+
+**The state,** new and pure (`PathMtu.hs`), one for the connection's one
+path (step 5 moves it into the path's slot, from 1200 again on a new IP
+address: GAP-8, still open):
+
+    data PathMtu = PathMtu
+      { pmSize       :: !Int                    -- the path's datagram size: 1200 at first
+      , pmList       :: ![Int]                  -- sizes still to try, largest first
+      , pmLosses     :: !Int                    -- probes of the first of them lost
+      , pmOut        :: !(Maybe (Word64, Int))  -- the probe in flight: number, size
+      , pmFrom       :: !Word64                 -- probes numbered below this say nothing
+      , pmSearchAt   :: !(Maybe Time)           -- after a fall: no probe before this
+      , pmBursts     :: !Int                    -- P2's loss events in a row
+      , pmLargeAcked :: !(Maybe Word64)         -- the last packet above 1200 acknowledged
+      }
+
+One probe is in flight at a time. The list is built at confirmation, when
+the peer's parameters are known, and `pmFrom` set to the space's next
+number: each size cut to the peer's limit and to
+ours (`csMaxDatagram`), those at or below 1200 and repeats dropped.
+Section 14.3.1 allows a start at completion; confirmation is Q12's.
+
+An acknowledged probe numbered `pmFrom` or above, late or not, raises
+`pmSize` to its size if larger and drops from the list every size not
+above it; the list is sorted, so none is left. A lost one counts only if
+it is `pmOut` and of the list's first size; the third drops that size.
+
+**P1. The list.** Q12's wording is one size a family (1472 over IPv4,
+1452 over IPv6), so any path under Ethernet's 1500 stays at 1200.
+Recommended: IP packets of 1500, 1492 (PPPoE), 1420 (WireGuard), 1380
+(tunnels: in neqo's table, from a published measurement; ngtcp2 has 1390)
+and 1280 (IPv6's minimum), less 28 octets over IPv4 and 48 over IPv6:
+1472, 1464, 1392, 1352, 1252; and 1452, 1444, 1372, 1332, 1232. The
+family is the remote address's; an IPv4-mapped IPv6 address counts as
+IPv4. On a path of only 1200, fifteen probes are lost before the search
+ends. None of the nine stacks tries only one size by default.
+
+**P2. A path that shrinks (a black hole).** Nothing decided handles it.
+After a raise, a route change to a smaller MTU loses every full
+datagram. Recommended: fall to 1200 on either of two signs, both only
+with `pmSize` above 1200:
+- the PTO has expired three times in a row (lsquic's falls at its third
+  timeout too). The fall comes before that expiry's probes are built, so
+  they are of 1200. This is the one-way transfer, where no ACK comes;
+- four loss events in a row, each with every lost packet in flight but
+  MTU probes larger than 1200 and at least one of them newer than
+  `pmLargeAcked` (after s2n-quic's rule and quinn's). Lost ACK-only
+  packets are not in flight and say nothing. An ACK of a packet above
+  1200 numbered past the last, a probe or a late one among them, sets the
+  count to 0, and is taken before the losses the same ACK declares. This is a response sent in small chunks:
+  the short datagrams are acknowledged, which resets the PTO count, and
+  the full ones are lost for ever (F4).
+
+At a fall `pmFrom` becomes the space's next number, `pmOut` is cleared,
+the list is built again, and no probe goes for 60 s (quinn's and
+s2n-quic's; `pmSearchAt` is only read when a probe is considered, so it
+arms no timer). The fall itself leaves the window. After the PTO's sign,
+though, the next ACK finds losses over 7 x PTO, more than persistent
+congestion's 3, and the window collapses to 2 x 1200; that is Section
+7.6.2's MUST (F7).
+
+**P3. When a probe goes.** At the start of a send, after a PTO's probes
+and before the datagrams of what is owed, if: confirmed; the space's next
+packet number is 30 or more (`csMtuProbeAfter`, a knob for tests only;
+lsquic's rule, and as there ACK-only packets count); none in flight; the PTO count is 0; `pmSearchAt` is past; and the brakes admit
+its own size, not `pmSize` (F8): octets in flight plus the size within
+the window, the pacer's tokens or the burst's room for the size, and the
+record count. Sent, it spends the pacer's tokens and the burst's room, as
+any packet and unlike a PTO's probe.
+So a short connection pays nothing and a first response keeps its whole
+window; a long transfer spends its first 36 kB or so at 1200. It is
+opportunistic: a probe held back arms no timer, is not something owed
+(`sendStop`), and goes with some later step.
+
+**P4. On by default, with a limit.** `csMaxDatagram :: Int`, the largest
+datagram we send; 1200 turns probing off, as ngtcp2's
+max_tx_udp_payload_size. Values are held to 1200 to 16383, the most a
+two-octet Length can say, which `packet` and `cryptoFrames` assume; their
+comments say so (F6). Recommended: 1472 by default, but **not before step
+6**. Section 14: "UDP datagrams MUST NOT be fragmented at the IP layer",
+and without the don't-fragment bit a probe can be fragmented, put
+together and acknowledged. So `defaultConnSettings` has 1200 until step
+6's driver sets the bit, and its comment says that a driver must set it
+to go higher (F1). HANDOFF lists the change of default under step 6.
+
+**The probe:** a datagram of one 1-RTT packet, PING then PADDING to the
+exact size, and nothing else (Section 14.4); no ACK in it. Its own
+builder, `probePacket`, since `packet` adds what is owed (F9); it shares
+the numbering with its skipped numbers, the header, the confidentiality
+limit and the sealing. Its record carries `CarriedMtuProbe size`:
+- `takeable` excludes it: a PTO's probe has nothing to take from it, and
+  sends new data or a PING, which draws the ACK that shows the loss;
+- lost, it owes nothing;
+- it arms the PTO and gives RTT samples as any ack-eliciting packet, and
+  acknowledged it grows the window.
+
+**Loss:** `onLost` leaves probes out of the congestion event, and out of
+the ends of a persistent congestion period (R G10a); a lost probe does
+not break the run of numbers, since it was not acknowledged (quinn's).
+Its octets leave the bytes in flight.
+
+**A new size, `CC.onMtu`:** `ccMds` changes, and the window becomes the
+larger of itself and the new minimum (quinn's; F12). The initial window
+is recalculated with it (Section 7.2's SHOULD) where it is still read:
+the burst limit and the pacer's floor. The window is not raised to the
+new initial one: after 30 packets it has nearly always left the old one,
+and the raise would be 2720 octets at most. This replaces "raised if
+still at the old" (F18 of the step's plan).
+
+**`maxDatagram` splits** (R G10d): `minDatagram`, 1200, for the Initial's
+padding, `initialCrypto` and the probe's room at Initial; `pmSize` for
+the budget of `datagram`, `windowRoom`, `paceRoom`, `burstLimit`,
+`paceAt` and `sendStop`. The close stays within 1200.
+
+**`SendFailed ![(Level, Word64)] !Int`** (F3, F5): the socket refused a
+datagram for its size (EMSGSIZE): its packets, as the shell has them in
+the `OutDatagram`, and its size. Ignored once closing.
+- First each packet is un-recorded, neither lost nor in flight:
+  `Space.unrecord` takes it out of the sent records, of flight and of
+  `spForgettable` (else the count backstop is short for ever), and puts its number with the skipped ones, so an ACK of it is the
+  connection error Section 13.1 asks for; `Recovery.onPacketUnsent` sets
+  the timer again, leaving the time of the last ack-eliciting packet.
+  What it carried is owed again (`recordsAgain`). The pacer's tokens, the
+  burst's room, the anti-amplification count and the idle timer keep what
+  was spent. A packet with no record any more is passed over.
+- Then the size. The probe in flight's: that size is dropped at once.
+  Any other above 1200: fall as in P2, the list built again and then cut
+  to sizes below the refused one; the next fall builds it whole. The 60 s
+  are not needed here, but keep one rule. 1200 or less: the path cannot carry QUIC, and the
+  connection closes with NO_VIABLE_PATH; Section 14.2 has us cease all
+  but probes and CONNECTION_CLOSE, and owing the packets again would
+  otherwise send them for ever.
+
+Step 6's `Sent n` uses the same functions.
+
+**Three commits** (F19), each with its tests, mutants and Fable's review:
+
+*4e-i: the probe.* The size split, `PathMtu.hs`, the probe sent,
+acknowledged and lost, `onMtu`, the settings.
+- `PathMtuTests`: the list for each family and limit, sorted (a peer at
+  1350 gets 1350, then 1252 over IPv4, and nothing above); every
+  transition, a larger probe's late ACK with a smaller in flight among
+  them.
+- Core: the probe's octets; that none goes before confirmation, before 30
+  packets, with one in flight, with the PTO count above 0, above the
+  peer's limit, or past the window, tokens or burst for its own size; the
+  size of every datagram after it; three losses, each with the window and
+  ssthresh unchanged; a run "big, probe, big" that is persistent
+  congestion and a "probe, big" that is not; a probe across a key update.
+- The oracle: a probe flag on its sent packets, `max_datagram_size` as
+  state with an event for its change, in the random comparison and beside
+  each shell. The feeder takes the size and the probe's number from the
+  core, not from the wire. A lost probe is still in the lost set; only
+  the congestion event leaves it out.
+- The harness sets `csMaxDatagram` to 1472, since the default is 1200
+  and its link cannot fragment; the tests that pin sizes set 1200. A new
+  invariant: no datagram past the sender's size but its probe.
+- `Thunks.hs` gets a row for `PathMtu`.
+
+*4e-ii: `SendFailed` and the fall.* Each case of `SendFailed`, and while
+closing; the oracle's `Unsent`; an ACK of an un-recorded number; the fall
+by each sign, with every full packet's contents sent again once at 1200;
+a lost probe's late ACK before a fall and after it; the 60 s; an idle
+timeout long enough for the third expiry (past 7 x PTO).
+
+*4e-iii: the link and a peer.* The lossy link's MTU per direction
+(`faMtu`): each side ends at the largest size its direction carries, with
+and without loss; the MTU cut in the middle of a one-way transfer, and of
+one in small chunks, both of which complete. The random cases draw
+`csMaxDatagram` from 1200 and 1472. aioquic: one run with probing on, its
+test socket with the don't-fragment bit, the size read from both sides.
+The ngtcp2 differentials stay at 1200. Allocation compared for the send
+path.
+
+**As built, 4e-i (2026-12-23).** `PathMtu.hs` is the search;
+`Connection.mtuProbe` builds the probe; `mtuAcked` and `mtuLost` give the
+search its acknowledgements and losses. At an ACK the order is: the
+losses and the growth at the old size, then the new size (`onMtu`), then
+what the streams and the lost records owe. Where it differs from the plan:
+- `pmSearchAt`, `pmBursts` and `pmLargeAcked` come with the fall, in 4e-ii.
+- `csMaxDatagram` is not clamped to 1200 to 16383: a limit below 1201
+  leaves nothing to try, and no size of the list is above 1472 whatever
+  the limit.
+- "Confirmed" is no condition of its own: the list is empty until
+  confirmation builds it.
+- An acknowledged probe empties the list outright. Any larger size was
+  given up before a smaller was tried.
+- A probe the confidentiality limit refuses only does not go. What is
+  owed meets the same limit in the same step, and closes the connection
+  if it must.
+- The shell tests that name 1200 were left at 1472: each passes, and none
+  depends on the size staying 1200. The core tests keep the default, 1200.
+- The thunk check is in `PathMtuTests` (every transition, and the state a
+  connection holds with a probe in flight), not a row of `Thunks.hs`.
+- Beside the plan's tests, "both roles open" checks that both shells end
+  at 1472.
+- "Acknowledged it grows the window" holds only when the send stopped at
+  the window. Most probes go in a send with nothing more to send, which
+  is application-limited.
+
+Fable reviewed the build (`~/src/quic-survey/fable-step4e-i-review.md`)
+and found nothing wrong in the core; its test findings are taken, among
+them that the feeder follows a new size only on the ACK of a probe of it.
+Left for later:
+- 4e-ii: the harness judges a datagram by the size after the shell's
+  whole entry, so a fall inside one would be misreported; judge each step.
+  The feeder's check, which allows raises only, must allow the fall.
+- 4e-iii: `LinkFaults.fullDatagram` and the Mathis bound still take 1200;
+  take the link's MTU.

@@ -1770,16 +1770,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST]:    validating the address of the client; see Section 8.
 
   SECTION: [Path Maximum Transmission Unit](#section-14.2)
-    TEXT[!SHOULD]:    An endpoint SHOULD use DPLPMTUD (Section 14.3) or PMTUD
-    TEXT[!SHOULD]:    (Section 14.2.1) to determine whether the path to a destination will
-    TEXT[!SHOULD]:    support a desired maximum datagram size without fragmentation.
+    TEXT[!SHOULD,implementation]:    An endpoint SHOULD use DPLPMTUD (Section 14.3) or PMTUD
+    TEXT[!SHOULD,implementation]:    (Section 14.2.1) to determine whether the path to a destination will
+    TEXT[!SHOULD,implementation]:    support a desired maximum datagram size without fragmentation.
     TEXT[!SHOULD]: In
     TEXT[!SHOULD]:    the absence of these mechanisms, QUIC endpoints SHOULD NOT send
     TEXT[!SHOULD]:    datagrams larger than the smallest allowed maximum datagram size.
-    TEXT[!SHOULD]: All QUIC
-    TEXT[!SHOULD]:    packets that are not sent in a PMTU probe SHOULD be sized to fit
-    TEXT[!SHOULD]:    within the maximum datagram size to avoid the datagram being
-    TEXT[!SHOULD]:    fragmented or dropped [RFC8085].
+    TEXT[!SHOULD,implementation,test]: All QUIC
+    TEXT[!SHOULD,implementation,test]:    packets that are not sent in a PMTU probe SHOULD be sized to fit
+    TEXT[!SHOULD,implementation,test]:    within the maximum datagram size to avoid the datagram being
+    TEXT[!SHOULD,implementation,test]:    fragmented or dropped [RFC8085].
     TEXT[!MUST]:    If a QUIC endpoint determines that the PMTU between any pair of local
     TEXT[!MUST]:    and remote IP addresses cannot support the smallest allowed maximum
     TEXT[!MUST]:    datagram size of 1200 bytes, it MUST immediately cease sending QUIC
@@ -1816,15 +1816,18 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    actually been lost.
 
   SECTION: [Datagram Packetization Layer PMTU Discovery](#section-14.3)
-    TEXT[!SHOULD]:    Endpoints SHOULD set the initial value of BASE_PLPMTU (Section 5.1 of
-    TEXT[!SHOULD]:    [DPLPMTUD]) to be consistent with QUIC's smallest allowed maximum
-    TEXT[!SHOULD]:    datagram size.
+    TEXT[!SHOULD,implementation]:    Endpoints SHOULD set the initial value of BASE_PLPMTU (Section 5.1 of
+    TEXT[!SHOULD,implementation]:    [DPLPMTUD]) to be consistent with QUIC's smallest allowed maximum
+    TEXT[!SHOULD,implementation]:    datagram size.
 
   SECTION: [Sending QUIC PMTU Probes](#section-14.4)
-    TEXT[!SHOULD]: Loss of
-    TEXT[!SHOULD]:    a QUIC packet that is carried in a PMTU probe is therefore not a
-    TEXT[!SHOULD]:    reliable indication of congestion and SHOULD NOT trigger a congestion
-    TEXT[!SHOULD]:    control reaction; see Item 7 in Section 3 of [DPLPMTUD].
+    TEXT[implementation,test]:    Endpoints could limit the content of PMTU probes to PING and PADDING
+    TEXT[implementation,test]:    frames, since packets that are larger than the current maximum
+    TEXT[implementation,test]:    datagram size are more likely to be dropped by the network.
+    TEXT[!SHOULD,implementation,test]: Loss of
+    TEXT[!SHOULD,implementation,test]:    a QUIC packet that is carried in a PMTU probe is therefore not a
+    TEXT[!SHOULD,implementation,test]:    reliable indication of congestion and SHOULD NOT trigger a congestion
+    TEXT[!SHOULD,implementation,test]:    control reaction; see Item 7 in Section 3 of [DPLPMTUD].
 
   SECTION: [Versions](#section-15)
     TEXT[!MAY]:    client or server MAY advertise support for any of these reserved
@@ -3072,8 +3075,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9002
     TEXT[!SHOULD,implementation]:    window of ten times the maximum datagram size (max_datagram_size),
     TEXT[!SHOULD,implementation]:    while limiting the window to the larger of 14,720 bytes or twice the
     TEXT[!SHOULD,implementation]:    maximum datagram size.
-    TEXT[!SHOULD]:    If the maximum datagram size changes during the connection, the
-    TEXT[!SHOULD]:    initial congestion window SHOULD be recalculated with the new size.
+    TEXT[!SHOULD,implementation]:    If the maximum datagram size changes during the connection, the
+    TEXT[!SHOULD,implementation]:    initial congestion window SHOULD be recalculated with the new size.
     TEXT[!SHOULD]:    If the maximum datagram size is decreased in order to complete the
     TEXT[!SHOULD]:    handshake, the congestion window SHOULD be set to the new initial
     TEXT[!SHOULD]:    congestion window.

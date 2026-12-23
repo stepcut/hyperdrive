@@ -41,6 +41,7 @@ module Hyperdrive.QUIC.Connection
   , connProbesOwed
   , connConfirmedAt
   , connSendStop
+  , connPathMtu
   , connCrypto
   , connAllowance
   , connProbeSize
@@ -69,6 +70,8 @@ import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), decodePacketNumber, keyPhase, longHeader,
                                packetNumberLengthFor, reservedBitsClear, shortHeader)
 import Hyperdrive.QUIC.Congestion (SendStop(..))
+import Hyperdrive.QUIC.PathMtu (PathMtu(..), minDatagram)
+import qualified Hyperdrive.QUIC.PathMtu as PM
 import qualified Hyperdrive.QUIC.Congestion as CC
 import qualified Hyperdrive.QUIC.Recovery as R
 import Hyperdrive.QUIC.Space (Received(..), Space, SpaceKind(..), Spaces)
@@ -120,6 +123,7 @@ data Conn = Conn
   , cEarlyResent   :: !Bool                  -- ^ a server's early resend on a duplicate Initial was made (4b-ii)
   , cConfirmedAt   :: !(Maybe Time)          -- ^ when the handshake was confirmed (4c: persistent congestion's gate)
   , cSendStop      :: !SendStop              -- ^ why the last send stopped (4c: the application-limited verdict)
+  , cPathMtu       :: !PathMtu               -- ^ the datagrams the path carries, and the search for larger (4e)
   , cBurstSent     :: !Int                   -- ^ ack-eliciting octets sent in this send, for the burst limit (4c-ii)
   , cPaceAt        :: !(Maybe Time)          -- ^ when the pacer or the burst limit lets the next datagram go (4c-ii)
   , cNow           :: !Time                  -- ^ the step's time
@@ -209,7 +213,7 @@ blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   , cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
   , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cDoneAcked = False, cGotDone = False, cPing = []
   , cPingsOut = Set.empty, cEarlyResent = False, cConfirmedAt = Nothing, cSendStop = Drained
-  , cBurstSent = 0, cPaceAt = Nothing
+  , cPathMtu = PM.newPathMtu, cBurstSent = 0, cPaceAt = Nothing
   , cNow = now, cIdleFrom = now, cStarted = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
   , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0
   , cPreviousUntil = Nothing, cPhaseAcked = Nothing, cLimitClose = False
@@ -937,7 +941,7 @@ recoveryContext c = R.Context
 -- be built).
 probeSize :: Conn -> Level -> Int
 probeSize c lvl
-  | lvl == InitialSpace = maxDatagram
+  | lvl == InitialSpace = minDatagram
   | otherwise = let (pn, pnLen) = numbered (spaceOf lvl c)
                 in B.length (packetHeader c lvl False pnLen pn (pnLen + 2)) + 1 + 4 + tagLength
 
@@ -1453,7 +1457,7 @@ frame arrival lvl carrying f c = case f of
               first = isNothing (cPhaseAcked c) && any (\p -> S.sentKeyGen p == Just gen) acked
               -- what was acknowledged first, so that a range both
               -- acknowledged and lost is not owed again
-              (c1, outs) = streamsAcked lvl newly acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
+              (c1, outs) = streamsAcked lvl newly acked $ mtuAcked acked c0 { cSpaces = sps, cRecovery = r, cPhaseAcked = if first then Just (cNow c) else cPhaseAcked c }
           in Right (lostRecords lvl lost c1, outs)
   F.Crypto off d -> case S.cryptoReceived off d (spaceOf lvl c) of
     Left S.CryptoBufferExceeded -> Left (Fail cryptoBufferExceeded (Just 0x06) "CRYPTO past 16 KiB held")
@@ -1806,7 +1810,30 @@ earlyResend c0 = foldl' resend c0 [InitialSpace, HandshakeSpace]
 -- # Blocked signals are carried in DATA_BLOCKED, STREAM_DATA_BLOCKED, and
 -- # STREAMS_BLOCKED frames.
 lostRecords :: Level -> [S.SentPacket] -> Conn -> Conn
-lostRecords lvl lost = recordsAgain lvl [ p | p <- lost, not (S.sentTaken p) ]
+lostRecords lvl lost = recordsAgain lvl [ p | p <- lost, not (S.sentTaken p) ] . mtuLost lost
+
+-- | The path MTU probes among packets acknowledged, late or not: a
+-- larger size is the congestion controller's too, after what the ACK
+-- did to the window at the old one.
+mtuAcked :: [S.SentPacket] -> Conn -> Conn
+mtuAcked acked c
+  | pmSize pm == pmSize (cPathMtu c) = c { cPathMtu = pm }
+  | otherwise = c { cPathMtu = pm, cRecovery = R.onMtu (pmSize pm) (cRecovery c) }
+  where pm = foldl' (\m (pn, size) -> PM.probeAcked pn size m) (cPathMtu c)
+               [ (S.sentNumber p, size) | p <- acked, S.CarriedMtuProbe size <- S.sentCarried p ]
+
+-- | The path MTU probe among packets declared lost.
+mtuLost :: [S.SentPacket] -> Conn -> Conn
+mtuLost lost c = c { cPathMtu = foldl' (flip PM.probeLost) (cPathMtu c) [ S.sentNumber p | p <- lost, S.isMtuProbe p ] }
+
+-- | The handshake is confirmed, and the search for the path's datagram
+-- size starts (Q12).
+confirm :: Conn -> Conn
+confirm c = c { cState = Confirmed, cConfirmedAt = Just (cNow c)
+              , cPathMtu = PM.search sizes (S.nextPacketNumber (spaceOf ApplicationSpace c)) (cPathMtu c) }
+  where
+    sizes = PM.probeSizes (addrIP (pathRemote (cPath c)))
+              (maybe 0 tpMaxUdpPayloadSize (cPeerParams c)) (csMaxDatagram (cSettings c))
 
 -- | What packets carried, owed again from the state now, as
 -- 'lostRecords' has it: for a lost packet, a probe's content and the
@@ -1992,7 +2019,7 @@ confirmIfDone :: S ()
 confirmIfDone = do
   c <- get
   when (cRole c == Client && cGotDone c && cState c == Complete) $ do
-    modify (\c' -> c' { cState = Confirmed, cConfirmedAt = Just (cNow c') })
+    modify confirm
     discardLevel HandshakeSpace   -- the client's, at confirmation
 
 ------------------------------------------------------------------------
@@ -2056,7 +2083,7 @@ handshakeDone alpn raw = do
           emit (PeerStreamLimit Bidirectional (tpInitialMaxStreamsBidi tp))
           emit (PeerStreamLimit Unidirectional (tpInitialMaxStreamsUni tp))
           when (cRole c == Server) $ do
-            modify (\c' -> c' { cState = Confirmed, cConfirmedAt = Just (cNow c'), cTlsFreed = True, cSendDone = True })
+            modify (\c' -> (confirm c') { cTlsFreed = True, cSendDone = True })
             -- the Handshake ACK of the client's Finished goes with the
             -- keys: HANDSHAKE_DONE says the same (the survey, decided
             -- 2026-12-03)
@@ -2146,9 +2173,16 @@ retry scid token = do
 ------------------------------------------------------------------------
 -- Sending (part 3.2)
 
--- | The largest datagram until path MTU discovery (step 4).
-maxDatagram :: Int
-maxDatagram = 1200
+-- | The largest datagram we send on the path, its probes aside: 1200
+-- until a probe of a larger size is acknowledged (part 4e).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-14.2
+-- # All QUIC
+-- # packets that are not sent in a PMTU probe SHOULD be sized to fit
+-- # within the maximum datagram size to avoid the datagram being
+-- # fragmented or dropped [RFC8085].
+maxDatagram :: Conn -> Int
+maxDatagram c = pmSize (cPathMtu c)
 
 -- | AEAD expansion: the 16-octet tag of every QUIC suite.
 tagLength :: Int
@@ -2167,7 +2201,7 @@ send now = do
   modify (\c' -> c' { cRecovery = R.pacerRefill now (cRecovery c'), cBurstSent = 0 })
   c0 <- get
   let before = M.fromList [ (l, S.nextPacketNumber (spaceOf l c0)) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
-  (sent, keyActions) <- held (datagrams before [])
+  (sent, keyActions) <- held (datagrams before False [])
   modify (\c' -> let st = sendStop c' in c' { cSendStop = st, cPaceAt = paceAt now st c' })
   c <- get
   unless (null sent) $ emit (Transmit (cPath c) sent)
@@ -2178,15 +2212,18 @@ send now = do
     -- would, so one that cannot be built ends the probing and the sending
     -- (a client's first Handshake packet discards the Initial keys, and
     -- the probes owed there with them, as the datagram is built: none are
-    -- then left to count; found by 4d-ii's random seeds)
-    datagrams before acc = do
+    -- then left to count; found by 4d-ii's random seeds). After them a
+    -- path MTU probe, if one may go, looked for once a send; then what is
+    -- owed
+    datagrams before looked acc = do
       c <- get
       let probing = cProbes c > 0
-      d <- datagram now before (if probing then cProbeSpaces c else [])
-      when probing $ modify (\c' -> c' { cProbes = if isJust d then max 0 (cProbes c' - 1) else 0 })
-      case d of
-        Nothing -> pure (reverse acc)
-        Just dg -> datagrams before (dg : acc)
+      if not probing && not looked then mtuProbe now >>= datagrams before True . maybe acc (: acc) else do
+        d <- datagram now before (if probing then cProbeSpaces c else [])
+        when probing $ modify (\c' -> c' { cProbes = if isJust d then max 0 (cProbes c' - 1) else 0 })
+        case d of
+          Nothing -> pure (reverse acc)
+          Just dg -> datagrams before looked (dg : acc)
 
 -- | What a server may still send to an unvalidated address.
 --
@@ -2205,18 +2242,19 @@ allowance c
 -- | NewReno at the datagram size, with a test's initial window if it
 -- sets one ('csInitialWindow').
 congestionFor :: ConnSettings -> CC.Congestion
-congestionFor st = maybe id (\w cc -> cc { CC.ccWindow = w }) (csInitialWindow st) (CC.newReno maxDatagram)
+congestionFor st = maybe id (\w cc -> cc { CC.ccWindow = w }) (csInitialWindow st) (CC.newReno minDatagram)
 
 -- | The bytes in flight across the spaces.
 inFlightAll :: Conn -> Int
 inFlightAll c = sum [ S.bytesInFlight (spaceOf l c) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
 
--- | Whether the congestion window admits an ack-eliciting datagram: a
--- whole datagram fits (quinn's rule, with the RFC's equality admitted;
--- decided by the user, docs/quic-design.md, "Plan: part 4c", C7 and
--- C11). Only ack-eliciting content is held: a client's ACK-only Initial
--- is padded and so in flight, and may take the bytes in flight past the
--- window by its padding.
+-- | Whether the congestion window admits an ack-eliciting datagram of
+-- the size given, 'maxDatagram' or a path MTU probe's: a whole datagram
+-- fits (quinn's rule, with the RFC's equality admitted; decided by the
+-- user, docs/quic-design.md, "Plan: part 4c", C7 and C11). Only
+-- ack-eliciting content is held: a client's ACK-only Initial is padded
+-- and so in flight, and may take the bytes in flight past the window by
+-- its padding.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-7
 -- # An endpoint MUST NOT send a packet if it would cause bytes_in_flight
@@ -2226,8 +2264,8 @@ inFlightAll c = sum [ S.bytesInFlight (spaceOf l c) | l <- [InitialSpace, Handsh
 --
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-7.5
 -- # Probe packets MUST NOT be blocked by the congestion controller.
-windowRoom :: Conn -> Bool
-windowRoom c = inFlightAll c + maxDatagram <= CC.ccWindow (R.congestion (cRecovery c))
+windowRoom :: Int -> Conn -> Bool
+windowRoom size c = inFlightAll c + size <= CC.ccWindow (R.congestion (cRecovery c))
 
 -- | Why a send stopped, once it has: something ack-eliciting still owed
 -- and held by the amplification allowance (judged first: the budget is
@@ -2237,9 +2275,9 @@ windowRoom c = inFlightAll c + maxDatagram <= CC.ccWindow (R.congestion (cRecove
 sendStop :: Conn -> SendStop
 sendStop c
   | not owes = Drained
-  | allowance c < maxDatagram = Allowance
-  | not (windowRoom c) = Window
-  | not (paceRoom c) = if pacing c then Pacer else Burst
+  | allowance c < maxDatagram c = Allowance
+  | not (windowRoom (maxDatagram c) c) = Window
+  | not (paceRoom (maxDatagram c) c) = if pacing c then Pacer else Burst
   | not (recordRoom c) = Records
   | otherwise = Drained
   where
@@ -2284,16 +2322,16 @@ pacing c = R.pacingOn (csPacing (cSettings c)) (cRecovery c)
 -- # Senders SHOULD limit bursts to the initial congestion window; see
 -- # Section 7.2.
 burstLimit :: Conn -> Int
-burstLimit c = max (CC.initialWindow maxDatagram) (CC.ccWindow (congestionFor (cSettings c)))
+burstLimit c = max (CC.initialWindow (maxDatagram c)) (CC.ccWindow (congestionFor (cSettings c)))
 
 -- | Whether the pacer, or with pacing off the burst limit, lets another
 -- ack-eliciting datagram go: a whole datagram's tokens (a smaller
 -- datagram waits for them too: a choice, as quinn's whole segment), or
--- room in this send's burst.
-paceRoom :: Conn -> Bool
-paceRoom c
-  | pacing c = R.pacerTokens (cRecovery c) >= maxDatagram
-  | otherwise = cBurstSent c + maxDatagram <= burstLimit c
+-- room in this send's burst. The size is as 'windowRoom' has it.
+paceRoom :: Int -> Conn -> Bool
+paceRoom size c
+  | pacing c = R.pacerTokens (cRecovery c) >= size
+  | otherwise = cBurstSent c + size <= burstLimit c
 
 -- | When a send held by the pacer or the burst limit is to go on: the
 -- bucket holding a burst or the window's room if less (at least a
@@ -2302,7 +2340,7 @@ paceRoom c
 -- connection does not wake (G4).
 paceAt :: Time -> SendStop -> Conn -> Maybe Time
 paceAt now st c = case st of
-  Pacer -> Just (R.pacerReadyAt now (max maxDatagram (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
+  Pacer -> Just (R.pacerReadyAt now (max (maxDatagram c) (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
   Burst -> Just (addDuration now R.granularity)
   _ -> Nothing
 
@@ -2320,15 +2358,15 @@ ackDue now c lvl = case S.ackOwed (csAckDelay (cSettings c)) (spaceOf lvl c) of
 datagram :: Time -> M.Map Level Word64 -> [Level] -> S (Maybe OutDatagram)
 datagram now before probe = do
   c <- get
-  let budget = min maxDatagram (allowance c)
+  let budget = min (maxDatagram c) (allowance c)
       -- an ack-eliciting Initial must be padded to 1200; if the
       -- allowance cannot take that, only an ACK goes in an Initial
       -- (the survey of step 2, Q1; review C5)
-      initialCrypto = budget >= maxDatagram
+      initialCrypto = budget >= minDatagram
       -- the window admits ack-eliciting content or not, once a
       -- datagram, its coalesced packets sharing the admission; a probe
       -- datagram is not held (docs/quic-design.md, "Plan: part 4c")
-      elicitOk = not (null probe) || (windowRoom c && paceRoom c && recordRoom c)
+      elicitOk = not (null probe) || (windowRoom (maxDatagram c) c && paceRoom (maxDatagram c) c && recordRoom c)
   packets <- fill elicitOk budget initialCrypto [InitialSpace, HandshakeSpace, ApplicationSpace]
   if null packets then pure Nothing else do
     let built = pad (cRole c) packets
@@ -2340,25 +2378,7 @@ datagram now before probe = do
     let lastB = last built
         padded = builtSize lastB /= builtSize (last packets)
     when padded $ modify (\c' -> setSpace (bLevel lastB) (S.packetPadded (bNumber lastB) (builtSize lastB) (spaceOf (bLevel lastB) c')) c')
-    -- an ack-eliciting datagram spends the pacer's tokens and counts in
-    -- the burst; a probe's and one of ACKs alone do neither (decided)
-    --
-    -- = https://www.rfc-editor.org/rfc/rfc9002#section-7.7
-    -- # To avoid delaying their delivery to the peer, packets
-    -- # containing only ACK frames SHOULD therefore not be paced.
-    when (null probe && any bEliciting built) $ modify $ \c' ->
-      c' { cRecovery = if pacing c' then R.pacerSpend (datagramSize dg) (cRecovery c') else cRecovery c'
-         , cBurstSent = cBurstSent c' + datagramSize dg }
-    forM_ built $ \b -> modify $ \c' ->
-      let inFlight = bEliciting b || (padded && bNumber b == bNumber lastB && bLevel b == bLevel lastB)
-      in c' { cRecovery = R.onPacketSent (recoveryContext c') now (bLevel b) (bEliciting b) inFlight (cSpaces c') (cRecovery c') }
-    -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
-    -- # An endpoint also restarts its
-    -- # idle timer when sending an ack-eliciting packet if no other ack-
-    -- # eliciting packets have been sent since last receiving and processing
-    -- # a packet.
-    when (any bEliciting built && not (cElicitingSent c)) $
-      modify (\c' -> c' { cIdleFrom = now, cElicitingSent = True })
+    accounted now (null probe) [ (b, bEliciting b || (padded && bNumber b == bNumber lastB && bLevel b == bLevel lastB)) | b <- built ] dg
     -- = https://www.rfc-editor.org/rfc/rfc9001#section-4.9.1
     -- # Thus, a client MUST discard Initial keys when it first sends a
     -- # Handshake packet and a server MUST discard Initial keys when it first
@@ -2376,6 +2396,81 @@ datagram now before probe = do
       case p of
         Nothing -> fill ok room initialCrypto rest
         Just b -> (b :) <$> fill ok (room - builtSize b) initialCrypto rest
+
+-- | A datagram built is accounted for: its octets toward the pacer and
+-- the burst limit, unless it is a PTO's probe; each of its packets, with
+-- whether it is in flight, to loss recovery (RFC 9002 A.5); the idle
+-- timer.
+accounted :: Time -> Bool -> [(Built, Bool)] -> OutDatagram -> S ()
+accounted now paced built dg = do
+  -- an ack-eliciting datagram spends the pacer's tokens and counts in
+  -- the burst; a PTO's probe's and one of ACKs alone do neither (decided)
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9002#section-7.7
+  -- # To avoid delaying their delivery to the peer, packets
+  -- # containing only ACK frames SHOULD therefore not be paced.
+  when (paced && eliciting) $ modify $ \c' ->
+    c' { cRecovery = if pacing c' then R.pacerSpend (datagramSize dg) (cRecovery c') else cRecovery c'
+       , cBurstSent = cBurstSent c' + datagramSize dg }
+  forM_ built $ \(b, inFlight) -> modify $ \c' ->
+    c' { cRecovery = R.onPacketSent (recoveryContext c') now (bLevel b) (bEliciting b) inFlight (cSpaces c') (cRecovery c') }
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
+  -- # An endpoint also restarts its
+  -- # idle timer when sending an ack-eliciting packet if no other ack-
+  -- # eliciting packets have been sent since last receiving and processing
+  -- # a packet.
+  c <- get
+  when (eliciting && not (cElicitingSent c)) $
+    modify (\c' -> c' { cIdleFrom = now, cElicitingSent = True })
+  where eliciting = any (bEliciting . fst) built
+
+-- | A path MTU probe, if one may go (docs/quic-design.md, "Plan: part
+-- 4e", P3): the handshake is confirmed (the search's sizes are none
+-- before), 'csMtuProbeAfter' application packet numbers are used, no
+-- probe is in flight, no PTO has expired since the last ACK, and the
+-- window, the pacer or the burst limit, and the count backstop admit its
+-- own size. One held back is not owed: it waits for a later send, and no
+-- timer.
+--
+-- A datagram of one 1-RTT packet, a PING and then PADDING to the size:
+-- no ACK, which would be lost with it.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-14.4
+-- # Endpoints could limit the content of PMTU probes to PING and PADDING
+-- # frames, since packets that are larger than the current maximum
+-- # datagram size are more likely to be dropped by the network.
+mtuProbe :: Time -> S (Maybe OutDatagram)
+mtuProbe now = do
+  c <- get
+  case PM.nextProbe (cPathMtu c) of
+    Just size | S.nextPacketNumber (spaceOf ApplicationSpace c) >= csMtuProbeAfter (cSettings c)
+              , R.ptoCount (cRecovery c) == 0
+              , windowRoom size c, paceRoom size c, recordRoom c -> do
+      -- refused by the confidentiality limit, nothing: what is owed
+      -- closes the connection ('packet')
+      (allowed, _) <- confidentiality now
+      if allowed then sized size else pure Nothing
+    _ -> pure Nothing
+  where
+    sized size = do
+      c <- get
+      let (skipping, sp) = dueSkipped now ApplicationSpace c
+          (pn, pnLen) = numbered sp
+      case K.writeKey ApplicationSpace (cKeys c) of
+        Nothing -> pure Nothing
+        Just (key, phase) -> do
+          let header = packetHeader c ApplicationSpace phase pnLen pn
+              ping = encodeFrame F.Ping
+              room = size - B.length (header 0) - tagLength
+              b = Built ApplicationSpace key pn pnLen header (ping <> B.replicate (room - B.length ping) 0) True
+              dg = OutDatagram [finish b]
+          modify $ \c' -> setSpace ApplicationSpace
+            (S.packetSentCarrying now True (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c'
+              { cKeys = K.sealed (cKeys c'), cAckOnlyRun = 0
+              , cPathMtu = PM.probeSent pn size (cPathMtu c'), cSent = cSent c' + size }
+          when skipping $ modify drawSkip
+          accounted now True [(b, True)] dg
+          pure (Just dg)
 
 -- | A probe's content (RFC 9002 Section 6.2.4): what is owed that is
 -- ack-eliciting, new data first; else the records of the oldest packet
@@ -2402,7 +2497,7 @@ owesEliciting lvl c =
   maybe False St.sendWants (M.lookup lvl (cCrypto c))
     || (lvl == ApplicationSpace
           && (cSendDone c || not (null (cPing c)) || not (null (controlFrames c))
-                || let (_, ranges, _) = streamFrames maxDatagram c in not (null ranges)))
+                || let (_, ranges, _) = streamFrames (maxDatagram c) c in not (null ranges)))
 
 -- | A packet being built: its payload can still grow by padding.
 data Built = Built
@@ -2448,7 +2543,7 @@ pad role bs
   where
     initials = filter (\b -> bLevel b == InitialSpace) bs
     needs = not (null initials) && (role == Client || any bEliciting initials)
-    short = maxDatagram - sum (map builtSize bs)
+    short = minDatagram - sum (map builtSize bs)
 
 -- | One packet at a level, within the room, if the level has keys and
 -- something is owed: an ACK, CRYPTO, a server's HANDSHAKE_DONE; or, for
@@ -2462,9 +2557,7 @@ packet now lvl room cryptoAllowed probing elicitOk = do
   -- review of 4a-ii, E1: skipped on a look that builds nothing, a
   -- number was stamped too early and could outlive its lifetime before
   -- the packet after it was sent); the next is drawn then
-  let sp0 = spaceOf lvl c
-      skipping = lvl == ApplicationSpace && S.skipDue sp0
-      sp = if skipping then S.skipNumber now sp0 else sp0
+  let (skipping, sp) = dueSkipped now lvl c
   case K.writeKey lvl (cKeys c) of
     Nothing -> pure Nothing
     Just (key, phase)
@@ -2790,6 +2883,14 @@ confidentiality now = do
     _ | sealed >= closeAt -> pure (False, False)
       | otherwise -> pure (True, sealed >= startAt && cState c == Confirmed && isNothing (cPhaseAcked c))
 
+-- | A level's space with the number due to be skipped skipped, and
+-- whether one was.
+dueSkipped :: Time -> Level -> Conn -> (Bool, Space)
+dueSkipped now lvl c =
+  let sp = spaceOf lvl c
+      skipping = lvl == ApplicationSpace && S.skipDue sp
+  in (skipping, if skipping then S.skipNumber now sp else sp)
+
 -- | The next packet's number, and its encoded length from the largest
 -- acknowledged (RFC 9000 Section 17.1).
 numbered :: Space -> (Word64, Int)
@@ -2836,7 +2937,8 @@ cryptoFrames :: Int -> St.Send -> (ByteString, [S.Carried], St.Send)
 cryptoFrames room0 s0 = go room0 s0 [] []
   where
     -- the frame's own octets: the type, the offset, the length (at most
-    -- two octets, since a datagram is at most 1200)
+    -- two octets: every datagram is far below 16384, the largest a path
+    -- MTU probe tries being 1472, 'PM.probeSizes')
     overhead = 1 + 8 + 2
     go room s out carried = case next (room - overhead) s of
       Just (off, pieces, s') | not (null pieces) ->
@@ -2897,6 +2999,10 @@ connConfirmedAt = cConfirmedAt
 -- | Why the last send stopped (the application-limited verdict).
 connSendStop :: Conn -> SendStop
 connSendStop = cSendStop
+
+-- | The datagrams the path carries, and the search for larger (4e).
+connPathMtu :: Conn -> PathMtu
+connPathMtu = cPathMtu
 
 connAllowance :: Conn -> Int
 connAllowance = allowance

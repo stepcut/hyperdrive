@@ -31,6 +31,7 @@ module Hyperdrive.QUIC.Recovery
   , Fired(..)
   , onDatagramReceived
   , onSpaceDiscarded
+  , onMtu
     -- * What the connection and the tests read
   , latestRtt
   , smoothedRtt
@@ -377,6 +378,10 @@ onSpaceDiscarded ctx now k sps r =
 ------------------------------------------------------------------------
 -- Congestion (B.5 to B.8, part 4c)
 
+-- | The maximum datagram size changed ('CC.onMtu').
+onMtu :: Int -> Recovery -> Recovery
+onMtu mds r = r { rCongestion = CC.onMtu mds (rCongestion r) }
+
 -- | The bytes in flight across the spaces.
 inFlight :: Spaces -> Int
 inFlight sps = sum [ S.bytesInFlight (S.spaceIn k sps) | k <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
@@ -384,14 +389,21 @@ inFlight sps = sum [ S.bytesInFlight (S.spaceIn k sps) | k <- [InitialSpace, Han
 -- | B.8's OnPacketsLost, the bytes in flight left to the spaces: a
 -- congestion event at the newest lost packet in flight; then, in the
 -- application space, persistent congestion, which collapses the window
--- and restarts the RTT estimate.
+-- and restarts the RTT estimate. A path MTU probe's loss is no
+-- congestion event (part 4e).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-14.4
+-- # Loss of
+-- # a QUIC packet that is carried in a PMTU probe is therefore not a
+-- # reliable indication of congestion and SHOULD NOT trigger a congestion
+-- # control reaction; see Item 7 in Section 3 of [DPLPMTUD].
 --
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-7.3.2
 -- # A sender that is already in a recovery period stays in it and does
 -- # not reenter it.
 onLost :: Context -> Time -> SpaceKind -> [SentPacket] -> Recovery -> Recovery
 onLost ctx now k lost r =
-  let cc1 = case [ sentAt p | p <- lost, sentInFlight p ] of
+  let cc1 = case [ sentAt p | p <- lost, sentInFlight p, not (S.isMtuProbe p) ] of
         [] -> rCongestion r
         ts -> CC.onCongestionEvent now (maximum ts) (rCongestion r)
   in if k == ApplicationSpace && persistent ctx lost r
@@ -403,7 +415,9 @@ onLost ctx now k lost r =
 -- (any gap breaks it: quinn's rule, conservative); in a run, the
 -- ack-eliciting packets sent after both the first RTT sample and
 -- confirmation; the first and last of them sent more than the
--- persistent congestion duration apart.
+-- persistent congestion duration apart. A path MTU probe is neither the
+-- first nor the last, but does not break the run: it was not
+-- acknowledged either (part 4e, quinn's rule).
 --
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-7.6.2
 -- # A sender establishes persistent congestion after the receipt of an
@@ -439,7 +453,7 @@ persistent ctx lost r = case (rFirst r, ctxConfirmed ctx) of
   _ -> False
   where
     Duration period = times persistentThreshold (ptoPeriod (ctxMaxAckDelay ctx) r)
-    spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, sentAt p > first, sentAt p > conf ] of
+    spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
       ts@(_ : _ : _) -> let Time a = minimum ts; Time b = maximum ts in toInteger b - toInteger a > toInteger period
       _ -> False
     runs [] = []

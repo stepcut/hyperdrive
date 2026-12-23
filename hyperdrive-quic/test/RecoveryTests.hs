@@ -89,6 +89,8 @@ data Event
   | Arrive Int                          -- ^ a datagram of this size: three times as much allowance
   | Skip                                -- ^ the next 1-RTT packet number skipped (4a-ii)
   | RetryIn                             -- ^ a client's Retry: A.4 again, with its round trip (4a-ii)
+  | SendProbe Int                       -- ^ a path MTU probe of this size (4e)
+  | MtuTo Int                           -- ^ the path's datagram size changes (4e)
   | StopAt SendStop                     -- ^ why the connection's last send stopped: the application-limited verdict (4c)
   deriving (Show)
 
@@ -155,7 +157,13 @@ apply w ev = case ev of
         w1 = w { wSpaces = S.withSpace k sp2 (wSpaces w)
                , wAllowance = if wServer w && not (wValidated w) then wAllowance w - size else wAllowance w }
     in Right w1 { wRec = R.onPacketSent (ctx w1) (now' w1) k el inFlight (wSpaces w1) (wRec w1)
-                , wModel = M.onPacketSent (env w1) (toInteger (wNow w1)) (toInteger pn) (toSpace k) el inFlight (toInteger size) (wModel w1) }
+                , wModel = M.onPacketSent False (env w1) (toInteger (wNow w1)) (toInteger pn) (toSpace k) el inFlight (toInteger size) (wModel w1) }
+  SendProbe size ->
+    let sp = S.spaceIn ApplicationSpace (wSpaces w)
+        w1 = w { wSpaces = S.withSpace ApplicationSpace (S.packetSentCarrying (now' w) True Nothing size [CarriedMtuProbe size] sp) (wSpaces w) }
+    in Right w1 { wRec = R.onPacketSent (ctx w1) (now' w1) ApplicationSpace True True (wSpaces w1) (wRec w1)
+                , wModel = M.onPacketSent True (env w1) (toInteger (wNow w1)) (toInteger (S.nextPacketNumber sp)) M.ApplicationData True True (toInteger size) (wModel w1) }
+  MtuTo size -> Right w { wRec = R.onMtu size (wRec w), wModel = M.onMtuChanged (toInteger size) (wModel w) }
   AckOf k pns delay ->
     let w1 = w { wHsAcked = wHsAcked w || k == HandshakeSpace }
         ranges = rangesOf pns
@@ -165,7 +173,7 @@ apply w ev = case ev of
          Left e -> Left ("our ACK failed: " ++ show e)
          Right (ao, sps, r) ->
            let (lost, m) = M.onAckReceived (env w1) (toInteger (wNow w1)) (toSpace k) (toInteger largest)
-                             [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] (toInteger delay) (limitedFor (wStop w1)) (wModel w1)
+                             [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] (toInteger delay) (limitedFor (M.max_datagram_size (wModel w1)) (wStop w1)) (wModel w1)
                ourLost = sort (map (toInteger . sentNumber) (R.aoLost ao))
            in if ourLost /= sort lost then Left ("lost on the ACK: ours " ++ show ourLost ++ ", the model's " ++ show lost)
               else Right w1 { wSpaces = sps, wRec = r, wModel = m }
@@ -227,6 +235,9 @@ eventLabels w w' ev =
   ++ [ "a congestion event" | M.congestion_recovery_start_time (wModel w') /= M.congestion_recovery_start_time (wModel w)
                             , isJust (M.congestion_recovery_start_time (wModel w')) ]
   ++ [ "persistent congestion" | M.persistents (wModel w') > M.persistents (wModel w) ]
+  ++ [ "a lost path MTU probe" | not (null lostProbes) ]
+  ++ [ "a path MTU probe lost alone" | not (null lostProbes), length lostNow == length lostProbes ]
+  ++ [ "a new datagram size raised the window" | MtuTo _ <- [ev], grew ]
   ++ [ "an application-limited ACK" | AckOf {} <- [ev], wStop w `elem` [Drained, Allowance] ]
   where
     -- the octets the ACK newly acknowledged, so what else left flight was lost
@@ -234,6 +245,18 @@ eventLabels w w' ev =
       AckOf k pns _ -> sum [ toInteger (sentSize p) | p <- S.sentUpTo (maximum pns) (S.spaceIn k (wSpaces w))
                                                      , sentNumber p `elem` pns, sentInFlight p ]
       _ -> 0
+    -- what left the model's records and was not acknowledged
+    lostNow = [ p | (s, ps) <- Map.toList (M.sent_packets (wModel w)), dropped s, p <- Map.elems ps, M.in_flight p
+                  , Map.notMember (M.packet_number p) (Map.findWithDefault Map.empty s (M.sent_packets (wModel w')))
+                  , not (ackedNow s (M.packet_number p)) ]
+    dropped s = case ev of
+      DropSpace k -> s /= toSpace k
+      RetryIn -> False
+      _ -> True
+    ackedNow s pn = case ev of
+      AckOf k pns _ -> s == toSpace k && pn `elem` map toInteger pns
+      _ -> False
+    lostProbes = filter M.is_mtu_probe lostNow
     grew = M.congestion_window (wModel w') > M.congestion_window (wModel w)
     isFire = case ev of
       Fire -> True
@@ -276,6 +299,8 @@ genEvent w = frequency $
   ++ [ (1, pure HandshakeKeys) | not (wHsKeys w) ]
   ++ [ (2, Arrive <$> elements [50, 400, 1200]) ]
   ++ [ (1, pure Skip) | ApplicationSpace `elem` open ]
+  ++ [ (1, SendProbe <$> elements [1252, 1472]) | ApplicationSpace `elem` open ]
+  ++ [ (1, MtuTo <$> elements [1200, 1252, 1472]) ]
   -- as a client takes one: before anything of the server's, once
   ++ [ (4, pure RetryIn) | not (wServer w), not (wRetried w), not (wHsKeys w), null (wDiscarded w)
                        , all (\k -> S.largestAcked (S.spaceIn k (wSpaces w)) == Nothing) kinds
@@ -312,12 +337,13 @@ genWorld = do
              , wRec = R.newRecovery (Duration initial) (CC.newReno mds), wModel = M.initialize (toInteger initial) (toInteger mds) }
 
 -- | The core's application-limited predicate for the model, on the stop
--- reason and the model's own bytes in flight, window and ssthresh.
-limitedFor :: SendStop -> Integer -> Integer -> Maybe Integer -> Bool
-limitedFor st b w ss = R.applicationLimited st (fromInteger b)
-  (CC.NewReno { CC.ccWindow = fromInteger w, CC.ccSsthresh = fromInteger <$> ss, CC.ccRecoveryFrom = Nothing, CC.ccMds = mds, CC.ccPending = 0 })
+-- reason and the model's own bytes in flight, window, ssthresh and
+-- datagram size.
+limitedFor :: Integer -> SendStop -> Integer -> Integer -> Maybe Integer -> Bool
+limitedFor size st b w ss = R.applicationLimited st (fromInteger b)
+  (CC.NewReno { CC.ccWindow = fromInteger w, CC.ccSsthresh = fromInteger <$> ss, CC.ccRecoveryFrom = Nothing, CC.ccMds = fromInteger size, CC.ccPending = 0 })
 
--- | The datagram size the window is reckoned in.
+-- | The datagram size the window is reckoned in at first.
 mds :: Int
 mds = 1200
 
@@ -342,7 +368,8 @@ prop_model = checkCoverage $ forAllBlind genWorld $ \w0 -> forAll (choose (1, 12
       [ (20, "lost on an ACK"), (10, "lost on the timer"), (20, "a PTO probe"), (5, "an anti-deadlock probe")
       , (5, "a server held by the limit"), (20, "a second RTT sample"), (5, "a Retry"), (5, "a loss across a skip")
       , (20, "the window grew in slow start"), (2, "the window grew in congestion avoidance"), (10, "a congestion event")
-      , (1, "persistent congestion"), (10, "an application-limited ACK") ]
+      , (1, "persistent congestion"), (5, "a lost path MTU probe"), (2, "a path MTU probe lost alone")
+      , (1, "a new datagram size raised the window"), (10, "an application-limited ACK") ]
 
 ------------------------------------------------------------------------
 -- The connection

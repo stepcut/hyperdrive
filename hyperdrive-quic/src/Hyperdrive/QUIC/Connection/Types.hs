@@ -100,6 +100,12 @@ data ConnSettings = ConnSettings
                                                 --   ChaCha20-Poly1305's, for every suite; one more closes
   , csSkipPacketNumbers :: !Bool                -- ^ for tests only: False skips no packet number, whatever the
                                                 --   entropy (step 4, part 4a-ii)
+  , csMaxDatagram :: !Int                       -- ^ the largest datagram we send, once path MTU probes find that the
+                                                --   path carries it (4e); 1200 sends none, and none is above Ethernet's
+                                                --   1472, whatever this is. A shell that sets more than 1200 must set
+                                                --   the don't-fragment bit: see 'defaultConnSettings'
+  , csMtuProbeAfter :: !Word64                  -- ^ for tests only: the application packet number from which path MTU
+                                                --   probes go (4e: 30, so a short connection sends none)
   } deriving (Eq, Show)
 
 -- | Q9's and Q13's values where the core has them, a server's. The
@@ -120,6 +126,11 @@ data ConnSettings = ConnSettings
 -- The RFC's defaults for these are 0, which lets the client open no
 -- stream and send nothing. @max_ack_delay@ 25 ms and
 -- @ack_delay_exponent@ 3 are the RFC's defaults and are not sent.
+--
+-- 'csMaxDatagram' is 1200 until a driver sets the don't-fragment bit
+-- (step 6; then 1472): without the bit a path MTU probe can be
+-- fragmented, put together and acknowledged (RFC 9000 Section 14: "UDP
+-- datagrams MUST NOT be fragmented at the IP layer").
 defaultConnSettings :: ConnSettings
 defaultConnSettings = ConnSettings
   { csAlpn = [B.pack [0x68, 0x71, 0x2d, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x6f, 0x70]]   -- "hq-interop"
@@ -142,7 +153,9 @@ defaultConnSettings = ConnSettings
   , csHandshakeTimeout = Just (milliseconds 10000)
   , csConfidentialityLimit = 2 ^ (23 :: Int)
   , csIntegrityLimit = 2 ^ (36 :: Int)
-  , csSkipPacketNumbers = True }
+  , csSkipPacketNumbers = True
+  , csMaxDatagram = 1200
+  , csMtuProbeAfter = 30 }
 
 -- | A server connection, from the endpoint's acceptance.
 data NewConn = NewConn

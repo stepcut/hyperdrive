@@ -335,7 +335,9 @@ settingsDefaults = defaultConnSettings === ConnSettings
   , csHandshakeTimeout = Just (milliseconds 10000)                           -- T4, part 5
   , csConfidentialityLimit = 8388608                                         -- 2^23: RFC 9001 Section 6.6, AES-GCM
   , csIntegrityLimit = 68719476736                                           -- 2^36: ChaCha20-Poly1305
-  , csSkipPacketNumbers = True }                                             -- step 4, part 4a-ii
+  , csSkipPacketNumbers = True                                               -- step 4, part 4a-ii
+  , csMaxDatagram = 1200                                                     -- 4e: until step 6 sets the don't-fragment bit
+  , csMtuProbeAfter = 30 }                                                   -- 4e, P3
 
 ourParameters :: Property
 ourParameters =

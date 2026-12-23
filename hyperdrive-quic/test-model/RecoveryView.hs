@@ -39,6 +39,7 @@ data View = View
   , vSsthresh :: Maybe Integer
   , vRecovery :: Maybe Integer                          -- ^ congestion_recovery_start_time
   , vPending  :: Integer                                -- ^ congestion avoidance's remainder
+  , vDatagram :: Integer                                -- ^ max_datagram_size (part 4e)
   } deriving (Eq, Show)
 
 kinds :: [SpaceKind]
@@ -71,7 +72,8 @@ ourView discarded sps r = View
   , vOutstanding = [ [ toInteger (S.sentNumber p) | p <- S.sentUpTo maxBound (S.spaceIn k sps), S.sentInFlight p ]
                    | k <- kinds, k `notElem` discarded ]
   , vWindow = toInteger (CC.ccWindow cc), vSsthresh = toInteger <$> CC.ccSsthresh cc
-  , vRecovery = time <$> CC.ccRecoveryFrom cc, vPending = toInteger (CC.ccPending cc) }
+  , vRecovery = time <$> CC.ccRecoveryFrom cc, vPending = toInteger (CC.ccPending cc)
+  , vDatagram = toInteger (CC.ccMds cc) }
   where
     cc = R.congestion r
     modeName m = case m of
@@ -107,7 +109,8 @@ modelView discarded m = View
   , vOutstanding = [ [ M.packet_number p | p <- Map.elems (Map.findWithDefault Map.empty (toSpace k) (M.sent_packets m)), M.in_flight p ]
                    | k <- kinds, k `notElem` discarded ]
   , vWindow = M.congestion_window m, vSsthresh = M.ssthresh m
-  , vRecovery = M.congestion_recovery_start_time m, vPending = M.pending m }
+  , vRecovery = M.congestion_recovery_start_time m, vPending = M.pending m
+  , vDatagram = M.max_datagram_size m }
   where
     at' mp k = Map.findWithDefault Nothing (toSpace k) mp
     modeName md = case md of

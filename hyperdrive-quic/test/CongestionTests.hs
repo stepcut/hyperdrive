@@ -27,6 +27,7 @@ congestionTests = testGroup "congestion control (step 4, part 4c-i)"
     , testProperty "halvings to the minimum, 12,000 to 6,000 to 3,000 to 2,400, and no lower" (once halvings)
     , testProperty "application-limited: no growth" (once limitedNoGrowth)
     , testProperty "persistent congestion: the minimum window, no recovery period, no remainder" (once persistentCollapse)
+    , testProperty "a new datagram size: the window at least its minimum, otherwise as it was (part 4e)" (once newDatagramSize)
     , testProperty "the application-limited verdict's branches (Chromium's rule; Section 7.8)" (once verdict)
     ]
   , testGroup "persistent congestion (Section 7.6)"
@@ -37,6 +38,7 @@ congestionTests = testGroup "congestion control (step 4, part 4c-i)"
     , testProperty "only packets sent after confirmation count; none before it" (once afterConfirmation)
     , testProperty "the application space only" (once appSpaceOnly)
     , testProperty "only ack-eliciting packets are its ends" (once elicitingEnds)
+    , testProperty "a path MTU probe is neither of its ends, and does not break the run (part 4e)" (once mtuProbeInRun)
     , testProperty "after it, the next sample is a first: min_rtt, smoothed_rtt and rttvar from it (s2n-quic's restart)" (once restartSample)
     ]
   , testGroup "the pacer (step 4, part 4c-ii)"
@@ -117,6 +119,19 @@ persistentCollapse =
   in conjoin [ counterexample "a remainder before" (ccPending c0 > 0)
              , (ccWindow c1, ccRecoveryFrom c1, ccPending c1) === (2400, Nothing, 0) ]
 
+-- | RFC 9002 Section 7.2's minimum follows the size; the window is not
+-- raised to the new initial one, and growth is by the new size.
+newDatagramSize :: Property
+newDatagramSize =
+  let small = (CC.newReno mds) { ccWindow = 2400, ccSsthresh = Just 2400, ccPending = 5 }
+      grown = CC.onMtu 1472 small
+      c1 = CC.onCongestionEvent (at 10) (at 0) (CC.newReno mds)
+  in conjoin
+       [ counterexample "raised to the minimum" (grown === small { ccMds = 1472, ccWindow = 2944 })
+       , counterexample "the initial window left" (ccWindow (CC.onMtu 1472 (CC.newReno mds)) === 12000)
+       , counterexample "a recovery period kept" (CC.onMtu 1472 c1 === c1 { ccMds = 1472 })
+       , counterexample "the next minimum" (ccWindow (CC.onPersistentCongestion grown) === 2944) ]
+
 verdict :: Property
 verdict =
   let ss = CC.newReno mds                                         -- slow start, window 12,000
@@ -146,6 +161,7 @@ data Case = Case
   , cSends     :: [(Word64, Bool)]   -- ^ ns after t0, ack-eliciting
   , cLast      :: Word64             -- ^ ns after t0
   , cAlso      :: [Word64]           -- ^ acknowledged with the last
+  , cMtuProbes :: [Word64]           -- ^ the path MTU probes among them, by number
   }
 
 t0 :: Word64
@@ -165,7 +181,9 @@ run c =
       ctx = ctxFor (cConfirmed c)
       life = Duration 3600000000000
       send (sps, r) (t, el) =
-        let sp' = S.packetSentCarrying (Time (t0 + t)) el Nothing mds [] (S.spaceIn k sps)
+        let sp = S.spaceIn k sps
+            carried = [ S.CarriedMtuProbe mds | S.nextPacketNumber sp `elem` cMtuProbes c ]
+            sp' = S.packetSentCarrying (Time (t0 + t)) el Nothing mds carried sp
             sps' = S.withSpace k sp' sps
         in (sps', R.onPacketSent ctx (Time (t0 + t)) k el el sps' r)
       start = send (S.newSpaces, R.newRecovery (milliseconds 333) (CC.newReno mds)) (0, True)
@@ -195,7 +213,7 @@ established r = isNothing (R.firstRttSample r) && ccWindow (R.congestion r) <= C
 -- | Section 7.6.3's: packets 1 to 6 at units 1 to 6, 7 at unit 8, the
 -- last at unit 12, all ack-eliciting, confirmed before.
 table :: Case
-table = Case ApplicationSpace (Just 0) 200 [ (ms (300 * u), True) | u <- [1 .. 6] ++ [8] ] (ms 3600) []
+table = Case ApplicationSpace (Just 0) 200 [ (ms (300 * u), True) | u <- [1 .. 6] ++ [8] ] (ms 3600) [] []
 
 example763 :: Property
 example763 =
@@ -240,6 +258,16 @@ elicitingEnds =
   let sends = [ (ms (300 * u), True) | u <- [1 .. 6] ] ++ [(ms 2400, False)]
       (r, _) = run table { cSends = sends }
   in counterexample "the last lost not ack-eliciting: 300 to 1800 ms" (not (established r))
+
+-- | Packets 1 to 7 are lost at 300 to 1800 and 2400 ms, over the
+-- duration from the first to the last only.
+mtuProbeInRun :: Property
+mtuProbeInRun =
+  let with ns = established (fst (run table { cMtuProbes = ns }))
+  in conjoin
+       [ counterexample "one between: established" (with [4])
+       , counterexample "the first: not" (not (with [1]))
+       , counterexample "the last: not" (not (with [7])) ]
 
 restartSample :: Property
 restartSample =

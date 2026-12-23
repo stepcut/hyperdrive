@@ -28,9 +28,10 @@ import Harness
 import LinkFaults (Tally(..))
 import LossyLinkTests (firstFailure, fixedSeeds, onLossyLink)
 import StreamCheck
-import Hyperdrive.QUIC.Connection (Conn, connCredit, connMentions, connRole)
+import Hyperdrive.QUIC.Connection (Conn, connCredit, connMentions, connPathMtu, connRole)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..))
+import Hyperdrive.QUIC.PathMtu (PathMtu(..))
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Time (milliseconds, since)
 import Hyperdrive.QUIC.TransportParameters (Role(..), TransportParameters(..))
@@ -247,11 +248,13 @@ bothOpen = ioProperty $ do
   sa <- appOf r TheServer
   ca <- appOf r TheClient
   ended <- allEnded r (map fst (bidi ++ cUni ++ sUni))
+  sizes <- mapM (fmap (pmSize . connPathMtu) . connOf (runLink r)) [TheServer, TheClient]
   linked <- linkOk (runLink r)
   pure $ conjoin
     [ counterexample "echoes" (wrongEchoes ca bidi === [])
     , counterexample "the client's unidirectional streams, at the server" (wrongEchoes sa cUni === [])
     , counterexample "the server's, at the client" (wrongEchoes ca sUni === [])
+    , counterexample "each path's MTU found, by a probe (step 4, part 4e-i)" (sizes === [1472, 1472])
     , ended, linked ]
 
 ------------------------------------------------------------------------

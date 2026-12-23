@@ -14,6 +14,7 @@ module Hyperdrive.QUIC.Congestion
   , onAcked
   , onCongestionEvent
   , onPersistentCongestion
+  , onMtu
     -- * Why a send stopped, and the application-limited verdict
   , SendStop(..)
   , applicationLimited
@@ -137,6 +138,18 @@ onCongestionEvent now sent c
 -- # [RFC5681].
 onPersistentCongestion :: Congestion -> Congestion
 onPersistentCongestion c = c { ccWindow = minimumWindow (ccMds c), ccRecoveryFrom = Nothing, ccPending = 0 }
+
+-- | The maximum datagram size changed: the window is at least the new
+-- minimum. It is not raised to the new initial window, which after the
+-- packets sent before a size is found it has nearly always left
+-- (docs/quic-design.md, "Plan: part 4e"); the initial window is read
+-- again, at the new size, for the burst limit and the pacer's floor.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9002#section-7.2
+-- # If the maximum datagram size changes during the connection, the
+-- # initial congestion window SHOULD be recalculated with the new size.
+onMtu :: Int -> Congestion -> Congestion
+onMtu mds c = c { ccMds = mds, ccWindow = max (ccWindow c) (minimumWindow mds) }
 
 -- | Why the last send stopped: nothing ack-eliciting owed that the
 -- limits allowed (flow control and a stream's limit included), the

@@ -109,12 +109,13 @@ import Foreign.ForeignPtr (mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (castPtr, plusPtr)
 import Hyperdrive.QUIC.Congestion (SendStop(..))
-import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connHeld, connKeys, connPeerId, connPeerParameters, connReceived, connSendStop, connSpace, connState, connValidated)
+import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connHeld, connKeys, connPathMtu, connPeerId, connPeerParameters, connReceived, connSendStop, connSpace, connState, connValidated)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error (TransportError)
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
 import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), decodePacketNumber, parseDatagram, shortHeader)
+import Hyperdrive.QUIC.PathMtu (PathMtu(..))
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Shell
@@ -225,9 +226,11 @@ limited su st = (maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)
 -- ms of the fake clock rather than 3 s (part 4 review G8); 78 ms once
 -- confirmed after the RTT samples, all 0 ns (step 4). No handshake
 -- deadline, as no idle timeout: 'flush' never meets one unless a test
--- asks for it (part 5 review C4).
+-- asks for it (part 5 review C4). Path MTU probes up to Ethernet's 1472
+-- (part 4e): the link fragments nothing, so it needs no don't-fragment
+-- bit.
 testSettings :: ConnSettings
-testSettings = defaultConnSettings { csInitialRtt = milliseconds 10, csHandshakeTimeout = Nothing }
+testSettings = defaultConnSettings { csInitialRtt = milliseconds 10, csHandshakeTimeout = Nothing, csMaxDatagram = 1472 }
 
 -- | The test settings with the parameters given, if any, and a
 -- max_idle_timeout. With none (the default), 'flush' never meets an
@@ -429,6 +432,16 @@ record l e (dgrams, outs) = do
             else do
               when closedBefore $ problem l (show e ++ " sent something other than its close after closing")
               readBack l e c d (gen /= before) seenCurrent discardAfterSend
+    -- none larger than the path carries but its probe, which is alone in
+    -- its datagram, nor any than the peer takes (part 4e)
+    let mtu = connPathMtu c
+        probe = case (pmOut mtu, pkts) of
+          (Just (pn, size), [p]) -> pkNumber p == Just pn && size == B.length d
+          _ -> False
+    when (B.length d > pmSize mtu && not probe) $
+      problem l (show e ++ " sent " ++ show (B.length d) ++ " octets on a path of " ++ show (pmSize mtu) ++ ", and no probe")
+    when (maybe False ((< fromIntegral (B.length d)) . tpMaxUdpPayloadSize) (connPeerParameters c)) $
+      problem l (show e ++ " sent " ++ show (B.length d) ++ " octets, past its peer's max_udp_payload_size")
     modifyIORef (lRecs l) (Rec e now n d pkts :)
     transmit l now e d
   -- only a change is kept, forced, so no entry holds its 'Conn' (Fable's

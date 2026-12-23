@@ -37,6 +37,7 @@ library
                     Hyperdrive.QUIC.Frame
                     Hyperdrive.QUIC.Keys
                     Hyperdrive.QUIC.Packet
+                    Hyperdrive.QUIC.PathMtu
                     Hyperdrive.QUIC.Recovery
                     Hyperdrive.QUIC.Congestion
                     Hyperdrive.QUIC.Space
@@ -76,6 +77,7 @@ test-suite hyperdrive-quic-tests
                     KeysTests
                     KeyUpdateTests
                     PacketTests
+                    PathMtuTests
                     RecoveryTests
                     SendScenario
                     SendTests

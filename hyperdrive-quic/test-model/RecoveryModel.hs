@@ -37,6 +37,11 @@
 --   and only a peer acknowledging what it cannot have received makes
 --   that time earlier than the packet's (Fable's review of 4a-ii, C2;
 --   met only beside the shells, part 4a-iii).
+-- * A path MTU probe (part 4e) is in flight, but its loss is no
+--   congestion event (RFC 9000 Section 14.4) and neither end of a
+--   persistent congestion period; lost, it does not break the period's
+--   run of numbers. 'onMtuChanged' is ours: Appendix B leaves open how
+--   max_datagram_size changes.
 module RecoveryModel
   ( Model(..)
   , SentP(..)
@@ -50,6 +55,7 @@ module RecoveryModel
   , onAckReceived
   , onLossDetectionTimeout
   , onPacketNumberSpaceDiscarded
+  , onMtuChanged
   , kGranularity
   , confirmed
   ) where
@@ -66,6 +72,7 @@ data SentP = SentP
   , in_flight     :: Bool
   , sent_bytes    :: Integer
   , time_sent     :: Integer
+  , is_mtu_probe  :: Bool
   } deriving (Eq, Show)
 
 data Mode = LossMode Space | PtoMode Space
@@ -143,10 +150,10 @@ kMinimumWindow mds = 2 * mds
 kPersistentCongestionThreshold :: Integer
 kPersistentCongestionThreshold = 3
 
--- | A.5.
-onPacketSent :: Env -> Integer -> Integer -> Space -> Bool -> Bool -> Integer -> Model -> Model
-onPacketSent env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0 =
-  let p = SentP packet_number' ack_eliciting' in_flight' sent_bytes' now
+-- | A.5; first, whether the packet is a path MTU probe.
+onPacketSent :: Bool -> Env -> Integer -> Integer -> Space -> Bool -> Bool -> Integer -> Model -> Model
+onPacketSent is_mtu_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0 =
+  let p = SentP packet_number' ack_eliciting' in_flight' sent_bytes' now is_mtu_probe'
       m = m0 { sent_packets = M.adjust (M.insert packet_number' p) pn_space (sent_packets m0) }
   in if in_flight'
        then setLossDetectionTimer env now
@@ -217,9 +224,9 @@ onPacketsLost :: Env -> Integer -> Space -> [SentP] -> Model -> Model
 onPacketsLost env now pn_space lost_packets m0 =
   let inFlight = [ p | p <- lost_packets, in_flight p ]
       m1 = m0 { bytes_in_flight = bytes_in_flight m0 - sum (map sent_bytes inFlight) }
-      m2 = case inFlight of
+      m2 = case filter (not . is_mtu_probe) inFlight of
         [] -> m1
-        _ -> onCongestionEvent now (maximum (map time_sent inFlight)) m1
+        congested -> onCongestionEvent now (maximum (map time_sent congested)) m1
   in case (first_rtt_sample m2, handshakeConfirmed env) of
        (Just first, Just conf) | pn_space == ApplicationData, inPersistentCongestion env first conf lost_packets m2 ->
          m2 { congestion_window = kMinimumWindow (max_datagram_size m2), congestion_recovery_start_time = Nothing
@@ -235,8 +242,13 @@ inPersistentCongestion env first conf lost_packets m =
      | a <- candidates, b <- candidates, packet_number a < packet_number b ]
   where
     numbers = map packet_number lost_packets
-    candidates = [ p | p <- lost_packets, ack_eliciting p, time_sent p > first, time_sent p > conf ]
+    candidates = [ p | p <- lost_packets, ack_eliciting p, not (is_mtu_probe p), time_sent p > first, time_sent p > conf ]
     duration = (smoothed_rtt m + max (4 * rttvar m) kGranularity + max_ack_delay env) * kPersistentCongestionThreshold
+
+-- | The path's datagram size changed: the window at least the new
+-- minimum.
+onMtuChanged :: Integer -> Model -> Model
+onMtuChanged mds m = m { max_datagram_size = mds, congestion_window = max (congestion_window m) (kMinimumWindow mds) }
 
 -- | B.6; MaybeSendOnePacket is not taken.
 onCongestionEvent :: Integer -> Integer -> Model -> Model

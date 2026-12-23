@@ -18,6 +18,7 @@ import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..))
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..))
 import Hyperdrive.QUIC.Space (SpaceKind(..), isAckEliciting)
+import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters
 import Test.QuickCheck
@@ -28,6 +29,8 @@ keyUpdateTests :: TestTree
 keyUpdateTests = testGroup "key update (part 6)"
   [ testGroup "ours"
     [ testProperty "at three quarters of the limit, once the wait is over: the seventh of 8 under new keys" (once startsAtThreeQuarters)
+    , testProperty "a path MTU probe counts toward the limit, and starts the update when it is the seventh (step 4, part 4e)" (once probeInUpdate)
+    , testProperty "at seven eighths a path MTU probe that may go does not: the close is the key's eighth packet (step 4, part 4e)" (once probeAtLimit)
     , testProperty "inside the three PTOs: one more under the old keys, then at seven eighths the update, not a close (review 1)" (once waitSkipped)
     , testProperty "no acknowledgement in the phase: no update, closed with AEAD_LIMIT_REACHED at seven eighths" (once noAckCloses)
     , testProperty "not before confirmation: a complete client closes at seven eighths" (once notBeforeConfirmed)
@@ -243,6 +246,42 @@ startsAtThreeQuarters =
        , discarded outs === [KeyId 6]
        , derived outs === [KeyId 106]
        , closeOf outs === Nothing ]
+
+-- | 'startsAtThreeQuarters' with a path MTU probe as the last packet
+-- under key 6, and as the first under 106.
+probeInUpdate :: Property
+probeInUpdate = conjoin [ counterexample ("the probe is packet " ++ show n) (with n key) | (n, key) <- [(5, 6), (6, 106)] ]
+  where
+    with n key =
+      let st = (settings 8 1000) { csMaxDatagram = 1472, csMtuProbeAfter = n }
+          (c0, o0) = serverWith st
+          top = maximum (0 : [ pn | (pn, _, _) <- sent1Rtt o0 ])
+          (c1, o1) = feedAt (at 10) [peer 0 Current [ackOf 0 top]] c0
+          (_, o2) = feedAt (at (10 + threePto)) (probes 8) c1
+          outs = o0 ++ o1 ++ o2
+          mtuProbes = [ (outNumber p, outKey p) | Transmit _ ds <- outs, d@(OutDatagram [p]) <- ds, datagramSize d == 1472 ]
+          ks = keysOf outs
+      in counterexample (show (sent1Rtt outs)) $ conjoin
+           [ mtuProbes === [(n, KeyId key)]
+           , ks === replicate 6 (KeyId 6) ++ replicate (length ks - 6) (KeyId 106)
+           , [ b | (_, _, b) <- sent1Rtt outs ] === map (== KeyId 106) ks
+           , derived o2 === [KeyId 106]
+           , closeOf outs === Nothing ]
+
+-- | 'noAckCloses' with a path MTU probe due once seven packets are sent.
+probeAtLimit :: Property
+probeAtLimit =
+  let with n = let (s, setup) = serverWith (settings 8 1000) { csMaxDatagram = 1472, csMtuProbeAfter = n }
+                   (_, outs) = feedAt (at 10) (probes 8) s
+               in setup ++ outs
+      held = until ((== 7) . S.nextPacketNumber . connSpace ApplicationSpace) (fst . feedAt (at 10) [Probe 0])
+                   (fst (serverWith (settings 8 1000) { csMaxDatagram = 1472, csMtuProbeAfter = 7 }))
+      mtuProbes outs = [ outNumber p | Transmit _ ds <- outs, d@(OutDatagram [p]) <- ds, datagramSize d == 1472 ]
+  in conjoin
+       [ counterexample "the fixture: as the seventh it goes" (mtuProbes (with 6) === [6])
+       , counterexample "nothing else owed: no close" (let (_, o) = feedAt (at 10) [Timeout] held in mtuProbes o === [] .&&. closeOf o === Nothing)
+       , counterexample "as the eighth it does not" (mtuProbes (with 7) === [])
+       , counterexample "seven packets, then the close" (length (keysOf (with 7)) === 7 .&&. closeOf (with 7) === Just (aeadLimit, Just 0)) ]
 
 -- | One millisecond inside the wait: at three quarters no update, one
 -- more packet under the old key, then at seven eighths the update.
