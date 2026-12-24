@@ -1,12 +1,9 @@
 name: Advisories
 
 on:
-  # GitHub runs the schedule from the default branch only, so until this file
-  # is on master the pushes are what run it
+  # weekly too, from weekly.yml on master: GitHub runs schedules from the
+  # default branch only
   push:
-  schedule:
-    - cron: '0 7 * * 3'
-  workflow_dispatch:
 
 permissions:
   contents: read

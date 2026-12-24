@@ -250,8 +250,8 @@ are reserved numbers with no text.
 ## A weekly check for new advisories
 
 `.github/workflows/advisories.yml` runs `scripts/check-advisories` on every
-push, and on Wednesdays at 07:00 UTC or by hand once the file is on `master`:
-GitHub takes both from the default branch only. `.github/advisories-accepted.txt` names
+push; `weekly.yml` on `master` runs it on Mondays, since GitHub takes
+schedules from the default branch only. `.github/advisories-accepted.txt` names
 the advisories read so far, each with its reason. When the job fails, read the
 advisory it prints, then update the dependency or add a line there.
 
