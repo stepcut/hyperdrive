@@ -48,6 +48,7 @@ serverTests = testGroup "hyperdrive-server"
   [ testProperty "in memory: agrees with the reference model, split at random points" prop_memory
   , testProperty "over loopback sockets: agrees with the reference model" prop_sockets
   , testProperty "timeouts by phase" prop_timeouts
+  , testProperty "an HTTP/1.1 body has a minimum rate (CVE-2007-6750's class)" prop_bodyRate
   , testProperty "small pieces of content are joined, large ones left alone" prop_addPiece
   , testProperty "the defaults are the design's (coverage audit)" (once prop_defaults)
   , testProperty "shutdown: idle at once, busy after the response, stuck ones killed" prop_shutdown
@@ -264,6 +265,8 @@ prop_defaults = conjoin
   [ defaultTimeouts === Timeouts { timeoutIdle = 60000000, timeoutHead = 30000000, timeoutBody = 30000000
                                  , timeoutDiscard = 5000000, timeoutWrite = 30000000, timeoutLinger = 2000000
                                  , timeoutHandshake = 10000000 }
+  , settingsBodyMinRate defaultSettings === 240
+  , settingsBodyMinRateGrace defaultSettings === 5000000
   , settingsShutdownGrace defaultSettings === 30000000
   , settingsMaxConnections defaultSettings === Just 10000
   , settingsHandlerGrace defaultSettings === 5000000
@@ -272,6 +275,57 @@ prop_defaults = conjoin
   , tlsMinVersion tls === TLS.TLS12
   , tlsMaxHandshakeSteps tls === Nothing ]
   where tls = defaultTLSSettings (FromFile "") (FromFile "")
+
+-- | The minimum rate of a request body: 100 octets a second here, after a
+-- second's grace, beside a body timeout of two seconds that a trickle
+-- never reaches.
+prop_bodyRate :: Property
+prop_bodyRate = once $ monadicIO $ do
+  (drip, tick, steady, burst, twice, off) <- run $ do
+    errs <- newIORef []
+    let base = quietSettings errs
+        settings = base { settingsTimerResolution = 10000, settingsBodyMinRate = 100, settingsBodyMinRateGrace = 1000000
+                        , settingsTimeouts = defaultTimeouts { timeoutBody = 2000000, timeoutDiscard = 100000, timeoutLinger = 100000 } }
+        readAll' _ req = do
+          let loop = readChunk (requestBody req) >>= \c -> unless (B.null c) loop
+          loop >> ok undefined req
+        post' len = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: " <> C.pack (show (len :: Int)) <> "\r\n\r\n"
+        -- pieces so many microseconds apart; the answer, and when it came
+        send'' every set first len n piece = withServer set readAll' $ \srv -> withClient (serverPort srv) $ \s -> do
+          SB.sendAll s (post' len)
+          -- on its own: octets that come with the head were not waited for
+          unless (B.null first) (threadDelay 100000 >> SB.sendAll s first)
+          start <- getMonotonicSeconds
+          _ <- forkIO $ forM_ [1 .. n :: Int] $ \_ -> threadDelay every >> send' s piece
+          r <- recvHead s
+          end <- getMonotonicSeconds
+          pure (statusOf r, end - start)
+        recvHead s = maybe "" id <$> timeout 6000000 (SB.recv s 65536 `catch` \(_ :: IOException) -> pure "")
+    -- an octet each time, a tenth of the rate: cut off, though something
+    -- always came within the timeout
+    drip' <- send'' 100000 settings "" 40 40 "x"
+    -- at the default rate and resolution, an octet in less than each tick:
+    -- the timer never fires, and the wait is charged all the same
+    tick' <- send'' 70000 settings { settingsTimerResolution = settingsTimerResolution base, settingsBodyMinRate = 240 } "" 90 90 "x"
+    -- twenty each time, twice the rate: read whole, over three times the grace
+    steady' <- send'' 100000 settings "" 600 30 (C.replicate 20 'x')
+    -- 100 s worth at once, then the drip: a fast start does not pay for it
+    burst' <- send'' 100000 settings (C.replicate 10000 'x') 10060 60 "x"
+    -- two requests, each with a stall of 0.6 s: the second has its own grace
+    twice' <- withServer settings readAll' $ \srv -> withClient (serverPort srv) $ \s -> forM [1, 2 :: Int] $ \_ -> do
+      SB.sendAll s (post' 1)
+      threadDelay 600000
+      send' s "x"
+      statusOf <$> recvHead s
+    off' <- send'' 100000 settings { settingsBodyMinRate = 0 } "" 15 15 "x"
+    pure (drip', tick', steady', burst', twice', off')
+  monitor (counterexample (show (drip, tick, steady, burst, twice, off)))
+  assert (fst drip == "408" && snd drip > 0.8 && snd drip < 2.5)
+  assert (fst tick == "408" && snd tick > 0.8 && snd tick < 3)
+  assert (fst steady == "200")
+  assert (fst burst == "408" && snd burst > 1.5 && snd burst < 4)
+  assert (twice == ["200", "200"])
+  assert (fst off == "200")
 
 -- | 'addPiece' keeps the octets and their order; what is held is few
 -- pieces for its size, whatever the sizes that come; and a piece of 4 KiB
@@ -360,6 +414,10 @@ prop_shutdown = once $ monadicIO $ do
     let settings = (fast (quietSettings errs)) { settingsTimeouts = defaultTimeouts, settingsShutdownGrace = 300000 }
         slow _ req = threadDelay 500000 >> ok undefined req
         stuck _ _ = forever (threadDelay 1000000)
+        echo _ req = do
+          let loop got = readChunk (requestBody req) >>= \c -> if B.null c then pure got else loop (got <> c)
+          got <- loop B.empty
+          either (throwIO . userError . show) pure (mkResponse (fromJust (mkStatus 200)) emptyFields (ContentBytes got))
     -- an idle connection closes at once
     idle <- withServer settings { settingsShutdownGrace = 3000000 } ok $ \srv -> withClient (serverPort srv) $ \s -> do
       threadDelay 50000
@@ -379,6 +437,14 @@ prop_shutdown = once $ monadicIO $ do
       threadDelay 150000
       _ <- forkIO (serverShutdown srv)
       recvAll s
+    -- one whose handler waits for the rest of a body gets it, and answers
+    reading <- withServer settings { settingsShutdownGrace = 3000000 } echo $ \srv -> withClient (serverPort srv) $ \s -> do
+      SB.sendAll s "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\na"
+      threadDelay 150000
+      _ <- forkIO (serverShutdown srv)
+      threadDelay 150000
+      SB.sendAll s "b"
+      recvAll s
     -- a stuck handler is killed when the grace period ends
     start <- getMonotonicSeconds
     killed <- withServer settings stuck $ \srv -> withClient (serverPort srv) $ \s -> do
@@ -395,11 +461,12 @@ prop_shutdown = once $ monadicIO $ do
         beginShutdown timers
         timeout 1000000 (serveConnection settings { settingsTimeouts = defaultTimeouts { timeoutLinger = 100000 } } timers t
                            (Context (SockAddrInet 0 0) (SockAddrInet 0 0) False) ok)
-    pure (idle, busy, killed, end - start, late, idleAfter)
-  let (idle, busy, killed, took, late, idleAfter) = results
+    pure (idle, busy, killed, end - start, late, idleAfter, reading)
+  let (idle, busy, killed, took, late, idleAfter, reading) = results
   monitor (counterexample (show results))
   assert (idle == Just "")
   assert (statusOf busy == "200" && "connection: close" `B.isInfixOf` busy)
+  assert (statusOf reading == "200" && "connection: close" `B.isInfixOf` reading && "\r\n\r\nab" `B.isSuffixOf` reading)
   assert (late == Just ())
   assert (idleAfter == ("200", Just ""))
   assert (killed == "")

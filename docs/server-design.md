@@ -133,7 +133,7 @@ Timers by phase (`phase` from `step`), with proposed defaults (S7):
 |---|---|---|
 | `Idle` | from the end of the last response to the first byte | 60 s |
 | `ReadingHead` | from the first byte to the end of the head, total (slowloris) | 30 s |
-| `ReadingBody` | since the last bytes arrived (a large upload may take long, but must keep moving) | 30 s |
+| `ReadingBody` | since the last bytes arrived (a large upload may take long, but must keep moving); since 2026-12-23 a minimum rate too, at the end of this document | 30 s |
 | `DiscardingBody` | total | 5 s |
 | writing | per flush, while the client does not read | 30 s |
 | lingering close | after half-closing | 2 s |
@@ -304,3 +304,29 @@ used inside the accept loop, which no test reaches. Testing it would
 need either a hook exported from `Server.hs`, or a timing test of the
 delay Nagle adds, which needs a quiet machine. The line stays as it is,
 read in review.
+
+## A minimum rate for request bodies (2026-12-23)
+
+The CVE audit found that S7's body timeout, which restarts whenever
+octets arrive, let one octet every 29 s hold a connection and its handler
+for as long as the declared length lasted (R.U.D.Y., CVE-2007-6750):
+about 345 octets a second in all held the 10,000 connections of the
+default limit. HTTP/2 had the same gap and closed it with a minimum rate
+(C8, http2-core-design.md). HTTP/1.1 now has the same one: 240 octets a
+second after 5 s (`settingsBodyMinRate`, `settingsBodyMinRateGrace`; a
+rate of 0 turns it off), beside the body timeout.
+- Each request has an amount of waiting it is allowed, 5 s to begin with.
+  Waiting for the client spends it; a handler not reading does not. Each
+  octet that arrives while we wait earns 1/240 s, up to the body timeout's
+  worth, so that a fast start cannot pay for a slow drip.
+- The whole wait is charged, though the coarse timers let it overrun by up
+  to two ticks. The first version charged only what the wait was allowed,
+  and Fable's review held a connection with 14 octets a second.
+- Octets are counted as received, chunked framing included.
+- So a client that stalls before it has sent much is cut off after about
+  5 s where it had 30 s. When it has nothing left, the request ends as at
+  the body timeout, with a 408 if the response has not started.
+
+The review also found an older fault: a shutdown begun while a handler
+waited for a body gave it `IncompleteBody`, and the client a 500. The
+handler now goes on waiting, and the response says the connection closes.

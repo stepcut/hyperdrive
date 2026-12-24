@@ -75,6 +75,7 @@ data Env = Env
   , envBroken   :: !(IORef Bool)          -- ^ a write failed: the client has gone
   , envShutdownSeen :: !(IORef Bool)
   , envTimerFor :: !(IORef TimerFor)      -- ^ the phase the timer is for, and its deadline
+  , envBodyCredit :: !(IORef Int)         -- ^ microseconds this request may still wait for its body ('bodyWaited')
   }
 
 -- | Strict, and the deadline evaluated before it is stored: a lazy
@@ -184,7 +185,7 @@ serveHTTP1 settings timer wake transport context app first = do
     env <- Env settings wake transport context app timer
       <$> newIORef (newConn config') <*> newIORef [] <*> newIORef [] <*> newIORef 0
       <*> newIORef False <*> newIORef False <*> newIORef False <*> newIORef False
-      <*> newIORef (TimerFor Closed 0)
+      <*> newIORef (TimerFor Closed 0) <*> newIORef 0
     r <- try (received env first >> mainLoop env)
     case r of
       -- what the core had to say before closing (a 400, say) is still sent
@@ -272,12 +273,13 @@ waitInput env = do
   conn <- readIORef (envConn env)
   shutdownSeen <- readIORef (envShutdownSeen env)
   TimerFor ph' deadline' <- readIORef (envTimerFor env)
+  bodyLimit <- bodyWait env
   let ph = phase conn
       ts = settingsTimeouts (envSettings env)
       limit = case ph of
         Idle           -> timeoutIdle ts
         ReadingHead    -> timeoutHead ts
-        ReadingBody    -> timeoutBody ts
+        ReadingBody    -> bodyLimit
         DiscardingBody -> timeoutDiscard ts
         _              -> timeoutIdle ts
   fresh <- deadlineIn (envTimer env) limit
@@ -290,8 +292,10 @@ waitInput env = do
   writeIORef (envWrote env) False
   ready <- transportTryRecv (envTransport env)
   case ready of
-    Just bs -> received env bs  -- already there
-    Nothing -> waitFor env shutdownSeen deadline
+    Just bs -> bodyWaited env (B.length bs) >> received env bs  -- already there
+    -- no waiting left: not even the tick or two that a wait of nothing takes
+    Nothing | ph == ReadingBody, bodyLimit <= 0 -> feed env TimedOut
+            | otherwise -> waitFor env shutdownSeen deadline
 
 -- | Feed what was received; nothing means the end of input.
 received :: Env -> ByteString -> IO ()
@@ -305,14 +309,55 @@ waitFor env shutdownSeen deadline = do
     WakeReadable -> do
       ready <- transportTryRecv (envTransport env)
       case ready of
-        Just bs -> received env bs
+        Just bs -> bodyWaited env (B.length bs) >> received env bs
         Nothing -> waitFor env shutdownSeen deadline  -- woken for nothing: wait again
     WakeTimer _ -> feed env TimedOut
     WakeShutdown -> do
       writeIORef (envShutdownSeen env) True
+      -- a body's wait so far is not charged: this comes once a connection
       feed env Shutdown
     -- HTTP/2's wakings; nothing here asks for them
     _ -> waitFor env shutdownSeen deadline
+
+-- A body's timer restarts whenever octets arrive, so by itself it lets one
+-- octet in each 'timeoutBody' hold the connection and its handler for as
+-- long as the declared length lasts (R.U.D.Y., CVE-2007-6750; the CVE
+-- audit, 2026-12-23). So there is a minimum rate too, HTTP/2's (its C8,
+-- docs/http2-core-design.md): each request has an amount of waiting it is
+-- allowed, the grace period to begin with. Waiting for the client spends
+-- it, a handler that is not reading does not, and each octet that arrives
+-- earns the time it takes at the minimum rate (those that come with the
+-- head were not waited for, and earn nothing). It is capped, so that a
+-- fast start cannot pay for a slow drip afterwards.
+--
+-- The timers are coarse, so a wait may last up to two ticks more than it
+-- was allowed. All of it is charged, and what is allowed can fall below
+-- nothing: charged only what it was allowed, an octet in each tick would
+-- hold the connection.
+
+-- | How long to wait for more of the body, in microseconds.
+bodyWait :: Env -> IO Int
+bodyWait env
+  | settingsBodyMinRate s <= 0 = pure body
+  | otherwise = min body <$> readIORef (envBodyCredit env)
+  where
+    s = envSettings env
+    body = timeoutBody (settingsTimeouts s)
+
+-- | A wait for the body has ended, with this many octets: what it took is
+-- spent, and what they earn added.
+bodyWaited :: Env -> Int -> IO ()
+bodyWaited env n = do
+  TimerFor ph deadline <- readIORef (envTimerFor env)
+  when (ph == ReadingBody && settingsBodyMinRate s > 0) $ do
+    limit <- bodyWait env
+    credit <- readIORef (envBodyCredit env)
+    now <- deadlineIn (envTimer env) 0
+    let left = (fromIntegral (deadline - now) :: Int) `div` 1000  -- negative if the wait overran
+        earned = n * 1000000 `div` settingsBodyMinRate s
+        most = max (settingsBodyMinRateGrace s) (timeoutBody (settingsTimeouts s))
+    writeIORef (envBodyCredit env) $! max (negate most) (min most (credit - (limit - left) + earned))
+  where s = envSettings env
 
 -- | Block until the socket is readable, the timer set for the deadline
 -- expires, or (if asked) the server shuts down. Wakings left over from
@@ -365,6 +410,7 @@ linger env = do
 serveRequest :: Env -> RequestHead -> IO ()
 serveRequest env h = do
   bodyRef <- newIORef (if reqBodyLength h == Just 0 then BodyEnded emptyFields else BodyOpen)
+  writeIORef (envBodyCredit env) $! settingsBodyMinRateGrace (envSettings env)
   let body = RequestBody
         { bodyLength   = reqBodyLength h
         , readChunk    = readChunkFrom env bodyRef
@@ -410,6 +456,7 @@ readChunkFrom env bodyRef = readIORef bodyRef >>= \case
     answer = do
       pending <- readIORef (envPending env)
       closed <- readIORef (envClosed env)
+      waiting <- (== ReadingBody) . phase <$> readIORef (envConn env)
       let rest' outs = writeIORef (envPending env) $! outs
       case pending of
         (RequestData b : RequestEnd t : outs) -> rest' outs >> writeIORef bodyRef (BodyEnded t) >> pure b
@@ -417,6 +464,9 @@ readChunkFrom env bodyRef = readIORef bodyRef >>= \case
         (RequestEnd t : outs) -> rest' outs >> writeIORef bodyRef (BodyEnded t) >> pure B.empty
         (RequestAborted : outs) -> rest' outs >> failed
         (NeedInput : outs) | not closed -> rest' outs >> waitInput env >> answer
+        -- a shutdown came while waiting, which the core answers with
+        -- nothing: the body is still owed
+        [] | not closed, waiting -> waitInput env >> answer
         _ -> failed
     failed = writeIORef bodyRef BodyFailed >> throwIO IncompleteBody
 

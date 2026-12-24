@@ -136,7 +136,7 @@ why: writes have a deadline
 + pure ()
 
 why: input that is already there is used, not dropped
-- Just bs -> received env bs  -- already there
+- Just bs -> bodyWaited env (B.length bs) >> received env bs  -- already there
 + Just _ -> waitFor env shutdownSeen deadline
 
 file: src/Hyperdrive/Server/Timer.hs
@@ -426,3 +426,33 @@ why: pieces are joined only up to 4 KiB, so an upload's are not copied
 why: joined in the order they came
 - addPiece (l <> d) before
 + addPiece (d <> l) before
+
+file: src/Hyperdrive/Server/Connection.hs
+
+why: a body's wait is no longer than the minimum rate allows
+- min body <$> readIORef (envBodyCredit env)
++ pure body
+
+why: waiting for the body spends what is allowed
+- min most (credit - (limit - left) + earned)
++ min most (credit + earned)
+
+why: octets that arrive earn more waiting
+- min most (credit - (limit - left) + earned)
++ min most (credit - (limit - left))
+
+why: a fast start does not pay for a slow drip
+- (min most (credit - (limit - left) + earned))
++ (credit - (limit - left) + earned)
+
+why: each request has its own grace
+- writeIORef (envBodyCredit env) $! settingsBodyMinRateGrace (envSettings env)
++ modifyIORef' (envBodyCredit env) (\c -> if c == 0 then settingsBodyMinRateGrace (envSettings env) else c)
+
+why: a wait that overran is charged all it took
+- let left = (fromIntegral (deadline - now) :: Int) `div` 1000  -- negative if the wait overran
++ let left = max 0 ((fromIntegral (deadline - now) :: Int) `div` 1000)
+
+why: a shutdown while a handler waits for a body does not end the body
+- [] | not closed, waiting -> waitInput env >> answer
++ [] | not closed, waiting -> failed
