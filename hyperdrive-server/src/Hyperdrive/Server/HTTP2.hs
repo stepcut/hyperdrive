@@ -1,4 +1,4 @@
-{-# LANGUAGE LambdaCase, OverloadedStrings, PatternSynonyms, ScopedTypeVariables #-}
+{-# LANGUAGE BangPatterns, LambdaCase, OverloadedStrings, PatternSynonyms, ScopedTypeVariables #-}
 -- | Serving one HTTP/2 connection: the IO around
 -- 'Hyperdrive.HTTP2.Connection.step' (docs/http2-driver-design.md).
 --
@@ -10,6 +10,7 @@
 module Hyperdrive.Server.HTTP2
   ( serveHTTP2
   , largeReceive
+  , addPiece
   ) where
 
 import Control.Concurrent
@@ -21,7 +22,7 @@ import Data.Foldable (toList)
 import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
 import Data.Maybe (catMaybes, isJust)
-import Data.Sequence (Seq, ViewL(..), viewl, (|>))
+import Data.Sequence (Seq, ViewL(..), ViewR(..), viewl, viewr, (|>))
 import qualified Data.Sequence as Seq
 import Data.Word (Word32, Word64)
 import Hyperdrive.HTTP2.Connection (AbortReason(..), Input(..), Output(..), RequestHead(..), ResponseHead(..))
@@ -162,7 +163,7 @@ act env = mapM_ $ \case
       writeIORef (envWriteBy env) $! Just (now + writeTimeout env)
     writeIORef (envOut env) $! foldl (|>) out (filter (not . B.null) bs)
   NewRequest (StreamId sid) h -> writeIORef (envPromising env) True >> startHandler env sid h
-  RequestData (StreamId sid) d -> deliver env sid (\b -> b { boxContent = boxContent b |> d })
+  RequestData (StreamId sid) d -> deliver env sid (\b -> b { boxContent = addPiece d (boxContent b) })
   RequestEnd (StreamId sid) t -> deliver env sid (\b -> b { boxEnd = Just t })
   RequestAborted (StreamId sid) r -> deliver env sid (\b -> b { boxAborted = Just r })
   Writable (StreamId sid) -> deliver env sid (\b -> b { boxWritable = True })
@@ -181,6 +182,22 @@ deliver env sid f = do
   forM_ (IntMap.lookup (fromIntegral sid) streams) $ \(st, _) -> do
     atomicModifyIORef' (streamBox st) (\b -> (f b, ()))
     void (tryPutMVar (streamWake st) ())
+
+-- | A piece of content after those not yet read, joined with the last of
+-- them while that is no more than twice its size and the two fit in 4 KiB.
+--
+-- Flow control counts a DATA frame's octets, but holding one costs about
+-- 100 more: a megabyte sent an octet a frame to a handler that does not
+-- read held 100 MB (the CVE audit, 2026-12-23; grpc-go's CVE-2026-84304).
+-- Joined, a piece under 2 KiB is followed by one under half its size or
+-- by one over 2 KiB, so there are about a dozen and one for each 2 KiB
+-- held, and an octet is copied only into a piece half as large again, so
+-- about twenty times at most. Pieces of 4 KiB or more, an ordinary
+-- upload's, are never copied.
+addPiece :: ByteString -> Seq ByteString -> Seq ByteString
+addPiece !d ds = case viewr ds of
+  before :> l | B.length l <= 2 * B.length d, B.length l + B.length d <= 4096 -> addPiece (l <> d) before
+  _ -> ds |> d
 
 -- | Feed what the handlers have said, in the order they said it.
 takeInbox :: Env -> IO Bool

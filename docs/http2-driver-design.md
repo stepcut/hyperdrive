@@ -331,3 +331,18 @@ two (a rule RFC 9113 dropped).
   `WakeShutdown` at the end of the grace period.
 - **V6.** Protocol chosen from the first octets in `serveConnection`;
   the HTTP/1.1 driver can start with octets already read.
+
+## Small pieces of content joined (2026-12-23)
+
+Flow control bounds the content held for a handler that does not read,
+but counts only its octets; each DATA frame's piece costs about 100 more
+to hold. The CVE audit sent 1 MiB an octet a frame, 10 MB on the wire, and
+the live heap grew by 100 MB (the class of grpc-go's CVE-2026-84304). The
+stream's box now joins pieces as they come (`addPiece`): the last piece
+with the new one, while it is no more than twice as large and the two fit
+in 4 KiB. So the pieces held are about a dozen and one for each 2 KiB (5%
+more than the content at worst), each octet is copied about twenty times
+at the very most (12 measured), and an ordinary upload's pieces, of 4 KiB
+or more, never. Preferred to a limit on pieces or a charge for small frames:
+it refuses no legal client. The HTTP/3 driver's box needs the same, since
+a QUIC stream's content in order comes one piece a frame.

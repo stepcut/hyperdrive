@@ -1268,3 +1268,11 @@ why: a pump that holds nothing ends the hold, and its deadline
 why: the hold's default is 200 ms
 - , configHoldDelay = 200
 + , configHoldDelay = 400
+
+# The CVE audit (2026-12-23)
+
+file: src/Hyperdrive/HTTP2/Connection.hs
+
+why: a reset stream's credit comes back once, not again when its handler reads (CVE-2026-78663's class)
+- consumed sid n c = case M.lookup sid (cStreams c) of
++ consumed sid n c = case fmap (\st -> if sState st == ClosedHeld then st { sState = Open } else st) (M.lookup sid (cStreams c)) of

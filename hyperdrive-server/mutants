@@ -410,3 +410,19 @@ file: src/Hyperdrive/Server.hs
 why: the handshake timeout counts from the accept, not from earlier (T4)
 - acceptedAt <- getMonotonicTimeNSec
 + acceptedAt <- subtract 200000000 <$> getMonotonicTimeNSec
+
+# The CVE audit's two gaps (2026-12-23)
+
+file: src/Hyperdrive/Server/HTTP2.hs
+
+why: small pieces of content not yet read are joined
+- boxContent = addPiece d (boxContent b)
++ boxContent = boxContent b |> d
+
+why: pieces are joined only up to 4 KiB, so an upload's are not copied
+- B.length l + B.length d <= 4096 ->
++ B.length l + B.length d <= 65536 ->
+
+why: joined in the order they came
+- addPiece (l <> d) before
++ addPiece (d <> l) before

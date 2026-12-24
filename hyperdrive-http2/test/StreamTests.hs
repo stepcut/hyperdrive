@@ -622,6 +622,12 @@ prop_credit = once $ conjoin
       let [b] = blocks [post]
           outs = snd (runWith small (received (headers 1 False b <> dataFrames 1 False (B.replicate 40000 0x61) <> rst 1 Cancel)))
       in updatesAfterAck outs === [(0, 40000)]
+  , counterexample "a reset stream's credit comes back once: the handler reading what was queued adds none (CVE-2026-78663's class)" $
+      let [b] = blocks [post]
+          (c, _) = runWith small (received (headers 1 False b <> dataFrames 1 False (B.replicate 40000 0x61) <> rst 1 Cancel))
+          (c1, o1) = step 0 (Consumed (StreamId 1) 40000) c
+          (_, o2) = step 0 (HandlerDone (StreamId 1)) c1
+      in updates o1 === [] .&&. updates o2 === [] .&&. not (misused o1) .&&. not (misused o2)
   , counterexample "DATA on a closed stream: discarded, its credit given back" $
       let [b] = blocks [base]
           (c, _) = runWith small (received (headers 1 True b))

@@ -9,7 +9,9 @@ import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
 import Data.Int (Int64)
 import Data.IORef
+import Data.Foldable (toList)
 import Data.Maybe (fromJust)
+import qualified Data.Sequence as Seq
 import Data.Time.Clock.System (getSystemTime, systemSeconds)
 import GHC.Clock (getMonotonicTimeNSec)
 import GHC.Stats (gcdetails_live_bytes, getRTSStats, gc)
@@ -17,12 +19,16 @@ import System.Mem (performMajorGC)
 import Hyperdrive.ABNF.HTTP (httpLibrary)
 import Hyperdrive.ABNF.Recognize (ListForm(..), matches)
 import Hyperdrive.ABNF.Types (mkRuleName)
+import Hyperdrive.HPACK.Encode (encodeBlock, newEncoder)
+import Hyperdrive.HTTP2.Connection (connectionPreface)
+import Hyperdrive.HTTP2.Frame (StreamId(..), renderData, renderHeaders, renderSettings)
 import Hyperdrive.Semantics.Field
 import Hyperdrive.Semantics.Message
 import Hyperdrive.Semantics.Method (methodBytes)
 import Hyperdrive.Semantics.Status (mkStatus)
 import Hyperdrive.Server
 import Hyperdrive.Server.Date (formatHttpDate)
+import Hyperdrive.Server.HTTP2 (addPiece)
 import Hyperdrive.Server.Timer
 import qualified Hyperdrive.TLS as TLS
 import Hyperdrive.Testing.Client
@@ -42,6 +48,7 @@ serverTests = testGroup "hyperdrive-server"
   [ testProperty "in memory: agrees with the reference model, split at random points" prop_memory
   , testProperty "over loopback sockets: agrees with the reference model" prop_sockets
   , testProperty "timeouts by phase" prop_timeouts
+  , testProperty "small pieces of content are joined, large ones left alone" prop_addPiece
   , testProperty "the defaults are the design's (coverage audit)" (once prop_defaults)
   , testProperty "shutdown: idle at once, busy after the response, stuck ones killed" prop_shutdown
   , testProperty "handler failures and the time limit" prop_failures
@@ -52,8 +59,11 @@ serverTests = testGroup "hyperdrive-server"
   , testProperty "coarse timers: expiries, re-arming, write aborts" prop_timers
   , testProperty "the ticker keeps the Date value current" prop_tickerDate
     -- measures the live heap, so not while another test here has megabytes in flight
-  , after AllFinish "$2 == \"hyperdrive-server\" && !/accumulate memory/" $
+  , after AllFinish "$2 == \"hyperdrive-server\" && !/accumulate memory/ && !/one-octet DATA/" $
       testProperty "a long keep-alive connection does not accumulate memory" prop_noLeak
+    -- and this one after that
+  , after AllFinish "$2 == \"hyperdrive-server\" && $NF != \"unread one-octet DATA frames hold a few times the window, not a hundred (HTTP/2; CVE-2026-84304's class)\"" $
+      testProperty "unread one-octet DATA frames hold a few times the window, not a hundred (HTTP/2; CVE-2026-84304's class)" prop_tinyData
   ]
 
 ------------------------------------------------------------------------------
@@ -262,6 +272,24 @@ prop_defaults = conjoin
   , tlsMinVersion tls === TLS.TLS12
   , tlsMaxHandshakeSteps tls === Nothing ]
   where tls = defaultTLSSettings (FromFile "") (FromFile "")
+
+-- | 'addPiece' keeps the octets and their order; what is held is few
+-- pieces for its size, whatever the sizes that come; and a piece of 4 KiB
+-- or more is passed on as it is.
+prop_addPiece :: Property
+prop_addPiece = forAll (listOf size) $ \sizes ->
+  let pieces = [ B.replicate n (fromIntegral i) | (i, n) <- zip [0 :: Int ..] sizes ]
+      held = toList (foldl (flip addPiece) Seq.empty pieces)
+      lens = map B.length held
+      small = takeWhile (< 4096) (reverse lens)
+  in counterexample (show lens) $ conjoin
+       [ B.concat held === B.concat pieces
+       , filter ((>= 4096) . B.length) pieces === [ p | p <- held, B.length p >= 4096, p `elem` pieces ]
+         -- two together that were not joined: over 4 KiB, or the first
+         -- over twice the second
+       , property (and [ a + b > 4096 || a > 2 * b | (a, b) <- zip lens (drop 1 lens) ])
+       , property (length small <= 13 + sum small `div` 1024) ]
+  where size = frequency [(6, choose (1, 4)), (3, choose (1, 3000)), (1, choose (4000, 9000))]
 
 prop_timeouts :: Property
 prop_timeouts = once $ monadicIO $ do
@@ -549,3 +577,45 @@ prop_noLeak = once $ monadicIO $ do
   case results of
     [early, late] -> assert (late < early + 1000000)
     _ -> assert False
+
+-- | A client that sends a megabyte of content an octet a frame (10 MB on
+-- the wire), to a handler that never reads it. Flow control bounds the
+-- octets at the window, 1 MiB; this bounds what each octet costs to
+-- hold: the live heap may grow by 16 MiB, sixteen times the window.
+prop_tinyData :: Property
+prop_tinyData = once $ monadicIO $ do
+  grown <- run $ do
+    entered <- newEmptyMVar
+    release <- newEmptyMVar
+    samples <- newIORef []
+    let (block, _) = encodeBlock (newEncoder 4096)
+          [(":method", "POST"), (":scheme", "http"), (":authority", "a"), (":path", "/")]
+        opening = connectionPreface <> renderSettings [] <> B.concat (renderHeaders 16384 (StreamId 1) False block)
+        frames = B.concat (replicate 1000 (B.concat (renderData (StreamId 1) False "x")))
+    left <- newIORef (1001 :: Int)
+    let live = performMajorGC >> gcdetails_live_bytes . gc <$> getRTSStats
+        next = do
+          k <- atomicModifyIORef' left (\k -> (k - 1, k))
+          case k of
+            1001 -> pure opening
+            _ | k > 0 -> do
+                  when (k == 1000) (takeMVar entered >> live >>= \l -> modifyIORef' samples (l :))
+                  pure (B.copy frames)
+              | otherwise -> do
+                  when (k == 0) $ do
+                    live >>= \l -> modifyIORef' samples (l :)
+                    putMVar release ()
+                  pure B.empty
+        t = Transport
+          { transportRecv = next, transportTryRecv = Just <$> next, transportTryRecvLarge = \_ -> Just <$> next
+          , transportSendMany = \_ -> pure (), transportOnReadable = \_ -> pure (pure ())
+          , transportTrySend = pure . sum . map B.length, transportOnWritable = \_ -> pure (pure ())
+          , transportAckNow = pure ()
+          , transportShutdownWrite = pure (), transportAbort = pure (), transportClose = pure () }
+        waits _ req = putMVar entered () >> takeMVar release >> ok undefined req
+    withTimers 100000 $ \timers ->
+      serveConnection defaultSettings timers t (Context (SockAddrInet 0 0) (SockAddrInet 0 0) False) waits
+    rs <- reverse <$> readIORef samples
+    pure (case rs of { [a, b] -> Just (toInteger b - toInteger a); _ -> Nothing })
+  monitor (counterexample ("the live heap grew by " ++ show grown))
+  assert (maybe False (< 16 * 1048576) grown)
