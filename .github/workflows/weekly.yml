@@ -1,0 +1,85 @@
+# The weekly jobs of the branch rfc9110-core. They are here because GitHub
+# runs schedules, and workflows started by hand, from the default branch
+# only. Delete this file when that branch is merged, and give the branch's
+# own workflows the schedule.
+name: Weekly
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BRANCH: rfc9110-core
+
+jobs:
+  # is there an advisory about a dependency that nobody has read? As the
+  # branch's advisories.yml
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BRANCH }}
+      - uses: cachix/install-nix-action@v31
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          nix develop -c ghc-pkg list --simple-output > packages
+          aws_lc=$(nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux.aws-lc.version')
+          nix develop -c python3 scripts/check-advisories .github/advisories-accepted.txt "$aws_lc" < packages
+
+  # in parts, since GitHub stops a job after 6 hours. The parts together
+  # are every mutant: the two "rest" parts list what the others leave
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: QUIC core, Connection.hs
+            run: nix develop -c scripts/mutation-test -j 4 --only src/Hyperdrive/QUIC/Connection.hs hyperdrive-quic
+          - part: QUIC core, the rest
+            run: >-
+              nix develop -c scripts/mutation-test -j 4
+              $(sed -n 's/^file: *//p' hyperdrive-quic/mutants | sort -u | grep -vx src/Hyperdrive/QUIC/Connection.hs | sed 's/^/--only /')
+              hyperdrive-quic
+          - part: HTTP/1.1 and HTTP/2
+            run: nix develop -c scripts/mutation-test -j 4 hyperdrive-http1 hyperdrive-http2
+          - part: the rest
+            run: >-
+              nix develop -c scripts/mutation-test -j 4
+              $(ls -d */mutants | xargs -n 1 dirname | grep -vxE 'hyperdrive-(quic|http1|http2)')
+          - part: against ngtcp2
+            run: scripts/differential-ngtcp2 --mutants
+          - part: against aioquic
+            run: scripts/interop-aioquic --mutants
+    name: mutation (${{ matrix.part }})
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BRANCH }}
+      - uses: cachix/install-nix-action@v31
+      - run: ${{ matrix.run }}
+
+  # QUIC over a lossy link on random seeds (docs/quic-design.md, step 4,
+  # part 4d-ii): a failure names its run, and
+  # HYPERDRIVE_LINK_SEED=scenario/point/seed runs it again
+  lossy-link:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BRANCH }}
+      - uses: cachix/install-nix-action@v31
+      - run: >-
+          HYPERDRIVE_LINK_RANDOM=500 nix develop -c
+          cabal test hyperdrive-quic-shell-tests --offline --test-show-details=direct
+          --test-option=-p '--test-option=within the bound'
