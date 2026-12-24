@@ -51,8 +51,8 @@ serverTests = testGroup "hyperdrive-server"
   , testProperty "Date is an IMF-fixdate" prop_date
   , testProperty "coarse timers: expiries, re-arming, write aborts" prop_timers
   , testProperty "the ticker keeps the Date value current" prop_tickerDate
-    -- measures the live heap, so not while megabytes are in flight in another test
-  , after AllFinish "/small writes/" $
+    -- measures the live heap, so not while another test here has megabytes in flight
+  , after AllFinish "$2 == \"hyperdrive-server\" && !/accumulate memory/" $
       testProperty "a long keep-alive connection does not accumulate memory" prop_noLeak
   ]
 
