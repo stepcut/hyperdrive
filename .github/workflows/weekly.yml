@@ -66,7 +66,13 @@ jobs:
         with:
           ref: ${{ env.BRANCH }}
       - uses: cachix/install-nix-action@v31
-      - run: ${{ matrix.run }}
+      # memory and disk each minute: the log is all that is left of a
+      # runner that ran out of either
+      - run: |
+          while sleep 60; do
+            echo "$(date +%T) $(free -m | awk '/^Mem/ {print $7}') MB of memory available, $(df -m --output=avail / | tail -1 | tr -d ' ') MB of disk"
+          done &
+          ${{ matrix.run }}
 
   # QUIC over a lossy link on random seeds (docs/quic-design.md, step 4,
   # part 4d-ii): a failure names its run, and
