@@ -8,7 +8,7 @@ user" sections.
 
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
-spec conformance. Branch `rfc9110-core`, pushed through a46b5b8
+spec conformance. Branch `rfc9110-core`, pushed through 4c64b5e
 (the CVE audit's table); this file's update follows it.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
@@ -150,7 +150,11 @@ ngtcp2 sends and our loss recovery and NewReno shadow it
 ten numbered departures from RFC 9002, each shown to be needed, ours is
 the model's with none, and both match figures worked by hand. No mistake
 of ours was found. Fable reviewed it (`fable-step4f-i-review.md`), all
-taken. 4f-ii, the random schedules and mutants, is next.
+taken. **Part 4f-ii is built** (2026-12-24), tests only: random schedules
+of the same comparison (40,000 surveyed, no disagreement, nothing to add
+to the table), `NGTCP2_SURVEY` and `NGTCP2_WITHOUT` for them, and 66
+mutants in `mutants-ngtcp2`, all caught. Fable reviewed it
+(`fable-step4f-ii-review.md`), all taken.
 
 **Owed, to run when the sources are quiet:** the full core mutation
 run (`--only Connection.hs --only Space.hs`, about two to three hours at
@@ -165,7 +169,7 @@ and re-anchored mutants, all caught.
    (done, the handshake cases and 3d-i's tests on the lossy link),
    4d-iv (done, aioquic's drops), 4d-v (done, ngtcp2's timerless case), 4e
    (path MTU's core half: 4e-i, 4e-ii and 4e-iii done), 4f (against
-   ngtcp2: 4f-i done, 4f-ii next).
+   ngtcp2: 4f-i and 4f-ii done).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s

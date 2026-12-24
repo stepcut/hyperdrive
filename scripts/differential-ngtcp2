@@ -12,6 +12,10 @@
 #                                                     one stream scenario, its steps and verdict
 #   NGTCP2_RECOVERY=late scripts/differential-ngtcp2  the loss recovery scenarios with that
 #                                                     in their names, both states after each step
+#   NGTCP2_RECOVERY='[Queue 1 0,...]' scripts/differential-ngtcp2
+#                                                     the same of a random schedule, as a survey prints it
+#   NGTCP2_WITHOUT='D4 D6'                            with either of the above, or the survey: these
+#                                                     departures of the model of ngtcp2 turned off
 #   NGTCP2_SURVEY=100000 scripts/differential-ngtcp2  every kind of disagreement in
 #                                                     that many inputs of each codec,
 #                                                     known or not, with an example

@@ -11,11 +11,20 @@ module RecoveryDiff
   , Scenario(..)
   , Figures
   , Failure(..)
+  , Departure(..)
   , allDepartures
   , run
   , scenarios
   , alike
   , traceScenario
+    -- * Random schedules
+  , Event(..)
+  , Pick(..)
+  , Outcome(..)
+  , schedule
+  , shrinkSchedule
+  , runSchedule
+  , traceSchedule
   ) where
 
 import Control.Exception (Exception, bracket, throwIO, try)
@@ -26,6 +35,7 @@ import qualified Data.ByteString.Unsafe as BU
 import Data.Bits (shiftR)
 import Data.Int (Int64)
 import qualified Data.Set as Set
+import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import Foreign.C.Types (CInt(..), CSize(..))
 import Foreign.Marshal.Alloc (alloca)
@@ -43,6 +53,7 @@ import RecoveryModel (Departure(..))
 import qualified RecoveryModel as M
 import RecoveryView (View(..))
 import qualified RecoveryView as V
+import Test.QuickCheck (Gen, choose, elements, frequency, listOf1, oneof, resize, shrinkList, vectorOf)
 
 foreign import ccall unsafe "hdqc_new_sender" c_new_sender :: Word64 -> IO (Ptr Hdqc)
 foreign import ccall unsafe "hdqc_expire" c_expire :: Ptr Hdqc -> Word64 -> IO CInt
@@ -133,7 +144,19 @@ data World = World
   , wRec       :: R.Recovery
   , wPlain     :: M.Model      -- ^ the RFC's
   , wDeparting :: M.Model      -- ^ ngtcp2's
+  , wWithout   :: [(Departure, M.Model)]   -- ^ ngtcp2's but for one departure, to see which a schedule meets
   }
+
+-- | An event of the models that follow ngtcp2.
+departing :: (M.Model -> M.Model) -> World -> World
+departing f w = w { wDeparting = f (wDeparting w), wWithout = [ (d, f m) | (d, m) <- wWithout w ] }
+
+-- | At the start, with these departures.
+world0 :: Set.Set Departure -> World
+world0 departures = World
+  { wStop = Drained, wPeerNext = 0, wSpaces = S.newSpaces, wRec = R.newRecovery (Duration initialRtt) (CC.newReno mds)
+  , wPlain = with Set.empty, wDeparting = with departures, wWithout = [ (d, with (Set.delete d departures)) | d <- Set.toList departures ] }
+  where with ds = M.initializeWith ds (toInteger initialRtt) (toInteger mds)
 
 -- | A comparison failed: which, at which step, what differs.
 data Failure
@@ -165,37 +188,49 @@ context w = R.Context
 
 ourState, plainState, departingState :: World -> State
 ourState w = stateOf (V.ourView [InitialSpace, HandshakeSpace] (wSpaces w) (wRec w))
-plainState = stateOf . V.modelView [InitialSpace, HandshakeSpace] . wPlain
-departingState = stateOf . V.modelView [InitialSpace, HandshakeSpace] . wDeparting
+plainState = modelState . wPlain
+departingState = modelState . wDeparting
+
+modelState :: M.Model -> State
+modelState = stateOf . V.modelView [InitialSpace, HandshakeSpace]
 
 -- | Run a scenario against ngtcp2 with these departures in the model of
 -- it; the first failure, if any. Each step's states go to @say@.
 run :: (String -> IO ()) -> Set.Set Departure -> [Step] -> IO (Maybe Failure)
-run say departures steps = bracket (c_new_sender t0ns) c_free $ \h ->
-  either Just (const Nothing) <$> try (do
-    when (h == nullPtr) (throwIO (Broken 0 "hdqc_new_sender failed"))
-    foldM_ (step h) world0 (zip [1 ..] steps))
+run say departures steps = withSender $ \h ->
+  either Just (const Nothing) <$> try (foldM_ (step h) (world0 departures) (zip [1 ..] steps))
   where
-    world0 = World { wStop = Drained, wPeerNext = 0, wSpaces = S.newSpaces
-                   , wRec = R.newRecovery (Duration initialRtt) (CC.newReno mds)
-                   , wPlain = M.initialize (toInteger initialRtt) (toInteger mds)
-                   , wDeparting = M.initializeWith departures (toInteger initialRtt) (toInteger mds) }
     step h w (i, Step at' what theirs ours) = do
-      say (show i ++ ". at " ++ show (fromIntegral at' / 1e6 :: Double) ++ " ms: " ++ show what)
-      w1 <- due i h at' w
-      _ <- compared i h w1
-      w2 <- act say i h at' what w1
-      st <- compared i h w2
-      let wrong = map ("ngtcp2's " ++) (unmet theirs st) ++ map ("our " ++) (unmet ours (ourState w2))
+      (_, w', st) <- event say h i at' (const what) w
+      let wrong = map ("ngtcp2's " ++) (unmet theirs st) ++ map ("our " ++) (unmet ours (ourState w'))
       unless (null wrong) (throwIO (ByHand i wrong))
-      pure w2
-    compared i h w = do
+      pure w'
+
+withSender :: (Ptr Hdqc -> IO a) -> IO a
+withSender f = bracket (c_new_sender t0ns) c_free $ \h -> do
+  when (h == nullPtr) (fail "hdqc_new_sender failed")
+  f h
+
+-- | The timers due at a time, then the act chosen, with the states
+-- compared after each: the world between them, the one after, and
+-- ngtcp2's state.
+event :: (String -> IO ()) -> Ptr Hdqc -> Int -> Word64 -> (World -> Act) -> World -> IO (World, World, State)
+event say h i now choice w = do
+  w1 <- due i h now w
+  let what = choice w1
+  say (show i ++ ". at " ++ show (fromIntegral now / 1e6 :: Double) ++ " ms: " ++ show what)
+  _ <- compared w1
+  w2 <- act say i h now what w1
+  st <- compared w2
+  pure (w1, w2, st)
+  where
+    compared w' = do
       st <- theirState h
       say ("     ngtcp2: " ++ summary st)
-      say ("     ours:   " ++ summary (ourState w))
+      say ("     ours:   " ++ summary (ourState w'))
       let apart f ds = unless (null ds) (throwIO (f i ds))
-      apart OursApart (different (ourState w) (plainState w))
-      apart TheirsApart (different st (departingState w))
+      apart OursApart (different (ourState w') (plainState w'))
+      apart TheirsApart (different st (departingState w'))
       pure st
 
 summary :: State -> String
@@ -212,8 +247,7 @@ due i h now w = do
       fire m = case M.loss_detection_timer m of
         Just (deadline, _) | deadline <= toInteger now -> snd (M.onLossDetectionTimeout env (toInteger now) m)
         _ -> m
-  pure w { wSpaces = sps, wRec = r, wPlain = fire (wPlain w)
-         , wDeparting = fire (M.onEventBegun env (toInteger now) (wDeparting w)) }
+  pure (departing (fire . M.onEventBegun env (toInteger now)) w { wSpaces = sps, wRec = r, wPlain = fire (wPlain w) })
 
 act :: (String -> IO ()) -> Int -> Ptr Hdqc -> Word64 -> Act -> World -> IO World
 act say i h now what w = case what of
@@ -233,9 +267,8 @@ act say i h now what w = case what of
         delayNs = delay `div` 8 * 8000
     case R.onAckReceived (context w) (Time now) ApplicationSpace largest (Duration delayNs) ranges (Duration (3 * pto)) (wSpaces w) (wRec w) of
       Left e -> throwIO (Broken i ("our ACK: " ++ show e))
-      Right (_, sps, r) -> pure w
-        { wPeerNext = wPeerNext w + 1, wSpaces = sps, wRec = r
-        , wPlain = modelAck largest delayNs (wPlain w), wDeparting = modelAck largest delayNs (wDeparting w) }
+      Right (_, sps, r) -> pure (departing (modelAck largest delayNs) w
+        { wPeerNext = wPeerNext w + 1, wSpaces = sps, wRec = r, wPlain = modelAck largest delayNs (wPlain w) })
     where
       modelAck largest delayNs = snd . M.onAckReceived env (toInteger now) M.ApplicationData (toInteger largest)
         [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] (toInteger delayNs) limited
@@ -245,12 +278,12 @@ act say i h now what w = case what of
       (CC.NewReno { CC.ccWindow = fromInteger window, CC.ccSsthresh = fromInteger <$> threshold, CC.ccRecoveryFrom = Nothing
                   , CC.ccMds = mds, CC.ccPending = 0 })
     sent w1 (pn, size, reclaimed)
-      | size == 0 = pure w1 { wDeparting = M.onWriteEnded env (toInteger now) (reclaim (wDeparting w1)) }
+      | size == 0 = pure (departing (M.onWriteEnded env (toInteger now) . reclaim) w1)
       | S.nextPacketNumber sp /= fromIntegral pn = throwIO (Broken i ("ngtcp2 sent " ++ show pn ++ ", not the next number"))
       | otherwise =
           let w2 = w1 { wSpaces = S.withSpace ApplicationSpace (S.packetSent (Time now) True Nothing size sp) (wSpaces w1) }
-          in pure w2 { wRec = R.onPacketSent (context w2) (Time now) ApplicationSpace True True (wSpaces w2) (wRec w2)
-                     , wPlain = modelSent (wPlain w2), wDeparting = modelSent (reclaim (wDeparting w2)) }
+          in pure (departing (modelSent . reclaim) w2
+               { wRec = R.onPacketSent (context w2) (Time now) ApplicationSpace True True (wSpaces w2) (wRec w2), wPlain = modelSent (wPlain w2) })
       where
         sp = S.spaceIn ApplicationSpace (wSpaces w1)
         reclaim = M.onPacketsReclaimed (map toInteger reclaimed)
@@ -364,6 +397,14 @@ scenarios =
           , at 1600 (Acked [(11, 11)] 0)
               ["cwnd" =: 2400, "ssthresh" =: 9000, none "recovery_start", none "first_rtt_sample", "smoothed_rtt" =: t 333, "loss_time" =: t 1606.25]
               ["cwnd" =: 9000, "ssthresh" =: 9000, "recovery_start" =: t 1600, "first_rtt_sample" =: t 1050, "smoothed_rtt" =: t 50, "loss_time" =: t 1606.25] ])
+  , Scenario "losses over the period exactly, sent after the first sample" [D5, D7]
+      -- 5 to 8, sent 1060 to 1510: enough for ngtcp2, and not by the RFC
+      ([ at 1000 (Send 5 0) [] [], at 1050 (Acked [(0, 4)] 0) ["first_rtt_sample" =: t 1050] ["first_rtt_sample" =: t 1050] ]
+       ++ [ at now (Send 1 0) [] [] | now <- [1060, 1200, 1350, 1510] ]
+       ++ [ at 1550 (Send 3 0) [] []
+          , at 1600 (Acked [(11, 11)] 0)
+              ["cwnd" =: 2400, "ssthresh" =: 9000, none "recovery_start", none "first_rtt_sample", "smoothed_rtt" =: t 333, "loss_time" =: t 1606.25]
+              ["cwnd" =: 9000, "ssthresh" =: 9000, "recovery_start" =: t 1600, "first_rtt_sample" =: t 1050, "smoothed_rtt" =: t 50, "loss_time" =: t 1606.25] ])
   , Scenario "a run of losses over two events" [D6, D7]
       -- 5, 6 and 7 at the ACK, over 300 ms; 8 and 9 at the timer: 460 in all
       (single ++
@@ -472,6 +513,12 @@ alike =
       , both 1150 (Send 12 0) []
       -- 60 ms, under 50 + 16: all of it
       , both 1210 (Acked [(13, 24)] 16000) ["latest_rtt" =: t 60, "smoothed_rtt" =: t 53.984375, "rttvar" =: t 20.46875, "cwnd" =: 42000] ]
+  , Scenario "losses over more than the period, one between them acknowledged: not persistent congestion" []
+      ([ both 1000 (Send 5 0) [], both 1010 (Acked [(0, 4)] 0) ["cwnd" =: 18000] ]
+       ++ [ both now (Send 1 0) [] | now <- [1010, 1060, 1110, 1160, 1210, 1260] ]
+      -- 5, 6, 8 and 9 lost, 200 ms from first to last; three PTOs are 3 (10 + 15 + 25) = 150
+       ++ [ both 1270 (Acked [(10, 10), (7, 7)] 0) ["cwnd" =: 9000, "ssthresh" =: 9000, "recovery_start" =: t 1270, "bytes_in_flight" =: 0
+                                                  , "smoothed_rtt" =: t 10, "rttvar" =: t 3.75, "first_rtt_sample" =: t 1010] ])
   , Scenario "no sample: the PTO from the initial RTT, doubled" []
       [ both 1000 (Send 5 0) ["timer" =: t 2024], both 2024 Tick ["pto_count" =: 1, "timer" =: t 3048]
       , both 3048 Tick ["pto_count" =: 2, "timer" =: t 5096] ]
@@ -498,3 +545,187 @@ traceScenario :: Set.Set Departure -> Scenario -> IO ()
 traceScenario ds (Scenario name _ steps) = do
   putStrLn name
   run putStrLn ds steps >>= putStrLn . maybe "agreed" show
+
+------------------------------------------------------------------------
+-- Random schedules
+
+-- | What a schedule does next, resolved against the state it finds.
+data Event
+  = Queue Int Int           -- ^ as 'Send'
+  | Wait Word64             -- ^ so many nanoseconds
+  | Acks Pick Word64        -- ^ a microsecond after the event before it, an ACK of these, with this delay in microseconds
+  | ToTimer Bool Int        -- ^ on to ngtcp2's timer, or to ours (as their models have them), and so many nanoseconds past it (or short of it)
+  deriving (Eq, Show, Read)
+
+-- | Packets of those in flight in ngtcp2, or not.
+data Pick
+  = Oldest Int Int          -- ^ passing over so many of the oldest, the next so many
+  | Upto Int                -- ^ every number up to the so-manyth oldest, whatever became of them
+  | Newest [Int]            -- ^ these, counted from the newest
+  | Lost [Int] [Int]        -- ^ these of the lost, never acknowledged, counted from the newest; with these in flight
+  deriving (Eq, Show, Read)
+
+data Outcome = Outcome
+  { oFailure :: Maybe Failure
+  , oMet     :: Set.Set Departure   -- ^ the model without it differs at some event from the model with all
+  , oPlain   :: Bool                -- ^ no departure met: the two models are one throughout
+  , oClasses :: Set.Set String
+  }
+
+-- | Half are bulk data with ACKs in order, where the departures are rare.
+schedule :: Gen [Event]
+schedule = oneof [ calm, wild ]
+  where
+    -- the first loss halves the window to 6 datagrams, and each later one
+    -- comes after so few rounds that it is under 8 again
+    calm = do
+      rtt <- (* 1000000) <$> elements [2, 20, 50, 130]
+      blocks <- vectorOf 6 (choose (3, 4) >>= \n -> (++) <$> calmLoss rtt <*> (concat <$> vectorOf n (calmRound rtt)))
+      pure (Queue 7 0 : concat blocks)
+    calmRound rtt = frequency
+      [ (12, (\w d -> [w, Acks everything d, bulk]) <$> aRound rtt <*> delays)
+      , (1, (\w d -> [ToTimer True 0, bulk, w, Acks everything d, bulk]) <$> aRound rtt <*> delays) ]
+    -- a packet or two passed over by so few that the timer finds them lost
+    calmLoss rtt = do
+      (k, n) <- elements [(1, 1), (1, 2), (2, 1)]
+      (\w d -> [w, Acks (Oldest k n) d, ToTimer True 0, bulk]) <$> aRound rtt <*> delays
+    aRound rtt = Wait . (rtt +) <$> choose (0, rtt `div` 10)
+    everything = Oldest 0 1000
+    bulk = Queue 60 0
+    wild = do
+      start <- frequency [ (5, pure []), (1, fromSample) ]
+      take 60 . (start ++) . concat <$> vectorOf 40 piece
+    piece = frequency
+      [ (8, one (Queue <$> elements [0, 0, 1, 2, 3, 5, 8, 20, 60] <*> elements [0, 0, 1, 300, 1000]))
+      , (6, one (Wait <$> waits))
+      , (8, one (Acks <$> pick <*> delays))
+      , (4, one toTimer)
+      , (1, probesAlone)
+      , (1, silence) ]
+    one = fmap (: [])
+    waits = oneof [ elements [0, 1, 1000000, 25000000, 50000000], choose (0, 5000000), choose (0, 200000000), choose (0, 2000000000) ]
+    delays = frequency [ (3, pure 0), (1, (8 *) <$> choose (0, 6000)) ]
+    toTimer = ToTimer <$> elements [True, True, False] <*> frequency [ (4, pure 0), (1, elements [-1, 1]), (1, choose (0, 50000000)) ]
+    pick = frequency
+      [ (3, Oldest <$> elements [0, 0, 1, 2, 3, 6] <*> elements [1, 1, 2, 3, 10, 100])
+      , (2, Upto <$> elements [0, 1, 3, 1000])
+      , (3, Newest <$> few)
+      , (2, Lost <$> few <*> oneof [ pure [], few ]) ]
+    few = resize 4 (listOf1 (frequency [ (3, choose (0, 3)), (1, choose (0, 30)) ]))
+    -- two probes with the same data, one of them acknowledged alone
+    probesAlone = pure
+      [Acks (Upto 1000) 0, Queue 1 0, ToTimer True 0, Queue 0 0, Wait 20000000, Acks (Newest [1]) 0, ToTimer True 0, Queue 0 0]
+    -- packets sent at the first sample's time and one and three PTOs on,
+    -- lost: persistent congestion's period, or a little over
+    fromSample = do
+      rtt <- elements [2000000, 50000000, 130000000]
+      full <- choose (1, 6)
+      pure ([Queue 1 0, Wait rtt, Acks (Upto 1000) 0, Queue full 0] ++ concat (replicate 3 [ToTimer True 0, Queue 0 0]) ++ [Wait rtt, Acks (Newest [0]) 0])
+    -- PTO after PTO, then an ACK of the last probe
+    silence = do
+      n <- choose (2, 4)
+      full <- choose (1, 12)
+      pure ([Queue full 0] ++ concat (replicate n [ToTimer True 0, Queue 0 0]) ++ [Wait 30000000, Acks (Newest [0]) 0])
+
+shrinkSchedule :: [Event] -> [[Event]]
+shrinkSchedule = shrinkList simpler
+  where
+    simpler e = case e of
+      Queue full short -> [ Queue 0 short | full > 0 ] ++ [ Queue 1 short | full > 1 ] ++ [ Queue (full `div` 2) short | full > 3 ] ++ [ Queue full 0 | short > 0 ]
+      Wait n -> [ Wait (n `div` 1000000 * 1000000) | n `mod` 1000000 /= 0, n > 1000000 ]
+      Acks p d -> [ Acks p 0 | d > 0 ] ++ [ Acks p' d | p' <- picks p ]
+      ToTimer theirs past -> [ ToTimer theirs 0 | past /= 0 ] ++ [ ToTimer True past | not theirs ]
+    picks p = case p of
+      Oldest k n -> [ Oldest 0 n | k > 0 ] ++ [ Oldest k 1 | n > 1 ]
+      Upto _ -> []
+      Newest is -> [ Newest js | js <- shrinkList (const []) is, not (null js) ]
+      Lost is js -> [ Lost is js' | js' <- shrinkList (const []) js ] ++ [ Lost is' js | is' <- shrinkList (const []) is, not (null is') ]
+
+-- | Run a schedule with these departures in the model of ngtcp2.
+runSchedule :: (String -> IO ()) -> Set.Set Departure -> [Event] -> IO Outcome
+runSchedule say departures events = withSender $ \h -> go h (zip [1 ..] events) (t0ns + ms 1) (world0 departures) Set.empty
+  (Outcome Nothing Set.empty True Set.empty)
+  where
+    go _ [] _ _ _ o = pure o
+    go h ((i, e) : es) now w acked o = do
+      let now' = timeOf now w e
+          chosen w1 = case e of
+            Queue full short -> Send full short
+            Acks p delay | pns@(_ : _) <- picked acked w1 p -> Acked (ranges pns) delay
+            _ -> Tick
+      r <- try (event say h i now' chosen w)
+      case r of
+        Left failure -> pure o { oFailure = Just failure }
+        Right (w1, w2, _) -> do
+          let full = departingState w2
+              between = departingState w1
+              met = Set.fromList [ d | ((d, m1), (_, m2)) <- zip (wWithout w1) (wWithout w2), modelState m1 /= between || modelState m2 /= full ]
+              here = classes (toInteger now') (wDeparting w) (wDeparting w1) (wDeparting w2) (chosen w1)
+              o' = o { oMet = Set.union met (oMet o), oPlain = oPlain o && plainState w1 == between && plainState w2 == full
+                     , oClasses = Set.union here (oClasses o) }
+              acked' = case chosen w1 of
+                Acked rs _ -> foldl' (flip Set.insert) acked (concat [ [lo .. hi] | (lo, hi) <- rs ])
+                _ -> acked
+          Set.size (oMet o') `seq` oPlain o' `seq` Set.size (oClasses o') `seq` go h es now' w2 acked' o'
+    -- never back, nor on to a PTO doubled more than ten times
+    timeOf now w e = case e of
+      Wait n -> now + n
+      -- so never at the instant of a sending: ngtcp2's least sample is 1 ns
+      Acks _ _ -> now + 1000
+      ToTimer theirs past -> case M.loss_detection_timer (if theirs then wDeparting w else wPlain w) of
+        Just (deadline, _) | M.pto_count (wDeparting w) < 10, M.pto_count (wPlain w) < 10 -> max now (fromInteger (deadline + toInteger past))
+        _ -> now
+      _ -> now
+    flying w = map fromInteger (Map.keys (Map.findWithDefault Map.empty M.ApplicationData (M.sent_packets (wDeparting w)))) :: [Word64]
+    picked acked w p = Set.toAscList $ Set.fromList $ case p of
+      Oldest k n -> take n (drop k (flying w))
+      Upto n | next == 0 -> []
+             | otherwise -> [0 .. foldr const (next - 1) (drop n (flying w))]
+      Newest is -> from (reverse (flying w)) is
+      Lost is js -> from (reverse (filter (`Set.notMember` Set.union acked (Set.fromList (flying w))) (takeWhile (< next) [0 ..]))) is
+                    ++ from (reverse (flying w)) js
+      where next = S.nextPacketNumber (S.spaceIn ApplicationSpace (wSpaces w))
+    from xs is = [ x | (k, x) <- zip [0 ..] xs, k `elem` is ]
+    -- highest first, and no more than ngtcp2 reads (it takes 33)
+    ranges = take 30 . foldl' extend []
+    extend ((lo, hi) : rest) pn | pn == hi + 1 = (lo, pn) : rest
+    extend rs pn = (pn, pn) : rs
+
+-- | What an event exercised: ngtcp2's model before the timers, after
+-- them, and after the act.
+classes :: Integer -> M.Model -> M.Model -> M.Model -> Act -> Set.Set String
+classes now m0 m1 m2 what = Set.fromList $ concat
+  [ case M.loss_detection_timer m0 of
+      Just (deadline, mode) | deadline <= now -> case mode of
+        M.LossMode _ | count m1 < count m0 -> ["lost on the timer"]
+                     | otherwise -> ["a loss timer that lost nothing"]
+        M.PtoMode _ -> if M.pto_count m1 >= 2 then ["a second PTO, or later"] else ["a first PTO"]
+      _ -> []
+  , [ "recovery entered" | started m2 /= started m0, started m2 /= Nothing ]
+  , [ "persistent congestion" | M.persistents m2 > M.persistents m0 ]
+  , case what of
+      Acked rs _ ->
+        let gone = Map.elems (packets m1 `Map.difference` packets m2)
+            lost = [ p | p <- gone, not (any (\(lo, hi) -> toInteger lo <= M.packet_number p && M.packet_number p <= toInteger hi) rs) ]
+            -- persistent congestion has replaced the RTT they were judged by
+            byTime p = now - M.time_sent p >= max 1000000 (9 * max (M.latest_rtt m2) (M.smoothed_rtt m2) `div` 8)
+            judged = if M.persistents m2 > M.persistents m1 then [] else lost
+        in [ "lost by the threshold" | any (not . byTime) judged ]
+           ++ [ "lost by time on an ACK" | any byTime judged ]
+           ++ (if M.congestion_window m2 <= M.congestion_window m1 then [] else
+                 [ if maybe True (M.congestion_window m1 <) (M.ssthresh m1) then "slow start" else "congestion avoidance" ]
+                 ++ [ "growth after a recovery" | started m1 /= Nothing ])
+      Send _ _ -> [ "a write after a PTO that cancelled the timer" | M.loss_detection_timer m1 /= Nothing, M.loss_detection_timer m2 == Nothing, M.pto_count m1 > 0 ]
+      Tick -> []
+  ]
+  where
+    packets = Map.findWithDefault Map.empty M.ApplicationData . M.sent_packets
+    count = Map.size . packets
+    started = M.congestion_recovery_start_time
+
+-- | A schedule's events, printed.
+traceSchedule :: Set.Set Departure -> [Event] -> IO ()
+traceSchedule ds events = do
+  o <- runSchedule putStrLn ds events
+  putStrLn (maybe "agreed" show (oFailure o))
+  putStrLn ("departures met: " ++ unwords (map show (Set.toList (oMet o))))

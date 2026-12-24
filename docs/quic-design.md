@@ -11911,3 +11911,41 @@ and no departure missing from the table. Four things learned:
 - An event that loses nothing is never persistent congestion, whatever is
   remembered; the model with D6 first got this wrong, and Fable's review
   (`~/src/quic-survey/fable-step4f-i-review.md`) found it.
+
+**4f-ii as built** (2026-12-24). 40,000 random schedules, no
+disagreement: ngtcp2 is the model with the ten departures, ours the model
+with none, after every event. No mistake of ours was found, and the
+table needed no eleventh row. In the tests, 1,000 schedules a run, with
+`checkCoverage` of each departure met, of none met, and of the classes
+the plan names.
+- A schedule's events are resolved against the state they find ("the two
+  oldest in flight", "a lost one, late"), so that any part of one is
+  itself a schedule and it shrinks. An ACK comes a microsecond after the
+  event before it: ngtcp2's least RTT sample is 1 ns, and an ACK at the
+  instant of the sending, which no path gives, was the one thing the
+  survey first turned up. The generator keeps it out.
+- The calm half loses packets with under eight datagrams in flight, and
+  passes over so few that both wait for the timer. Nearly all of it meets
+  no departure; nearly every wild schedule meets one.
+- Of D10, only the end of a write is seen to cancel the timer. An ACK
+  that leaves nothing but reclaimed packets with the timer set, or a
+  cancel with a loss time standing, never came up, and Fable's review
+  argues that neither can here.
+- Once D10 has cancelled ngtcp2's timer, ours goes on: a PTO fires at
+  each later event, with nothing to send. Both are as their models have
+  it.
+- `NGTCP2_SURVEY=N` runs N/10 schedules, `NGTCP2_WITHOUT='D4 D6'` turns
+  departures off, and `NGTCP2_RECOVERY='[...]'` traces one schedule. With
+  any one departure off, some of the schedules disagree, as many as meet
+  it: from about 5% (D6) to nearly half (D4).
+- The mutants, all caught: 38 of `Recovery.hs` and `Congestion.hs`, 27 of
+  the model at each departure's boundary, one of the runner's order. Some
+  rest on the random schedules alone. Three of ngtcp2's rules can be seen
+  by nothing here, and the file says why.
+- Fable reviewed it (`~/src/quic-survey/fable-step4f-ii-review.md`): the
+  calm half was not calm (two thirds of it met a departure), one mutant
+  was caught on one seed in three (a fixed scenario now has a packet
+  acknowledged inside a run of losses), and two coverage classes counted
+  too few. All taken. Running the mutants again found another that
+  rested on the seed, the RFC's period met exactly; it has a fixed
+  scenario too.

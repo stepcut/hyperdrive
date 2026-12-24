@@ -10,11 +10,16 @@
 --   NGTCP2_RECOVERY=late scripts/differential-ngtcp2    the loss
 --       recovery scenarios with that in their names ('RecoveryDiff'), the
 --       state of both after each step
+--   NGTCP2_RECOVERY='[Queue 1 0,...]' scripts/differential-ngtcp2
+--       the same of a random schedule (a survey's example)
+--   NGTCP2_WITHOUT='D4 D6'    these departures turned off in the two
+--       above and in the survey
 --   NGTCP2_SURVEY=100000 scripts/differential-ngtcp2    every kind of
 --       disagreement in that many inputs of each codec, with how often
 --       and an example, known or not; and in a tenth as many key update
---       scenarios at the connection ('ConnDiff') and stream scenarios
---       ('StreamDiff'), with what the stream scenarios exercised
+--       scenarios at the connection ('ConnDiff'), stream scenarios
+--       ('StreamDiff') and loss recovery schedules ('RecoveryDiff'),
+--       with what the last two exercised
 module Main (main) where
 
 import Control.Exception (evaluate)
@@ -50,9 +55,12 @@ main = do
     Just sc -> showStreams (read sc) >> exitSuccess
     Nothing -> pure ()
   recovery <- lookupEnv "NGTCP2_RECOVERY"
+  without <- maybe Set.empty (Set.fromList . map read . words) <$> lookupEnv "NGTCP2_WITHOUT"
+  let departures = RecoveryDiff.allDepartures `Set.difference` without
   case recovery of
+    Just events@('[' : _) -> RecoveryDiff.traceSchedule departures (read events) >> exitSuccess
     Just part -> do
-      sequence_ [ RecoveryDiff.traceScenario RecoveryDiff.allDepartures sc
+      sequence_ [ RecoveryDiff.traceScenario departures sc
                 | sc@(RecoveryDiff.Scenario name _ _) <- RecoveryDiff.scenarios ++ RecoveryDiff.alike, part `isInfixOf` name ]
       exitSuccess
     Nothing -> pure ()
@@ -63,6 +71,7 @@ main = do
       surveyOf "headers" (read n) header compareHeaders
       surveyConn (read n `div` 10)
       surveyStreams (read n `div` 10)
+      surveyRecovery departures (read n `div` 10)
     Nothing -> defaultMain $ testGroup "hyperdrive-quic against ngtcp2"
       [ testProperty "frame payloads: agreed, or a known difference" (withMaxSuccess 20000 (agrees payload compareFrames))
       , testProperty "transport parameters: agreed, or a known difference"
@@ -92,6 +101,8 @@ recoveryTests =
       | RecoveryDiff.Scenario name ds steps <- RecoveryDiff.scenarios ]
   , testGroup "where they read it alike"
       [ testProperty name (once (agreed everything steps .&&. agreed Set.empty steps)) | RecoveryDiff.Scenario name _ steps <- RecoveryDiff.alike ]
+  , testProperty "random schedules: ngtcp2 as the model with its departures, ours as the RFC's"
+      (withMaxSuccess 1000 (checkCoverage (forAllShrink RecoveryDiff.schedule RecoveryDiff.shrinkSchedule scheduleAgrees)))
   , testProperty "every departure has a scenario that needs it"
       (once (Set.fromList [ d | RecoveryDiff.Scenario _ ds _ <- RecoveryDiff.scenarios, d <- ds ] === everything))
   ]
@@ -370,6 +381,41 @@ streamAgrees sc = ioProperty $ do
         -- the scenario itself, to replay with NGTCP2_STREAM_SCENARIO
         StreamUnexplained k -> counterexample (k ++ "\n" ++ show sc ++ "\n" ++ unlines (map show steps)) False
         _ -> property True
+
+scheduleAgrees :: [RecoveryDiff.Event] -> Property
+scheduleAgrees events = ioProperty $ do
+  o <- RecoveryDiff.runSchedule (const (pure ())) RecoveryDiff.allDepartures events
+  let covered name = cover 1 (name `Set.member` RecoveryDiff.oClasses o) name
+  pure $ cover 10 (RecoveryDiff.oPlain o) "no departure met"
+    $ (\p -> foldr (\d -> cover 1 (d `Set.member` RecoveryDiff.oMet o) ("met " ++ show d)) p (Set.toList RecoveryDiff.allDepartures))
+    $ (\p -> foldr covered p
+         [ "slow start", "congestion avoidance", "recovery entered", "growth after a recovery", "lost by the threshold", "lost by time on an ACK"
+         , "lost on the timer", "a loss timer that lost nothing", "a first PTO", "a second PTO, or later", "a write after a PTO that cancelled the timer"
+         , "persistent congestion" ])
+    $ RecoveryDiff.oFailure o === Nothing
+
+surveyRecovery :: Set.Set RecoveryDiff.Departure -> Int -> IO ()
+surveyRecovery departures n = do
+  results <- forM [1 .. n] $ \_ -> do
+    events <- generate RecoveryDiff.schedule
+    o <- RecoveryDiff.runSchedule (const (pure ())) departures events
+    let ex = [ "no departure met" | RecoveryDiff.oPlain o ] ++ map (("met " ++) . show) (Set.toList (RecoveryDiff.oMet o)) ++ Set.toList (RecoveryDiff.oClasses o)
+        named which fs = which ++ ": " ++ unwords (map (takeWhile (/= ':')) fs)
+        key = (\failure -> case failure of
+          RecoveryDiff.TheirsApart _ fs -> named "ngtcp2 and its model" fs
+          RecoveryDiff.OursApart _ fs -> named "OURS and the RFC's model" fs
+          other -> show other) <$> RecoveryDiff.oFailure o
+    _ <- evaluate (length (show key) + length (concat ex))
+    pure (events, key, ex)
+  -- the shortest example of each kind
+  let shorter (a, e) (b, f) = (a + b, if length e < length f then e else f)
+      tally = M.fromListWith shorter [ (k, (1 :: Int, events)) | (events, Just k, _) <- results ]
+      tallied = M.fromListWith (+) [ (c, 1 :: Int) | (_, _, cs) <- results, c <- cs ]
+  putStrLn ("loss recovery: " ++ show n ++ " schedules, " ++ show (sum (map fst (M.elems tally))) ++ " disagreements")
+  forM_ (sortOn (Down . fst . snd) (M.toList tally)) $ \(k, (count, example)) ->
+    putStrLn ("  " ++ show count ++ "  " ++ k ++ "\n      e.g. " ++ show example)
+  putStrLn "  exercised (schedules):"
+  forM_ (M.toList tallied) $ \(c, count) -> putStrLn ("    " ++ show count ++ "  " ++ c)
 
 -- | One stream scenario's steps and verdict, for a survey's example.
 showStreams :: Scenario -> IO ()

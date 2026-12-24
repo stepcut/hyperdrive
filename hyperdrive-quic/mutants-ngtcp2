@@ -1,6 +1,7 @@
-# Deliberate bugs in the core that the stream differential against
-# ngtcp2 must catch (docs/quic-design.md, part 3d-ii; Fable's review of
-# the plan, M4): each changes what one server does to the same packets,
+# Deliberate bugs that the differentials against ngtcp2 must catch.
+# Loss recovery's are at the end, with a heading of their own. The others
+# are in the core, for the stream differential (docs/quic-design.md,
+# part 3d-ii; Fable's review of the plan, M4): each changes what one server does to the same packets,
 # so the comparison, the expected verdicts or the coverage must fail.
 # Run by scripts/differential-ngtcp2 --mutants (see scripts/mutation-test).
 
@@ -134,3 +135,286 @@ why: a MAX_DATA lost after a newer one is not sent again
 why: what was lost is sent again, and nothing else (Fable's review, M3)
 - S.CarriedReset sid | Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue = Set.insert sid (cResetDue c) }
 + S.CarriedReset sid | Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue = Set.insert sid (cResetDue c), cSendDone = True }
+
+# Loss recovery against ngtcp2 (docs/quic-design.md, part 4f). First
+# ours: each formula both have.
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: the time threshold is 9/8 of the RTT
+- (toInteger d * 9 `div` 8)
++ (toInteger d * 5 `div` 4)
+
+why: and of the larger of the latest and the smoothed
+- (timeThreshold (max (rLatest r) (rSmoothed r)))
++ (timeThreshold (rSmoothed r))
+
+why: and a millisecond at least
+- let delay = max granularity (timeThreshold
++ let delay = max (Duration 0) (timeThreshold
+
+why: a packet is lost at its loss time, not after it
+- lostBy p = addDuration (sentAt p) delay <= now
++ lostBy p = addDuration (sentAt p) delay < now
+
+why: the loss timer is the earliest packet's
+- Just $! minimum [
++ Just $! maximum [
+
+why: the first sample's variation is half of it
+- rVar = Duration (l `div` 2), rFirst
++ rVar = Duration l, rFirst
+
+why: the peer's delay is cut to its max_ack_delay
+- min delay (ctxMaxAckDelay ctx) else delay
++ delay else delay
+
+why: the delay is left out if it would take the sample below the least
+- if toInteger l >= toInteger mn + toInteger d then l - d else l
++ if l >= d then l - d else l
+
+why: the variation is taken from the smoothed RTT before this sample
+- abs (toInteger sm - toInteger adjusted)
++ abs (toInteger sm' - toInteger adjusted)
+
+why: the variation's weights
+- clamp ((3 * toInteger var + abs (toInteger sm - toInteger adjusted)) `div` 4)
++ clamp ((7 * toInteger var + abs (toInteger sm - toInteger adjusted)) `div` 8)
+
+why: the least RTT is the least, not the latest
+- let Duration mn = min (rMin r) latest
++ let Duration mn = latest
+
+why: the smoothed RTT's weights
+- (7 * toInteger sm + toInteger adjusted) `div` 8
++ (3 * toInteger sm + toInteger adjusted) `div` 4
+
+why: a sample needs the frame's largest newly acknowledged
+- p : _ | sentNumber p == largest, any
++ p : _ | any
+
+why: the packets acknowledged grow the window in the order sent
+- CC.onAcked limited (sortOn sentNumber newly)
++ CC.onAcked limited newly
+
+why: the PTO runs from the last ack-eliciting packet
+- addDuration (maybe (Time 0) id (inSpace k (rLastEliciting r))) duration
++ addDuration now duration
+
+why: an ACK takes the PTO's backoff away
+- then r2'' { rPtoCount = 0 } else r2''
++ then r2'' else r2''
+
+why: a PTO doubles the next
+- let r' = r { rPtoCount = rPtoCount r + 1 }
++ let r' = r { rPtoCount = rPtoCount r }
+
+why: the variation's share of the PTO is a millisecond at least
+- backedOff (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity))
++ backedOff (plusDuration (rSmoothed r) (times 4 (rVar r)))
+
+why: max_ack_delay is backed off too
+- plusDuration base (backedOff (ctxMaxAckDelay ctx))
++ plusDuration base (ctxMaxAckDelay ctx)
+
+why: a loss time goes before the PTO
+- setTimer ctx now sps r = case earliestLoss r of
++ setTimer ctx now sps r = case (if anyEliciting sps then Nothing else earliestLoss r) of
+
+why: persistent congestion is three PTOs
+- persistentThreshold = 3
++ persistentThreshold = 2
+
+why: more than its period, by the RFC (ngtcp2's D5 is the other reading)
+- in toInteger b - toInteger a > toInteger period
++ in toInteger b - toInteger a >= toInteger period
+
+why: of packets sent after the first sample (D5 again)
+- sentAt p > first, sentAt p > conf ]
++ sentAt p >= first, sentAt p > conf ]
+
+why: with none between them acknowledged
+- | sentNumber q == sentNumber p + 1 = let
++ | sentNumber q >= sentNumber p + 1 = let
+
+why: the RTT starts again after it
+- CC.onPersistentCongestion cc1, rFirst = Nothing }
++ CC.onPersistentCongestion cc1 }
+
+why: the congestion event is of the newest packet lost
+- CC.onCongestionEvent now (maximum ts)
++ CC.onCongestionEvent now (minimum ts)
+
+file: src/Hyperdrive/QUIC/Congestion.hs
+
+why: the initial window
+- min (10 * mds) (max 14720 (2 * mds))
++ min (12 * mds) (max 14720 (2 * mds))
+
+why: the minimum window is two datagrams
+- minimumWindow mds = 2 * mds
++ minimumWindow mds = 4 * mds
+
+why: at ssthresh it is avoidance, not slow start
+- slowStart c = maybe True (ccWindow c <) (ccSsthresh c)
++ slowStart c = maybe True (ccWindow c <=) (ccSsthresh c)
+
+why: a packet sent as recovery began is in it
+- maybe False (sent <=) (ccRecoveryFrom c)
++ maybe False (sent <) (ccRecoveryFrom c)
+
+why: slow start grows by what was acknowledged
+- | slowStart c = c { ccWindow = ccWindow c + sentSize p }
++ | slowStart c = c { ccWindow = ccWindow c + ccMds c }
+
+why: avoidance keeps its remainder
+- ccPending = m `mod` ccWindow c }
++ ccPending = 0 }
+
+why: and grows by a datagram a window
+- let m = ccMds c * sentSize p + ccPending c
++ let m = 2 * ccMds c * sentSize p + ccPending c
+
+why: a loss halves the window
+- let half = ccWindow c `div` 2
++ let half = ccWindow c * 7 `div` 10
+
+why: ssthresh is the half, below the minimum or not (ngtcp2's D3 is the other)
+- ccSsthresh = Just half, ccWindow
++ ccSsthresh = Just (max half (minimumWindow (ccMds c))), ccWindow
+
+why: a congestion event drops the remainder
+- ccWindow = max half (minimumWindow (ccMds c)), ccPending = 0 }
++ ccWindow = max half (minimumWindow (ccMds c)) }
+
+why: persistent congestion leaves the minimum window
+- c { ccWindow = minimumWindow (ccMds c), ccRecoveryFrom
++ c { ccRecoveryFrom
+
+why: and no recovery period
+- ccWindow = minimumWindow (ccMds c), ccRecoveryFrom = Nothing, ccPending = 0 }
++ ccWindow = minimumWindow (ccMds c), ccPending = 0 }
+
+# Then the model with the departures: the boundary of each, so that the
+# table says what ngtcp2 does and not something near it. Three of its
+# rules have no mutant, since nothing here can show them: D4's mark is
+# at least 1 (the first write sends the handshake's last packet, so
+# there is always more in flight), D10's cancel is only of a timer that
+# was set (there is one whenever pto_count is not 0), and the records go
+# up to the first not due (a lower number is never lost later).
+
+file: test-model/RecoveryModel.hs
+
+why: D1's threshold is at most 256
+- min 256 (max kPacketThreshold
++ min 1000 (max kPacketThreshold
+
+why: and at least the RFC's
+- (max kPacketThreshold (inFlight
++ (max 1 (inFlight
+
+why: D1: of half the datagrams in flight
+- (inFlight `div` max_datagram_size m `div` 2)
++ (inFlight `div` (2 * max_datagram_size m) + 1)
+
+why: D1: in flight before this event's losses, for the records too
+- fromInteger (packetThreshold pn_space m)
++ fromInteger (packetThreshold pn_space m2)
+
+why: the lost records kept are the newest
+- m2 { lost_records = M.drop excess (lost_records m2) }
++ m2 { lost_records = M.take (M.size (lost_records m2) - max 0 excess) (lost_records m2) }
+
+why: D3: the window halved, the minimum at least
+- (if departs m D3 then window else ssthresh')
++ (if departs m D3 then max ssthresh' (max_datagram_size m) else ssthresh')
+
+why: D4: no mark with the window full
+- | departs m D4, bytes_in_flight m < congestion_window m
++ | departs m D4, bytes_in_flight m <= congestion_window m
+
+why: D4: at ssthresh the window is avoidance's
+- maybe False (congestion_window m >=) (ssthresh m)
++ maybe False (congestion_window m >) (ssthresh m)
+
+why: D4: half the window in flight is not limited, in slow start
+- || bytes_in_flight m * 2 < congestion_window m
++ || bytes_in_flight m * 2 <= congestion_window m
+
+why: D4: the mark is past what is in flight
+- limited_until = max 1 (delivered m + bytes_in_flight m)
++ limited_until = max 1 (delivered m)
+
+why: D4: a new mark replaces the old
+- limited_until = max 1 (delivered m + bytes_in_flight m)
++ limited_until = if limited_until m > 0 then limited_until m else max 1 (delivered m + bytes_in_flight m)
+
+why: D4: the mark goes when it is passed, not when it is reached
+- if delivered m > limited_until m then
++ if delivered m >= limited_until m then
+
+why: D5: the period exactly is enough
+- if departs m D5 then span' >= duration
++ if departs m D5 then span' > duration
+
+why: D5: a packet sent at the first sample counts
+- after = if departs m D5 then (>=) else (>)
++ after = (>)
+
+why: D6: the run ends at the newest packet lost
+- not (departs m D6) || packet_number b == newest ]
++ True ]
+
+why: D6: and may start at a packet lost earlier
+- run = if departs m D6 then map fst
++ run = if departs m D6 && False then map fst
+
+why: D6: with none between them acknowledged
+- && all (`elem` numbers) [packet_number a .. packet_number b]
++ && True
+
+why: D7: the smoothed RTT is the initial one
+- smoothed_rtt = if departs m2 D7 then initial_rtt m2 else
++ smoothed_rtt = if departs m2 D7 then latest_rtt m2 else
+
+why: D7: the variation is half of it
+- then initial_rtt m2 `div` 2 else rttvar m2
++ then initial_rtt m2 else rttvar m2
+
+why: D7: the remainder is kept
+- pending = if departs m2 D7 then pending m2 else 0
++ pending = 0
+
+why: D8: a late packet has left the flight already
+- if late then bytes_in_flight m else
++ if late && False then bytes_in_flight m else
+
+why: D8: and counts as delivered
+- , delivered = delivered m + sent_bytes p, sent_limited
++ , delivered = delivered m + (if late then 0 else sent_bytes p), sent_limited
+
+why: D8: a late ACK is remembered once
+- (map fst (M.elems late), m { lost_records = lost_records m `M.difference` late })
++ (map fst (M.elems late), m)
+
+why: D9: the largest ever, this ACK's among them
+- largestEver = M.findWithDefault Nothing pn_space (largest_acked_packet m2) == Just largest_acked
++ largestEver = M.findWithDefault Nothing pn_space (largest_acked_packet m2) <= Just (largest_acked + 1)
+
+why: D10: a write that ends with all reclaimed cancels the timer
+- | departs m D10, all (noAckElicitingInFlight m) spaces = setLoss
++ | False = setLoss
+
+why: the records go three PTOs after the loss
+- due (_, (_, lost_at)) = now - lost_at >= 3 *
++ due (_, (_, lost_at)) = now - lost_at >= 2 *
+
+why: at that instant, not after it
+- due (_, (_, lost_at)) = now - lost_at >= 3 *
++ due (_, (_, lost_at)) = now - lost_at > 3 *
+
+file: test-ngtcp2/RecoveryDiff.hs
+
+why: the records go before the timer fires
+- (departing (fire . M.onEventBegun env (toInteger now)) w
++ (departing (M.onEventBegun env (toInteger now) . fire) w
