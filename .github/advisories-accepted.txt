@@ -1,0 +1,12 @@
+# Advisories read and found not to matter: the ID, then why. Reviewed 2026-12-23.
+GHSA-3jrg-j22w-mpmc  fixed in AWS-LC 1.71.0; name constraints, and we check no peer certificate
+GHSA-cfwj-9wp5-wqvp  fixed in AWS-LC 1.69.0; PKCS7, not used
+GHSA-frmv-5gcm-jwxh  fixed in AWS-LC 1.69.0; AES-CCM, not used
+GHSA-h63c-583w-4qfw  fixed in AWS-LC 5.7.0; padded block ciphers, not used
+GHSA-jchq-39cv-q4wj  fixed in AWS-LC 1.69.0; PKCS7, not used
+GHSA-q87m-xr7j-vrww  fixed in AWS-LC 1.71.0; CRLs, not used
+HSEC-2023-0007  base's readFloat, never fixed; no src uses read, reads or readMaybe
+HSEC-2026-0006  Cabal, a build tool only
+HSEC-2026-0007  aeson and text-iso8601, test suites only
+HSEC-2026-0011  scientific, test suites only
+HSEC-2026-0018  unordered-containers, test suites only

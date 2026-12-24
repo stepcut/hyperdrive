@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Are there security advisories about our dependencies that nobody has read?
+
+usage: check-advisories ACCEPTED AWS_LC_VERSION < packages
+
+The input is `ghc-pkg list --simple-output` of the dev shell: every
+Haskell package of the libraries and test suites, and GHC's boot
+packages. Each is looked up in OSV, which holds the Haskell
+security-advisories database. AWS-LC is in no database that matches
+versions, so any advisory of its repository that ACCEPTED does not name
+is reported. ACCEPTED has an ID at the start of each line, then a reason.
+
+Exits 1 for an unread advisory, 2 if a source does not answer as expected.
+"""
+import json, os, re, sys, urllib.request
+
+def fetch(url, body=None):
+    headers = {"User-Agent": "hyperdrive-check-advisories"}
+    if url.startswith("https://api.github.com/") and os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
+    data = None if body is None else json.dumps(body).encode()
+    with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=60) as r:
+        return json.load(r)
+
+def osv(packages):
+    queries = [{"package": {"ecosystem": "Hackage", "name": n}, "version": v} for n, v in packages]
+    results = fetch("https://api.osv.dev/v1/querybatch", {"queries": queries})["results"]
+    if len(results) != len(queries):
+        raise ValueError("OSV answered %d of %d queries" % (len(results), len(queries)))
+    return [[v["id"] for v in r.get("vulns", [])] for r in results]
+
+def main():
+    accepted = {l.split()[0] for l in open(sys.argv[1]) if l.strip() and not l.startswith("#")}
+    aws_lc = sys.argv[2]
+    packages = sorted({m.groups() for w in sys.stdin.read().split()
+                       if (m := re.fullmatch(r"(.+)-(\d+(?:\.\d+)*)", w))})
+    names = {n for n, _ in packages}
+    if not {"base", "bytestring", "network"} <= names:
+        raise ValueError("the package list lacks base, bytestring or network")
+    # a control: a pair known to be affected, so that an empty or renamed
+    # ecosystem is an error and not a pass
+    control = ("aeson", "2.2.4.1")
+    answers = osv([control] + packages)
+    if "HSEC-2026-0007" not in answers[0]:
+        raise ValueError("OSV no longer reports the control, HSEC-2026-0007")
+    found = {i: "%s-%s" % p for p, ids in zip(packages, answers[1:]) for i in ids}
+    ours = fetch("https://api.github.com/repos/aws/aws-lc/security-advisories?per_page=100")
+    if not ours or len(ours) == 100:
+        raise ValueError("AWS-LC: %d advisories; expected 1 to 99" % len(ours))
+    for a in ours:
+        ranges = "; ".join(str(v.get("vulnerable_version_range")) for v in a["vulnerabilities"])
+        found[a["ghsa_id"]] = "aws-lc, we link %s; affected: %s; %s" % (aws_lc, ranges, a["summary"])
+    unread = sorted(set(found) - accepted)
+    print("%d packages and AWS-LC %s: %d advisories, %d unread" % (len(packages), aws_lc, len(found), len(unread)))
+    for i in unread:
+        print("UNREAD %s  %s" % (i, found[i].replace("\n", " ")))
+    for i in sorted(accepted - set(found)):
+        print("accepted, no longer reported: " + i)
+    return 1 if unread else 0
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, KeyError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        sys.exit(2)

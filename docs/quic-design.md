@@ -1491,12 +1491,31 @@ first.
    network (Q18). Path MTU probing (Q12) on top of it.
 5. **The endpoint:** routing, Version Negotiation, Retry, stateless
    reset, limits (Q5-Q10); NAT rebinding and address changes (Q14).
+   From the CVE audit (docs/advisories.md):
+   - a NEW_CONNECTION_ID repeated for a sequence number already retired
+     queues no further RETIRE_CONNECTION_ID (OpenSSL CVE-2026-107494,
+     quinn GHSA-hmxj-32vh-65vr);
+   - a PATH_RESPONSE is not kept until acknowledged (OpenSSL
+     CVE-2026-34183);
+   - Version Negotiation echoes connection IDs of up to 255 octets
+     (quicly CVE-2026-44436).
 6. **The UDP driver** (Q3, Q15, Q16), the test-only HTTP/0.9 responder,
    qlog, then the interop runner's cases. That includes `retry`,
    `keyupdate`, `rebind-port` and `rebind-addr`, which the earlier steps
-   have made possible.
+   have made possible. From the CVE audit:
+   - a UDP datagram of no octets is legal, and is dropped without ending
+     the receive loop, with a test at the socket (s2n-quic
+     GHSA-hxq4-mx37-fqvg);
+   - socket options keep the kernel from acting on forged ICMP (Q12;
+     quic-go CVE-2024-53259);
+   - the driver's own map of streams is freed as the core's is (OpenSSL
+     CVE-2026-124709).
 7. **HTTP/3:** QPACK (static) and HTTP/3 frames, then HTTP/3's `step`
-   and the driver with handlers; h3spec.
+   and the driver with handlers; h3spec. From the CVE audit:
+   - the box for content not yet read joins small pieces, as HTTP/2's
+     does (`addPiece`): a stream's data in order comes one piece a frame,
+     and the cap on out-of-order pieces does not bound it;
+   - the driver's stream map is freed, as in step 6.
 8. **Benchmarks** against Kazu's stack and tokio-quiche (Q19).
 9. **After that, each measured:**
    - the timer wheel against the timer manager (Q15);
@@ -1505,6 +1524,9 @@ first.
    - sockets per core;
    - QPACK's dynamic table;
    - flow-control auto-tuning.
+
+0-RTT, if it is taken up, must not trust early data before the address is
+validated (HAProxy CVE-2024-49214, h2o CVE-2024-45397).
 
 ## Step 2: the handshake (plan, 2026-12-03; revised after Fable's review)
 

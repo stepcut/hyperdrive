@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-17, after part 4a-i and the third semantics review)
+# Handoff (updated 2026-12-23, after step 4's full review and the CVE audit)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -8,8 +8,8 @@ user" sections.
 
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
-spec conformance. Branch `rfc9110-core`, pushed through e4bc206
-(the step 4 plan); this file's update follows it.
+spec conformance. Branch `rfc9110-core`, pushed through 9d89fea
+(the full review's fixes); this file's update follows it.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
 limit were haddock deadlocking on a dependency (StateVar, tasty-hunit;
@@ -18,7 +18,12 @@ dependency): since fbeb35b only our packages build documentation, which
 keeps the check that ours builds. A failing run keeps its build
 directories and uploads any interop logs (untried until a run fails). The mutation job runs only on the weekly schedule
 (Mondays 06:00 UTC) or by hand (`workflow_dispatch`); it also runs the
-ngtcp2 and interop mutants.
+ngtcp2 and interop mutants. **It has never run:** GitHub takes schedules
+and `workflow_dispatch` from the default branch, and `master` has no
+workflows (found 2026-12-23). `advisories.yml` fails for a security
+advisory about a dependency that `.github/advisories-accepted.txt` does
+not name; it runs on every push, and would weekly (Wednesdays 07:00 UTC)
+from `master`.
 
 ## Start here
 
@@ -163,6 +168,10 @@ and re-anchored mutants, all caught.
    HTTP/3 and QPACK (with the 3d audit's step 7 list: M4,
    unidirectional streams and a peer's stream count against a real
    peer), step 8 benchmarks against Kazu's stack and tokio-quiche.
+
+**The CVE audit** (2026-12-23, docs/advisories.md) matched 960 published
+advisories, in 85 classes, with our code. Its two gaps are fixed; what it
+asks of steps 5, 6 and 7 is in "Order of work".
 
 **Open, small:**
 - A handshake failure of the interop suite, once in about 290 runs

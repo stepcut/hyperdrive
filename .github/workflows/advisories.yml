@@ -1,0 +1,27 @@
+name: Advisories
+
+on:
+  # GitHub runs the schedule from the default branch only, so until this file
+  # is on master the pushes are what run it
+  push:
+  schedule:
+    - cron: '0 7 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          nix develop -c ghc-pkg list --simple-output > packages
+          aws_lc=$(nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux.aws-lc.version')
+          nix develop -c python3 scripts/check-advisories .github/advisories-accepted.txt "$aws_lc" < packages
