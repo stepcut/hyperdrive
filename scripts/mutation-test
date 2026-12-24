@@ -60,6 +60,11 @@ options to the test runner through MUTATION_TEST_OPTIONS, for example
 MUTATION_TEST_OPTIONS='-p Exhaustive'. A test suite that runs longer than
 MUTATION_TEST_TIMEOUT seconds (default 900) is stopped (TIMEOUT).
 
+A test suite gets MUTATION_TEST_MEMORY GiB (default 4), since a mutant can
+allocate without end and take the machine down with it. One that needs
+more fails, and the mutant is caught: the unmodified project's tests
+pass within the same limit.
+
 Format of the `mutants` file:
 
   # comments and blank lines are ignored
@@ -83,6 +88,7 @@ import argparse
 import os
 import queue
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -99,6 +105,9 @@ from pathlib import Path
 CABAL = ["cabal", "--offline", "--active-repositories=:none"]
 TEST_OPTIONS = shlex.split(os.environ.get("MUTATION_TEST_OPTIONS", ""))
 TEST_TIMEOUT = float(os.environ.get("MUTATION_TEST_TIMEOUT", "900"))
+TEST_MEMORY = float(os.environ.get("MUTATION_TEST_MEMORY", "4"))
+# what GHC's runtime says when it is refused memory
+OUT_OF_MEMORY = "Unable to commit"
 FAIL_LINE = re.compile(r":\s+FAIL\b")
 
 
@@ -199,6 +208,10 @@ class Copy:
                 self.binaries[key] = found.stdout.strip().splitlines()[-1]
             proc = subprocess.Popen([self.binaries[key], "--color", "never", "--hide-successes"] + TEST_OPTIONS,
                                     cwd=self.work / pkg, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            # its writable memory, not its address space, of which GHC's
+            # runtime reserves a terabyte
+            limit = int(TEST_MEMORY * 2**30)
+            resource.prlimit(proc.pid, resource.RLIMIT_DATA, (limit, limit))
             output = []
             failed = False
             # a suite that hangs is stopped (its output closes with it)
@@ -235,9 +248,11 @@ def try_mutant(copy, pkg, m):
             if "In the quasi-quotation" in build.stdout + build.stderr:
                 return "CAUGHT", "at compile time, by a quasiquoter"
             return "INVALID", ""
-        passed, _ = copy.test(pkg)
+        passed, output = copy.test(pkg)
         if passed is None:
             return "TIMEOUT", f"a test suite ran longer than {TEST_TIMEOUT:g} s"
+        if not passed and OUT_OF_MEMORY in output:
+            return "CAUGHT", f"a test suite needed more than {TEST_MEMORY:g} GiB"
         return ("SURVIVED" if passed else "CAUGHT"), ""
     finally:
         target.write_text(original)
