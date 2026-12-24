@@ -30,6 +30,7 @@ module Hyperdrive.QUIC.Space
   , largestAcked
   , packetSent
   , packetSentCarrying
+  , packetSentAcking
   , packetPadded
   , ackReceived
   , Acked(..)
@@ -194,6 +195,44 @@ receivePacket now pn eliciting sp
                     -- packet or garbage collection
                     in length keep `seq` (keep, Just $! maximum (maybe 0 id (spFloor sp) : map snd dropped))
 
+-- | The peer has an ACK of ours with this Largest Acknowledged: the
+-- packets up to it are no longer acknowledged, and everything up to it is
+-- a duplicate.
+-- Without this every lost packet's number, a gap for good, kept its two
+-- ranges apart until the cap: 64 ranges in each ACK on any lossy link
+-- (the full review of step 4, L3).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.4
+-- # When a packet
+-- # containing an ACK frame is acknowledged, the receiver can stop
+-- # acknowledging packets less than or equal to the Largest Acknowledged
+-- # field in the sent ACK frame.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.3
+-- # A receiver MUST retain an ACK Range unless it can ensure that it will
+-- # not subsequently accept packets with numbers in that range.
+-- # Maintaining a minimum packet number that increases as ranges are
+-- # discarded is one way to achieve this with minimal state.
+--
+-- The largest received is always kept: packet numbers are decoded from
+-- it, and each ACK should name it (Section 13.2.3).
+--
+-- A packet never received, below the floor, is discarded if it comes
+-- after all: more than a round trip behind a later one (Section 13.2.4:
+-- "this algorithm allows for a minimum of 1 RTT of reordering").
+forgetReceived :: Word64 -> Space -> Space
+forgetReceived seen sp = case largestReceived sp of
+  Just largest | largest > 0, let floor' = min seen (largest - 1), maybe True (floor' >) (spFloor sp) ->
+    let keep = above floor' (spRanges sp)
+    in length keep `seq` sp { spRanges = keep, spFloor = Just floor' }
+  _ -> sp
+  where
+    above f rs = case rs of
+      (lo, hi) : rest
+        | lo > f -> (lo, hi) : above f rest
+        | hi > f -> let lo' = f + 1 in lo' `seq` [(lo', hi)]
+      _ -> []
+
 -- | Adds a packet number to ranges kept highest first, merging
 -- neighbours.
 insertRange :: Word64 -> [AckRange] -> [AckRange]
@@ -270,6 +309,7 @@ data SentPacket = SentPacket
   , sentInFlight    :: !Bool           -- ^ ack-eliciting, or padded: it counts toward bytes in flight (RFC 9002 Section 2)
   , sentTaken       :: !Bool           -- ^ its records already owed again, for a probe or the early resend: its loss
                                        --   owes nothing more (step 4, part 4b-ii)
+  , sentAckLargest  :: !(Maybe Word64) -- ^ the Largest Acknowledged of its ACK frame, if it carried one
   } deriving (Eq, Show)
 
 -- | What a packet carried, kept for its acknowledgement and, from step
@@ -334,9 +374,14 @@ packetSent now eliciting gen size = packetSentCarrying now eliciting gen size []
 
 -- | 'packetSent', with what the packet carried.
 packetSentCarrying :: Time -> Bool -> Maybe Word64 -> Int -> [Carried] -> Space -> Space
-packetSentCarrying now eliciting gen size carried sp =
+packetSentCarrying = packetSentAcking Nothing
+
+-- | 'packetSentCarrying', with the Largest Acknowledged of the ACK
+-- frame the packet carried, if any.
+packetSentAcking :: Maybe Word64 -> Time -> Bool -> Maybe Word64 -> Int -> [Carried] -> Space -> Space
+packetSentAcking acking now eliciting gen size carried sp =
   let pn = spNext sp
-      sent = M.insert pn (SentPacket pn now eliciting gen carried size eliciting False) (spSent sp)
+      sent = M.insert pn (SentPacket pn now eliciting gen carried size eliciting False acking) (spSent sp)
       counted = if eliciting then sp { spInFlight = spInFlight sp + size, spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
   in pn `seq` forgettable (if eliciting then Nothing else Just pn) counted { spNext = pn + 1, spSent = sent }
 
@@ -397,8 +442,11 @@ acknowledge largest ranges sp = case ranges of
         -- the number itself, not a thunk holding the packets just
         -- acknowledged until the next ACK (space-leak review L-9)
         largest' = Just $! maybe largest (max largest) (spLargestAcked sp)
+        -- the newest of our ACKs the peer now has, lost ones too
+        ackSeen = M.foldl' (\m (_, p) -> max m (sentAckLargest p)) (M.foldl' (\m p -> max m (sentAckLargest p)) Nothing acked) late
     in Right ( Acked (reverse (M.elems acked)) (reverse (map snd (M.elems late)))
-             , sp { spSent = spSent sp `M.difference` acked
+             , (maybe id forgetReceived ackSeen sp)
+                  { spSent = spSent sp `M.difference` acked
                   , spLost = spLost sp `M.difference` late
                   , spForgettable = foldr Set.delete (spForgettable sp) [ sentNumber p | p <- M.elems acked, not (sentInFlight p) ]
                   , spInFlight = spInFlight sp - sum (map sentSize ackedOut)

@@ -31,6 +31,7 @@ import LinkFaults
 import StreamCheck
 import Hyperdrive.QUIC.Connection (connMentions, connProbesOwed, connSpace)
 import Hyperdrive.QUIC.Connection.Types
+import Hyperdrive.QUIC.Frame (Frame(..))
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters (Role(..), TransportParameters(..))
@@ -64,6 +65,7 @@ lossyLinkTests = testGroup "The lossy link (step 4, part 4d-ii)"
   , testProperty "a run's name: read back at every point, and one not of the grid refused" (once seedNames)
   , testGroup "every octet once and in order, over within the bound"
       [ testProperty (poName p) (once (gridPoint p)) | p <- grid ]
+  , testProperty "a long transfer: hundreds of datagrams lost, and no ACK names more than a few ranges" (once fewRanges)
   , testProperty "a client's probe that is also its first Handshake packet, lost: its PTO fires again" (once probeDiscardsInitial)
   , testProperty "the idle and handshake timers on, at the worst point: neither fires until the connection is idle" (once timersOn)
   , testProperty "nothing arrives: the server ends at its handshake deadline" (once nothingArrives)
@@ -550,6 +552,25 @@ overruns = ioProperty $ do
   pure $ counterexample (show (late, quiet)) $
     [ takeWhile (/= ',') x | x <- late ] === ["not over by Just (Time 1500000000)"] .&&. ended <= later t0 500
     .&&. quiet === ["the link went quiet before the run was over"]
+
+-- | 3 MiB echoed, one datagram in twenty lost. A number lost is a gap for
+-- good, so the ranges of an ACK must be only those the peer has not seen
+-- in one before: 4 or 5 here, not the 64 of the cap (the full review of
+-- step 4, L3).
+fewRanges :: Property
+fewRanges = ioProperty $ do
+  let way = noFaults { faDelay = ms 5, faLoss = LossRate 0.05 }
+      su = (setupFor Transfer 2 (way, way)) { suInitialRtt = ms 20 }
+  out <- runScenario su [(TheClient, 0, kib 3072)] (later t0 120000)
+  met <- tallies (ouLink out)
+  rs <- records (ouLink out)
+  ok <- linkOk (ouLink out)
+  let named e = [ length ranges | r <- rs, rFrom r == e, k <- rPkts r, Just fs <- [pkFrames k], Ack _ _ ranges _ <- fs ]
+      most = [ maximum (0 : named e) | e <- [TheServer, TheClient] ]
+  pure $ counterexample (show (map snd met, most)) $ conjoin
+    [ ouCheck out, ok
+    , counterexample "many lost each way" (all ((> 100) . taLost . snd) met)
+    , counterexample "few ranges" (all (<= 10) most) ]
 
 -- | The link left to itself after a run: what is still in flight on it
 -- arrives, and no ack-eliciting packet follows.

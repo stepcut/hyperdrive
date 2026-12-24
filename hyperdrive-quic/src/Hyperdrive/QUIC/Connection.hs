@@ -2696,7 +2696,7 @@ packet now lvl room cryptoAllowed probing elicitOk = do
             let payload = B.replicate (4 - pnLen - B.length frames) 0 <> frames
                 size = B.length (header (B.length payload + tagLength)) + B.length payload + tagLength
                 sp'' = (if isJust ack then S.ackSent else id)
-                         (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp)
+                         (S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp)
             modify $ \c' -> foldr settle (setSpace lvl sp'' c')
               { cKeys = (if lvl == ApplicationSpace && isJust ack then K.ackSentInPhase else id)
                           ((if lvl == ApplicationSpace then K.sealed else id) (cKeys c'))

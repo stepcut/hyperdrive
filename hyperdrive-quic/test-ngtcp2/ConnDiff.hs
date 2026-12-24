@@ -21,8 +21,8 @@ module ConnDiff
 
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Connection
-import Hyperdrive.QUIC.Connection.Types (Input(..))
-import Hyperdrive.QUIC.Frame (Frame)
+import Hyperdrive.QUIC.Connection.Types (DropReason(..), Input(..), Output(..))
+import Hyperdrive.QUIC.Frame (Frame(..))
 import qualified Hyperdrive.QUIC.Keys as K
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Space (SpaceKind(..))
@@ -64,15 +64,19 @@ data Step = Step
   , stTheirs  :: !(Maybe Int, Outcome)
   , stCurrent :: !Int            -- ^ our current read generation before it
   , stLargest :: !(Maybe Word64) -- ^ the largest packet number we had received before it
+  , stDropped :: ![DropReason]   -- ^ why we dropped it, if we did
+  , stSeen    :: !(Maybe Word64) -- ^ the largest an ACK of ours had named that the peer had acknowledged before it
   } deriving (Show)
 
 ------------------------------------------------------------------------
 -- Running both
 
 -- | The peer's state: its next packet number and generation, the
--- packets held, and each server's sent packet numbers.
+-- packets held, the packets of ours with an ACK and the largest number
+-- each names, and the largest of those it has acknowledged.
 data Peer = Peer
-  { pNext :: !Word64, pGen :: !Int, pHeld :: ![(Word64, Int, Bool, [Frame], [Frame])] }
+  { pNext :: !Word64, pGen :: !Int, pHeld :: ![(Word64, Int, Bool, [Frame], [Frame])]
+  , pNamed :: ![(Word64, Word64)], pSeen :: !(Maybe Word64) }
 
 -- | Both servers through the events; the packets delivered, compared.
 runScenario :: [Event] -> IO [Step]
@@ -80,7 +84,7 @@ runScenario events = do
   h <- c_new t0ns maxBound 30000
   (ours0, oursSent0) <- pure (ourServer)
   theirsSent0 <- either (\e -> fail ("ngtcp2's first write: " ++ show e)) pure =<< writeTheirs h t0ns
-  r <- go h (Peer 0 0 []) t0ns ours0 oursSent0 theirsSent0 events []
+  r <- go h (Peer 0 0 [] [] Nothing) t0ns ours0 oursSent0 theirsSent0 events []
   c_free h
   pure r
   where
@@ -93,8 +97,8 @@ runScenario events = do
         case w of
           -- an error from ngtcp2's timers or sending: a step of its own
           Left code -> pure (reverse (Step (pNext p) (-1) False (Nothing, outcome Nothing o) (Nothing, Closes code Nothing)
-                                           (fromIntegral (K.readGeneration (connKeys c'))) Nothing : acc))
-          Right ts -> go h p now' c' (oursSent ++ sentBy o) (theirsSent ++ ts) es acc
+                                           (fromIntegral (K.readGeneration (connKeys c'))) Nothing [] (pSeen p) : acc))
+          Right ts -> go h (naming o p) now' c' (oursSent ++ sentBy o) (theirsSent ++ ts) es acc
       Update -> go h p { pGen = pGen p + 1 } now c oursSent theirsSent es acc
       Hold -> let pn = pNext p
                   item = (pn, pGen p, odd (pGen p), ackOf oursSent, ackOf theirsSent)
@@ -119,13 +123,17 @@ runScenario events = do
             Left code | not (isClose theirRead') -> ([], Closes code Nothing)
             Left _ -> ([], theirRead')
             Right sent -> (sent, theirRead')
-          st = Step pn gen phase (tried, oursOut) (theirTried, theirOut) current largest
+          st = Step pn gen phase (tried, oursOut) (theirTried, theirOut) current largest [ r | Dropped r <- o ] (pSeen p)
+          p' = naming o (if oursOut == Taken then seeing ackO p else p)
           stop = not (sameAs (tried, oursOut) (theirTried, theirOut)) || isClose oursOut || isClose theirOut
       if stop then pure (reverse (st : acc))
-      else deliverAll h p now c' (oursSent ++ sentBy o) (theirsSent ++ ts) rest es (st : acc)
+      else deliverAll h p' now c' (oursSent ++ sentBy o) (theirsSent ++ ts) rest es (st : acc)
     isClose o = case o of
       Closes _ _ -> True
       _ -> False
+    naming o p = p { pNamed = acksIn o ++ pNamed p }
+    -- a packet of the peer's taken, with this ACK or none
+    seeing fs p = p { pSeen = maximum (pSeen p : [ Just l | Ack _ _ rs _ <- fs, (n, l) <- pNamed p, any (\(lo, hi) -> lo <= n && n <= hi) rs ]) }
 
 ------------------------------------------------------------------------
 -- The verdict
@@ -137,7 +145,7 @@ data ConnVerdict = ConnAgree | ConnKnown String | ConnUnexplained String
 compareScenario :: [Step] -> ConnVerdict
 compareScenario steps = case [ s | s <- steps, not (sameAs (stOurs s) (stTheirs s)) ] of
   [] -> ConnAgree
-  s : _ -> maybe (ConnUnexplained (describe s)) ConnKnown (knownConn s)
+  s : _ -> maybe (ConnUnexplained (describe s)) ConnKnown (knownConn steps s)
 
 describe :: Step -> String
 describe s = "packet " ++ show (stPn s) ++ " under generation " ++ show (stGen s) ++ " (phase bit "
@@ -159,8 +167,8 @@ describe s = "packet " ++ show (stPn s) ++ " under generation " ++ show (stGen s
 -- boundary (both limits are the maximum), an update ngtcp2 starts (its
 -- max_encryption is the maximum), and part 5's precedence (no long
 -- headers).
-knownConn :: Step -> Maybe String
-knownConn s = case (stOurs s, stTheirs s) of
+knownConn :: [Step] -> Step -> Maybe String
+knownConn steps s = case (stOurs s, stTheirs s) of
   ((Just g, Closes 0x0e (Just 0)), (_, NotTaken))
     | g == stCurrent s + 1 ->
         Just "we close with KEY_UPDATE_ERROR on the peer's second update; ngtcp2 never raises it, and drops the packet"
@@ -176,4 +184,10 @@ knownConn s = case (stOurs s, stTheirs s) of
   ((Nothing, NotTaken), (Just g, o))
     | g == stCurrent s - 1, o == (if stGen s == g then Taken else NotTaken) ->
         Just "the previous keys: we free them three PTOs after the first packet under the new ones; ngtcp2 keeps them until the update is confirmed (an ACK of its packets in the new phase) and a PTO more"
+  -- a packet never received, below an ACK of ours the peer has
+  -- acknowledged (RFC 9000 Section 13.2.3's minimum packet number)
+  ((Just g, NotTaken), (Just g', Taken))
+    | g == g', stDropped s == [DuplicatePacket], Just (stPn s) <= stSeen s, Just (stPn s) < stLargest s
+    , length [ () | s' <- steps, stPn s' == stPn s ] == 1 ->
+        Just "a late packet below what the peer knows we acknowledged: we no longer tell it from a duplicate, ngtcp2 keeps the gaps"
   _ -> Nothing

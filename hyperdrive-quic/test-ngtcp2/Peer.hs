@@ -24,6 +24,7 @@ module Peer
   , ourRead
   , outcome
   , sentBy
+  , acksIn
   ) where
 
 import Control.Monad (forM)
@@ -194,6 +195,13 @@ outcome tried outs = case [ (e, ft) | SealClose (OutDatagram ps) <- outs, p <- p
 
 -- | Our 1-RTT packets in the outputs: numbers and generations.
 sentBy :: [Output] -> [(Word64, Int)]
-sentBy outs = [ (outNumber p, writeGen (outKey p)) | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps
-              , B.head (outHeader p) .&. 0x80 == 0 ]
+sentBy outs = [ (outNumber p, writeGen (outKey p)) | p <- oneRttIn outs ]
+
+-- | Our 1-RTT packets with an ACK in the outputs: the packet's number and
+-- the largest its ACK names.
+acksIn :: [Output] -> [(Word64, Word64)]
+acksIn outs = [ (outNumber p, l) | p <- oneRttIn outs, Right fs <- [decodeFrames OneRtt (outPayload p)], Ack l _ _ _ <- fs ]
+
+oneRttIn :: [Output] -> [OutPacket]
+oneRttIn outs = [ p | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, B.head (outHeader p) .&. 0x80 == 0 ]
 

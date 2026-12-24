@@ -661,3 +661,11 @@ file: ../hyperdrive-quic/src/Hyperdrive/QUIC/PathMtu.hs
 why: after the fall no probe goes for a while
 - fallRest = milliseconds 60000
 + fallRest = milliseconds 0
+
+# The ACK ranges the peer has seen, forgotten (the full review of step 4, L3)
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Space.hs
+
+why: without it a lossy link's ACKs fill with 64 ranges, one for each number lost
+- , (maybe id forgetReceived ackSeen sp)
++ , (maybe id (const id) ackSeen sp)

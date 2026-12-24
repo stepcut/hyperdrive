@@ -1246,7 +1246,8 @@ excluded feature, a deviation, a gap or a conflict.
   and is probed again after validation.
 
 **Paths**
-- **Path validation (§8.2.1, §8.2.4, §9.4):** PATH_CHALLENGE is resent at
+- **Path validation (§8.2.1, §8.2.4, §9.4; and see "To decide with path
+  validation", at the end):** PATH_CHALLENGE is resent at
   each PTO of the path. It is abandoned after 3 × max(current PTO, new
   path's PTO).
 - **Probing-only packets from a new address (§9.2):** the address gets
@@ -1585,6 +1586,9 @@ without a dependency cycle. Instead:
     - received ones kept as at most 64 ranges (Q9). When the cap drops
       the oldest range, every packet at or below it is treated as a
       duplicate (RFC 9000 §12.3: a duplicate is discarded, MUST);
+    - once the peer acknowledges a packet of ours with an ACK in it, what
+      that ACK named, and everything below, is forgotten the same way
+      (RFC 9000 §13.2.4; "ACK ranges the peer has seen", at the end);
     - a duplicate packet is discarded before its frames are looked at
       (review G, M1).
   - **Ack-eliciting** means any frame but ACK, PADDING and
@@ -11949,3 +11953,51 @@ the plan names.
   too few. All taken. Running the mutants again found another that
   rested on the seed, the RFC's period met exactly; it has a fixed
   scenario too.
+
+## ACK ranges the peer has seen (2026-12-24)
+
+The full review of step 4 (L3) found that every lossy link brings our
+ACKs to the cap of 64 ranges in time, and keeps them there: a packet
+number lost is a gap for good, since what it carried is sent again under
+another. That is about 130 octets in every ACK. Now each packet sent
+remembers the Largest Acknowledged of its ACK frame, and once the peer
+acknowledges it (or does so after we declared it lost), the received
+ranges up to there are dropped and the floor below which everything is a
+duplicate rises to it (RFC 9000 Section 13.2.4). 3 MiB echoed with 5%
+lost each way: at most 5 ranges in an ACK on the seeds tried, where there
+were 64; the test allows 10.
+
+- **The largest received always stays,** though the peer may have seen it
+  acknowledged: packet numbers are decoded from it, and each ACK should
+  name it (Section 13.2.3).
+- **The cost: a late packet is discarded.** One never received, that
+  arrives once we know the peer has our ACK of a later one, is taken for
+  a duplicate. The RFC gives this way of doing it (Section 13.2.3's
+  "minimum packet number") and its price, "a minimum of 1 RTT of
+  reordering" (13.2.4). A sender finds a packet lost after 9/8 of a round
+  trip, so nearly always it has been sent again by then. The exception:
+  the way from the peer to us, and the peer's delay in acknowledging,
+  together under an eighth of the round trip. There the packet is sent
+  again once when it need not have been.
+- **Others** (Fable's survey, `~/src/quic-survey/fable-l3-review.md`):
+  quic-go does the same. quinn, quiche and s2n-quic keep a window of the
+  last 128 packets, msquic a second set of ranges, ngtcp2 the gaps; neqo
+  and picoquic do not raise a floor for an ACK acknowledged.
+- **Against ngtcp2** the key update differential met it at once: a packet
+  held and released late, which ngtcp2 takes and we discard. It is a
+  known difference there only for a packet never received, at or below
+  the largest number in an ACK of ours that the peer has acknowledged.
+  It now ends about a quarter of that differential's scenarios early, so
+  3,000 are run where there were 2,000.
+- **To decide with path validation:** a client that probes a path slower
+  than the one it goes on using, by more than about a round trip of the
+  old one, has its PATH_CHALLENGE discarded here for as long as the old
+  path is busy. RFC 9000 Section 12.3 warns of it: "Any minimum needs to
+  account for large variations in round-trip time". Either the gaps are
+  then kept apart, as ngtcp2 does, or the limit is accepted, as quic-go
+  does.
+- **Nothing new is sent for it.** A side that sends only ACKs has one of
+  them made ack-eliciting after 19 (`maxAckOnly`), so its ranges are
+  dropped too; if that one is lost, at the next.
+- The cap of 64 stays, for a peer that skips numbers or never
+  acknowledges us.

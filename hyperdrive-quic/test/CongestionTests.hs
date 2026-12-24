@@ -57,7 +57,7 @@ mds = 1200
 
 -- | A packet in flight, sent at the time given, of a datagram's size.
 pkt :: Word64 -> Time -> SentPacket
-pkt n t = SentPacket n t True Nothing [] mds True False
+pkt n t = SentPacket n t True Nothing [] mds True False Nothing
 
 at :: Word64 -> Time
 at ms = Time (1000000000 + ms * 1000000)

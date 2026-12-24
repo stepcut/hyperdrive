@@ -35,7 +35,7 @@ import StreamDiff hiding (Event(..), scenario)
 import qualified StreamDiff
 import qualified RecoveryDiff
 import Gen
-import Hyperdrive.QUIC.Connection.Types (OutDatagram(..), OutPacket(..))
+import Hyperdrive.QUIC.Connection.Types (DropReason(..), OutDatagram(..), OutPacket(..))
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
 import Hyperdrive.QUIC.Packet (PacketType(OneRtt))
 import Known
@@ -87,8 +87,13 @@ main = do
           (once (ioProperty (olderThanPrevious <$> runScenario
             [ Send False, Send True, Hold, Hold, Wait 30, Send False, Send False, Wait 1, Wait 1, Send True, Wait 1, Update, Send False
             , Send True, Wait 3500, Update, Wait 30, Send True, Wait 1, Wait 400, Update, Wait 30, Send False, Wait 1100, Release ])))
+      , testProperty "a packet held until the peer has acknowledged our ACK of a later one: ours a duplicate, ngtcp2's taken"
+          (once (ioProperty (heldPastAck <$> runScenario [Hold, Send False, Send False, Wait 30, Send True, Release])))
+      , testProperty "the same, our ACK not acknowledged: both take it"
+          (once (ioProperty ((\steps -> counterexample (show steps) (map (\s -> (stPn s, stOurs s, stTheirs s)) steps === [ (n, (Just 0, Taken), (Just 0, Taken)) | n <- [1, 2, 3, 0] ]))
+            <$> runScenario [Hold, Send False, Send False, Wait 30, Send False, Release])))
       , testProperty "key update at the connection (part 6): agreed, or a known difference"
-          (withMaxSuccess 2000 (forAll ConnDiff.scenario (\es -> ioProperty (connAgrees es <$> runScenario es))))
+          (withMaxSuccess 3000 (forAll ConnDiff.scenario (\es -> ioProperty (connAgrees es <$> runScenario es))))
       , testGroup "streams at the connection (part 3d-ii)" streamTests
       , testGroup "loss recovery and congestion control (step 4, part 4f)" recoveryTests
       ]
@@ -466,6 +471,16 @@ olderThanPrevious :: [Step] -> Property
 olderThanPrevious steps = counterexample (show steps) $ conjoin
   [ [ (stPn s, stGen s, stCurrent s, stOurs s, stTheirs s) | s <- take 1 (reverse steps) ]
       === [(2, 0, 3, (Nothing, NotTaken), (Just 2, NotTaken))]
+  , case compareScenario steps of
+      ConnKnown _ -> property True
+      v -> counterexample (show v) False ]
+
+-- | Packet 0 comes last (docs/quic-design.md, "ACK ranges the peer has
+-- seen").
+heldPastAck :: [Step] -> Property
+heldPastAck steps = counterexample (show steps) $ conjoin
+  [ [ (stPn s, stOurs s, stTheirs s, stDropped s) | s <- take 1 (reverse steps) ]
+      === [(0, (Just 0, NotTaken), (Just 0, Taken), [DuplicatePacket])]
   , case compareScenario steps of
       ConnKnown _ -> property True
       v -> counterexample (show v) False ]

@@ -136,6 +136,16 @@ why: what was lost is sent again, and nothing else (Fable's review, M3)
 - S.CarriedReset sid | Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue = Set.insert sid (cResetDue c) }
 + S.CarriedReset sid | Just s <- M.lookup sid (cSends c), not (St.sendResetRecvd s) -> c { cResetDue = Set.insert sid (cResetDue c), cSendDone = True }
 
+# A late packet is a duplicate only below what the peer knows we
+# acknowledged ("ACK ranges the peer has seen"): the known difference
+# must not hide one discarded sooner.
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: the floor is what the ACK named, not all received since
+- let floor' = min seen (largest - 1), maybe
++ let floor' = largest - 1, maybe
+
 # Loss recovery against ngtcp2 (docs/quic-design.md, part 4f). First
 # ours: each formula both have.
 

@@ -144,6 +144,7 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "MAX_STREAMS: one a kind a packet at the newest limit; the limit checked as sent; the 2^60 cap; the client role (F1)" (once lifeMaxStreams)
     , testProperty "rapid reset: no slot back without a release and an ACK; unidirectional churn bounded by its limit (F10); its packets, in flight, all tracked (step 4, R C4)" (once lifeRapidReset)
     ]
+  , testProperty "once the client has an ACK of ours, the next names only what came after it (RFC 9000 Section 13.2.4)" (once acksForgotten)
   , testGroup "retransmission (step 4, part 4b)"
     [ testProperty "a stream's lost ranges sent again, the same octets at the same offsets, before its new data" (once lostStream)
     , testProperty "a range acknowledged late in the same ACK is not sent again; nor once reset" (once lostStreamAcked)
@@ -1212,6 +1213,30 @@ packetsOf sid outs = [ n | (n, _, fs) <- oneRttSent outs, or [ s == sid | Stream
 -- | The sizes of the datagrams sent.
 datagramSizes :: [Output] -> [Int]
 datagramSizes outs = [ datagramSize d | Transmit _ ds <- outs, d <- ds ]
+
+-- | The client's packets 1, 3 and 5, each gap making the ACK immediate;
+-- then its ACK of the first of our ACKs, which named up to 3; then its
+-- ACK of a packet of ours that carried none.
+acksForgotten :: Property
+acksForgotten =
+  let (c1, o1) = feed [oneRtt 3 [Ping]] (serving id)
+      (c2, o2) = feed [oneRtt 5 [Ping]] c1
+      (c3, o3) = feed [oneRtt 7 [ackFrameOf (numbers o1), Ping]] c2
+      -- 8 is in order: its ACK waits, and the data goes without one
+      (c4, o4) = feed [oneRtt 8 [Ping], StreamSend (StreamId 0) ["abc"] False] c3
+      (c5, o5) = feed [oneRtt 10 [ackFrameOf (numbers o4), Ping]] c4
+      -- 2 was never received, but is below what the client knows of
+      (c6, o6) = feed [oneRtt 2 [Stream 0 0 "GETX" True]] c5
+      (_, o7) = feed [oneRtt 12 [Ping]] c6
+      numbers outs = [ n | (n, _, _) <- oneRttSent outs ]
+      acks outs = [ rs | Ack _ _ rs _ <- sentFrames outs ]
+  in conjoin
+       [ counterexample "nothing seen yet" (acks o1 === [[(3, 3), (1, 1)]] .&&. acks o2 === [[(5, 5), (3, 3), (1, 1)]])
+       , counterexample "up to 3 seen" (acks o3 === [[(7, 7), (5, 5)]])
+       , counterexample "a packet without an ACK" (length (numbers o4) === 1 .&&. acks o4 === [])
+       , counterexample "nothing more seen" (acks o5 === [[(10, 10), (7, 8), (5, 5)]])
+       , counterexample "discarded as a duplicate" ([ r | Dropped r <- o6 ] === [DuplicatePacket] .&&. sentFrames o6 === [])
+       , counterexample "and not named after" (acks o7 === [[(12, 12), (10, 10), (7, 8), (5, 5)]]) ]
 
 -- | An ACK of these packet numbers, as the client's packet n.
 ackOf :: Word64 -> [Word64] -> Input

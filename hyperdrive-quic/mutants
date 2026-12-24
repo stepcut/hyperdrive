@@ -481,8 +481,8 @@ why: a range includes its lowest packet number
 + inRange (lo, hi) = M.takeWhileAntitone (<= hi) . M.dropWhileAntitone (<= lo)
 
 why: acknowledged packets are forgotten, so a second ACK does not return them
-- , sp { spSent = spSent sp `M.difference` acked
-+ , sp { spSent = spSent sp
+- { spSent = spSent sp `M.difference` acked
++ { spSent = spSent sp
 
 why: data ending exactly where delivery reached is a duplicate, even at a closed level
 - | end <= delivered = Right (B.empty, sp)
@@ -1533,8 +1533,8 @@ why: acknowledged packets compared with the current read keys, not the carrying 
 + , Just _ <- carrying, let g = K.generationOf K.Current (cKeys c), any
 
 why: sent packets record generation 0 (part 6)
-- (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp)
-+ (S.packetSentCarrying now eliciting (if lvl == ApplicationSpace then Just 0 else Nothing) size carried sp)
+- now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp)
++ now eliciting (if lvl == ApplicationSpace then Just 0 else Nothing) size carried sp)
 
 file: src/Hyperdrive/QUIC/Connection/Types.hs
 
@@ -4021,3 +4021,73 @@ file: src/Hyperdrive/QUIC/Connection.hs
 why: a space that receives no ACK forgets its lost packets' records too (L1)
 - when (fired /= R.NotDue) $ modify (\c' -> c' { cSpaces = S.overSpaces (S.pruneLost (cNow c') (lostLifetime c')) (cSpaces c') })
 + pure ()
+
+# The ACK ranges the peer has seen, forgotten (the full review of step 4, L3)
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: once the peer has an ACK of ours, what it named is forgotten (RFC 9000 Section 13.2.4)
+- , (maybe id forgetReceived ackSeen sp)
++ , (maybe id (const id) ackSeen sp)
+
+why: the largest received is always kept: packet numbers are decoded from it
+- let floor' = min seen (largest - 1), maybe
++ let floor' = seen, maybe
+
+why: only the largest itself is kept, not the one under it
+- let floor' = min seen (largest - 1), maybe
++ let floor' = min seen (largest - 2), maybe
+
+why: packet 0 alone is the largest: nothing is under it
+- | largest > 0, let floor'
++ | let floor'
+
+why: an older ACK, acknowledged later, does not lower the floor
+- maybe True (floor' >) (spFloor sp) ->
++ True ->
+
+why: a packet of ours without an ACK tells the peer nothing
+- (SentPacket pn now eliciting gen carried size eliciting False acking)
++ (SentPacket pn now eliciting gen carried size eliciting False (largestReceived sp))
+
+why: what is forgotten is below the floor, so that it is a duplicate if it comes again
+- in length keep `seq` sp { spRanges = keep, spFloor = Just floor' }
++ in length keep `seq` sp { spRanges = keep }
+
+why: a range the floor falls inside keeps what is above it
+- | hi > f -> let lo' = f + 1 in lo' `seq` [(lo', hi)]
++ | hi > f -> [(lo, hi)]
+
+why: the floor itself is forgotten, not kept
+- | hi > f -> let lo' = f + 1 in lo' `seq` [(lo', hi)]
++ | hi > f -> let lo' = f in lo' `seq` [(lo', hi)]
+
+why: a range just above the floor is kept
+- | hi > f -> let lo' = f + 1 in lo' `seq` [(lo', hi)]
++ | hi > f + 1 -> let lo' = f + 1 in lo' `seq` [(lo', hi)]
+
+why: the ranges are forced, not a thunk holding the old ones
+- in length keep `seq` sp { spRanges = keep, spFloor = Just floor' }
++ in sp { spRanges = keep, spFloor = Just floor' }
+
+why: an ACK declared lost, then acknowledged, was seen
+- max m (sentAckLargest p)) Nothing acked) late
++ max m (sentAckLargest p)) Nothing acked) M.empty
+
+why: the newest ACK seen counts, not the last looked at
+- (M.foldl' (\m p -> max m (sentAckLargest p)) Nothing acked)
++ (M.foldl' (\_ p -> sentAckLargest p) Nothing acked)
+
+why: nor the last looked at of those declared lost
+- ackSeen = M.foldl' (\m (_, p) -> max m (sentAckLargest p))
++ ackSeen = M.foldl' (\_ (_, p) -> sentAckLargest p)
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: an ACK sent is remembered with its packet, for when the peer has it
+- S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) now
++ S.packetSentAcking Nothing now
+
+why: a packet that carried no ACK is not one the peer learns from
+- S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) now
++ S.packetSentAcking (S.largestReceived sp) now
