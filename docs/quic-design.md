@@ -11708,3 +11708,172 @@ and found nothing wrong; the check that nothing larger goes after the
 fall is from it. The two guards of the burst sign (one packet newer than
 the last large one acknowledged, and the reset at such an ACK) cover for
 each other on these links; the core's tests hold each alone.
+
+### Plan: part 4f, loss recovery and congestion control against ngtcp2 (2026-12-23; reviewed twice by Fable)
+
+Step 4's arithmetic is held by one oracle, `RecoveryModel`, and the
+oracle's author also wrote the core: a passage of RFC 9002 misread the
+same way in both is caught by nothing. aioquic and the lossy link show
+that transfers finish, not that the figures are right. ngtcp2 is an
+independent reading of the same appendix, and the differential already
+runs it. Tests only; the library should not change. F1 to F3 are for the
+user. Fable's review is `~/src/quic-survey/fable-step4f-plan-review.md`;
+it ran the doubtful cases against ngtcp2, and found no row of the table
+to be a mistake of ours.
+
+What follows was read in ngtcp2 1.23.0, the version the differential
+shell pins, not in the survey's newer clone.
+
+**F1. One sender and its shadow.** Two servers each sending as they like
+choose different packets, so after the first round trip every figure
+differs and nothing can be compared. Recommended instead: ngtcp2 sends,
+and our loss recovery shadows it. Each packet ngtcp2 writes is recorded
+in our `Space` and `Recovery` with its number, size and time; both then
+take the same ACKs and the same timer firings, on one explicit clock.
+4a-iii does the same with the model beside each shell. What the shadow
+leaves out, our connection's own use of `Recovery`, is what 4a-iii holds.
+
+**F2. The known differences go in the model, not in a list of excuses.**
+A difference in one event stays in the state: after one excused window,
+every later window differs. Recommended: `RecoveryModel` takes a set of
+numbered departures (D1 to D10 below), each the smallest change that
+makes it do what ngtcp2 does. After every event two things are checked:
+
+- ngtcp2's state is the model's with the departures on;
+- our state is the model's with none.
+
+Nothing is masked and nothing is copied across to get back in step. In a
+schedule that meets no departure the two models are one, so ours is
+ngtcp2's directly; the share of such schedules is a coverage figure. A
+schedule meets a departure when the model with it off differs at some
+event from the model with all of them on. A
+departure must also be needed: with any one off, a named scenario fails.
+Without that rule, a mistake of ours could be entered as a departure of
+theirs. The rule does not stop a departure wider than ngtcp2's own rule,
+so each departure's boundary has mutants too. Each states the section of
+RFC 9002 that it departs from or that leaves the choice open.
+
+The model is given one thing read from ngtcp2 rather than worked out from
+the shared events: which packets a PTO's write reclaimed (D10), since it
+does not know what packets carried. There the comparison shows nothing,
+so nothing else may be added to that list.
+
+**Compared after each event,** ngtcp2's from `conn->cstat`, its Reno state
+and its list of sent packets: latest, smoothed and least RTT and the
+variation; the first sample's time; `pto_count`; the loss time and the
+loss detection timer; bytes in flight; the numbers in flight, so which
+were declared lost; the window, `ssthresh`, the recovery period's start,
+and congestion avoidance's remainder. ngtcp2's unset values, all
+UINT64_MAX, are "none"; the least RTT is compared only once there is a
+sample. The timer is `cstat.loss_detection_timer`;
+`ngtcp2_conn_get_expiry` also counts the lost records' expiry.
+
+**Alike by reading,** so expected to agree with no departure: the RTT
+formulas and their rounding, with the delay cut to `max_ack_delay`; the
+loss delay, 9/8 of the larger RTT and at least 1 ms; the PTO and its
+doubling; slow start by octets; congestion avoidance with a remainder;
+the initial window (12,000 at 1200) and the least one; a packet sent at
+the instant recovery began is in recovery; acknowledged packets taken
+lowest number first.
+
+**The departures expected,** from the source:
+
+| | ngtcp2 1.23.0 | ours |
+|---|---|---|
+| D1 | the packet threshold is floor(floor(in flight / 1200) / 2), from 3 to 256, in flight taken after the ACK's packets left and before the lost ones do | 3 |
+| D2 | an ACK's acknowledged packets raise the window, then its losses halve it | the losses first (A.7), so those packets are in recovery |
+| D3 | `ssthresh` is the new window, never under two datagrams | half the old window (B.6); they differ under four datagrams |
+| D4 | a write that sent nothing, with room in the window and either avoidance or under half of it in flight, sets a mark at the octets delivered plus those in flight, at least one; packets sent while it stands do not raise the window; an ACK taking the delivered octets strictly past it clears it | judged once at the ACK, from why the last send stopped |
+| D5 | persistent congestion at a duration equal to the period, from packets sent at the first sample or later | longer than the period, sent after the sample |
+| D6 | its run starts at the newest lost packet and passes over ones lost in earlier events that ngtcp2 still remembers | any run lost in one event |
+| D7 | after persistent congestion the RTT is the initial one again at once and the least RTT none, so the next detection and the PTO use it, though the loss time just set stands; the remainder is kept | the old estimate until the next sample, the remainder zero |
+| D8 | a late ACK of a packet still remembered as lost counts its octets as delivered, zeroes `pto_count`, runs loss detection, drops the probes owed and sets the timer again; it raises the window only if persistent congestion has cleared the recovery period | nothing: the packet has left A.1's records |
+| D9 | a sample only if the ACK's largest is the largest ever acknowledged | if it is newly acknowledged (Section 5.1): an ACK overtaken by a later one can give one |
+| D10 | the PTO is armed only for packets no PTO has reclaimed. The write after a firing reclaims, oldest first, until each probe owed carries something, and marks every packet it passed; if nothing is reclaimed and nothing unmarked is left, no probe goes, the timer is off and `pto_count` 0 | for any ack-eliciting packet in flight |
+
+D6 and D8 rest on what ngtcp2 remembers as lost, which the model keeps by
+ngtcp2's two rules: a record goes at the start of an event three PTOs
+after its loss, before a loss timer due at the same event fires, and at each loss detection the oldest go past D1's
+threshold in number.
+
+D10's last clause needs two probes carrying the same data, one of them
+acknowledged alone, and then the next PTO.
+
+Not reached, so not entered:
+- the least sample of 1 ns, and the samples ngtcp2 ignores before
+  confirmation;
+- `pto_count` left at up to 2 by an ACK of probes alone: only a PING with
+  no data counts as such a probe, and here every probe carries data;
+- a run ending in a packet that is not ack-eliciting, for which ngtcp2
+  has no condition: here every packet is ack-eliciting;
+- skipped numbers. ngtcp2 keeps a record of no octets for each, which can
+  arm the loss timer by itself; with the shim's random octets the first
+  is packet 93. The shim turns skipping off; ours is held by 4a-ii.
+
+**The shim** (`test-ngtcp2/conn.c`), added beside what the other
+differentials use, whose settings stay as they are:
+- a server with NewReno (`NGTCP2_CC_ALGO_RENO`; the default is CUBIC), no
+  path MTU probes, datagrams of 1200, no idle timeout, no skipped numbers
+  (`skip_pkt.next_pkt_num` at INT64_MAX), and flow control windows no
+  schedule fills;
+- writing apart from expiry, each packet's number and size, and the
+  packets reclaimed (the records' flags before and after);
+- `ngtcp2_conn_handle_expiry` before every event when it is due, for the
+  loss timer and the lost records both; the state above read in one call;
+- the peer's packets carry an ACK alone. `payload` adds a PING to each,
+  which would make ngtcp2 send ACK-only packets, in none of its records.
+
+ngtcp2 paces only if the application asks it to (`next_ts` stays unset),
+and the shim does not.
+
+A write always runs until ngtcp2 sends nothing more; fewer packets come
+from queueing less data. How many it sends is ngtcp2's to say: lost data
+goes again first, and probes pass the window. Our `ctxSendStop` is then
+`Window` when our octets in flight are at or past our window, and
+`Drained` otherwise. D4's mark is set there too, from ngtcp2's figures. ngtcp2 never cuts a packet to fit
+the window's last octets.
+
+**Schedules.** Events: queue data for n packets and write; queue a short
+packet's and write; wait; ACK chosen packets with a chosen delay;
+deliver an older ACK late; go to the timer, or past it, and fire. A
+passed timer always fires before the next event, on both sides.
+- Fixed scenarios, one or more for each departure, and for "alike" only
+  the boundaries: a packet sent at the instant recovery began, the loss
+  delay at 1 ms, a delay above `max_ack_delay`. Each is short enough for
+  its figures to be worked by hand from the RFC and written in the test,
+  as a third opinion. D7's runs on to the firing after the reset, which
+  loses nothing in ngtcp2; its remainder needs a loss reaching back
+  before the current recovery period. D8's has `pto_count` at 1 first.
+- Random ones, about 60 events, half of them kept to bulk data, in-order
+  ACKs and under eight datagrams in flight at a loss, where the
+  departures are rare. Coverage is required of each departure, of
+  schedules with none, and of slow start, avoidance, recovery entered and
+  left, loss by threshold and by time, second and later PTOs,
+  persistent congestion, a loss timer that lost nothing, and a PTO that
+  sent nothing. Late ACKs and ACKs of one probe alone come often enough
+  for the last.
+- `NGTCP2_SURVEY=N`, as the streams have it, runs N random schedules and
+  lists what differs; a second variable names departures to turn off.
+
+**Mutants,** in `mutants-ngtcp2`: of `Recovery.hs` and `Congestion.hs`
+(each formula of "alike"), of `RecoveryModel.hs` itself, and of each
+departure's boundary (D1's clamp, D4's half window and strict clearing,
+D5's equality, the lost records' two rules, and so on). The second kind is
+the point of the part: today a mutant of the model is caught only by its
+disagreeing with the core. All are of a confirmed server's application
+space. `applicationLimited` is not checked here: the plain model takes
+the core's verdict, and Section 7.8 leaves the test open.
+
+**A disagreement not in the table** is settled by the RFC's text, with
+aioquic's `recovery.py` read as a third opinion. If ours is wrong, the
+core, the model and a named test change together, as their own commit.
+
+**Not in 4f:** the client's side and the Initial and Handshake spaces
+(4a-i's model has them; ngtcp2's shim starts confirmed), ECN, path MTU
+probes, skipped numbers, CUBIC, the pacer (RFC 9002 gives no figures to compare).
+
+**F3. When, and in what parts.** Recommended: after the fixes from the
+full review of step 4, which may change `Recovery.hs`, and before step 5.
+4f-i: the shim, the shadow, the departures and the fixed scenarios.
+4f-ii: the random schedules, the survey mode and the mutants. Both run in
+the existing `differential-ngtcp2` check, so CI needs nothing new.
