@@ -450,7 +450,8 @@ and randomness given to it.**
   - Eight is the most common length (picoquic, lsquic, HAProxy, quinn,
     Kazu).
   - The first octet holds a configuration number of 0 and space for a
-    server or worker number later. That is the shape QUIC-LB uses; its
+    server or worker number later
+    (the current draft says otherwise: step 5's plan, question 1). That is the shape QUIC-LB uses; its
     exact layout is to be read from the current draft before we fix it.
   - The other seven octets come from `RAND_bytes`, for every ID,
     including the first and a Retry's (decided, 2026-12-02).
@@ -1790,6 +1791,8 @@ since each key comes labelled with its level and direction.)
   and G21's violations, including a RETIRE_CONNECTION_ID for the ID its
   own packet used (review G, F6). Issuing our own IDs beyond the first is
   step 5's.
+  (Corrected 2026-12-24: only the frames' form was checked in step 2; the
+  core then ignores them. All of the rest is step 5's, part 5a.)
 
 ### The failure paths
 
@@ -12001,3 +12004,422 @@ were 64; the test allows 10.
   dropped too; if that one is lost, at the next.
 - The cap of 64 stays, for a peer that skips numbers or never
   acknowledges us.
+
+## Step 5: the endpoint (plan, 2026-12-24; revised after Fable's review)
+
+What stands between the socket and the connections: routing, admission,
+Version Negotiation, Retry, stateless reset, connection IDs beyond the
+first, and paths (NAT rebinding and address changes). The pure endpoint
+and its crypto shell are new; connection IDs and paths are changes to
+the core. The socket itself, the dispatcher thread and the inboxes are
+step 6. Two surveys were made for this plan:
+`~/src/quic-survey/notes/step5-endpoint-survey.md` and
+`~/src/quic-survey/notes/step5-ids-paths-survey.md`. Fable reviewed the
+first draft (`~/src/quic-survey/fable-step5-plan-review.md`: 3 errors, 7
+concerns, 8 gaps, 8 suggestions); "(F n)" marks a change from its
+finding n. What was not taken is at the end. It then reviewed the
+revision (`fable-step5-plan-rereview.md`: 1 error, 4 concerns, 5 gaps, 4
+suggestions); all of those are taken, marked "(R n)".
+
+### What is decided already
+
+- **Q3, routing:** our IDs, and the clients' original IDs by (client
+  address, ID), for Initials only and until the connection closes. A
+  route is in place before the next datagram, and before an ID is
+  announced.
+- **Q5, connection IDs:** 8 octets, seven of them random; we offer
+  `active_connection_id_limit` 4 and issue up to min(the peer's, 4), at
+  the handshake's end and then one for one; at most 4 of the peer's kept
+  and at most 8 RETIRE_CONNECTION_ID frames outstanding.
+- **Q6, stateless reset:** for short headers of unknown IDs only; the
+  token HMAC-SHA256(key, ID) cut to 16 octets; always smaller than its
+  trigger. The client's resets are looked for before we answer.
+- **Q7, Retry:** above 100 handshakes in progress, or 10 for one address
+  or /64; new connections dropped above 1000; a setting that forces it;
+  tokens valid for 10 s.
+- **Q8:** Version Negotiation only for 1200 octets or more; two token
+  buckets; the port rule.
+- **Q9:** 10,000 connections, then CONNECTION_REFUSED; one PATH_RESPONSE
+  a path; a retired ID's route kept one PTO; 4 paths.
+- **Q10, Q14, paths:** three times what a path received until it is
+  validated, by a matching PATH_RESPONSE only; other addresses dropped
+  before confirmation; the switch at once on a non-probing packet with
+  the largest number; both the new and the previously active path
+  challenged; back to the old one on failure. `disable_active_migration`
+  is not sent.
+- **The CVE audit's three** ("Order of work", step 5).
+
+### What this plan changes in them
+
+- **Q3's hash with a random key is not needed.** The first-flight map is
+  an ordered `Map`: it compares keys and does not hash them, so chosen
+  IDs cannot make it slow. At 10,000 connections a lookup is about 14
+  comparisons, for Initials only. Our own IDs are 8 octets, seven of
+  them random, so their map is an `IntMap` keyed by the ID as a number.
+- **Q5's first octet** (question 1).
+- **Q7's token starts with four fixed octets,** not one type octet. A
+  token that starts otherwise counts as no token; one that starts so and
+  does not open is an invalid Retry token. With one octet, one in 256 of
+  the tokens another server gave (a NEW_TOKEN from what ran on this
+  address before) would close the connection.
+- **Q7's key** is not replaced by an event: the key for each 2 minutes
+  is HMAC-SHA256(token key, the period's number), so it follows from the
+  time the step is given. This period's and the one before are accepted
+  (msquic's way). The token key is from `RAND_bytes` at the start of the
+  process, as Q7 says, and cannot be configured or shared: the periods
+  are counted on the monotonic clock, which starts again with the machine
+  (F1, F18).
+- **Q14's "we use a spare client ID if there is one"** no longer holds
+  when the client kept its own destination ID, as in NAT rebinding: we
+  keep ours too, so spoofed addresses cannot use up the supply (ngtcp2,
+  s2n-quic, picoquic) (F22).
+- **Q14's "otherwise we keep the current one"** holds only in that case.
+  A client that changed its ID is question 3.
+- **Q14's challenges:** one at once, two when the timer fires, given up
+  at three times the timer. The timer is the larger of the current PTO
+  and one from the initial RTT. RFC 9000 Section 9.4 says of it "SHOULD
+  be set as described in Section 6.2.1 of [QUIC-RECOVERY] and MUST NOT
+  be more aggressive", so the wait doubles, and a constant one, as "again
+  at each PTO" reads, is not allowed. Two datagrams for an expired timer
+  are what an Initial gets.
+
+### The design
+
+**Where it lives.** `Hyperdrive.QUIC.Endpoint` in `hyperdrive-quic`,
+pure, as `endpointStep` of `docs/quic-interface.hs`.
+`Hyperdrive.QUIC.Shell.Endpoint` in `hyperdrive-quic-shell`: the keys,
+the random octets and the building of replies, as concrete IO (the
+connection's shell went the same way). It answers `EMakeIds`,
+`EOpenToken` and `EHashToken` at once, so the pure endpoint holds at most
+one datagram waiting for an answer.
+
+**A datagram, in order** (each a test and a mutant, since the order is
+the defence):
+1. The port rule, before anything is parsed.
+2. The invariant header (RFC 8999). An unknown version: Version
+   Negotiation if the datagram has 1200 octets, never in answer to one,
+   echoing IDs of up to 255 octets.
+3. One of our IDs, or an original ID from its address in an Initial: to
+   that connection.
+4. Not routed: its last 16 octets against the client tokens held for the
+   address and port, whatever the header's form (Section 10.3: "endpoints
+   MUST treat any packet ending in a valid stateless reset token as a
+   Stateless Reset, as other QUIC versions might allow the use of a long
+   header"). One client socket can hold thousands of connections, so the
+   tokens are not compared one by one: the endpoint keeps only
+   HMAC(key, token) in an ordered map, and asks its shell for the HMAC of
+   the 16 octets, if the address has any token (Section 10.3.1 suggests
+   this, and timing then tells nothing of a token) (F7). The key is from
+   `RAND_bytes` for each process, and the shell hashes a `PeerToken`'s
+   token before the endpoint sees it (R5).
+5. A short header of 22 octets or more: a stateless reset. Other long
+   headers than an Initial: dropped.
+6. An Initial: under 1200 octets, or with a destination ID under 8
+   octets and no token of ours, dropped. More than 1000 handshakes:
+   dropped before any key is derived or token opened. Then the token,
+   then `admit`. Only a datagram's first packet decides, so it draws one
+   Retry at most (Section 17.2.5.1), and `admit` never gives a Retry for a
+   valid token of ours (Section 8.1.2) (F13).
+
+**Admission.** Accept, Retry, refuse or drop, a pure function. The
+1000 and 10,000 hold for validated addresses too (s2n-quic's token goes
+round its limiter). Handshakes with and without a valid token are counted
+apart for each address (question 4). An IPv4 address mapped into IPv6
+counts as the IPv4 one. An address's entry goes at 0, so the map is no
+larger than the handshakes in progress.
+
+**Tokens** need no new cipher code: `hd_quic_seal` and `hd_quic_open`
+with the period's key and 8 octets from `RAND_bytes` where a packet has
+its number. A token is, in the clear, the four fixed octets, the low octet
+of the period's number and those 8 octets; then the sealed time and
+original ID. A period that is neither this one nor the last is refused
+before opening (F4). The bucket allows 1000 Retries a second, so the
+chance that a nonce repeats is about 4 in 10^10 a period. A counter, as
+first written, would repeat as soon as two shells shared a key, and with
+AES-GCM one repeat lets tokens be forged (F1). Bound,
+as associated data and so at no cost in octets: our address and port
+(R12), the client's address and port, its source ID, the Retry's source ID
+and the version. The time is the endpoint's monotonic clock; a time ahead
+of now is refused. Nothing is stored for a Retry sent. A token can be used
+again for its 10 s, by the same address with the same IDs only, and the
+first-flight route sends such a copy to the connection it already made:
+that is how we "limit" replay (Section 8.1.4). After a Retry that route
+has the Retry's source ID, not the original one: a late copy of the
+client's first Initial draws another Retry (F15). A Retry's source ID is
+compared with the client's destination ID, and drawn again if equal
+(Section 17.2.5.1) (F16). New C: HMAC-SHA256 only.
+
+**Refusals** (CONNECTION_REFUSED, INVALID_TOKEN) take from the bucket
+first; then the shell opens the client's Initial and answers only if it
+is authentic (quic-go does so for INVALID_TOKEN; we do for both, F23).
+Not padded: a CONNECTION_CLOSE is not ack-eliciting, so Section 14.1 does
+not ask for it.
+
+**Resets we send:** one octet shorter than a trigger of 43 octets or
+fewer, else 42. For the client's resets to pass as packets, Section 10.3
+says we "SHOULD ensure that all packets" we send have 22 octets more than
+the ID length we ask for, 30 for us. Our packets carry the client's ID,
+which browsers mostly leave empty, so the shortest packet of an ACK alone
+is 23 octets (1 + 0 + 1 + 5 + 16).
+- Ack-eliciting packets, and a CONNECTION_CLOSE, get PADDING up to 30.
+  A padded close is in flight by RFC 9002's definition, but nothing
+  counts it: a closing connection has no recovery (R13).
+- A packet of ACKs alone does not: PADDING would make it count as in
+  flight (RFC 9002 Section 2), so the window could hold it back, and its
+  loss would be a congestion event though the peer need not acknowledge
+  it. Its ACK Delay is written as an 8-octet integer instead, 7 octets
+  longer, which reaches 30. Section 16 allows it: only a frame's type must
+  be in the shortest form (Section 12.4).
+
+**Connection IDs in the core.**
+- Ours: a list of (sequence, ID, state). `WantIds` when the handshake
+  completes, and one for each retired. None is asked for while 8 retired
+  ones still wait out their PTO (picoquic).
+- The peer's: at most 4, each with its token and the path using it.
+  Retire Prior To is acted on before the new ID is added (Section 5.1.2).
+- The sequence numbers already retired are kept as ranges, at most 16,
+  beyond which CONNECTION_ID_LIMIT_ERROR: a repeated or late frame then
+  queues one RETIRE and no more. An honest peer numbers without gaps.
+- The limit of 8 RETIREs counts those sent and not acknowledged, and is
+  checked in the one function every retirement goes through (quinn
+  misses it on a path change).
+- `Opening` gains the sequence number of our ID the packet came to: for
+  RETIRE_CONNECTION_ID naming its own packet's ID, and for paths.
+- `Carried` gains a new ID and a retirement, both sent again if lost,
+  the first only while the ID is not retired. PATH_CHALLENGE and
+  PATH_RESPONSE are never carried.
+- **The checks, each with a test and a mutant** (F12). PROTOCOL_VIOLATION:
+  NEW_CONNECTION_ID from a client whose IDs are empty (Section 19.15); a
+  sequence number, ID or token repeated with other contents; a retirement
+  of a number we never issued, or of the ID its own packet came to
+  (Section 19.16). FRAME_ENCODING_ERROR: Retire Prior To above the
+  sequence number, or an ID's length not 1 to 20 (what the decoder already
+  refuses is only tested). A Retire Prior To that covers the ID in use
+  moves the path to the new one.
+- `PeerToken` when an ID is first used toward an address, and its removal
+  when retired. The shell's walk does the same comparison when the first
+  packet of a datagram cannot be opened; it reads the last 16 octets
+  first, as opening is in place, and only if a token is held. At most 4
+  tokens there, compared in full with no early end; that is checked by
+  reading, as a test cannot see it.
+
+**Paths in the core.** `Conn` gains up to 4 `Path`s and the active one's
+`PathId`. A path has: its addresses, octets received and sent, whether it
+is validated, its datagram size and probes, the peer's ID it uses, its
+spin bit, the challenges out (at most 3, any of which may be answered, on
+any path), the response owed, when it was last used, and its recovery
+context.
+- **Made by** any authenticated packet from a new address once the
+  handshake is confirmed, if it is not a duplicate (anyone can send a copy
+  from anywhere, R9), probing packets included, since a client may
+  test a path before moving and its PATH_RESPONSE must go there (Section
+  8.2.2). A packet that is not probing also moves the connection and
+  starts our own validation (F11).
+- **Never evicted:** the active path and the last validated one, which is
+  what a failed validation goes back to. A second move while the first is
+  unvalidated does not replace it.
+- **When the old path's validation fails** while the new one is not yet
+  validated, the old one stays: Section 9.3.2's "MUST revert to using the
+  last validated peer address" needs it. What is then sent there is
+  question 5.
+- **Validated** is set by a PATH_RESPONSE that matches, and cleared when a
+  validation of the path is given up. The octets received and sent then
+  count from 0 again, so what may be sent there follows from the flag
+  alone: three times what that address has sent since (R3, R8).
+- **Waiting for an ID** (question 3): the new address has a slot and its
+  octets are counted, but nothing can be sent there, a challenge
+  included. A response owed there waits in the path's one place for it:
+  Section 8.2.2's MUST gives way to Section 9.5's, recorded (R4). The
+  client's packets still restart the idle timer. When an ID comes, the
+  move is made then, if no later packet has undone it (F8).
+- **A return to a validated path** sends freely at once (Section 9.3's
+  MAY), and is challenged again like any switch, so an address since
+  given to someone else gets data for three timers at most.
+- **The challenge goes before data,** in 1200 octets if three times the
+  octets received allow it. Data on an unvalidated path leaves 64 octets
+  a repeat in the budget, or a lost challenge could never be repeated
+  (picoquic's `migration_rebinding_outage_test`). If the challenge
+  answered was a small one, the address is validated and a second,
+  full-size validation follows, as Section 8.2.1 requires. Failing that
+  one fails the path: ordinary datagrams of 1200 would be lost there too.
+- **A PATH_RESPONSE** goes on the path its challenge came on, within that
+  path's own budget. On the active path a PING goes with it, the
+  non-probing packet Section 9.3.3 asks for.
+- **Refused:** a move from another address to loopback, unspecified,
+  multicast or broadcast. The rule is a setting, a function of the two
+  addresses, as the port rule is (F21).
+
+**Recovery contexts.** RFC 9000 Section 9.4: "Packets sent on the old
+path MUST NOT contribute to congestion control or RTT estimation for the
+new path".
+- The window, pacer, RTT and octets in flight move out of `Recovery` and
+  `Space` into a context, and each sent packet names its own. A path with
+  another IP address starts with a new one; one where only the port
+  changed shares the old path's.
+- **A context is fresh** until any packet sent in it is acknowledged, by
+  whatever path. A path with another IP address shares the current context
+  while that is fresh, and otherwise gets a new one (after ngtcp2,
+  `ngtcp2_conn.c:6253`). Without this a client moving among the addresses
+  of its /64 gets a new window at each (F6). A restored context with a
+  history is not fresh, so a move just after going back never takes over
+  an old window and RTT (R1). Sharing a fresh one departs from "MUST NOT
+  contribute" above, as ACKs for the old address then count for the new;
+  recorded, with this reason.
+- A context also holds what persistent congestion needs, the time of its
+  first RTT sample (`rFirst`) (R6). It goes when no path and no sent or
+  lost record names it (F9).
+- Packets of a context not in use are still found lost, by that context's
+  RTT, and sent again. An ACK or a loss of one only lowers its own
+  context's octets in flight: no RTT sample and no change of window
+  anywhere, since the ACK came by another path.
+- Going back restores the old context as it was.
+- The new context starts at the switch, not at the validation. Section
+  9.4 asks for the reset "On confirming a peer's ownership of its new
+  address"; ours never holds a value of another path, so there is nothing
+  to reset by then.
+- The PTO count goes to 0 at a switch: an authenticated packet has just
+  come from the new address. An attacker who copies packets can cause it,
+  but each such address has only its three times (F10). The PTO then runs
+  from the last ack-eliciting packet, with the new context's RTT.
+- Challenges on a path that is not active belong to no context: not in
+  flight, and their loss no congestion event. Section 9.4 makes an
+  exception for the loss of probes only; leaving them out of the window is
+  our choice, recorded. They are at most three a validation. (MTU probes
+  differ: they are in flight, F2.)
+- Responses on a path that is not active are limited by the path's three
+  times if it is not validated. If it is, they are in flight in the path's
+  own context: else each challenge of 35 octets would draw 1200, with no
+  limit (Section 8.2.2 allows the wait: "unless constrained by congestion
+  control") (R2).
+- The RFC 9002 model beside each shell gets the same event and keeps
+  contexts too, written separately.
+
+### Parts, each committed when its tests and mutants pass
+
+- **5a. Connection IDs in the core:** issuing, storing, retiring, the
+  spin bit for each ID, the tokens in the shell's walk, `ResetByPeer`,
+  the 30 octets. The harness stands in for the endpoint.
+- **5b. The pure endpoint:** routes, `admit`, the buckets, the port rule,
+  Version Negotiation, reset detection, the counters. Tested against a
+  model with random datagrams and events. After every scenario: no
+  routes, tokens or counts are left (quinn's check).
+- **5c. The endpoint's shell:** HMAC in C, IDs, tokens, Retry, refusals,
+  resets. The harness then runs every existing test through a real
+  endpoint, and the flow tests of `spike/quic-flows` are replaced.
+- **5d-i. The received packet numbers** (question 2), with the ngtcp2 key
+  update differential run again (F20).
+- **5d-ii. Paths with nothing new:** the per-path fields and recovery
+  contexts, with one path. `scripts/harness-trace` must show no
+  difference.
+- **5d-iii. Validation and migration.** The harness gains a NAT that
+  changes the client's address, port only or IP, at any moment, and an
+  attacker who copies datagrams from another address.
+- **5e-i. Against aioquic:** Retry, a changed connection ID, a changed
+  address, path challenges.
+- **5e-ii. Against ngtcp2:** which path each side sends on after each
+  datagram, its resets and ours, in random schedules. It gets its own
+  short plan, as 4f did.
+
+**Tests taken from others first:** neqo's four duplicate Initials;
+quic-go's drop and token tables, and more rebindings than IDs; picoquic's
+reset loop, spoof followed by silence and a late return, rebinding during
+a download with the first response lost, spoofed addresses just before a
+true rebinding; ngtcp2's return at each stage of a validation; quiche's
+1199 and then 1200 octets, and a reordered non-probing packet that must
+not move the connection; Kazu's admission properties.
+
+**Tests from the review** (F17), each with a mutant: two tokens sealed in
+one step differ in their nonces; a token opens in the next period and not
+in the one after; the same address with another port, and a time ahead of
+now, are refused; a bad token in an Initial that is not authentic gets no
+answer; no Initial is opened when the bucket is empty; one Retry a
+datagram; a packet below the seen set's floor is dropped; a late ACK for
+the old path changes no window; three changes of address without an ACK
+give no new window; every datagram has at least 30 octets; after every
+scenario of 5d-iii no path, challenge, context or retirement is left over.
+From the re-review: a change of IP address just after going back starts
+with the initial window; when both validations fail no stream data is sent;
+a copied packet from a new address takes no slot; a flood of challenges on
+a validated path not in use is held by its window.
+
+### Public types
+
+`Hyperdrive.QUIC.Endpoint` as in `docs/quic-interface.hs`, with:
+`AdmissionState` counting validated handshakes apart; `EndpointEvent`'s
+`WantIds`, `RetireId` and `PeerToken`; `EHashToken` and its answer
+`ETokenHashed`; inputs `LocalIds` and `PeerReset`;
+outputs `PathNew`, `PathValidated`, `PathActive`, `PathAbandoned`;
+`ResetByPeer`; `Opening` with our ID's sequence number. `EndpointShell`
+stops being a record over `m`.
+
+### Not in step 5
+
+The socket, dispatcher, inboxes and buffers (step 6); NEW_TOKEN and
+0-RTT (0-RTT packets for no connection are dropped); a preferred address;
+load balancing and sockets per core; a client that migrates on purpose
+(ours is a test peer: it answers challenges, takes and retires IDs, and
+is moved by the harness's NAT).
+
+### Questions for the user
+
+Decided 2026-12-24: all five as recommended.
+
+1. **The first octet of our IDs.** Q5 said a configuration number of 0.
+   The current QUIC-LB draft (-22, 2026-10-23) says a server with no
+   configuration MUST use the reserved value 0b111 in the top three bits
+   and the length in the other five: 0xE7 for our 8 octets.
+   **Recommended: 0xE7.** The draft also advises such servers to issue
+   one ID only and to send `disable_active_migration`, both SHOULDs. They
+   matter behind a balancer that falls back to addresses for such IDs, and
+   I would not follow them, with a note for deployments (F25).
+2. **A packet that arrives late from a slower path.** Since the L3 fix
+   it is taken for a duplicate once the peer has our ACK of a later one,
+   so a client testing a slower path may never get its answer.
+   **Recommended:** keep two sets of ranges, as msquic does: those to
+   acknowledge, trimmed as now, and those seen, only bounded (64). ACKs
+   stay small, late packets are taken, and the known difference from
+   ngtcp2 should shrink. When the seen set is full its lowest range goes
+   and the floor rises, as now; trimming the other set no longer touches
+   the floor. The other choice is to accept the limit, as
+   quic-go does.
+3. **A client that moves with a new ID when we have no spare for it.**
+   Section 9.5 says we "MUST NOT reuse a connection ID when sending to
+   more than one destination address" there. quinn, quiche and s2n-quic
+   reuse it all the same. **Recommended: follow the RFC:** stay on the
+   old path until the client gives an ID, then move. Clients with empty
+   IDs, as browsers mostly have, are not affected.
+4. **Handshakes counted apart.** With one count, someone who spoofs an
+   address can fill its 10 places, and the true owner, though validated,
+   is counted among them. **Recommended:** count those with a valid token
+   apart, with their own limit of 100 for an address or /64, refused
+   above it. That limit is new; without it one real address could take
+   all 1000.
+5. **When neither the new address nor the old one answers** (F5). Section
+   9.3.2 says we MUST go back to the last validated address, but not how
+   much we may send there, and the address may by now be someone else's.
+   The first draft sent freely. **Recommended:** go back, but send only a
+   PATH_CHALLENGE at each PTO, the wait doubling, until one is answered or
+   the idle timeout ends the connection: at most about nine datagrams in
+   30 s. They are small ones, as nothing has come from there that would
+   allow 1200 octets, and they replace the PTO's usual probes, so no data
+   goes out (R7). If the client does send from there, three times that may
+   be sent, as on any path not validated. Going on after three timers
+   departs from Section 8.2.4's SHOULD, recorded.
+   Nobody read does this. quinn (`connection/mod.rs:1223`), ngtcp2
+   (`ngtcp2_conn.c:5305`), quiche and kazu go back and send as before,
+   without heeding that the old address did not answer either; neqo drops
+   both paths and ends the connection (`path.rs:260-294`, `1003`).
+   Three times what it sends, Fable's first choice, could wait for ever: a
+   client in the middle of a download may have nothing to send. The third
+   choice is to close at once.
+
+### Not taken from the review
+
+- **F3, that no packet of ACKs alone is under 30 octets:** it counted our
+  8-octet ID, but the packets we send carry the client's.
+- **F9's window growth for an old context's late ACK:** contexts not in
+  use are left as they were.
+- **F11's refusal of a slot when two are free:** Q14's rule for taking one
+  stands.
+- **F24, the RTT from a challenge:** a MAY; the first ACK on the new path
+  gives a sample as soon.

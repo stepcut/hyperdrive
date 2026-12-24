@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-23, after step 4's full review and the CVE audit)
+# Handoff (updated 2026-12-24, step 4 done, step 5 planned)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -8,8 +8,8 @@ user" sections.
 
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
-spec conformance. Branch `rfc9110-core`, pushed through 4c64b5e
-(the CVE audit's table); this file's update follows it.
+spec conformance. Branch `rfc9110-core`, pushed through bdbafbe
+(tests for what the weekly run showed); this file's update follows it.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
 limit were haddock deadlocking on a dependency (StateVar, tasty-hunit;
@@ -29,8 +29,11 @@ mutation job in this branch's `ci.yml` never ran (found 2026-12-23).
 
 HTTP/1.1, HTTP/2 and TLS are built, hardened and benchmarked. **The
 main line is HTTP/3. QUIC step 2 (the handshake, parts 1-6, to
-2026-12-10) and step 3 (streams and flow control, 2026-12-10 to 12-16)
-are done.**
+2026-12-10), step 3 (streams and flow control, 2026-12-10 to 12-16) and
+step 4 (loss recovery, to 2026-12-24) are done. Step 5, the endpoint, is
+planned** (the last section of docs/quic-design.md), reviewed twice by
+Fable, its five questions decided by the user as recommended. Part 5a,
+connection IDs in the core, is next.
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and
@@ -55,7 +58,7 @@ each is closed and pinned by an expected-verdict test (55535ba, 30
 tests). Nothing is resent yet: every test link is lossless, and loss is
 witnessed (a run with a lost packet fails as "loss").
 
-**Step 4 is under way** (docs/quic-design.md, "Step 4: loss recovery",
+**Step 4 is done** (docs/quic-design.md, "Step 4: loss recovery",
 planned in e4bc206 and reviewed twice by Fable). **Part 4a-i is built**
 (2026-12-17): `Recovery.hs` (RTT, loss detection, the PTO, A.4-A.11
 event for event), lost records in `spLost`, in-flight bookkeeping, the
@@ -156,22 +159,15 @@ to the table), `NGTCP2_SURVEY` and `NGTCP2_WITHOUT` for them, and 66
 mutants in `mutants-ngtcp2`, all caught. Fable reviewed it
 (`fable-step4f-ii-review.md`), all taken.
 
-**Owed, to run when the sources are quiet:** the full core mutation
-run (`--only Connection.hs --only Space.hs`, about two to three hours at
-`-j 3`; the last was after 4b-i). Every part since has run its own new
-and re-anchored mutants, all caught.
+**The full mutation run** was the weekly run of 2026-12-24 at eba8df0;
+the mutants it found surviving have tests since df511ec and bdbafbe. The
+full review's L3 (ACK ranges the peer has seen) is fixed in 0939e9b; L4,
+L5 and L7 were left.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
-1. **Step 4: loss recovery,** as planned, in parts committed one by
-   one: 4a-i, 4a-ii, 4a-iii, 4b-i, 4b-ii and 4c (done; NewReno,
-   pacing, the count backstop, `rAdvertised`), 4d-i (done, the event
-   queue), 4d-ii (done, the seeded faults and the grid), 4d-iii
-   (done, the handshake cases and 3d-i's tests on the lossy link),
-   4d-iv (done, aioquic's drops), 4d-v (done, ngtcp2's timerless case), 4e
-   (path MTU's core half: 4e-i, 4e-ii and 4e-iii done), 4f (against
-   ngtcp2: 4f-i and 4f-ii done).
-2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
-   stateless reset), step 6 the UDP driver and interop runner (the driver
+1. **Step 5: the endpoint** (routing, Version Negotiation, Retry,
+   stateless reset, connection IDs, paths), in parts 5a to 5e.
+2. Then step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s
    default become 1472), step 7
    HTTP/3 and QPACK (with the 3d audit's step 7 list: M4,
