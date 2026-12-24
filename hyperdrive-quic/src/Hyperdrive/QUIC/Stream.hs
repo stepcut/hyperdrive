@@ -356,7 +356,8 @@ recvResetByPeer = rReset
 -- them (R13).
 data Send = Send
   { sAcked    :: !Word64                  -- ^ every octet below acknowledged, and freed
-  , sFlight   :: !(Seq ByteString)        -- ^ sent, from 'sAcked' up to 'sNext', none empty
+  , sFlight   :: !(M.Map Word64 ByteString) -- ^ sent, from 'sAcked' up to 'sNext', by offset, none empty: a range
+                                          --   lost is found among them without a walk (the full review of step 4, M1)
   , sNext     :: !Word64                  -- ^ the next octet to send for the first time
   , sQueue    :: !(Seq ByteString)        -- ^ not yet sent, from 'sNext', none empty
   , sQueued   :: !Int                     -- ^ octets in 'sQueue'
@@ -377,7 +378,7 @@ data Send = Send
 
 -- | A sending part, given the peer's limit on it.
 newSend :: Word64 -> Send
-newSend limit = Send 0 Seq.empty 0 Seq.empty 0 False False False M.empty limit Nothing False False Nothing defaultPriority M.empty False
+newSend limit = Send 0 M.empty 0 Seq.empty 0 False False False M.empty limit Nothing False False Nothing defaultPriority M.empty False
 
 -- | The application's octets, and whether they end the stream.
 sendAppend :: [ByteString] -> Bool -> Send -> Send
@@ -439,7 +440,7 @@ sendTake n s =
       (pieces, rest) = splitQueue k (sQueue s)
       fin = sendFinPending s && k == sQueued s
       s' = s { sQueue = rest, sQueued = sQueued s - k, sNext = sNext s + fromIntegral k
-             , sFlight = foldl' (|>) (sFlight s) pieces, sFinSent = sFinSent s || fin }
+             , sFlight = keepFlight (sNext s) pieces (sFlight s), sFinSent = sFinSent s || fin }
   in (pieces, fin, s')
 
 -- the first k octets of the chunks, as pieces, and the rest
@@ -468,7 +469,7 @@ sendAcked off len fin s0
       in case M.lookupMin ranges of
            Just (a, b) | a <= sAcked s ->
              let freed = fromIntegral (b - sAcked s)
-             in (freed, s { sAcked = b, sRanges = M.delete a ranges, sFlight = dropFront freed (sFlight s) })
+             in (freed, s { sAcked = b, sRanges = M.delete a ranges, sFlight = dropFlight b (sFlight s) })
            _ -> (0, s { sRanges = ranges })
   where
     end = off + len
@@ -518,7 +519,7 @@ sendSlice n s = case M.lookupMin (sLost s) of
     let k = fromIntegral (min (fromIntegral (max 0 n)) (b - a)) :: Int
         end = a + fromIntegral k
         fin = sFinLost s && end == sNext s
-        pieces = sliceFlight (fromIntegral (a - sAcked s)) k (sFlight s)
+        pieces = sliceFlight a k (sFlight s)
     in if k == 0 && not fin then Nothing
        else Just (a, pieces, fin, s { sLost = removeRange a end (sLost s), sFinLost = sFinLost s && not fin })
   Nothing
@@ -531,8 +532,8 @@ sendSlice n s = case M.lookupMin (sLost s) of
 -- RFC 9000 Section 17.2.5.3).
 sendRestart :: Send -> Send
 sendRestart s =
-  let pending = sFlight s Seq.>< sQueue s
-  in s { sAcked = 0, sFlight = Seq.empty, sNext = 0, sQueue = pending, sQueued = sum (fmap B.length pending)
+  let pending = Seq.fromList (M.elems (sFlight s)) Seq.>< sQueue s
+  in s { sAcked = 0, sFlight = M.empty, sNext = 0, sQueue = pending, sQueued = sum (fmap B.length pending)
        , sFinSent = False, sFinAcked = False, sRanges = M.empty, sLost = M.empty, sFinLost = False }
 
 -- | Every octet and the fin acknowledged: the sending part's "Data
@@ -586,7 +587,7 @@ sendStillBlocked s = sQueued s > 0 && sendAvailable s == 0 && sBlockedAt s == Ju
 -- # STREAM_DATA_BLOCKED frame for a stream in the "Reset Sent" state or
 -- # any terminal state -- that is, after sending a RESET_STREAM frame.
 sendReset :: Word64 -> Send -> Send
-sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
+sendReset code s = s { sFlight = M.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
                      , sLost = M.empty, sFinLost = False }
 
 -- | Reset at the peer's STOP_SENDING, with its code (R4).
@@ -653,27 +654,34 @@ removeRange a b m
 
 -- the parts of [a, b) no range of the set covers, in order
 gaps :: Word64 -> Word64 -> M.Map Word64 Word64 -> [(Word64, Word64)]
-gaps a b m = go a [ r | r@(lo, hi) <- M.toList m, hi > a, lo < b ]
+gaps a b m = go a (reaching ++ M.toAscList inside)
   where
+    -- the set's ranges are apart, so of those starting at or below a only
+    -- the last can reach past it
+    reaching = [ r | Just r@(_, hi) <- [M.lookupLE a m], hi > a ]
+    (inside, _) = M.spanAntitone (< b) (snd (M.split a m))
     go x [] = [ (x, b) | x < b ]
     go x ((lo, hi) : rest) = [ (x, lo) | lo > x ] ++ go (max x hi) rest
 
--- k octets of the chunks, from the i-th on
-sliceFlight :: Int -> Int -> Seq ByteString -> [ByteString]
-sliceFlight i k q
-  | k <= 0 = []
-  | otherwise = case Seq.viewl q of
-      EmptyL -> []
-      b :< rest
-        | i >= B.length b -> sliceFlight (i - B.length b) k rest
-        | otherwise -> let piece = B.take k (B.drop i b) in piece : sliceFlight 0 (k - B.length piece) rest
+-- the pieces sent from an offset on, kept
+keepFlight :: Word64 -> [ByteString] -> M.Map Word64 ByteString -> M.Map Word64 ByteString
+keepFlight _ [] m = m
+keepFlight o (p : ps) m = keepFlight (o + fromIntegral (B.length p)) ps (M.insert o p m)
 
--- the first k octets of the chunks dropped
-dropFront :: Int -> Seq ByteString -> Seq ByteString
-dropFront k q
-  | k <= 0 = q
-  | otherwise = case Seq.viewl q of
-      EmptyL -> q
-      b :< rest
-        | B.length b <= k -> dropFront (k - B.length b) rest
-        | otherwise -> B.drop k b Seq.<| rest
+-- k octets of those kept, from an offset on
+sliceFlight :: Word64 -> Int -> M.Map Word64 ByteString -> [ByteString]
+sliceFlight a k m
+  | k <= 0 = []
+  | otherwise = case M.lookupLE a m of
+      Just (o, b) | let piece = B.take k (B.drop (fromIntegral (a - o)) b), not (B.null piece) ->
+        piece : sliceFlight (a + fromIntegral (B.length piece)) (k - B.length piece) m
+      _ -> []
+
+-- the octets below an offset dropped
+dropFlight :: Word64 -> M.Map Word64 ByteString -> M.Map Word64 ByteString
+dropFlight a m = case at of
+  Just b -> M.insert a b above
+  Nothing -> case M.lookupMax below of
+    Just (o, b) | o + fromIntegral (B.length b) > a -> M.insert a (B.drop (fromIntegral (a - o)) b) above
+    _ -> above
+  where (below, at, above) = M.splitLookup a m

@@ -83,18 +83,18 @@ why: the core is given the datagram's size, for a server's short Initial (RFC 90
 file: src/Hyperdrive/QUIC/Shell.hs
 
 why: the sealed close is kept, for every SendClose (part 4 review S1)
-- pure (out o st' { stClose = Just bytes })
-+ pure (out o st')
+- pure $! out o st' { stClose = Just bytes }
++ pure $! out o st'
 
 why: SendClose sends the kept close
-- Just bytes -> pure (out o st { stOut = (path, bytes) : stOut st })
-+ Just _ -> pure (out o st)
+- Just bytes -> pure $! out o st { stOut = (path, bytes) : stOut st }
++ Just _ -> pure $! out o st
 
 file: src/Hyperdrive/QUIC/Shell.hs
 
 why: the connection's end frees TLS (space-leak review L-6)
 - Closed _ -> out o <$> freeAll st
-+ Closed _ -> pure (out o st)
++ Closed _ -> pure $! out o st
 
 file: src/Hyperdrive/QUIC/Shell.hs
 
@@ -145,31 +145,31 @@ why: the ALPN offered or accepted is the core's list
 file: src/Hyperdrive/QUIC/Shell.hs
 
 why: the peer's stream data reaches the application
-- StreamData {} -> pure (out o st)
+- StreamData {} -> pure $! out o st
 + StreamData {} -> pure st
 
 why: a stream the peer opened is told
-- StreamOpened _ -> pure (out o st)
+- StreamOpened _ -> pure $! out o st
 + StreamOpened _ -> pure st
 
 why: the peer's reset is told, with its code
-- StreamResetByPeer _ _ -> pure (out o st)
+- StreamResetByPeer _ _ -> pure $! out o st
 + StreamResetByPeer _ _ -> pure st
 
 why: the answer to a StreamSend reaches the application, which sends no more until it comes (R12)
-- StreamWritable _ _ -> pure (out o st)
+- StreamWritable _ _ -> pure $! out o st
 + StreamWritable _ _ -> pure st
 
 why: acknowledgements of stream data are told
-- StreamAcknowledged _ _ -> pure (out o st)
+- StreamAcknowledged _ _ -> pure $! out o st
 + StreamAcknowledged _ _ -> pure st
 
 why: the peer's STOP_SENDING is told, with its code
-- StreamStopSending _ _ -> pure (out o st)
+- StreamStopSending _ _ -> pure $! out o st
 + StreamStopSending _ _ -> pure st
 
 why: the peer's stream limit reaches the application
-- PeerStreamLimit _ _ -> pure (out o st)
+- PeerStreamLimit _ _ -> pure $! out o st
 + PeerStreamLimit _ _ -> pure st
 
 file: test/Harness.hs
@@ -319,8 +319,8 @@ why: a raise below the sender's last for the same limit is flagged (L4)
 file: src/Hyperdrive/QUIC/Shell.hs
 
 why: the core's entropy is topped up before each step, or nothing is skipped (step 4, part 4a-ii)
-- n | n > 0 -> stEntropy st n >>= \bs -> pure st { stConn = C.addEntropy bs (stConn st) }
-+ n | False, n > 0 -> stEntropy st n >>= \bs -> pure st { stConn = C.addEntropy bs (stConn st) }
+- n | n > 0 -> stEntropy st n >>= \bs -> pure $! st { stConn = C.addEntropy bs (stConn st) }
++ n | False, n > 0 -> stEntropy st n >>= \bs -> pure $! st { stConn = C.addEntropy bs (stConn st) }
 
 # Step 4, part 4a-iii: RFC 9002 Appendix A beside each shell
 
@@ -595,8 +595,8 @@ why: a lost MAX_STREAM_DATA is owed again (RFC 9000 Section 13.3; the lossy stre
 file: src/Hyperdrive/QUIC/Shell.hs
 
 why: what an entry sealed before it drained is not sent (RFC 9000 Section 10.2.2)
-- DrainingUntil _ -> pure (out o st { stOut = [] })
-+ DrainingUntil _ -> pure (out o st)
+- DrainingUntil _ -> pure $! out o st { stOut = [] }
++ DrainingUntil _ -> pure $! out o st
 
 # Path MTU probes (step 4, part 4e-i)
 

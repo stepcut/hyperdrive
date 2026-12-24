@@ -177,6 +177,10 @@ and re-anchored mutants, all caught.
 - Our ACKs drop the oldest range past 64 (`maxAckRanges`), whether or
   not an ACK carrying it was acknowledged (RFC 9000 Section 13.2.4). The
   lossy interop runs stay under it; a longer or lossier one may not.
+  The full review of step 4 (L3) found this understated: every lossy
+  link reaches the 64 ranges in time and stays there, about 130 octets
+  of ranges in each ACK. A matter of cost, not of safety; its fix is a
+  small part of its own, before step 5.
 - The CI log upload is untried until a run fails.
 
 **Other candidates the user has been offered (2026-12-09):**

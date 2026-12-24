@@ -5,6 +5,7 @@
 -- a reset, the priority (part 3b-ii).
 module StreamTests (streamTests) where
 
+import Control.Exception (evaluate)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Internal as BI
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
@@ -14,6 +15,7 @@ import Data.Maybe (isJust)
 import Data.Word (Word64)
 import Hyperdrive.Priority (defaultPriority, mkPriority)
 import Hyperdrive.QUIC.Stream
+import System.Mem (getAllocationCounter)
 import Test.QuickCheck
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.QuickCheck (testProperty)
@@ -27,6 +29,7 @@ resending = testGroup "its sending part, resent (step 4, part 4b)"
   , testProperty "the later octets lost, the earlier still in flight: only those lost are sent again" (once resendOnlyLost)
   , testProperty "the fin lost: sent again at the end, alone if no octet is owed; not once acknowledged" (once resendFin)
   , testProperty "a reset: nothing owed again; a Retry's restart: everything from offset 0" (once resendResetRestart)
+  , testProperty "one frame lost among 10,000: neither the acknowledged ranges nor the octets kept are walked (the full review of step 4, M1)" (once resendNoWalk)
   ]
 
 sending :: TestTree
@@ -528,3 +531,30 @@ resendResetRestart =
        [ counterexample "reset" (sendResending reset === False .&&. isJust (sendSlice 100 reset) === False)
        , counterexample "owed, then reset" (sendResending owedThenReset === False .&&. sendWants owedThenReset === False)
        , counterexample "restart" (sendNext restarted === 0 .&&. B.concat ps === B.replicate 10 1 <> B.replicate 5 2 <> B.replicate 3 3) ]
+
+-- | 10,000 frames of an octet, every other one but the first
+-- acknowledged, so 5,000 ranges apart; then the last but one is lost,
+-- and taken to be sent again. A walk of the ranges was 720 KB for
+-- 10,000 of them, and one of the octets kept 1.7 MB, for each frame
+-- lost.
+resendNoWalk :: Property
+resendNoWalk = ioProperty $ do
+  let n = 10000 :: Int
+      sent = foldl' (\s _ -> let (_, _, s') = sendTake 1 s in s') (sendAppend [B.replicate n 7] False (newSend 1000000)) [1 .. n]
+      s0 = foldl' (\s o -> snd (sendAcked o 1 False s)) sent [1, 3 .. fromIntegral n - 1]
+      off = fromIntegral n - 2
+  _ <- evaluate s0
+  (lost, s1) <- allocated (evaluate (sendLost off 1 False s0))
+  (sliced, r) <- allocated (evaluate (case sendSlice 1 s1 of
+    Just (o, ps, _, s2) | sum (map B.length ps) == 1 -> s2 `seq` Just o
+    _ -> Nothing))
+  pure $ conjoin
+    [ r === Just off
+    , counterexample ("sendLost: " ++ show lost) (lost < 20000)
+    , counterexample ("sendSlice: " ++ show sliced) (sliced < 20000) ]
+  where
+    allocated act = do
+      before <- getAllocationCounter
+      x <- act
+      after <- getAllocationCounter
+      pure (before - after, x)

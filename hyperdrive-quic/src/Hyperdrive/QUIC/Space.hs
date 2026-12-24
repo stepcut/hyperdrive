@@ -10,6 +10,7 @@ module Hyperdrive.QUIC.Space
   , newSpaces
   , spaceIn
   , withSpace
+  , overSpaces
     -- * Received packets
   , Received(..)
   , receivePacket
@@ -131,6 +132,10 @@ withSpace k sp sps = case k of
   InitialSpace -> sps { spacesInitial = sp }
   HandshakeSpace -> sps { spacesHandshake = sp }
   ApplicationSpace -> sps { spacesApplication = sp }
+
+-- | Each of the three changed.
+overSpaces :: (Space -> Space) -> Spaces -> Spaces
+overSpaces f (Spaces i h a) = Spaces (f i) (f h) (f a)
 
 ------------------------------------------------------------------------
 -- Received packets

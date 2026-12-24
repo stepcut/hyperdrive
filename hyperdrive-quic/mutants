@@ -1725,7 +1725,7 @@ why: the fin taken again after it was sent
 + sendFinPending s = sFin s && isNothing (sReset s)
 
 why: the octets sent not kept for step 4's resending
-- , sFlight = foldl' (|>) (sFlight s) pieces, sFinSent = sFinSent s || fin }
+- , sFlight = keepFlight (sNext s) pieces (sFlight s), sFinSent = sFinSent s || fin }
 + , sFinSent = sFinSent s || fin }
 
 why: a chunk exactly the size asked split, leaving an empty piece
@@ -1745,7 +1745,7 @@ why: a range touching the one above it not joined
 + (inside, _) = M.spanAntitone (< hi) (snd (M.split lo m))
 
 why: acknowledged octets never freed from the octets kept
-- in (freed, s { sAcked = b, sRanges = M.delete a ranges, sFlight = dropFront freed (sFlight s) })
+- in (freed, s { sAcked = b, sRanges = M.delete a ranges, sFlight = dropFlight b (sFlight s) })
 + in (freed, s { sAcked = b, sRanges = M.delete a ranges })
 
 why: the fin's acknowledgement dropped: never done
@@ -1933,12 +1933,12 @@ why: ACKs after a reset free the prefix (F2)
 + | False = (0, s0)
 
 why: the flight kept at a reset (F2)
-- sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
+- sendReset code s = s { sFlight = M.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
 + sendReset code s = s { sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
 
 why: the queue kept at a reset: sent after it once admitted or raised
-- sendReset code s = s { sFlight = Seq.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
-+ sendReset code s = s { sFlight = Seq.empty, sRanges = M.empty, sReset = Just code
+- sendReset code s = s { sFlight = M.empty, sQueue = Seq.empty, sQueued = 0, sRanges = M.empty, sReset = Just code
++ sendReset code s = s { sFlight = M.empty, sRanges = M.empty, sReset = Just code
 
 why: STREAM_DATA_BLOCKED again at the same limit (R16)
 - | sQueued s > 0, sendAvailable s == 0, sBlockedAt s /= Just (sLimit s) = Just s { sBlockedAt = Just (sLimit s) }
@@ -3032,11 +3032,35 @@ why: the fin goes again only with the stream's last octet
 + fin = sFinLost s
 
 why: a slice is cut at its offset from the octets kept
-- pieces = sliceFlight (fromIntegral (a - sAcked s)) k (sFlight s)
-+ pieces = sliceFlight 0 k (sFlight s)
+- pieces = sliceFlight a k (sFlight s)
++ pieces = sliceFlight (sAcked s) k (sFlight s)
+
+why: and within the piece it starts in
+- Just (o, b) | let piece = B.take k (B.drop (fromIntegral (a - o)) b), not (B.null piece) ->
++ Just (_, b) | let piece = B.take k b, not (B.null piece) ->
+
+why: a lost range is found among the octets kept without a walk (the full review of step 4, M1)
+- | otherwise = case M.lookupLE a m of
++ | otherwise = case lookup True [ (o <= a, Just (o, b)) | (o, b) <- reverse (M.toList m) ] >>= id of
+
+why: a piece partly acknowledged keeps its tail
+- Just (o, b) | o + fromIntegral (B.length b) > a -> M.insert a (B.drop (fromIntegral (a - o)) b) above
++ Just (o, b) | False, o + fromIntegral (B.length b) > a -> M.insert a (B.drop (fromIntegral (a - o)) b) above
+
+why: a piece that starts where the acknowledged octets end is kept
+- Just b -> M.insert a b above
++ Just _ -> above
+
+why: the acknowledged range a loss starts in is not owed again
+- reaching = [ r | Just r@(_, hi) <- [M.lookupLE a m], hi > a ]
++ reaching = [ r | Just r@(_, hi) <- [M.lookupLE a m], hi > a, False ]
+
+why: the acknowledged ranges about a loss are found without a walk (M1)
+- reaching = [ r | Just r@(_, hi) <- [M.lookupLE a m], hi > a ]
++ reaching = [ r | r@(lo, hi) <- M.toList m, lo <= a, hi > a ]
 
 why: a Retry's restart sends the whole ClientHello again, what was sent too (RFC 9000 Section 17.2.5.3)
-- let pending = sFlight s Seq.>< sQueue s
+- let pending = Seq.fromList (M.elems (sFlight s)) Seq.>< sQueue s
 + let pending = sQueue s
 
 why: a reset drops what was owed again
@@ -3990,3 +4014,10 @@ why: what a refused packet carried is owed again
 why: what was already sent again is not owed twice
 - in recordsAgain lvl [ p | not (S.sentTaken p) ] c' {
 + in recordsAgain lvl [ p ] c' {
+
+# The full review of step 4: its fixes
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a space that receives no ACK forgets its lost packets' records too (L1)
+- when (fired /= R.NotDue) $ modify (\c' -> c' { cSpaces = S.overSpaces (S.pruneLost (cNow c') (lostLifetime c')) (cSpaces c') })
++ pure ()

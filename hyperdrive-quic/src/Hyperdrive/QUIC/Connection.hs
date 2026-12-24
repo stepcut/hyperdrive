@@ -1042,6 +1042,12 @@ recover event = do
   c <- get
   let (fired, sps, r) = event (recoveryContext c) (cSpaces c) (cRecovery c)
   modify (\c' -> c' { cSpaces = sps, cRecovery = r })
+  -- an ACK prunes its own space (R.onAckReceived); a space that receives
+  -- none but has packets in flight is pruned here, as the timer fires
+  -- (the full review of step 4, L1). With nothing in flight no timer
+  -- need fire: what stays then is at most 'S.maxLost' records and the
+  -- skipped numbers
+  when (fired /= R.NotDue) $ modify (\c' -> c' { cSpaces = S.overSpaces (S.pruneLost (cNow c') (lostLifetime c')) (cSpaces c') })
   case fired of
     R.NotDue -> pure ()
     R.LossFired lvl lost -> modify (lostRecords lvl lost)
@@ -1052,6 +1058,9 @@ recover event = do
     -- # multiple packet number spaces.
     --
     -- The third in a row falls to 1200 first, so its probes are of that.
+    -- They go even if the datagram whose arrival fired the timer
+    -- acknowledges all in flight: Section 6.2.4's probe is a MUST once
+    -- the timer expires.
     R.ProbeFired lvls -> modify (\c' -> (if R.ptoCount r >= PM.maxPtos then fallBack c' else c') { cProbes = 2, cProbeSpaces = lvls })
     -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.2.1
     -- # When the PTO fires, the client MUST send a Handshake packet if it
@@ -3030,15 +3039,13 @@ connRecovery = cRecovery
 connSpaces :: Conn -> Spaces
 connSpaces = cSpaces
 
--- | For the shell's oracle (step 4, part 4a-iii): the datagrams a PTO's
--- probes are still owed, during which the timer does not fire again;
--- the octets the amplification limit allows ('maxBound' if none); the
--- room a probe at a level needs.
 -- | A level's CRYPTO from TLS, kept until acknowledged; none once the
 -- level is discarded.
 connCrypto :: Level -> Conn -> Maybe St.Send
 connCrypto lvl = M.lookup lvl . cCrypto
 
+-- | For the shell's oracle (step 4, part 4a-iii): the datagrams a PTO's
+-- probes are still owed, during which the timer does not fire again.
 connProbesOwed :: Conn -> Int
 connProbesOwed = cProbes
 
@@ -3054,9 +3061,12 @@ connSendStop = cSendStop
 connPathMtu :: Conn -> PathMtu
 connPathMtu = cPathMtu
 
+-- | For the same: the octets the amplification limit allows ('maxBound'
+-- if none).
 connAllowance :: Conn -> Int
 connAllowance = allowance
 
+-- | For the same: the room a probe at a level needs.
 connProbeSize :: Conn -> Level -> Int
 connProbeSize = probeSize
 

@@ -233,14 +233,14 @@ entry :: Shell -> Time -> (St -> IO St) -> IO Sent
 entry (Shell ref) now act = do
   st0 <- readIORef ref
   st1 <- (topUp now st0 { stOut = [], stOutputs = [] } >>= act >>= drainReplays now) `onException` (freeAll st0 >>= writeIORef ref)
-  writeIORef ref st1
+  writeIORef ref $! st1
   pure (reverse (stOut st1), reverse (stOutputs st1))
 
 -- | The random octets the core asks for, given before the step (not as
 -- a step: see 'C.addEntropy').
 topUp :: Time -> St -> IO St
 topUp _ st = case C.entropyWanted (stConn st) of
-  n | n > 0 -> stEntropy st n >>= \bs -> pure st { stConn = C.addEntropy bs (stConn st) }
+  n | n > 0 -> stEntropy st n >>= \bs -> pure $! st { stConn = C.addEntropy bs (stConn st) }
   _ -> pure st
 
 freeAll :: St -> IO St
@@ -295,32 +295,32 @@ handle now outs st0 = go outs st0
       -- 10.2.1; part 4 review S1)
       SealClose d -> do
         (bytes, st') <- seal d st
-        pure (out o st' { stClose = Just bytes })
+        pure $! out o st' { stClose = Just bytes }
       SendClose path -> case stClose st of
-        Just bytes -> pure (out o st { stOut = (path, bytes) : stOut st })
+        Just bytes -> pure $! out o st { stOut = (path, bytes) : stOut st }
         Nothing -> bug "a close sent before it was sealed"
       Replay ps -> pure st { stReplays = stReplays st ++ ps }
-      Deadline _ -> pure (out o st)
-      ToEndpoint _ -> pure (out o st)
-      Dropped _ -> pure (out o st)
-      ClosingUntil _ -> pure (out o st)
+      Deadline _ -> pure $! out o st
+      ToEndpoint _ -> pure $! out o st
+      Dropped _ -> pure $! out o st
+      ClosingUntil _ -> pure $! out o st
       -- and what this entry sealed before it, an ACK whose delay had
       -- passed, is not sent: the caller would send it from draining
       --
       -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
       -- # While otherwise identical to the closing state, an
       -- # endpoint in the draining state MUST NOT send any packets.
-      DrainingUntil _ -> pure (out o st { stOut = [] })
+      DrainingUntil _ -> pure $! out o st { stOut = [] }
       -- the application's (step 3), passed on
-      StreamOpened _ -> pure (out o st)
-      StreamData {} -> pure (out o st)
-      StreamResetByPeer _ _ -> pure (out o st)
-      StreamWritable _ _ -> pure (out o st)
-      StreamAcknowledged _ _ -> pure (out o st)
-      StreamStopSending _ _ -> pure (out o st)
-      PeerStreamLimit _ _ -> pure (out o st)
-      ProbeAcked _ -> pure (out o st)
-      ProtocolMisuse _ -> pure (out o st)
+      StreamOpened _ -> pure $! out o st
+      StreamData {} -> pure $! out o st
+      StreamResetByPeer _ _ -> pure $! out o st
+      StreamWritable _ _ -> pure $! out o st
+      StreamAcknowledged _ _ -> pure $! out o st
+      StreamStopSending _ _ -> pure $! out o st
+      PeerStreamLimit _ _ -> pure $! out o st
+      ProbeAcked _ -> pure $! out o st
+      ProtocolMisuse _ -> pure $! out o st
       -- the end: TLS freed now, not when the endpoint lets the shell go
       -- (space-leak review L-6); the core has discarded every key
       Closed _ -> out o <$> freeAll st

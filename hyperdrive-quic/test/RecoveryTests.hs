@@ -67,6 +67,7 @@ recoveryTests = testGroup "loss recovery (step 4, part 4a)"
     , testProperty "a client's padded Initial of ACKs alone is in flight, not ack-eliciting" (once paddedInFlight)
     , testProperty "the ACK Delay field: microseconds scaled by the exponent, saturating" (once ackDelayDecoded)
     , testProperty "a lost packet's record: a late ACK acts on it for three PTOs, with max_ack_delay, then nothing" (once lostLifetime)
+    , testProperty "and with no ACK at all: the records are forgotten as the timer fires (the full review of step 4, L1)" (once lostForgotten)
     , testProperty "a probe crowded out of a datagram by a lower level still goes, twice (Fable's review, C2)" (once probesCrowded)
     , testProperty "the ACK Delay at the peer's ack_delay_exponent, subtracted from a later sample (RFC 9002 Section 5.3)" (once ackDelayWired)
     , testProperty "the timer set as the peer's close drains: no thunk holding the connection (Fable's review, C1)" (once noTimerThunk)
@@ -742,6 +743,26 @@ lostLifetime =
        , counterexample "declared lost, kept" (firstPn `elem` map sentNumber (S.lostPackets (S.spaceIn ApplicationSpace (connSpaces c2))))
        , counterexample "164 ms after: acknowledged" (acked (lateAt 164) /= [])
        , counterexample "165 ms after: gone" (acked (lateAt 165) === []) ]
+
+-- | Two packets declared lost, then no ACK again: what is sent again
+-- stays in flight, so the PTO goes on firing, and the first past the
+-- records' lifetime forgets them.
+lostForgotten :: Property
+lostForgotten =
+  let params = encodeTransportParameters defaultTransportParameters
+        { tpInitialSourceConnectionId = Just (bytesOf clientScid), tpInitialMaxData = 100000
+        , tpInitialMaxStreamDataUni = 100000, tpInitialMaxStreamsUni = 1 } []
+      (c1, o1) = feedAt t0 [StreamSend (StreamId 3) [B.replicate 5000 7] True] (serverConfirmed params)
+      pns = [ outNumber p | OutDatagram ps <- datagramsOf o1, p <- ps, outKey p == KeyId 6 ]
+      firstPn = minimum pns
+      fifth = sort pns !! 4
+      (c2, _) = feedAt (at 10) [fromClient ApplicationSpace 1 [Ack fifth 0 [(fifth, fifth)] Nothing]] c1
+      fires = iterate (\c -> maybe c (\(t, _) -> fst (feedAt t [Timeout] c)) (timer c)) c2
+      kept c = firstPn `elem` map sentNumber (S.lostPackets (S.spaceIn ApplicationSpace (connSpaces c)))
+  in conjoin
+       [ counterexample "declared lost, kept" (kept c2)
+       , counterexample "forgotten by the sixth firing" (not (kept (fires !! 6)))
+       , counterexample "still connected" (connState (fires !! 6) === Confirmed) ]
 
 -- | RFC 9002 Section 2: "Packets are considered in flight when they are
 -- ack-eliciting or contain a PADDING frame". The client acknowledges the
