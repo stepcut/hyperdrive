@@ -42,6 +42,7 @@ connectionTests = testGroup "Connection (step)"
   , testProperty "the same with tight limits, where a limit and a bad octet compete" (prop_heldHeads tight)
   , testProperty "a 32 KiB head an octet at a time: allocation linear, not quadratic (L-14)" (once prop_dripAllocation)
   , testProperty "empty lines before a request an octet at a time: not kept, still timed (Fable review P1)" (once prop_emptyLines)
+  , testProperty "empty lines dropped, then the head's end split at each of its octets: found" (once prop_emptyLinesThenEnd)
   , testProperty "small heads, trailers and body pieces in a large buffer are copied; a request alone is not (L-11)" prop_keptSlices
   , testProperty "persistence and closing" prop_persistence
   , testProperty "100 (Continue)" prop_continue
@@ -120,6 +121,16 @@ prop_emptyLines = ioProperty $ do
   where
     sent (Send bs) = B.concat bs
     sent _ = B.empty
+
+-- | The search for the head's end resumes in the buffer the empty lines
+-- were dropped from: an end cut in two is found.
+prop_emptyLinesThenEnd :: Property
+prop_emptyLinesThenEnd = conjoin
+  [ counterexample (show (empties, left)) (take 10 (show outs) === "[NewReques")
+  | empties <- [1 .. 3], left <- [1 .. 4]
+  , let input = B.concat (replicate empties "\r\n") <> "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+        (start, end) = B.splitAt (B.length input - left) input
+        (_, outs) = step (Received end) (fst (step (Received start) (newConn defaultConfig))) ]
 ------------------------------------------------------------------------------
 
 data Served = Served

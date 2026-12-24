@@ -405,6 +405,16 @@ scenarios =
           , at 1600 (Acked [(11, 11)] 0)
               ["cwnd" =: 2400, "ssthresh" =: 9000, none "recovery_start", none "first_rtt_sample", "smoothed_rtt" =: t 333, "loss_time" =: t 1606.25]
               ["cwnd" =: 9000, "ssthresh" =: 9000, "recovery_start" =: t 1600, "first_rtt_sample" =: t 1050, "smoothed_rtt" =: t 50, "loss_time" =: t 1606.25] ])
+  , Scenario "a run of losses, a packet acknowledged, then the newest lost" [D6]
+      -- 5 and 6 are 490 ms apart, over the period, but 8 is the newest lost
+      -- and 7 is not: a run for the RFC, none for ngtcp2. Ours goes to
+      -- 2400 and, its recovery cleared, starts slowly on 7 and 11
+      ([ at 1000 (Send 5 0) [] [], at 1050 (Acked [(0, 4)] 0) ["cwnd" =: 18000] ["cwnd" =: 18000] ]
+       ++ [ at now (Send 1 0) [] [] | now <- [1060, 1550, 1560, 1570] ]
+       ++ [ at 1580 (Send 3 0) [] []
+          , at 1630 (Acked [(11, 11), (7, 7)] 0)
+              ["cwnd" =: 9000, "recovery_start" =: t 1630, "bytes_in_flight" =: 2400]
+              ["cwnd" =: 4800, none "recovery_start", "bytes_in_flight" =: 2400] ])
   , Scenario "a run of losses over two events" [D6, D7]
       -- 5, 6 and 7 at the ACK, over 300 ms; 8 and 9 at the timer: 460 in all
       (single ++
