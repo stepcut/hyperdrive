@@ -274,12 +274,16 @@ probeAtLimit =
   let with n = let (s, setup) = serverWith (settings 8 1000) { csMaxDatagram = 1472, csMtuProbeAfter = n }
                    (_, outs) = feedAt (at 10) (probes 8) s
                in setup ++ outs
-      held = until ((== 7) . S.nextPacketNumber . connSpace ApplicationSpace) (fst . feedAt (at 10) [Probe 0])
-                   (fst (serverWith (settings 8 1000) { csMaxDatagram = 1472, csMtuProbeAfter = 7 }))
+      -- a bounded search: a server that closes too soon never sends its seventh
+      held = [ c | c <- take 8 (iterate (fst . feedAt (at 10) [Probe 0])
+                                        (fst (serverWith (settings 8 1000) { csMaxDatagram = 1472, csMtuProbeAfter = 7 })))
+                 , S.nextPacketNumber (connSpace ApplicationSpace c) == 7 ]
       mtuProbes outs = [ outNumber p | Transmit _ ds <- outs, d@(OutDatagram [p]) <- ds, datagramSize d == 1472 ]
   in conjoin
        [ counterexample "the fixture: as the seventh it goes" (mtuProbes (with 6) === [6])
-       , counterexample "nothing else owed: no close" (let (_, o) = feedAt (at 10) [Timeout] held in mtuProbes o === [] .&&. closeOf o === Nothing)
+       , counterexample "nothing else owed: no close" (case held of
+           c : _ | (_, o) <- feedAt (at 10) [Timeout] c -> mtuProbes o === [] .&&. closeOf o === Nothing
+           [] -> counterexample "never seven packets sent" False)
        , counterexample "as the eighth it does not" (mtuProbes (with 7) === [])
        , counterexample "seven packets, then the close" (length (keysOf (with 7)) === 7 .&&. closeOf (with 7) === Just (aeadLimit, Just 0)) ]
 

@@ -37,6 +37,7 @@ recognizeTests = do
     , testProperty "agrees with a naive matcher"     prop_naive
     , testProperty "coverage agrees with a naive enumeration" prop_coverage
     , testProperty "coverage past an empty list element" prop_coverageEmptyElement
+    , testProperty "coverage: an empty repetition past the minimum is not a use" prop_coverageEmptyRepetition
     , testProperty "errors"                          prop_errors
     , testProperty "RFC 3986 URIs"                   (prop_uri lib)
     , testProperty "RFC 9110 fields"                 (prop_http lib)
@@ -390,6 +391,19 @@ r = #x
                           (coverage form (library [("T", grammar rules)]) "T" (name "r") ["a,,b"])
   in conjoin [ covered Recipient === Right [(name "x", [0, 1])]
              , covered Sender === Right [(name "x", [])] ]
+
+-- | A repetition that matches nothing counts only towards the minimum:
+-- the alternative that can be empty is covered by 1*x, not by *x.
+prop_coverageEmptyRepetition :: Property
+prop_coverageEmptyRepetition = once $
+  let rules = [abnf|x = "a" / *"b"
+r0 = *x
+r1 = 1*x
+|]
+      covered r = fmap (\m -> [ IntSet.toList ks | ((_, n), (_, ks)) <- Map.toList m, n == name "x" ])
+                       (coverage Sender (library [("T", grammar rules)]) "T" (name r) ["a"])
+  in conjoin [ covered "r0" === Right [[0]]
+             , covered "r1" === Right [[0, 1]] ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9110#section-5.6.1.1
 -- # and for n >= 1 and m > 1:
