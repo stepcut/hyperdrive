@@ -89,6 +89,8 @@ module Driver
   , clientConfigLimited
   , streamParams
   , serverConfigParams
+  , clientConfigOf
+  , interopSettings
   , clientConfigParams
   ) where
 
@@ -126,6 +128,7 @@ import Network.Socket hiding (Stream)
 import qualified Network.Socket.ByteString as NB
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.Environment (lookupEnv)
+import System.Info (os)
 import System.IO
 import System.Posix.Types (Fd(..))
 import System.Process
@@ -233,9 +236,13 @@ clientConfigWith idle = clientConfigParams q13 { tpMaxIdleTimeout = idle }
 
 -- | With our transport parameters (part 3d-iii).
 clientConfigParams :: TransportParameters -> [ByteString] -> IO ShellConfig
-clientConfigParams tp alpn = either (fail . show) pure =<< newShellConfig
+clientConfigParams = clientConfigOf . interopSettings
+
+-- | With our settings (step 4, part 4e-iii).
+clientConfigOf :: ConnSettings -> [ByteString] -> IO ShellConfig
+clientConfigOf settings alpn = either (fail . show) pure =<< newShellConfig
   (defaultConfigSettings T.Client) { csGroups = Just "X25519:P-256" }
-  (interopSettings tp) { csAlpn = alpn }
+  settings { csAlpn = alpn }
 
 -- | With a confidentiality limit, so that a run reaches key updates
 -- (part 6).
@@ -428,12 +435,16 @@ logDirFor name = do
 
 -- | A run's socket, its receive buffer asked to be 4 MiB: the kernel
 -- clamps it to net.core.rmem_max, silently, so what it granted is read
--- back and reported (Fable's plan review, M3).
+-- back and reported (Fable's plan review, M3). Its datagrams have the
+-- don't-fragment bit, which path MTU probes need (step 4, part 4e-iii).
 newRun :: RunOpts -> Role' -> String -> IO Run
 newRun opts role name = do
   sock <- socket AF_INET Datagram defaultProtocol
   setSocketOption sock RecvBuffer (4 * 1024 * 1024)
   rcvbuf <- getSocketOption sock RecvBuffer
+  -- Linux's numbers: IPPROTO_IP, IP_MTU_DISCOVER and IP_PMTUDISC_PROBE,
+  -- the bit set and the kernel's own path MTU not consulted
+  when (os == "linux") $ setSocketOption sock (SockOpt 0 10) 3
   bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
   SockAddrInet port _ <- getSocketName sock
   dir <- logDirFor name

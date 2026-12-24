@@ -217,8 +217,8 @@ wireCheck =
 -- random size, echoed: each opened at the server once, in order, and
 -- every octet the client sent acknowledged to it.
 echoes :: Property
-echoes = forAll (vectorOf 40 (choose (0, kib 200))) $ \sizes -> forAll (choose (1000, 70000)) $ \chunk -> ioProperty $ do
-  r <- running defaultSetup Echo Echo chunk
+echoes = forAll (vectorOf 40 (choose (0, kib 200))) $ \sizes -> forAll (choose (1000, 70000)) $ \chunk -> forAll (elements [1200, 1472]) $ \largest -> ioProperty $ do
+  r <- running defaultSetup { suMaxDatagram = largest } Echo Echo chunk
   let sent = zip (map clientBidi [0 .. 39]) sizes
   forM_ sent $ \(sid, n) -> cmd r TheClient (Put (StreamId sid) (payload sid n) True)
   settle r
@@ -226,11 +226,13 @@ echoes = forAll (vectorOf 40 (choose (0, kib 200))) $ \sizes -> forAll (choose (
   opened <- (\os -> [ sid | StreamOpened (StreamId sid) <- os ]) <$> outputsOf (runLink r) TheServer
   let acked = [ (sid, n, maybe 0 slAcknowledged (streamLog (StreamId sid) ca)) | (sid, n) <- sent ]
   ended <- allEnded r (map fst sent)
+  found <- mapM (fmap (pmSize . connPathMtu) . connOf (runLink r)) [TheServer, TheClient]
   linked <- linkOk (runLink r)
   pure $ conjoin
     [ counterexample "echoes wrong (stream, octets back)" (wrongEchoes ca sent === [])
     , counterexample "opened at the server" (opened === map fst sent)
     , counterexample "acknowledged (stream, sent, told)" ([ x | x@(_, n, a) <- acked, n /= a ] === [])
+    , counterexample "each path's MTU, up to what a side may send" (found === [largest, largest])
     , ended, linked ]
 
 -- | The client's streams echoed; each side opens unidirectional

@@ -53,6 +53,7 @@ test-suite hyperdrive-quic-shell-tests
                     KeyUpdateShellTests
                     LossCaseTests
                     LossyLinkTests
+                    PathMtuShellTests
                     RecoveryFeed
                     RecoveryShellTests
                     ShellTests

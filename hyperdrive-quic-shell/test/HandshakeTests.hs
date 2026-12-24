@@ -664,6 +664,7 @@ data Case = Case
   , caIds    :: (Int, Int, Int)     -- ^ the server's, the client's Source, the client's first Destination
   , caRetry  :: Bool
   , caDups   :: [Int]               -- ^ deliveries made twice
+  , caMax    :: Int                 -- ^ both sides' largest datagram
   } deriving (Show)
 
 genCase :: Gen Case
@@ -676,7 +677,7 @@ genCase = do
   ids <- (,,) <$> choose (8, 20) <*> choose (8, 20) <*> choose (8, 20)
   retry <- arbitrary
   dups <- frequency [(3, pure []), (1, listOf (choose (0, 30)))]
-  pure (Case cert group cap ids retry dups)
+  Case cert group cap ids retry dups <$> elements [1200, 1472]
 
 -- Duplicates only: a swap can put a Handshake packet before the keys
 -- to open it, and without loss recovery its CRYPTO would never come
@@ -685,7 +686,7 @@ prop_handshakes :: Property
 prop_handshakes = forAll genCase $ \ca -> ioProperty $ do
   let (sl, cl, dl) = caIds ca
       su = defaultSetup { suCert = caCert ca, suServerGroups = caGroup ca, suClientGroups = caGroup ca
-                        , suCap = caCap ca, suServerId = B.replicate sl 0x11
+                        , suCap = caCap ca, suMaxDatagram = caMax ca, suServerId = B.replicate sl 0x11
                         , suClientScid = B.replicate cl 0x33, suClientDcid = B.replicate dl 0x22 }
   l <- if caRetry ca then (\(x, _, _) -> x) <$> retriedWith su (suClientDcid su) else start su
   flushDuplicating (`elem` caDups ca) l

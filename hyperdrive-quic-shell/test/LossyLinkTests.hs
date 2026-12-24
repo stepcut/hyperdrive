@@ -23,7 +23,7 @@ import qualified Data.ByteString as B
 import Data.IORef
 import Data.List (group, nub)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64)
 import App
 import Harness
@@ -88,9 +88,13 @@ through f seed = go (newLinkWay f seed)
     go d [] = ([], d)
     go d ((t, n) : rest) = let (x, d') = cross f t n d; (xs, end) = go d' rest in (x : xs, end)
 
+-- | A full datagram without an MTU.
+full :: Int
+full = fullDatagram noFaults
+
 -- | Full datagrams back to back at a rate.
 dense :: Word64 -> Int -> [(Time, Int)]
-dense rate n = [ (addDuration t0 (Duration (i * length' (serialisation rate fullDatagram))), fullDatagram) | i <- [0 .. fromIntegral n - 1] ]
+dense rate n = [ (addDuration t0 (Duration (i * length' (serialisation rate full))), full) | i <- [0 .. fromIntegral n - 1] ]
 
 tenMbit :: Word64
 tenMbit = 1250000
@@ -122,15 +126,19 @@ burstLengths =
   let runs = runsLost (fst (through noFaults { faLoss = LossRate 0.001, faRate = Just tenMbit } 1 (dense tenMbit 200000)))
   in counterexample (show (M.fromListWith (+) [ (r, 1 :: Int) | r <- runs ])) (nub (filter (`notElem` runs) [1, 2, 3]) === [] .&&. filter (> 3) runs === [])
 
--- | Datagrams 3 ms apart at 10 Mbit/s, where three full ones take 2.88
--- ms; and, with no rate, 1 ms apart: every loss starts a burst, which is
--- over by the next.
+-- | Datagrams 4 ms apart at 10 Mbit/s, where three full ones take 3.53
+-- ms; 3 ms apart where the MTU is 1200, so that they take 2.88; and,
+-- with no rate, 1 ms apart: every loss starts a burst, which is over by
+-- the next.
 burstTimes :: Property
 burstTimes = conjoin
   [ counterexample (show (what, lost)) (abs (fromIntegral lost / fromIntegral n - starts) <= (0.005 :: Double))
-  | (what, rate, gap) <- [("3 ms at 10 Mbit/s", Just tenMbit, 3000000), ("1 ms without a rate", Nothing, 1000000)]
-  , let sent = [ (Time (nanos t0 + i * gap), fullDatagram) | i <- [1 .. fromIntegral n] ]
-        lost = taLost (tally (snd (through noFaults { faLoss = LossRate 0.1, faRate = rate } 1 sent))) ]
+  | (what, f, gap) <-
+      [ ("4 ms at 10 Mbit/s", noFaults { faRate = Just tenMbit }, 4000000)
+      , ("3 ms, an MTU of 1200", noFaults { faRate = Just tenMbit, faMtu = Just 1200 }, 3000000)
+      , ("1 ms without a rate", noFaults, 1000000) ]
+  , let sent = [ (Time (nanos t0 + i * gap), fullDatagram f) | i <- [1 .. fromIntegral n] ]
+        lost = taLost (tally (snd (through f { faLoss = LossRate 0.1 } 1 sent))) ]
   where
     n = 40000 :: Int
     starts = 0.1 / 1.9
@@ -154,9 +162,10 @@ jitterRange =
 -- one has left there is room for one.
 queueing :: Property
 queueing =
-  let f = noFaults { faRate = Just tenMbit, faQueue = QueueOctets 12000 }
+  let f = noFaults { faRate = Just tenMbit, faQueue = QueueOctets 12000, faMtu = Just 1200 }
+      most = fullDatagram f
       at us = Time (nanos t0 + us * 1000)
-      (fates, d) = through f 1 (replicate 20 (t0, fullDatagram) ++ [(at 959, fullDatagram), (at 960, fullDatagram), (at 960, 1), (at 50000, fullDatagram)])
+      (fates, d) = through f 1 (replicate 20 (t0, most) ++ [(at 959, most), (at 960, most), (at 960, 1), (at 50000, most)])
   in fates === [ Arrives [at (960 * i)] | i <- [1 .. 10] ] ++ replicate 10 Overflowed
                  ++ [Overflowed, Arrives [at (960 * 11)], Overflowed, Arrives [at 50960]]
      .&&. taOverflowed (tally d) === 12
@@ -165,7 +174,8 @@ queueSizes :: Property
 queueSizes = conjoin
   [ queueOctets noFaults { faRate = Just tenMbit, faDelay = ms 50, faQueue = QueueBdp 1 } === Just 125000
   , queueOctets noFaults { faRate = Just tenMbit, faDelay = ms 50, faQueue = QueueBdp 4 } === Just 500000
-  , queueOctets noFaults { faRate = Just tenMbit, faDelay = ms 1, faQueue = QueueBdp 4 } === Just 19200
+  , queueOctets noFaults { faRate = Just tenMbit, faDelay = ms 1, faQueue = QueueBdp 4 } === Just 23552
+  , queueOctets noFaults { faRate = Just tenMbit, faDelay = ms 1, faQueue = QueueBdp 4, faMtu = Just 1200 } === Just 19200
   , queueOctets noFaults { faRate = Just tenMbit } === Nothing
   , queueOctets noFaults { faDelay = ms 50, faQueue = QueueBdp 1 } === Nothing ]
 
@@ -200,9 +210,9 @@ data Bound
   | CapOnly                   -- ^ the production limits alone
 
 -- | neqo's ranges (0 to 50 ms, 0 to 10 ms of jitter, 1% and 10%, its
--- DSL link), with 5% and duplication ours. Jitter goes with a rate: at
--- an unlimited rate it reorders whole bursts far past the packet
--- threshold, so that corner is checked against the limits alone.
+-- DSL link), with 5%, duplication and the MTUs ours. Jitter goes with a
+-- rate: at an unlimited rate it reorders whole bursts far past the
+-- packet threshold, so that corner is checked against the limits alone.
 grid :: [Point]
 grid =
   [ both "delay" 1 noFaults { faDelay = ms 50 }
@@ -219,6 +229,7 @@ grid =
   , Point "dsl-1" (dsl 1000000 32768) { faLoss = LossRate 0.01, faJitter = ms 10 } (dsl 200000 8192) { faLoss = LossRate 0.01, faJitter = ms 10 } (Within 1)
   , both "queue" 1 noFaults { faRate = Just tenMbit, faDelay = ms 10, faQueue = QueueOctets 19200 }
   , both "everything" 2 (tenMbits 25 10 1) { faLoss = LossRate 0.05, faDuplicate = 0.05 }
+  , Point "narrow" (tenMbits 25 5 1) { faMtu = Just 1400, faLoss = LossRate 0.01 } (tenMbits 25 5 1) { faMtu = Just 1300, faLoss = LossRate 0.01 } (Within 1)
   , (both "scrambled" 1 noFaults { faDelay = ms 10, faJitter = ms 10, faLoss = LossRate 0.01 }) { poBound = CapOnly }
   ]
   where
@@ -264,17 +275,23 @@ receiver :: End -> Word64 -> End
 receiver e sid = if sid `mod` 4 < 2 then e else otherEnd e
 
 -- | 'BothWays' has windows a transfer meets, so that MAX_DATA and
--- MAX_STREAM_DATA are among what is lost.
+-- MAX_STREAM_DATA are among what is lost. An even seed sends nothing past
+-- 1200 octets and searches for no MTU; an odd one searches up to 1472
+-- (part 4e-iii).
 setupFor :: Scenario -> Word64 -> (Faults, Faults) -> Setup
 setupFor s seed (down, up) = defaultSetup
   { suCert = "rsa"   -- signatures of one length, so that a seed is one run (the plan's G6)
   , suSeed = 2 * seed + 1000
   , suInitialRtt = initialRtt (down, up)
+  , suMaxDatagram = largestFor seed
   , suFaults = Just (seed, down, up)
   , suParams = if s == BothWays then (Just narrow, Just narrow) else (Nothing, Nothing) }
   where
     narrow = (csParameters defaultConnSettings)
       { tpInitialMaxData = kib 64, tpInitialMaxStreamDataBidiLocal = kib 24, tpInitialMaxStreamDataBidiRemote = kib 24, tpInitialMaxStreamDataUni = kib 24 }
+
+largestFor :: Word64 -> Int
+largestFor seed = if even seed then 1200 else 1472
 
 -- | A setup on the grid's "everything" (10 Mbit/s, 25 ms and up to 10
 -- more, 5% lost, 5% twice), its parameters kept, for the stream tests'
@@ -360,9 +377,11 @@ ptoTerm fs@(down, up) n = 2 * (3 * max rttMax (seconds (initialRtt fs)) + 0.025)
 
 -- | The bound (decided by the user, 2026-12-19): @2 x max (T_lossless,
 -- T_mathis) + 2 x PTO_max@, T_mathis NewReno's time for the octets at
--- this loss rate and round trip.
-boundFor :: Point -> Scenario -> Double -> Double
-boundFor p s lossless = case poBound p of
+-- this loss rate and round trip, in the smaller of the datagrams that
+-- the two directions carry, given the largest a side sends. (What goes
+-- before the probe's ACK is smaller; the factor of 2 covers it.)
+boundFor :: Point -> Scenario -> Int -> Double -> Double
+boundFor p s largest lossless = case poBound p of
   CapOnly -> 30
   Within n -> min 30 (2 * max lossless mathis + ptoTerm fs n)
   where
@@ -370,7 +389,17 @@ boundFor p s lossless = case poBound p of
     rate f = case faLoss f of
       LossRate x -> x
       LossPattern _ -> 0
-    mathis = octetsOf s * (fromIntegral (roundTrip fs) / 1e9) * sqrt (max (rate (poDown p)) (rate (poUp p))) / (1.22 * 1200)
+    mathis = octetsOf s * (fromIntegral (roundTrip fs) / 1e9) * sqrt (max (rate (poDown p)) (rate (poUp p))) / (1.22 * fromIntegral (minimum (map (carried largest) [poDown p, poUp p])))
+
+-- | The largest datagram a side ends up sending: the largest of the sizes
+-- tried that the direction carries, given the largest it sends.
+carried :: Int -> Faults -> Int
+carried largest f = maximum (1200 : filter (<= min largest (fullDatagram f)) triedSizes)
+
+-- | The sizes tried over IPv4, as the plan of part 4e lists them: not
+-- 'probeSizes', so that a wrong list there does not move the bound.
+triedSizes :: [Int]
+triedSizes = [1472, 1464, 1392, 1352, 1252]
 
 -- | One doubling more at near-10 for a seed not fixed (decided by the
 -- user, 2026-12-22): with no delay the PTOs are all of the bound, and
@@ -381,14 +410,19 @@ allowing seed p = case poBound p of
   Within n | poName p == "near-10", seed `notElem` fixedSeeds -> p { poBound = Within (n + 1) }
   _ -> p
 
--- | The link without loss, duplication, reordering or a queue's end.
+-- | The link without loss, duplication, reordering or a queue's end; its
+-- MTU stays.
 lossless1 :: Faults -> Faults
-lossless1 f = noFaults { faRate = faRate f, faDelay = Duration (length' (faDelay f) + length' (faJitter f)) }
+lossless1 f = noFaults { faMtu = faMtu f, faRate = faRate f, faDelay = Duration (length' (faDelay f) + length' (faJitter f)) }
 
 -- | The lossless twin's own bound: the octets each way, sixteen round
--- trips for the handshake and both slow starts, two PTOs.
-twinLimit :: (Faults, Faults) -> Scenario -> Double
-twinLimit fs@(down, up) s = min 30 (sum [ octetsOf s / fromIntegral r | f <- [down, up], Just r <- [faRate f] ] + 16 * fromIntegral (roundTrip fs) / 1e9 + ptoTerm fs 0)
+-- trips for the handshake and both slow starts, two PTOs. The search
+-- goes on once the octets have arrived: a round trip and a PTO for each
+-- probe too large, three of a size.
+twinLimit :: (Faults, Faults) -> Scenario -> Int -> Double
+twinLimit fs@(down, up) s largest = min 30 (searching + sum [ octetsOf s / fromIntegral r | f <- [down, up], Just r <- [faRate f] ] + 16 * fromIntegral (roundTrip fs) / 1e9 + ptoTerm fs 0)
+  where
+    searching = fromIntegral (maximum [ 3 * length [ x | x <- triedSizes, x <= largest, x > fullDatagram f ] | f <- [down, up] ]) * (fromIntegral (roundTrip fs) / 1e9 + ptoTerm fs 0 / 2)
 
 gridPoint :: Point -> Property
 gridPoint p = ioProperty $ do
@@ -426,7 +460,8 @@ faultsMet p met = conjoin
   | (what, True, count) <-
       [ ("datagrams are to be lost", or [ x > 0 | f <- fs, LossRate x <- [faLoss f] ], taLost)
       , ("datagrams are to be duplicated", any ((> 0) . faDuplicate) fs, taDuplicated)
-      , ("the queue is to overflow", or [ True | f <- fs, QueueOctets _ <- [faQueue f] ], taOverflowed) ] ]
+      , ("the queue is to overflow", or [ True | f <- fs, QueueOctets _ <- [faQueue f] ], taOverflowed)
+      , ("path MTU probes are to be too large", any (isJust . faMtu) fs, taTooLarge) ] ]
   where
     fs = [poDown p, poUp p]
 
@@ -447,9 +482,9 @@ oneRun p s seed told = do
       twins = (lossless1 (poDown p), lossless1 (poUp p))
       streams = streamsOf s seed
       name = scenarioName s ++ "/" ++ poName p ++ "/" ++ show seed
-  twin <- runScenario (setupFor s seed twins) { suInitialRtt = initialRtt fs } streams (secondsIn (twinLimit twins s))
+  twin <- runScenario (setupFor s seed twins) { suInitialRtt = initialRtt fs } streams (secondsIn (twinLimit twins s (largestFor seed)))
   twinOk <- linkOk (ouLink twin)
-  let bound = boundFor (allowing seed p) s (elapsed (ouDone twin))
+  let bound = boundFor (allowing seed p) s (largestFor seed) (elapsed (ouDone twin))
   out <- runScenario (setupFor s seed fs) streams (min productionLimit (secondsIn bound))
   met <- tallies (ouLink out)
   told (map snd met)
@@ -457,7 +492,7 @@ oneRun p s seed told = do
   report <- lookupEnv "HYPERDRIVE_LINK_REPORT"
   forM_ report $ \file -> appendFile file (unwords
     [name, "confirmed", show (elapsed (ouConfirmed out)), "done", show (elapsed (ouDone out)), "bound", show bound, "twin", show (elapsed (ouDone twin))
-    , "twin-limit", show (twinLimit twins s), "datagrams", show recs, show (map snd met)] ++ "\n")
+    , "twin-limit", show (twinLimit twins s (largestFor seed)), "datagrams", show recs, show (map snd met)] ++ "\n")
   problems <- linkProblems (ouLink out)
   ok <- linkOk (ouLink out)
   pure $ counterexample ("HYPERDRIVE_LINK_SEED=" ++ name ++ "\nconfirmed at " ++ show (elapsed (ouConfirmed out)) ++ " s, over at "

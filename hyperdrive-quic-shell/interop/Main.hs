@@ -28,7 +28,7 @@ import Driver
 import GHC.Clock (getMonotonicTimeNSec)
 import Harness (Pkt(..))
 import StreamCheck
-import Hyperdrive.QUIC.Connection (Conn, connCredit, connHeld, connSendStop, connRecovery, connDiscarded, connBuffered, connKeys, connMentions, connOurId, connPeerParameters, connSpace, connState)
+import Hyperdrive.QUIC.Connection (Conn, connCredit, connHeld, connPathMtu, connSendStop, connRecovery, connDiscarded, connBuffered, connKeys, connMentions, connOurId, connPeerParameters, connSpace, connState)
 import Hyperdrive.QUIC.Congestion (SendStop(..))
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error (TransportError(..))
@@ -36,6 +36,7 @@ import Hyperdrive.QUIC.Frame (Frame(..))
 import qualified Hyperdrive.QUIC.Frame as F
 import Hyperdrive.QUIC.Packet (Discard(..), Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import qualified Hyperdrive.QUIC.Keys as K
+import Hyperdrive.QUIC.PathMtu (PathMtu(..))
 import qualified Hyperdrive.QUIC.Recovery as R
 import Hyperdrive.QUIC.Shell (shellConn, wipedAtFree)
 import qualified Hyperdrive.QUIC.Space as S
@@ -80,6 +81,8 @@ main = defaultMain $ testGroup "Interop with aioquic (step 2, parts 3.4 and 4c; 
       , testProperty "our client, 4 x 128 KiB, to aioquic's echo: all recovered, every octet back (run 20)" (once (ioProperty ourStreamsDropped))
       , testProperty "aioquic's client resets one stream and stops another: the codes all the same (run 21)" (once (ioProperty theirResetsDropped))
       , testProperty "our client resets one stream and stops another: the codes all the same (run 22)" (once (ioProperty ourResetsDropped)) ]
+  , testGroup "Path MTU probes (step 4, part 4e-iii)"
+      [ testProperty "our client, 4 x 128 KiB, to aioquic's echo: 1472 found, and received (run 23)" (once (ioProperty ourStreamsProbed)) ]
   ]
 
 hex :: B.ByteString -> String
@@ -888,8 +891,12 @@ ourStreamsRun :: String -> (Run -> IO ()) -> (Run -> IO ()) -> (App -> Bool) -> 
 ourStreamsRun = ourStreamsRunWith Nothing
 
 ourStreamsRunWith :: Maybe Word64 -> String -> (Run -> IO ()) -> (Run -> IO ()) -> (App -> Bool) -> IO (Run, Peer, IORef (Maybe Snap))
-ourStreamsRunWith seed name start' drive appDone = do
-  cc <- clientConfigParams streamWindows ["hq-interop"]
+ourStreamsRunWith = ourStreamsRunOf (interopSettings streamWindows)
+
+-- | And our settings.
+ourStreamsRunOf :: ConnSettings -> Maybe Word64 -> String -> (Run -> IO ()) -> (Run -> IO ()) -> (App -> Bool) -> IO (Run, Peer, IORef (Maybe Snap))
+ourStreamsRunOf settings seed name start' drive appDone = do
+  cc <- clientConfigOf settings ["hq-interop"]
   snap <- newIORef Nothing
   started <- newIORef False
   let go r = do
@@ -1191,3 +1198,35 @@ ourResetsDropped = do
     , says rep "resets-seen" "4:7", says rep "stops-seen" "8:9"
     , counterexample "aioquic's resets" (sort [ (sid, code) | StreamResetByPeer (StreamId sid) code <- outs ] === [(4, 7), (8, 0)])
     , says rep "terminated" "0x100,none,bye" ]
+
+------------------------------------------------------------------------
+-- Run 23: a path MTU probe
+
+-- | Run 14 with a client of ours that may send 1472 octets. aioquic
+-- acknowledges the one probe, loopback carrying it, and our size is
+-- 1472: nothing of ours is larger than 1200 before the probe, a PING and
+-- PADDING alone; the data then goes in datagrams of 1472, and that is
+-- the largest aioquic says it received.
+ourStreamsProbed :: IO Property
+ourStreamsProbed = do
+  let sent = [ (sid, kib 128) | sid <- fourStreams ]
+  (r, peer, snap) <- ourStreamsRunOf (interopSettings streamWindows) { csMaxDatagram = 1472 } Nothing "streams-client-probes"
+    (\r -> forM_ sent $ \(sid, n) -> appCommand r (Put (StreamId sid) (payload sid n) True))
+    (\_ -> pure ()) (echoedWhole sent)
+  a <- runApp r
+  mc <- connNow r
+  streamRun r peer streamWindows fourStreams snap $ \ds _ rep ->
+    let large = [ d | d <- ds, dWay d == Out, B.length (dBytes d) > 1200 ]
+        framesIn d = concat [ fs | p <- dPkts d, Just fs <- [pkFrames p] ]
+        padding f = case f of
+          Padding _ -> True
+          _ -> False
+        isProbe d = filter (not . padding) (framesIn d) == [Ping]
+        full = length [ () | d <- large, B.length (dBytes d) == 1472, Stream {} <- framesIn d ]
+    in conjoin
+      [ counterexample "echoes wrong (stream, octets back)" (maybe [] (`wrongEchoes` sent) a === [])
+      , says rep "terminated" "0x100,none,bye"
+      , counterexample "our datagram size" (fmap (pmSize . connPathMtu) mc === Just 1472)
+      , counterexample "our probes, and the first large datagram" (map (B.length . dBytes) (filter isProbe large) === [1472] .&&. map isProbe (take 1 large) === [True])
+      , counterexample ("full datagrams of data: " ++ show full) (full > 100)
+      , says rep "largest-received" "1472" ]

@@ -53,6 +53,7 @@ module Harness
   , newLink
   , newLinkOver
   , clearFaults
+  , linkCarries
   , tallies
   , socketTakes
   , watch
@@ -163,6 +164,7 @@ data Setup = Setup
                                            -- ^ the server's and the client's, in place of the default (the
                                            --   max_idle_timeout still 'suIdle''s)
   , suInitialRtt   :: Duration             -- ^ both sides' initial RTT, and their models' (part 4d-ii)
+  , suMaxDatagram  :: Int                  -- ^ both sides' 'csMaxDatagram' (part 4e-iii)
   , suFaults       :: Maybe (Word64, Faults, Faults)
                                            -- ^ a seed, and what the link does to what the server and the client send;
                                            --   without, nothing is lost or late
@@ -174,7 +176,7 @@ defaultSetup = Setup
   , suCap = Nothing, suClientAlpn = Nothing
   , suServerId = B.replicate 8 0x11, suClientScid = B.replicate 8 0x33, suClientDcid = B.replicate 8 0x22
   , suIdle = (0, 0), suHandshake = Nothing, suLimit = Nothing, suSeed = 1, suParams = (Nothing, Nothing)
-  , suInitialRtt = csInitialRtt testSettings, suFaults = Nothing }
+  , suInitialRtt = csInitialRtt testSettings, suMaxDatagram = csMaxDatagram testSettings, suFaults = Nothing }
 
 serverConfigFor :: Setup -> IO ShellConfig
 serverConfigFor su = do
@@ -220,7 +222,7 @@ observedFrom rtt sc = do
   pure (withStepObserver (feedObserver feed) sc, feed)
 
 limited :: Setup -> ConnSettings -> ConnSettings
-limited su st = (maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)) { csInitialRtt = suInitialRtt su }
+limited su st = (maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)) { csInitialRtt = suInitialRtt su, csMaxDatagram = suMaxDatagram su }
 
 -- | A 10 ms initial RTT, so that closing and draining last at most 165
 -- ms of the fake clock rather than 3 s (part 4 review G8); 78 ms once
@@ -579,6 +581,12 @@ transmit l now e d = do
 -- What is in flight still arrives when it would have.
 clearFaults :: Link -> IO ()
 clearFaults l = writeIORef (lFaults l) M.empty
+
+-- | The largest datagram the link carries from a side, from now on; none,
+-- any. Its other faults stay as they are (step 4, part 4e-iii).
+linkCarries :: Link -> End -> Maybe Int -> IO ()
+linkCarries l e n = modifyIORef' (lFaults l) (M.alter (Just . change . fromMaybe (noFaults, newLinkWay noFaults 0)) e)
+  where change (f, way) = (f { faMtu = n }, way)
 
 -- | A side's socket refuses a datagram larger than this from now on, as
 -- one that may not be fragmented (EMSGSIZE); none, takes any. The side

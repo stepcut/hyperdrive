@@ -134,7 +134,11 @@ default (`csMaxDatagram` is 1200) until step 6; the shell tests run with
 built** (2026-12-23): `SendFailed`, for a datagram the socket refused, and
 the fall to 1200 when the path shrinks (three PTOs in a row, or four loss
 events of large packets alone); 60 s later the search starts again.
-Fable reviewed it (`fable-step4e-ii-review.md`). Next is 4e-iii (the lossy link's MTU, aioquic, allocation).
+Fable reviewed it (`fable-step4e-ii-review.md`). **Part 4e-iii is built**
+(2026-12-23), tests only: the lossy link's MTU, the link cut to 1200 in a
+transfer, interop run 23, and allocation (about 4% more a datagram at
+1200 since 4d; 15% less an octet at 1472).
+Fable reviewed it (`fable-step4e-iii-review.md`). That ends step 4's parts.
 
 **Owed, to run when the sources are quiet:** the full core mutation
 run (`--only Connection.hs --only Space.hs`, about two to three hours at
@@ -148,7 +152,7 @@ and re-anchored mutants, all caught.
    queue), 4d-ii (done, the seeded faults and the grid), 4d-iii
    (done, the handshake cases and 3d-i's tests on the lossy link),
    4d-iv (done, aioquic's drops), 4d-v (done, ngtcp2's timerless case), 4e
-   (path MTU's core half: 4e-i and 4e-ii done, 4e-iii next).
+   (path MTU's core half: 4e-i, 4e-ii and 4e-iii done).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s
@@ -381,7 +385,10 @@ Open:
 - Allocation and time disagree often enough that both are needed.
   Allocation counts include pinned byte arrays. A scratch program
   timing allocation needs `-fno-full-laziness -fno-cse`, or GHC floats
-  the work out of the loop.
+  the work out of the loop. With both flags at `-O1`, GHC 9.14.1 can
+  miscompile (Core Lint fails after "Float inwards"; at run time
+  `internal error: stg_ap_pp_ret`): then use `-fno-full-laziness` alone.
+  A program whose loop is the connection itself needs neither.
 - Local loops in a function GHC inlines, or that capture a pointer,
   can become closures allocated on every call; fix with top-level
   loops taking everything as arguments. `-ddump-simpl` shows it.

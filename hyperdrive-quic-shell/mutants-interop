@@ -124,3 +124,13 @@ file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
 why: a stream's range lost is owed again: runs 19 to 22 never finish
 - let s' = St.sendLost off len fin s
 + let s' = (off, len, fin) `seq` s
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: a path MTU probe is of the size it tries: run 23
+- room = size - B.length (header 0) - tagLength
++ room = size - B.length (header 0) - tagLength - 1
+
+why: the datagrams after the probe are of the size found: run 23
+- maxDatagram c = pmSize (cPathMtu c)
++ maxDatagram c = min 1200 (pmSize (cPathMtu c))

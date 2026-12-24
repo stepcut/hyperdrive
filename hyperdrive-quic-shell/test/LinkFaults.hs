@@ -25,6 +25,7 @@ module LinkFaults
   , cross
   ) where
 
+import Data.Maybe (fromMaybe)
 import qualified Data.Sequence as Seq
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Time
@@ -58,15 +59,16 @@ noFaults :: Faults
 noFaults = Faults Nothing (LossRate 0) Nothing Unbounded (Duration 0) (Duration 0) 0
 
 -- | The datagram size the queue's floor and a burst's time are reckoned
--- in.
-fullDatagram :: Int
-fullDatagram = 1200
+-- in: the largest the direction carries, Ethernet's over IPv4 without an
+-- MTU of its own (part 4e-iii).
+fullDatagram :: Faults -> Int
+fullDatagram = fromMaybe 1472 . faMtu
 
 -- | The most octets queued and not yet departed; none is no limit.
 queueOctets :: Faults -> Maybe Word64
 queueOctets f = case (faRate f, faQueue f) of
   (Just rate, QueueBdp n) -> let Duration d = faDelay f
-                             in Just (max (n * (rate * 2 * d `div` 1000000000)) (16 * fromIntegral fullDatagram))
+                             in Just (max (n * (rate * 2 * d `div` 1000000000)) (16 * fromIntegral (fullDatagram f)))
   (Just _, QueueOctets n) -> Just n
   _ -> Nothing
 
@@ -152,7 +154,7 @@ loses f now d = case faLoss f of
            else (True, d' { diBurst = (n - 1, addDuration now (lasts n)) })
   where
     lasts :: Int -> Duration
-    lasts n = maybe (milliseconds 1) (\rate -> serialisation rate (n * fullDatagram)) (faRate f)
+    lasts n = maybe (milliseconds 1) (\rate -> serialisation rate (n * fullDatagram f)) (faRate f)
 
 -- | A burst's length, 0 for none.
 burst :: Double -> Gen Int

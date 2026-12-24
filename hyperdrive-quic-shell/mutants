@@ -455,7 +455,7 @@ why: what has departed leaves the queue (4d-ii)
 + waiting = Seq.dropWhileL ((< now) . fst) (diQueued d1)
 
 why: the smallest queue is 16 full datagrams (4d-ii)
-- in Just (max (n * (rate * 2 * d `div` 1000000000)) (16 * fromIntegral fullDatagram))
+- in Just (max (n * (rate * 2 * d `div` 1000000000)) (16 * fromIntegral (fullDatagram f)))
 + in Just (n * (rate * 2 * d `div` 1000000000))
 
 why: a copy has a jitter of its own (4d-ii)
@@ -501,8 +501,8 @@ why: a run is over only when nothing is in flight (4d-ii)
 + && True
 
 why: each side's configuration has the initial RTT asked for (4d-ii)
-- limited su st = (maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)) { csInitialRtt = suInitialRtt su }
-+ limited su st = maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)
+- limited su st = (maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)) { csInitialRtt = suInitialRtt su, csMaxDatagram = suMaxDatagram su }
++ limited su st = (maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)) { csMaxDatagram = suMaxDatagram su }
 
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Recovery.hs
 
@@ -611,3 +611,53 @@ file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
 why: probes are sent beside a shell
 - case PM.nextProbe now (cPathMtu c) of
 + case Nothing of
+
+# A link with an MTU (step 4, part 4e-iii)
+
+file: test/LinkFaults.hs
+
+why: a full datagram is the link's MTU, where it has one
+- fullDatagram = fromMaybe 1472 . faMtu
++ fullDatagram = const 1472
+
+file: test/Harness.hs
+
+why: each side sends datagrams up to the size asked for
+- limited su st = (maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)) { csInitialRtt = suInitialRtt su, csMaxDatagram = suMaxDatagram su }
++ limited su st = (maybe st (\n -> st { csConfidentialityLimit = n }) (suLimit su)) { csInitialRtt = suInitialRtt su, csMaxDatagram = 1200 }
+
+why: the link's MTU changes in the middle of a run
+- where change (f, way) = (f { faMtu = n }, way)
++ where change (f, way) = (f, way)
+
+file: test/LossyLinkTests.hs
+
+why: an MTU that drops no probe is a failure
+- , Point "narrow" (tenMbits 25 5 1) { faMtu = Just 1400, faLoss = LossRate 0.01 } (tenMbits 25 5 1) { faMtu = Just 1300, faLoss = LossRate 0.01 } (Within 1)
++ , Point "narrow" (tenMbits 25 5 1) { faMtu = Just 1500, faLoss = LossRate 0.01 } (tenMbits 25 5 1) { faMtu = Just 1500, faLoss = LossRate 0.01 } (Within 1)
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/PathMtu.hs
+
+why: a size too large for the link is given up after three probes
+- maxProbeLosses = 3
++ maxProbeLosses = 4
+
+why: on a link that shrinks, the third PTO in a row falls to 1200
+- maxPtos = 3
++ maxPtos = 5
+
+why: and so do four loss events, where the short datagrams bring ACKs
+- maxBursts = 4
++ maxBursts = 1000
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: the fourth of those loss events is the fall
+- | PM.pmBursts pm >= PM.maxBursts = fallBack c { cPathMtu = pm }
++ | PM.pmBursts pm >= PM.maxBursts = c { cPathMtu = pm }
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/PathMtu.hs
+
+why: after the fall no probe goes for a while
+- fallRest = milliseconds 60000
++ fallRest = milliseconds 0

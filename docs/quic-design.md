@@ -11658,3 +11658,53 @@ Fable reviewed the build (`~/src/quic-survey/fable-step4e-ii-review.md`)
 and found nothing wrong in the core. Three mutants it expected to survive
 did; each has a test now. Two more tests come from its reading: the burst
 sign's data sent again once at 1200, and a lost probe's ACK after a fall.
+
+**As built, 4e-iii (2026-12-23).** Tests and the interop runs only; the
+library is unchanged.
+- A full datagram of the link (`LinkFaults.fullDatagram`) is its MTU, or
+  1472 without one; the least queue and a burst's time follow it. The
+  Mathis bound takes the size the narrower direction ends at, and the
+  lossless twin's limit has time for the probes too large.
+- The grid has a point "narrow", 1400 octets down and 1300 up. An odd
+  seed searches up to 1472; an even one stays at 1200. The random
+  handshake cases and the echo runs draw the limit from the same two
+  (no handshake case lasts to a probe).
+- `PathMtuShellTests`: over 1400 and 1300 the sides end at 1392 and 1252,
+  without loss and with 5%, and only probes are too large, three of each
+  size given up. The link is cut to 1200 (`Harness.linkCarries`) a third
+  of the way through 900 KiB: put at once, the third PTO falls; put 2000
+  octets each 5 ms, whose short datagrams bring ACKs, the four loss
+  events do. Each falls once, sends nothing larger after it, and
+  completes.
+- Interop run 23: our client uploads 4 x 128 KiB to aioquic. One probe
+  goes, PING and PADDING in 1472 octets, before any other datagram above
+  1200; more than 100 full ones follow, and aioquic reports 1472 as the
+  largest received (`largest-received`, new in `scripts/aioquic-peer`).
+  Loopback carries any size, so the don't-fragment bit is set in this run
+  but not shown to matter; that is the driver's, in step 6. aioquic's own
+  datagrams stay at its default, 1200.
+- On an idle connection the search goes on by itself, by the PTO after
+  each lost probe: at most 15 probes, each with the PTO's PINGs, then
+  quiet.
+
+Allocation of the server's shell calls, over 40 MiB sent on one stream,
+in bytes a datagram (before is `3bb0a94`):
+
+| data put | before, 1200 | now, 1200 | now, 1472 |
+|---|---|---|---|
+| 64 KiB at a time, not paced | 58,772 | 61,270 | 61,895 |
+| 64 KiB at a time, paced | 58,959 | 61,638 | 61,978 |
+| 2000 octets at a time, paced | 68,967 | 72,031 | 72,204 |
+
+So 4e costs about 4% more a datagram at 1200. At 1472 an octet sent
+in a bulk transfer costs 15% less than before (42.9 bytes against 50.2). Leaving
+`Conn` uncopied where an ACK or a loss changes no path MTU state was
+tried: 0.6% of the total in one case and 0.1% in the other, not kept. The
+rest of the rise was not traced; the whole figure is for the performance
+work.
+
+Fable reviewed the build (`~/src/quic-survey/fable-step4e-iii-review.md`)
+and found nothing wrong; the check that nothing larger goes after the
+fall is from it. The two guards of the burst sign (one packet newer than
+the last large one acknowledged, and the reset at such an ACK) cover for
+each other on these links; the core's tests hold each alone.

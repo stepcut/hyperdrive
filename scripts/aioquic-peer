@@ -67,6 +67,7 @@ A server prints `port=N` first. Then, at the end, `key=value` lines and
   ack-delays-sent  packet:microseconds for each 1-RTT packet with an
                ACK that aioquic sent: the delay it put in, from its qlog
   ack-delays-read  the same for each it received: the delay it decoded
+  largest-received  octets of the largest datagram it received
   rcvbuf       its socket's receive buffer, asked to be 4 MiB, as
                granted
 With --log-dir: transcript.txt (every datagram each way, its size and
@@ -102,6 +103,7 @@ key_phases = {}       # QuicConnection -> its 1-RTT Key Phase after the last dat
 t_start = time.monotonic()
 streams_blocked = []  # (kind, limit) of each STREAMS_BLOCKED written
 packets_lost = [0]
+largest_received = [0]
 lost_1rtt = []
 
 
@@ -139,6 +141,7 @@ original_receive = qc.QuicConnection.receive_datagram
 def receive_datagram(self, data, addr, now):
     note(self, "recv", data)
     last_recv[id(self)] = time.monotonic()
+    largest_received[0] = max(largest_received[0], len(data))
     result = original_receive(self, data, addr, now)
     # kept as it goes: the close tears the keys down
     crypto = self._cryptos.get(tls.Epoch.ONE_RTT)
@@ -321,6 +324,7 @@ def stream_report(proto, rcvbuf, sent=None, reset_or_stopped=()):
     lines.append(f"lost-1rtt={','.join(map(str, lost_1rtt))}")
     lines.append(f"ack-delays-sent={ack_delays(proto, 'packet_sent')}")
     lines.append(f"ack-delays-read={ack_delays(proto, 'packet_received')}")
+    lines.append(f"largest-received={largest_received[0]}")
     lines.append(f"rcvbuf={rcvbuf}")
     return lines
 
