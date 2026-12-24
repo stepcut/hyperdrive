@@ -172,7 +172,8 @@ knownConn s = case (stOurs s, stTheirs s) of
         Just "a second update within a PTO of the last: ngtcp2 has not derived the next keys yet (conn_prepare_key_update)"
     | g == stCurrent s - 1 ->
         Just "the previous keys: ngtcp2 frees them a PTO after an update is confirmed, we three PTOs after it"
-  ((Nothing, NotTaken), (Just g, Taken))
-    | g == stCurrent s - 1 ->
+  -- a packet older than the keys ngtcp2 kept fails under them
+  ((Nothing, NotTaken), (Just g, o))
+    | g == stCurrent s - 1, o == (if stGen s == g then Taken else NotTaken) ->
         Just "the previous keys: we free them three PTOs after the first packet under the new ones; ngtcp2 keeps them until the update is confirmed (an ACK of its packets in the new phase) and a PTO more"
   _ -> Nothing

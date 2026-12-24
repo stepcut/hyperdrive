@@ -36,6 +36,7 @@ recognizeTests = do
     , testProperty "# lists, sender and recipient"   prop_listForms
     , testProperty "agrees with a naive matcher"     prop_naive
     , testProperty "coverage agrees with a naive enumeration" prop_coverage
+    , testProperty "coverage past an empty list element" prop_coverageEmptyElement
     , testProperty "errors"                          prop_errors
     , testProperty "RFC 3986 URIs"                   (prop_uri lib)
     , testProperty "RFC 9110 fields"                 (prop_http lib)
@@ -376,6 +377,19 @@ prop_coverage = checkCoverage $ withMaxSuccess 300 $
        counterexample (unlines (map show rules)) $
        counterexample (show form) $
          actual === Right expected
+
+-- | A recipient's list reaches the element after an empty one: with no
+-- way past it, neither alternative would be covered. The random
+-- grammars seldom make such an input.
+prop_coverageEmptyElement :: Property
+prop_coverageEmptyElement = once $
+  let rules = [abnf|x = "a" / "b"
+r = #x
+|]
+      covered form = fmap (\m -> [ (n, IntSet.toList ks) | ((_, n), (_, ks)) <- Map.toList m, n == name "x" ])
+                          (coverage form (library [("T", grammar rules)]) "T" (name "r") ["a,,b"])
+  in conjoin [ covered Recipient === Right [(name "x", [0, 1])]
+             , covered Sender === Right [(name "x", [])] ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9110#section-5.6.1.1
 -- # and for n >= 1 and m > 1:

@@ -320,7 +320,7 @@ why: an unknown tag is not the same as an undefined rule
 
 why: imports are followed into the grammar they cite
 - Just i | Map.member (importFrom i) grammars -> resolve lib (Tagged (importFrom i)) (importName i)
-+ Just i | Map.member (importFrom i) grammars -> resolve lib ns (importName i)
++ Just i | Map.member (importFrom i) grammars -> Right (ns, name, alt)
 
 file: src/Hyperdrive/ABNF/Generate.hs
 

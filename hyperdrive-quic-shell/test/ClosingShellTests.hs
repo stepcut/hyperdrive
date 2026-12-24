@@ -21,6 +21,7 @@ import Test.Tasty.QuickCheck (testProperty)
 closingShellTests :: TestTree
 closingShellTests = testGroup "Closing between two shells (step 2, part 4b)"
   [ testProperty "the client closes after confirmation: the server drains, sends nothing" (once clientCloses)
+  , testProperty "a datagram after the peer's close: its phrase reported as it was sent" (once phraseKept)
   , testProperty "the client's close read as the server's ACK is due: the ACK, sealed before it, is not sent" (once closeAsAckDue)
   , testProperty "the server closes after its first flight: Initial, Handshake and 1-RTT; the client drains on the Initial" (once serverClosesEarly)
   , testProperty "both close at once: each drains on the other's close, keeping its end" (once bothClose)
@@ -64,6 +65,23 @@ clientCloses = ioProperty $ do
     , closedWith co === [ClosedByUs (ApplicationCode 0x100) "bye"]
     , closedWith so === [ClosedByPeer (ApplicationCode 0x100) "bye"]
     , ok ]
+
+-- | The peer's phrase is a slice of its packet's plaintext, reported when
+-- draining ends: a datagram that arrives before then, into the same
+-- receive buffer, leaves it as it was.
+phraseKept :: Property
+phraseKept = ioProperty $ do
+  l <- start defaultSetup
+  flush l
+  inputAt l TheClient (Shutdown 0x100 "bye")
+  deliverAll l TheServer
+  before <- outputsOf l TheServer
+  deliver l TheServer (B.replicate 1200 0xff)
+  flush l
+  so <- outputsOf l TheServer
+  pure $ conjoin
+    [ counterexample "the server drains, its end not yet reported" (length [ () | DrainingUntil _ <- before ] === 1 .&&. closedWith before === [])
+    , closedWith so === [ClosedByPeer (ApplicationCode 0x100) "bye"] ]
 
 -- | The server owes an ACK whose delay has passed when the client's
 -- close arrives: the step for the datagram sends it, and the next, in

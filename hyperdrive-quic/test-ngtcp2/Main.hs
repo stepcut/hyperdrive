@@ -83,6 +83,10 @@ main = do
           (once (compareFrames (B.pack [0x30, 0x01]) =/= Agree))
       , testProperty "key update at the connection (part 6): the peer's update taken by both under generation 1"
           (once (ioProperty (plainUpdate <$> runScenario [Send True, Wait 30, Update, Send True, Wait 30, Send True])))
+      , testProperty "key update at the connection (part 6): a packet older than the keys ngtcp2 kept: neither takes it"
+          (once (ioProperty (olderThanPrevious <$> runScenario
+            [ Send False, Send True, Hold, Hold, Wait 30, Send False, Send False, Wait 1, Wait 1, Send True, Wait 1, Update, Send False
+            , Send True, Wait 3500, Update, Wait 30, Send True, Wait 1, Wait 400, Update, Wait 30, Send False, Wait 1100, Release ])))
       , testProperty "key update at the connection (part 6): agreed, or a known difference"
           (withMaxSuccess 2000 (forAll ConnDiff.scenario (\es -> ioProperty (connAgrees es <$> runScenario es))))
       , testGroup "streams at the connection (part 3d-ii)" streamTests
@@ -453,6 +457,18 @@ plainUpdate :: [Step] -> Property
 plainUpdate steps = counterexample (show steps) $
   map (\s -> (stOurs s, stTheirs s)) steps
     === [ ((Just 0, Taken), (Just 0, Taken)), ((Just 1, Taken), (Just 1, Taken)), ((Just 1, Taken), (Just 1, Taken)) ]
+
+-- | Packet 2, of generation 0, comes after the third update, which the
+-- peer's packets have not confirmed to ngtcp2: it tries generation 2's
+-- keys, and ours are gone (a survey found it, unexplained by a gap in
+-- the matcher).
+olderThanPrevious :: [Step] -> Property
+olderThanPrevious steps = counterexample (show steps) $ conjoin
+  [ [ (stPn s, stGen s, stCurrent s, stOurs s, stTheirs s) | s <- take 1 (reverse steps) ]
+      === [(2, 0, 3, (Nothing, NotTaken), (Just 2, NotTaken))]
+  , case compareScenario steps of
+      ConnKnown _ -> property True
+      v -> counterexample (show v) False ]
 
 connAgrees :: [Event] -> [Step] -> Property
 connAgrees es steps = counterexample (show es) $ case compareScenario steps of
