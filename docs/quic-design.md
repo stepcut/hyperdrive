@@ -11899,3 +11899,15 @@ full review of step 4, which may change `Recovery.hs`, and before step 5.
 4f-i: the shim, the shadow, the departures and the fixed scenarios.
 4f-ii: the random schedules, the survey mode and the mutants. Both run in
 the existing `differential-ngtcp2` check, so CI needs nothing new.
+
+**4f-i as built** (2026-12-23). The scenarios found no mistake of ours,
+and no departure missing from the table. Four things learned:
+- D8's "drops the probes owed" cannot be seen here: the PTO a late ACK
+  sets again is already past, so it fires at the next event and owes them
+  again. Only ngtcp2's own write depends on it, which the model is told.
+- D1's two floors are one, floor(in flight / 2400).
+- Ours takes a sample from an overtaken ACK, and by Section 5.1 may: 52 ms
+  after 50 gives 50.25 and a variation of 19.25.
+- An event that loses nothing is never persistent congestion, whatever is
+  remembered; the model with D6 first got this wrong, and Fable's review
+  (`~/src/quic-survey/fable-step4f-i-review.md`) found it.

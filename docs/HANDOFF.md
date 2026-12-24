@@ -8,22 +8,22 @@ user" sections.
 
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
-spec conformance. Branch `rfc9110-core`, pushed through 9d89fea
-(the full review's fixes); this file's update follows it.
+spec conformance. Branch `rfc9110-core`, pushed through a46b5b8
+(the CVE audit's table); this file's update follows it.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
 limit were haddock deadlocking on a dependency (StateVar, tasty-hunit;
 GHC 9.14 has nothing in the binary cache, so CI builds every
 dependency): since fbeb35b only our packages build documentation, which
 keeps the check that ours builds. A failing run keeps its build
-directories and uploads any interop logs (untried until a run fails). The mutation job runs only on the weekly schedule
-(Mondays 06:00 UTC) or by hand (`workflow_dispatch`); it also runs the
-ngtcp2 and interop mutants. **It has never run:** GitHub takes schedules
-and `workflow_dispatch` from the default branch, and `master` has no
-workflows (found 2026-12-23). `advisories.yml` fails for a security
+directories and uploads any interop logs (untried until a run fails). `advisories.yml` fails for a security
 advisory about a dependency that `.github/advisories-accepted.txt` does
-not name; it runs on every push, and would weekly (Wednesdays 07:00 UTC)
-from `master`.
+not name; it runs on every push too. The weekly jobs (Mondays 06:00 UTC,
+or `gh workflow run weekly.yml --ref master`) are in `weekly.yml` **on
+`master`**, which checks this branch out: all the mutants, in parts, the
+ngtcp2 and interop ones, the lossy link on random seeds, and the
+advisories. GitHub takes schedules from the default branch only, so the
+mutation job in this branch's `ci.yml` never ran (found 2026-12-23).
 
 ## Start here
 
@@ -143,9 +143,14 @@ Fable reviewed it (`fable-step4e-ii-review.md`). **Part 4e-iii is built**
 (2026-12-23), tests only: the lossy link's MTU, the link cut to 1200 in a
 transfer, interop run 23, and allocation (about 4% more a datagram at
 1200 since 4d; 15% less an octet at 1472).
-Fable reviewed it (`fable-step4e-iii-review.md`). **Part 4f is planned,
-not built** (docs/quic-design.md, "Plan: part 4f"): loss recovery and
-NewReno compared with ngtcp2's, after the full review's fixes.
+Fable reviewed it (`fable-step4e-iii-review.md`). **Part 4f-i is
+built** (2026-12-23; docs/quic-design.md, "Plan: part 4f"), tests only:
+ngtcp2 sends and our loss recovery and NewReno shadow it
+(`test-ngtcp2/RecoveryDiff.hs`); ngtcp2's state is `RecoveryModel`'s with
+ten numbered departures from RFC 9002, each shown to be needed, ours is
+the model's with none, and both match figures worked by hand. No mistake
+of ours was found. Fable reviewed it (`fable-step4f-i-review.md`), all
+taken. 4f-ii, the random schedules and mutants, is next.
 
 **Owed, to run when the sources are quiet:** the full core mutation
 run (`--only Connection.hs --only Space.hs`, about two to three hours at
@@ -160,7 +165,7 @@ and re-anchored mutants, all caught.
    (done, the handshake cases and 3d-i's tests on the lossy link),
    4d-iv (done, aioquic's drops), 4d-v (done, ngtcp2's timerless case), 4e
    (path MTU's core half: 4e-i, 4e-ii and 4e-iii done), 4f (against
-   ngtcp2: planned).
+   ngtcp2: 4f-i done, 4f-ii next).
 2. Then step 5 the endpoint (routing, Version Negotiation, Retry,
    stateless reset), step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s

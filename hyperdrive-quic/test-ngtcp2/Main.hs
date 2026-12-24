@@ -7,6 +7,9 @@
 --   scripts/differential-ngtcp2                         the tests
 --   NGTCP2_STREAM_SCENARIO='Scenario {...}' scripts/differential-ngtcp2
 --       one stream scenario (a survey's example), its steps and verdict
+--   NGTCP2_RECOVERY=late scripts/differential-ngtcp2    the loss
+--       recovery scenarios with that in their names ('RecoveryDiff'), the
+--       state of both after each step
 --   NGTCP2_SURVEY=100000 scripts/differential-ngtcp2    every kind of
 --       disagreement in that many inputs of each codec, with how often
 --       and an example, known or not; and in a tenth as many key update
@@ -18,13 +21,14 @@ import Control.Exception (evaluate)
 import Control.Monad (forM, forM_, replicateM)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
-import Data.List (sortOn)
+import Data.List (isInfixOf, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Ord (Down(..))
 import ConnDiff
 import qualified Data.Set as Set
 import StreamDiff hiding (Event(..), scenario)
 import qualified StreamDiff
+import qualified RecoveryDiff
 import Gen
 import Hyperdrive.QUIC.Connection.Types (OutDatagram(..), OutPacket(..))
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
@@ -44,6 +48,13 @@ main = do
   one <- lookupEnv "NGTCP2_STREAM_SCENARIO"
   case one of
     Just sc -> showStreams (read sc) >> exitSuccess
+    Nothing -> pure ()
+  recovery <- lookupEnv "NGTCP2_RECOVERY"
+  case recovery of
+    Just part -> do
+      sequence_ [ RecoveryDiff.traceScenario RecoveryDiff.allDepartures sc
+                | sc@(RecoveryDiff.Scenario name _ _) <- RecoveryDiff.scenarios ++ RecoveryDiff.alike, part `isInfixOf` name ]
+      exitSuccess
     Nothing -> pure ()
   case survey of
     Just n -> do
@@ -66,7 +77,31 @@ main = do
       , testProperty "key update at the connection (part 6): agreed, or a known difference"
           (withMaxSuccess 2000 (forAll ConnDiff.scenario (\es -> ioProperty (connAgrees es <$> runScenario es))))
       , testGroup "streams at the connection (part 3d-ii)" streamTests
+      , testGroup "loss recovery and congestion control (step 4, part 4f)" recoveryTests
       ]
+
+-- | Each scenario with ngtcp2's departures from RFC 9002, and with each
+-- departure it is for turned off, when it must fail; those where nothing
+-- departs also with none at all.
+recoveryTests :: [TestTree]
+recoveryTests =
+  [ testGroup "where ngtcp2 departs from RFC 9002"
+      [ testGroup name
+          (testProperty "ngtcp2 as the model with its departures, ours as the RFC's, both as by hand" (once (agreed everything steps))
+           : [ testProperty ("not without " ++ show d) (once (ioProperty (apart <$> RecoveryDiff.run quiet (Set.delete d everything) steps))) | d <- ds ])
+      | RecoveryDiff.Scenario name ds steps <- RecoveryDiff.scenarios ]
+  , testGroup "where they read it alike"
+      [ testProperty name (once (agreed everything steps .&&. agreed Set.empty steps)) | RecoveryDiff.Scenario name _ steps <- RecoveryDiff.alike ]
+  , testProperty "every departure has a scenario that needs it"
+      (once (Set.fromList [ d | RecoveryDiff.Scenario _ ds _ <- RecoveryDiff.scenarios, d <- ds ] === everything))
+  ]
+  where
+    everything = RecoveryDiff.allDepartures
+    quiet = const (pure ())
+    agreed ds steps = ioProperty ((=== Nothing) <$> RecoveryDiff.run quiet ds steps)
+    apart failure = counterexample (show failure) $ case failure of
+      Just (RecoveryDiff.TheirsApart _ _) -> True
+      _ -> False
 
 -- | The stream differential: scenarios whose verdict is known, then
 -- random ones, which must agree or differ in a known way.

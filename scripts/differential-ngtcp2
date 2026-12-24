@@ -10,6 +10,8 @@
 #   scripts/differential-ngtcp2 --mutants             the mutants of hyperdrive-quic/mutants-ngtcp2
 #   NGTCP2_STREAM_SCENARIO='Scenario {...}' scripts/differential-ngtcp2
 #                                                     one stream scenario, its steps and verdict
+#   NGTCP2_RECOVERY=late scripts/differential-ngtcp2  the loss recovery scenarios with that
+#                                                     in their names, both states after each step
 #   NGTCP2_SURVEY=100000 scripts/differential-ngtcp2  every kind of disagreement in
 #                                                     that many inputs of each codec,
 #                                                     known or not, with an example
@@ -25,7 +27,7 @@ fi
 args=()
 for a in "$@"; do args+=("--test-option=$a"); done
 suites=(hyperdrive-quic:hyperdrive-quic-ngtcp2)
-if [ -z "${NGTCP2_SURVEY:-}" ]; then suites+=(hyperdrive-tls:hyperdrive-tls-ngtcp2); fi
+if [ -z "${NGTCP2_SURVEY:-}${NGTCP2_RECOVERY:-}" ]; then suites+=(hyperdrive-tls:hyperdrive-tls-ngtcp2); fi
 exec nix develop .#ngtcp2 -c cabal test --offline --builddir=dist-ngtcp2 \
   --constraint='hyperdrive-quic +ngtcp2' --constraint='hyperdrive-tls +ngtcp2' \
   --test-show-details=streaming "${suites[@]}" "${args[@]}"

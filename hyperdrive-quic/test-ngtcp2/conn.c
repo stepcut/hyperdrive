@@ -23,6 +23,12 @@
  * failure, conn_recv_pkt), so which key it chose is read from its log:
  * "unexpected KEY_PHASE" then "decrypting with old key" or "decrypting
  * with new key", or neither (forced).
+ *
+ * For loss recovery and congestion control (part 4f), hdqc_new_sender is
+ * a server that sends: NewReno, no path MTU probes, no skipped packet
+ * numbers, a unidirectional stream of its own, and flow control windows
+ * no schedule fills. What it does is read from the library's own state,
+ * in the functions at the end.
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -37,12 +43,15 @@
 #include <ngtcp2-internal/ngtcp2_frame_chain.h>
 #include <ngtcp2-internal/ngtcp2_ksl.h>
 #include <ngtcp2-internal/ngtcp2_pq.h>
+#include <ngtcp2-internal/ngtcp2_rtb.h>
 
 #define TAG 16
 #define GENS 256
 #define STREAMS 512
 #define SENT 64
 #define REPLY 4096
+#define OFFERED 65536
+#define INFLIGHT 4096
 
 static int gens[GENS];
 static int tried, opened, unexpected, chose_other;
@@ -62,6 +71,9 @@ typedef struct {
 /* The reply's octets, which ngtcp2 reads again to send them again. */
 static uint8_t reply_octets[REPLY];
 
+/* What a sender (part 4f) offers its stream, every time from its start. */
+static uint8_t offered[OFFERED];
+
 typedef struct {
   ngtcp2_conn *conn;
   int consume;          /* the application consumes what arrives */
@@ -76,6 +88,7 @@ typedef struct {
   ngtcp2_crypto_ctx initial_ctx;
   ngtcp2_crypto_aead_ctx aead0;
   uint8_t secret0[32];
+  int64_t sid;          /* a sender's stream (part 4f) */
 } hdqc;
 
 static hdqc_strm *strm_of(hdqc *h, int64_t id) {
@@ -269,8 +282,8 @@ static void addr(struct sockaddr_in *a, uint16_t port) {
 /* A confirmed server at ts, its 1-RTT keys generation 0, the client's
  * Source Connection ID 0x33 x 8, ours 0x11 x 8. The integrity limit is
  * the crypto context's max_decryption_failure. */
-hdqc *hdqc_new_streams(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms, const uint64_t *limits, int consume,
-                       int reset_mode, size_t reply) {
+static hdqc *server_new(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms, const uint64_t *limits, int consume,
+                        int reset_mode, size_t reply, int sender) {
   if (reply > REPLY) return NULL;
   hdqc *h = calloc(1, sizeof(hdqc));
   if (!h) return NULL;
@@ -314,6 +327,10 @@ hdqc *hdqc_new_streams(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms, 
   settings.initial_rtt = NGTCP2_DEFAULT_INITIAL_RTT;
   settings.handshake_timeout = UINT64_MAX;
   settings.log_printf = log_cb;
+  if (sender) {
+    settings.cc_algo = NGTCP2_CC_ALGO_RENO;
+    settings.no_pmtud = 1;
+  }
 
   ngtcp2_transport_params params;
   ngtcp2_transport_params_default(&params);
@@ -369,6 +386,11 @@ hdqc *hdqc_new_streams(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms, 
   rparams.initial_scid = dcid;
   rparams.initial_scid_present = 1;
   rparams.active_connection_id_limit = 8;
+  if (sender) {
+    rparams.initial_max_data = 1 << 30;
+    rparams.initial_max_stream_data_uni = 1 << 30;
+    rparams.initial_max_streams_uni = 1;
+  }
   if (ngtcp2_conn_set_remote_transport_params(c, &rparams) != 0) {
     ngtcp2_conn_del(c);
     free(h);
@@ -387,7 +409,27 @@ hdqc *hdqc_new_streams(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms, 
   done->fr.handshake_done.type = NGTCP2_FRAME_HANDSHAKE_DONE;
   done->next = c->pktns.tx.frq;
   c->pktns.tx.frq = done;
+  if (sender) {
+    /* the library's own "none": conn_handle_skip_pkt never reaches it */
+    c->pktns.tx.skip_pkt.next_pkt_num = INT64_MAX;
+    if (ngtcp2_conn_open_uni_stream(c, &h->sid, NULL) != 0) {
+      ngtcp2_conn_del(c);
+      free(h);
+      return NULL;
+    }
+  }
   return h;
+}
+
+hdqc *hdqc_new_streams(uint64_t ts, uint64_t integrity_limit, uint64_t idle_ms, const uint64_t *limits, int consume,
+                       int reset_mode, size_t reply) {
+  return server_new(ts, integrity_limit, idle_ms, limits, consume, reset_mode, reply, 0);
+}
+
+/* A sender, for loss recovery (part 4f); no idle timeout. */
+hdqc *hdqc_new_sender(uint64_t ts) {
+  static const uint64_t none[6];
+  return server_new(ts, 1 << 20, 0, none, 0, 0, 0, 1);
 }
 
 /* As part 6 had it: no streams. */
@@ -515,4 +557,108 @@ uint64_t hdqc_error_code(int liberr) {
   ngtcp2_ccerr_default(&e);
   ngtcp2_ccerr_set_liberr(&e, liberr, NULL, 0);
   return e.error_code;
+}
+
+/* Loss recovery and congestion control (part 4f). */
+
+#define HDQC_FULL (-9999)
+
+/* ngtcp2's timers, if one is due at ts: 1 if so, 0 if not, or a negative
+ * library error. */
+int hdqc_expire(hdqc *h, uint64_t ts) {
+  if (ngtcp2_conn_get_expiry(h->conn) > ts) return 0;
+  int rv = ngtcp2_conn_handle_expiry(h->conn, ts);
+  return rv != 0 ? rv : 1;
+}
+
+/* The packets in flight that no PTO has reclaimed, highest first; their
+ * count, or HDQC_FULL if over INFLIGHT. */
+static int unreclaimed(hdqc *h, int64_t *pns) {
+  int n = 0;
+  ngtcp2_ksl_it it = ngtcp2_rtb_head(&h->conn->pktns.rtb);
+  for (; !ngtcp2_ksl_it_end(&it); ngtcp2_ksl_it_next(&it)) {
+    ngtcp2_rtb_entry *e = ngtcp2_ksl_it_get(&it);
+    if (e->flags & (NGTCP2_RTB_ENTRY_FLAG_LOST_RETRANSMITTED | NGTCP2_RTB_ENTRY_FLAG_PTO_RECLAIMED)) continue;
+    if (n == INFLIGHT) return HDQC_FULL;
+    pns[n++] = e->hd.pkt_num;
+  }
+  return n;
+}
+
+static int reclaimed(hdqc *h, int64_t pn) {
+  ngtcp2_ksl_it it = ngtcp2_ksl_lower_bound(&h->conn->pktns.rtb.ents, &pn);
+  if (ngtcp2_ksl_it_end(&it)) return 0;
+  ngtcp2_rtb_entry *e = ngtcp2_ksl_it_get(&it);
+  return e->hd.pkt_num == pn && (e->flags & NGTCP2_RTB_ENTRY_FLAG_PTO_RECLAIMED);
+}
+
+/* A write at ts, until ngtcp2 sends nothing more: new data offered for
+ * full packets until that many have taken some, then short_len octets
+ * more, then none. Data sent again and probes go first, as ngtcp2 has
+ * them. Each call to the library is written to out: the packet's number
+ * and size (-1 and 0 for the last, which sent nothing), how many packets
+ * the call reclaimed on a PTO, and their numbers. The numbers written,
+ * or a negative library error; HDQC_FULL if out cannot hold them. */
+int hdqc_send(hdqc *h, uint64_t ts, int full, size_t short_len, int64_t *out, int max) {
+  static int64_t before[INFLIGHT];
+  int n = 0;
+  for (;;) {
+    uint8_t buf[1500];
+    ngtcp2_ssize accepted = -1;
+    ngtcp2_vec v = {offered, full > 0 ? OFFERED : short_len};
+    int k = unreclaimed(h, before);
+    if (k < 0) return k;
+    ngtcp2_ssize w = ngtcp2_conn_writev_stream(h->conn, &h->path.path, NULL, buf, sizeof(buf), &accepted, 0,
+                                               v.len ? h->sid : -1, v.len ? &v : NULL, v.len ? 1 : 0, ts);
+    if (w < 0) return (int)w;
+    if (n + 3 + k > max) return HDQC_FULL;
+    out[n++] = w > 0 ? h->conn->pktns.tx.last_pkt_num : -1;  /* the wire has it truncated */
+    out[n++] = w;
+    int count = n++;
+    out[count] = 0;
+    for (int i = 0; i < k; i++)
+      if (reclaimed(h, before[i])) {
+        out[n++] = before[i];
+        out[count]++;
+      }
+    if (w == 0) return n;
+    if (accepted > 0) {
+      if (full > 0) full--;
+      else short_len -= (size_t)accepted;
+    }
+  }
+}
+
+/* The state compared after each event, 16 numbers (UINT64_MAX for none),
+ * then the numbers of the packets in flight, lowest last; how many
+ * numbers in all. */
+int hdqc_recovery(hdqc *h, uint64_t *out, int max) {
+  const ngtcp2_conn *c = h->conn;
+  const ngtcp2_conn_stat *s = &c->cstat;
+  int n = 0;
+  if (max < 16) return HDQC_FULL;
+  out[n++] = s->latest_rtt;
+  out[n++] = s->smoothed_rtt;
+  out[n++] = s->rttvar;
+  out[n++] = s->min_rtt;
+  out[n++] = s->first_rtt_sample_ts;
+  out[n++] = s->pto_count;
+  out[n++] = s->loss_time[NGTCP2_PKTNS_ID_APPLICATION];
+  out[n++] = s->last_tx_pkt_ts[NGTCP2_PKTNS_ID_APPLICATION];
+  out[n++] = (uint64_t)c->pktns.rtb.largest_acked_tx_pkt_num;  /* -1 for none */
+  out[n++] = s->loss_detection_timer;
+  out[n++] = s->bytes_in_flight;
+  out[n++] = s->cwnd;
+  out[n++] = s->ssthresh;
+  out[n++] = s->congestion_recovery_start_ts;
+  out[n++] = c->reno.pending_add;
+  out[n++] = s->max_tx_udp_payload_size;
+  ngtcp2_ksl_it it = ngtcp2_rtb_head(&c->pktns.rtb);
+  for (; !ngtcp2_ksl_it_end(&it); ngtcp2_ksl_it_next(&it)) {
+    ngtcp2_rtb_entry *e = ngtcp2_ksl_it_get(&it);
+    if (e->flags & NGTCP2_RTB_ENTRY_FLAG_LOST_RETRANSMITTED) continue;
+    if (n == max) return HDQC_FULL;
+    out[n++] = (uint64_t)e->hd.pkt_num;
+  }
+  return n;
 }

@@ -43,6 +43,10 @@
 --   run of numbers. 'onMtuChanged' is ours: Appendix B leaves open how
 --   max_datagram_size changes. So is 'onPacketUnsent', a packet the
 --   socket refused after OnPacketSent: the pseudocode has no such event.
+--
+-- 'initializeWith' gives the model departures: the places where ngtcp2
+-- 1.23.0 does otherwise, for the differential against it (part 4f). With
+-- none, as 'initialize' has it, the model is the RFC's.
 module RecoveryModel
   ( Model(..)
   , SentP(..)
@@ -50,7 +54,9 @@ module RecoveryModel
   , Env(..)
   , Space(..)
   , Fire(..)
+  , Departure(..)
   , initialize
+  , initializeWith
   , onPacketSent
   , onPacketUnsent
   , onDatagramReceived
@@ -58,11 +64,16 @@ module RecoveryModel
   , onLossDetectionTimeout
   , onPacketNumberSpaceDiscarded
   , onMtuChanged
+    -- * What only the departures read
+  , onPacketsReclaimed
+  , onWriteEnded
+  , onEventBegun
   , kGranularity
   , confirmed
   ) where
 
 import qualified Data.Map.Strict as M
+import qualified Data.Set as S
 
 data Space = Initial | Handshake | ApplicationData
   deriving (Eq, Ord, Show, Enum, Bounded)
@@ -89,6 +100,24 @@ data Env = Env
   , probeFits          :: Space -> Bool
   }
 
+-- | Where ngtcp2 1.23.0, with NewReno, departs from the pseudocode or
+-- settles what RFC 9002 leaves open (docs/quic-design.md, "Plan: part
+-- 4f", has the table). Each is the smallest change to this model that
+-- makes it do what ngtcp2 does, in the application space of a confirmed
+-- server whose packets are all ack-eliciting.
+data Departure
+  = D1   -- ^ Section 6.1.1: the packet threshold grows with what is in flight
+  | D2   -- ^ A.7: an ACK's packets raise the window before its losses halve it
+  | D3   -- ^ B.6: ssthresh is the new window, so at least the minimum one
+  | D4   -- ^ Section 7.8: application-limited is marked at the write, judged per packet
+  | D5   -- ^ Section 7.6.2: persistent congestion at the duration exactly, from packets sent at the first sample
+  | D6   -- ^ Section 7.6.2: its run is the newest lost packet's, on through losses of earlier events
+  | D7   -- ^ Sections 5.2, 7.6.2: after it the RTT is the initial one at once, the remainder kept
+  | D8   -- ^ A.1: a packet lost is remembered, and its late ACK is an acknowledgement
+  | D9   -- ^ Section 5.1: a sample only from the largest number ever acknowledged
+  | D10  -- ^ Section 6.2.1: the PTO is armed only for packets no PTO has reclaimed
+  deriving (Eq, Ord, Show, Read, Enum, Bounded)
+
 -- | A.3.
 data Model = Model
   { latest_rtt                        :: Integer
@@ -113,6 +142,14 @@ data Model = Model
   , congestion_recovery_start_time    :: Maybe Integer
   , pending                           :: Integer   -- ^ congestion avoidance's remainder (RFC 3465 Section 2.1)
   , persistents                       :: Int       -- ^ persistent congestion established, for the tests' coverage
+    -- what the departures read
+  , departures                        :: !(S.Set Departure)
+  , initial_rtt                       :: !Integer
+  , lost_records                      :: !(M.Map Integer (SentP, Integer))   -- ^ D6, D8: the packets remembered as lost, and when; of the application space, their numbers the keys
+  , delivered                         :: !Integer   -- ^ D4: octets acknowledged
+  , limited_until                     :: !Integer   -- ^ D4: the mark, 0 for none
+  , sent_limited                      :: !(S.Set Integer)   -- ^ D4: the packets sent while it stood
+  , reclaimed                         :: !(S.Set Integer)   -- ^ D10: the packets a PTO reclaimed
   } deriving (Eq, Show)
 
 confirmed :: Env -> Bool
@@ -133,14 +170,22 @@ perSpace v = M.fromList [ (s, v) | s <- spaces ]
 
 -- | A.4 and B.4, with kInitialRtt and the datagram size given.
 initialize :: Integer -> Integer -> Model
-initialize kInitialRtt mds = Model
+initialize = initializeWith S.empty
+
+initializeWith :: S.Set Departure -> Integer -> Integer -> Model
+initializeWith ds kInitialRtt mds = Model
   { latest_rtt = 0, smoothed_rtt = kInitialRtt, rttvar = kInitialRtt `div` 2, min_rtt = 0
   , first_rtt_sample = Nothing, loss_detection_timer = Nothing, pto_count = 0
   , time_of_last_ack_eliciting_packet = perSpace Nothing, largest_acked_packet = perSpace Nothing
   , loss_time = perSpace Nothing, sent_packets = perSpace M.empty, bytes_in_flight = 0
   , atAmplificationLimit = False, receivedHandshakeAck = False, samples = 0
   , max_datagram_size = mds, congestion_window = kInitialWindow mds, ssthresh = Nothing
-  , congestion_recovery_start_time = Nothing, pending = 0, persistents = 0 }
+  , congestion_recovery_start_time = Nothing, pending = 0, persistents = 0
+  , departures = ds, initial_rtt = kInitialRtt, lost_records = M.empty, delivered = 0, limited_until = 0
+  , sent_limited = S.empty, reclaimed = S.empty }
+
+departs :: Model -> Departure -> Bool
+departs m d = d `S.member` departures m
 
 -- | B.2.
 kInitialWindow :: Integer -> Integer
@@ -156,7 +201,8 @@ kPersistentCongestionThreshold = 3
 onPacketSent :: Bool -> Env -> Integer -> Integer -> Space -> Bool -> Bool -> Integer -> Model -> Model
 onPacketSent is_mtu_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0 =
   let p = SentP packet_number' ack_eliciting' in_flight' sent_bytes' now is_mtu_probe'
-      m = m0 { sent_packets = M.adjust (M.insert packet_number' p) pn_space (sent_packets m0) }
+      m = m0 { sent_packets = M.adjust (M.insert packet_number' p) pn_space (sent_packets m0)
+             , sent_limited = if limited_until m0 > 0 then S.insert packet_number' (sent_limited m0) else sent_limited m0 }
   in if in_flight'
        then setLossDetectionTimer env now
               (if ack_eliciting' then m { time_of_last_ack_eliciting_packet = M.insert pn_space (Just now) (time_of_last_ack_eliciting_packet m) } else m)
@@ -186,19 +232,50 @@ onAckReceived :: Env -> Integer -> Space -> Integer -> [(Integer, Integer)] -> I
 onAckReceived env now pn_space largest_acked ranges ack_delay isLimited m0 =
   let m1 = m0 { largest_acked_packet = M.insert pn_space (Just (maybe largest_acked (max largest_acked) (M.findWithDefault Nothing pn_space (largest_acked_packet m0)))) (largest_acked_packet m0)
               , receivedHandshakeAck = receivedHandshakeAck m0 || pn_space == Handshake }
-      (newly_acked_packets, m2) = detectAndRemoveAckedPackets ranges pn_space m1
-  in if null newly_acked_packets then ([], m2) else
-       let largest = last newly_acked_packets
-           m3 = if packet_number largest == largest_acked && includesAckEliciting newly_acked_packets
-                     && time_sent largest <= now
-                  then updateRtt env now ack_delay m2 { latest_rtt = now - time_sent largest }
-                  else m2
-           (lost_packets, m4) = detectAndRemoveLostPackets now pn_space m3
-           m4' = onPacketsLost env now pn_space lost_packets m4
-           appLimited = isLimited (bytes_in_flight m0) (congestion_window m4') (ssthresh m4')
-           m5 = onPacketsAcked appLimited newly_acked_packets m4'
+      (newly_acked_packets, m2') = detectAndRemoveAckedPackets ranges pn_space m1
+      (late, m2) = if departs m0 D8 then takeLate ranges m2' else ([], m2')
+      acked = M.elems (M.fromList ([ (packet_number p, (False, p)) | p <- newly_acked_packets ] ++ [ (packet_number p, (True, p)) | p <- late ]))
+      largestEver = M.findWithDefault Nothing pn_space (largest_acked_packet m2) == Just largest_acked
+  in if null acked then ([], m2) else
+       let m3 = case reverse newly_acked_packets of
+             largest : _ | packet_number largest == largest_acked && includesAckEliciting (map snd acked)
+                             && time_sent largest <= now && (largestEver || not (departs m0 D9)) ->
+               updateRtt env now ack_delay m2 { latest_rtt = now - time_sent largest }
+             _ -> m2
+           lose = detectLost env now pn_space
+           gain m = clearMark (onPacketsAcked (isLimited (bytes_in_flight m0) (congestion_window m) (ssthresh m)) acked m)
+           (lost, m5)
+             | departs m0 D2 = lose (gain m3)
+             | otherwise = gain <$> lose m3
            m6 = if peerCompletedAddressValidation env m5 then m5 { pto_count = 0 } else m5
-       in (map packet_number lost_packets, setLossDetectionTimer env now m6)
+       in (lost, setLossDetectionTimer env now m6)
+
+-- | A.10, then B.8 on what it found; D6's and D8's records are then kept
+-- to the packet threshold in number, the lowest forgotten.
+detectLost :: Env -> Integer -> Space -> Model -> ([Integer], Model)
+detectLost env now pn_space m =
+  let (lost_packets, m1) = detectAndRemoveLostPackets now pn_space m
+      m2 = onPacketsLost env now pn_space lost_packets m1
+      excess = M.size (lost_records m2) - fromInteger (packetThreshold pn_space m)
+  in (map packet_number lost_packets, m2 { lost_records = M.drop excess (lost_records m2) })
+
+-- | kPacketThreshold, or D1's.
+packetThreshold :: Space -> Model -> Integer
+packetThreshold pn_space m
+  | departs m D1 = min 256 (max kPacketThreshold (inFlight `div` max_datagram_size m `div` 2))
+  | otherwise = kPacketThreshold
+  where
+    inFlight = sum [ sent_bytes p | p <- M.elems (M.findWithDefault M.empty pn_space (sent_packets m)), in_flight p ]
+
+-- | D4: an ACK that takes the octets delivered past the mark clears it.
+clearMark :: Model -> Model
+clearMark m = if delivered m > limited_until m then m { limited_until = 0 } else m
+
+-- | D8: the acknowledged packets still remembered as lost, lowest first.
+takeLate :: [(Integer, Integer)] -> Model -> ([SentP], Model)
+takeLate ranges m =
+  let late = M.filterWithKey (\pn _ -> any (\(lo, hi) -> lo <= pn && pn <= hi) ranges) (lost_records m)
+  in (map fst (M.elems late), m { lost_records = lost_records m `M.difference` late })
 
 includesAckEliciting :: [SentP] -> Bool
 includesAckEliciting = any ack_eliciting
@@ -232,19 +309,28 @@ onPacketsLost env now pn_space lost_packets m0 =
   in case (first_rtt_sample m2, handshakeConfirmed env) of
        (Just first, Just conf) | pn_space == ApplicationData, inPersistentCongestion env first conf lost_packets m2 ->
          m2 { congestion_window = kMinimumWindow (max_datagram_size m2), congestion_recovery_start_time = Nothing
-            , pending = 0, first_rtt_sample = Nothing, persistents = persistents m2 + 1 }
+            , pending = if departs m2 D7 then pending m2 else 0
+            , smoothed_rtt = if departs m2 D7 then initial_rtt m2 else smoothed_rtt m2
+            , rttvar = if departs m2 D7 then initial_rtt m2 `div` 2 else rttvar m2
+            , first_rtt_sample = Nothing, persistents = persistents m2 + 1 }
        _ -> m2
 
 -- | Section 7.6.2, as decided: two ack-eliciting packets of this
 -- event's, sent after the first sample and confirmation, more than the
--- duration apart, with every number between them lost in this event.
+-- duration apart, with every number between them lost in this event; D6
+-- has one of them the newest lost, and between them packets remembered.
 inPersistentCongestion :: Env -> Integer -> Integer -> [SentP] -> Model -> Bool
-inPersistentCongestion env first conf lost_packets m =
-  or [ time_sent b - time_sent a > duration && all (`elem` numbers) [packet_number a .. packet_number b]
-     | a <- candidates, b <- candidates, packet_number a < packet_number b ]
+inPersistentCongestion env first conf lost_packets m = not (null lost_packets) &&
+  or [ longEnough (time_sent b - time_sent a) && all (`elem` numbers) [packet_number a .. packet_number b]
+     | a <- candidates, b <- candidates, packet_number a < packet_number b, not (departs m D6) || packet_number b == newest ]
   where
-    numbers = map packet_number lost_packets
-    candidates = [ p | p <- lost_packets, ack_eliciting p, not (is_mtu_probe p), time_sent p > first, time_sent p > conf ]
+    -- 'lost_records' has this event's losses already
+    run = if departs m D6 then map fst (M.elems (lost_records m)) else lost_packets
+    numbers = map packet_number run
+    newest = maximum (map packet_number lost_packets)
+    candidates = [ p | p <- run, ack_eliciting p, not (is_mtu_probe p), time_sent p `after` first, time_sent p `after` conf ]
+    longEnough span' = if departs m D5 then span' >= duration else span' > duration
+    after = if departs m D5 then (>=) else (>)
     duration = (smoothed_rtt m + max (4 * rttvar m) kGranularity + max_ack_delay env) * kPersistentCongestionThreshold
 
 -- | A packet recorded as sent that never left: out of sent_packets and
@@ -269,21 +355,25 @@ onCongestionEvent now sent_time m
   | inCongestionRecovery sent_time m = m
   | otherwise =
       let ssthresh' = congestion_window m `div` 2
-      in m { congestion_recovery_start_time = Just now, ssthresh = Just ssthresh'
-           , congestion_window = max ssthresh' (kMinimumWindow (max_datagram_size m)), pending = 0 }
+          window = max ssthresh' (kMinimumWindow (max_datagram_size m))
+      in m { congestion_recovery_start_time = Just now, ssthresh = Just (if departs m D3 then window else ssthresh')
+           , congestion_window = window, pending = 0 }
 
 inCongestionRecovery :: Integer -> Model -> Bool
 inCongestionRecovery sent_time m = maybe False (sent_time <=) (congestion_recovery_start_time m)
 
--- | B.5.
-onPacketsAcked :: Bool -> [SentP] -> Model -> Model
+-- | B.5; with each packet, whether it was remembered as lost (D8), so no
+-- longer in flight.
+onPacketsAcked :: Bool -> [(Bool, SentP)] -> Model -> Model
 onPacketsAcked appLimited ps m0 = foldl onPacketAcked m0 ps
   where
-    onPacketAcked m p
+    onPacketAcked m (late, p)
       | not (in_flight p) = m
       | otherwise =
-          let m' = m { bytes_in_flight = bytes_in_flight m - sent_bytes p }
-          in if appLimited || inCongestionRecovery (time_sent p) m' then m'
+          let m' = m { bytes_in_flight = if late then bytes_in_flight m else bytes_in_flight m - sent_bytes p
+                     , delivered = delivered m + sent_bytes p, sent_limited = S.delete (packet_number p) (sent_limited m) }
+              limited = if departs m D4 then packet_number p `S.member` sent_limited m else appLimited
+          in if limited || inCongestionRecovery (time_sent p) m' then m'
              else if maybe True (congestion_window m' <) (ssthresh m')
                then m' { congestion_window = congestion_window m' + sent_bytes p }
                else let n = max_datagram_size m' * sent_bytes p + pending m'
@@ -300,7 +390,7 @@ getLossTimeAndSpace m = go spaces Nothing
       _ -> go rest best
 
 noAckElicitingInFlight :: Model -> Space -> Bool
-noAckElicitingInFlight m s = not (any (\p -> ack_eliciting p && in_flight p) (M.findWithDefault M.empty s (sent_packets m)))
+noAckElicitingInFlight m s = not (any (\p -> ack_eliciting p && in_flight p && not (departs m D10 && packet_number p `S.member` reclaimed m)) (M.findWithDefault M.empty s (sent_packets m)))
 
 getPtoTimeAndSpace :: Env -> Integer -> Model -> Maybe (Integer, Space)
 getPtoTimeAndSpace env now m
@@ -326,7 +416,9 @@ setLossDetectionTimer env now m = case getLossTimeAndSpace m of
   Just (earliest_loss_time, s) -> m { loss_detection_timer = Just (earliest_loss_time, LossMode s), atAmplificationLimit = False }
   Nothing
     | all (noAckElicitingInFlight m) spaces && peerCompletedAddressValidation env m ->
-        m { loss_detection_timer = Nothing, atAmplificationLimit = False }
+        m { loss_detection_timer = Nothing, atAmplificationLimit = False
+          -- D10: cancelled, not left unset
+          , pto_count = if departs m D10 && loss_detection_timer m /= Nothing then 0 else pto_count m }
     | otherwise -> case getPtoTimeAndSpace env now m of
         Nothing -> m { loss_detection_timer = Nothing, atAmplificationLimit = False }
         Just (timeout, s)
@@ -337,8 +429,8 @@ setLossDetectionTimer env now m = case getLossTimeAndSpace m of
 onLossDetectionTimeout :: Env -> Integer -> Model -> (Fire, Model)
 onLossDetectionTimeout env now m = case getLossTimeAndSpace m of
   Just (_, pn_space) ->
-    let (lost_packets, m1) = detectAndRemoveLostPackets now pn_space m
-    in (LostOnTimer pn_space (map packet_number lost_packets), setLossDetectionTimer env now (onPacketsLost env now pn_space lost_packets m1))
+    let (lost, m1) = detectLost env now pn_space m
+    in (LostOnTimer pn_space lost, setLossDetectionTimer env now m1)
   Nothing ->
     let fired
           | all (noAckElicitingInFlight m) spaces = AntiDeadlock (if hasHandshakeKeys env then Handshake else Initial)
@@ -355,11 +447,16 @@ detectAndRemoveLostPackets now pn_space m = case M.findWithDefault Nothing pn_sp
         sent = M.findWithDefault M.empty pn_space (sent_packets m)
         step (lost, lt) unacked
           | packet_number unacked > largest = (lost, lt)
-          | time_sent unacked <= lost_send_time || largest >= packet_number unacked + kPacketThreshold = (lost ++ [unacked], lt)
+          | time_sent unacked <= lost_send_time || largest >= packet_number unacked + threshold = (lost ++ [unacked], lt)
           | otherwise = (lost, Just (maybe (time_sent unacked + loss_delay) (min (time_sent unacked + loss_delay)) lt))
         (lost_packets, loss_time') = foldl step ([], Nothing) (M.elems sent)
+        threshold = packetThreshold pn_space m
+        remembered
+          | departs m D6 || departs m D8 = foldr (\p -> M.insert (packet_number p) (p, now)) (lost_records m) lost_packets
+          | otherwise = M.empty
     in ( lost_packets
        , m { loss_time = M.insert pn_space loss_time' (loss_time m)
+           , lost_records = remembered
            , sent_packets = M.insert pn_space (foldr (M.delete . packet_number) sent lost_packets) (sent_packets m) } )
 
 -- | A.11.
@@ -372,3 +469,32 @@ onPacketNumberSpaceDiscarded env now pn_space m =
        , time_of_last_ack_eliciting_packet = M.insert pn_space Nothing (time_of_last_ack_eliciting_packet m)
        , loss_time = M.insert pn_space Nothing (loss_time m)
        , pto_count = 0 }
+
+------------------------------------------------------------------------
+-- What only the departures read. Without them, none of these events
+-- changes anything the pseudocode has.
+
+-- | D10: the packets the next probe reclaimed, before it is sent.
+onPacketsReclaimed :: [Integer] -> Model -> Model
+onPacketsReclaimed pns m = m { reclaimed = foldr S.insert (reclaimed m) pns }
+
+-- | A write that ended because nothing more was sent: D4's mark, and
+-- D10's timer, off if every packet in flight has been reclaimed.
+onWriteEnded :: Env -> Integer -> Model -> Model
+onWriteEnded env now m0 = timer (mark m0)
+  where
+    mark m
+      | departs m D4, bytes_in_flight m < congestion_window m
+      , maybe False (congestion_window m >=) (ssthresh m) || bytes_in_flight m * 2 < congestion_window m =
+          m { limited_until = max 1 (delivered m + bytes_in_flight m) }
+      | otherwise = m
+    timer m
+      | departs m D10, all (noAckElicitingInFlight m) spaces = setLossDetectionTimer env now m
+      | otherwise = m
+
+-- | Before each event: D6's and D8's records go three PTOs after their
+-- loss, lowest number first, up to the first that is not due.
+onEventBegun :: Env -> Integer -> Model -> Model
+onEventBegun env now m = m { lost_records = M.fromDistinctAscList (dropWhile due (M.toAscList (lost_records m))) }
+  where
+    due (_, (_, lost_at)) = now - lost_at >= 3 * (smoothed_rtt m + max (4 * rttvar m) kGranularity + max_ack_delay env)
