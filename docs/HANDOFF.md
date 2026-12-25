@@ -41,8 +41,10 @@ a list for 5c). **Part 5c, the endpoint's shell
 (`Shell/Endpoint.hs`), is built** (2026-12-24): every two-shell and
 aioquic test now runs through it. Fable reviewed it
 (`fable-step5c-build-review.md`; its "As built" has notes for step 6).
-Part 5d-i, the received packet numbers,
-is next.
+**Part 5d-i, the received packet numbers
+(`Space.hs`: those seen apart from those to acknowledge), is built**
+(2026-12-24) and reviewed by Fable
+(`fable-step5d1-build-review.md`). Part 5d-ii, the per-path fields with one path, is next.
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and
@@ -175,7 +177,7 @@ L5 and L7 were left.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 5: the endpoint** (routing, Version Negotiation, Retry,
-   stateless reset, connection IDs, paths), in parts 5a to 5e; 5d-i next.
+   stateless reset, connection IDs, paths), in parts 5a to 5e; 5d-ii next.
 2. Then step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s
    default become 1472), step 7

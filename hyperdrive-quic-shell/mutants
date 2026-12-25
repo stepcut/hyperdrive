@@ -305,7 +305,7 @@ why: a STREAMS_BLOCKED carries the limit we are blocked at (fixes review, mutant
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Space.hs
 
 why: a packet received before is discarded, though later ones came between (fixes review, M2; RFC 9000 Section 12.3)
-- | any (\(lo, hi) -> lo <= pn && pn <= hi) (spRanges sp) = Duplicate
+- | seenIn (spSeen sp) = Duplicate
 + | False = Duplicate
 
 # Fable's audit of part 3d

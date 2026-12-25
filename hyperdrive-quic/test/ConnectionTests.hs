@@ -144,7 +144,7 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "MAX_STREAMS: one a kind a packet at the newest limit; the limit checked as sent; the 2^60 cap; the client role (F1)" (once lifeMaxStreams)
     , testProperty "rapid reset: no slot back without a release and an ACK; unidirectional churn bounded by its limit (F10); its packets, in flight, all tracked (step 4, R C4)" (once lifeRapidReset)
     ]
-  , testProperty "once the client has an ACK of ours, the next names only what came after it (RFC 9000 Section 13.2.4)" (once acksForgotten)
+  , testProperty "once the client has an ACK of ours, the next names only what came after it (RFC 9000 Section 13.2.4); a late packet is still taken" (once acksForgotten)
   , testGroup "retransmission (step 4, part 4b)"
     [ testProperty "a stream's lost ranges sent again, the same octets at the same offsets, before its new data" (once lostStream)
     , testProperty "a range acknowledged late in the same ACK is not sent again; nor once reset" (once lostStreamAcked)
@@ -1225,9 +1225,11 @@ acksForgotten =
       -- 8 is in order: its ACK waits, and the data goes without one
       (c4, o4) = feed [oneRtt 8 [Ping], StreamSend (StreamId 0) ["abc"] False] c3
       (c5, o5) = feed [oneRtt 10 [ackFrameOf (numbers o4), Ping]] c4
-      -- 2 was never received, but is below what the client knows of
-      (c6, o6) = feed [oneRtt 2 [Stream 0 0 "GETX" True]] c5
-      (_, o7) = feed [oneRtt 12 [Ping]] c6
+      -- 2 is below what the client knows we acknowledged, but was never
+      -- received: from a slower path, say
+      (c6, o6) = feed [oneRtt 2 [Stream 8 0 "GET" True]] c5
+      (c7, o7) = feed [oneRtt 12 [Ping]] c6
+      (_, o8) = feed [oneRtt 2 [Stream 8 0 "GET" True]] c7
       numbers outs = [ n | (n, _, _) <- oneRttSent outs ]
       acks outs = [ rs | Ack _ _ rs _ <- sentFrames outs ]
   in conjoin
@@ -1235,8 +1237,10 @@ acksForgotten =
        , counterexample "up to 3 seen" (acks o3 === [[(7, 7), (5, 5)]])
        , counterexample "a packet without an ACK" (length (numbers o4) === 1 .&&. acks o4 === [])
        , counterexample "nothing more seen" (acks o5 === [[(10, 10), (7, 8), (5, 5)]])
-       , counterexample "discarded as a duplicate" ([ r | Dropped r <- o6 ] === [DuplicatePacket] .&&. sentFrames o6 === [])
-       , counterexample "and not named after" (acks o7 === [[(12, 12), (10, 10), (7, 8), (5, 5)]]) ]
+       , counterexample "taken late, and acknowledged at once"
+           ([ r | Dropped r <- o6 ] === [] .&&. opens o6 === [8] .&&. acks o6 === [[(10, 10), (7, 8), (5, 5), (2, 2)]])
+       , counterexample "and until the client has an ACK of it" (acks o7 === [[(12, 12), (10, 10), (7, 8), (5, 5), (2, 2)]])
+       , counterexample "but once only" ([ r | Dropped r <- o8 ] === [DuplicatePacket] .&&. sentFrames o8 === []) ]
 
 -- | An ACK of these packet numbers, as the client's packet n.
 ackOf :: Word64 -> [Word64] -> Input

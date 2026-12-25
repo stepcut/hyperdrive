@@ -25,7 +25,7 @@ spaceTests = testGroup "Space (RFC 9000 Sections 12.3 and 13)"
     [ testProperty "the ranges are the packet numbers received, merged, highest first" prop_ranges
     , testProperty "every packet number seen before is a duplicate" prop_duplicates
     , testProperty "at 64 ranges the oldest is dropped, and everything up to it is a duplicate" (once rangeCap)
-    , testProperty "once the peer has an ACK of ours, what it named and all below is forgotten, and a duplicate" prop_forgetReceived
+    , testProperty "once the peer has an ACK of ours, what it named and all below is no longer acknowledged; a late packet is still taken, once" prop_forgetReceived
     , testProperty "the largest received is kept; an ACK declared lost, then acknowledged, counts; an older one changes nothing" (once forgetEdges)
     ]
   , testGroup "acknowledgements owed"
@@ -114,6 +114,7 @@ rangeCap =
        , counterexample "12 was received and dropped" (not (fresh (receivePacket t0 12 True sp)))
        , counterexample "11 was never received but is below the dropped" (not (fresh (receivePacket t0 11 True sp)))
        , counterexample "13 is above every dropped range" (fresh (receivePacket t0 13 True sp))
+       , counterexample "and still, after a packet that drops nothing" (not (fresh (receivePacket t0 12 True (recv 141 True sp))))
        , counterexample "a dropped range's top is the floor, not its bottom"
            (let sp2 = foldl' (\s p -> recv p True s) (newSpace ApplicationSpace) ([0, 1] ++ [3, 5 .. 129])
             in conjoin [ length (receivedRanges sp2) === 64
@@ -127,14 +128,24 @@ rangeCap =
 
 data Exchange
   = Arrives Word64        -- ^ a packet of the peer's
+  | ArriveApart Int       -- ^ this many above the largest, each with a gap under it
   | SendAck               -- ^ a packet of ours with an ACK
   | SendOther             -- ^ one without
   | PeerHas Int Int       -- ^ the peer acknowledges some of ours in a row, by their places among those sent
   deriving (Eq, Show)
 
--- | Against sets: what was received, and the floor, the greatest Largest
--- Acknowledged the peer has seen, but always under the largest received.
--- 120 numbers make at most 60 ranges, so the cap's floor never comes in.
+-- | What 'prop_forgetReceived' keeps beside the space.
+data Known = Known
+  { kGot   :: S.Set Word64    -- ^ every packet number taken
+  , kFloor :: Integer         -- ^ the top of the highest range dropped at the cap
+  , kOwed  :: S.Set Word64    -- ^ those to acknowledge
+  , kSent  :: [Maybe Word64]  -- ^ the Largest Acknowledged of each packet sent, until it is acknowledged
+  }
+
+-- | Against sets: a packet is new if it was not taken before and is above
+-- the floor, which only the cap raises; those to acknowledge are the ones
+-- taken, but for what an ACK the peer has seen named or passed, the
+-- largest kept, and what the cap dropped.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.4
 -- # When a packet
@@ -143,33 +154,50 @@ data Exchange
 -- # field in the sent ACK frame.
 prop_forgetReceived :: Property
 prop_forgetReceived = forAllShrink (listOf exchange) (shrinkList (const [])) $ \es ->
-  let (sp, got, floor', _) = foldl' apply (newSpace ApplicationSpace, S.empty, -1, []) es
-      above = S.filter ((> floor') . toInteger) got
-  in checkCoverage $ cover 30 (floor' >= 0) "something forgotten"
-     $ cover 20 (any (\pn -> toInteger pn < floor' && pn `S.notMember` got) [0 .. 119]) "a gap below the floor"
+  let steps = scanl apply (newSpace ApplicationSpace, Known S.empty (-1) S.empty []) es
+      (_, end) = last steps
+      top = maybe 0 id (S.lookupMax (kGot end)) + 1
+      forgotten = kGot end S.\\ kOwed end
+      late = or [ pn `S.notMember` kGot k && S.size (S.filter (> pn) (kGot k S.\\ kOwed k)) > 0
+                | ((_, k), (_, k'), Arrives pn) <- zip3 steps (drop 1 steps) es, pn `S.member` kGot k' ]
+  in checkCoverage $ cover 30 (not (S.null forgotten)) "something forgotten"
+     $ cover 20 late "a packet taken below what is forgotten"
+     $ cover 5 (kFloor end >= 0) "the floor raised"
      $ conjoin
-       [ receivedRanges sp === rangesOf (S.toList above)
-       , largestReceived sp === S.lookupMax got
-       , conjoin [ counterexample (show pn) (fresh (receivePacket t0 pn True sp) === (toInteger pn > floor' && pn `S.notMember` got))
-                 | pn <- [0 .. 120] ] ]
+       [ conjoin [ counterexample "those to acknowledge" (receivedRanges sp === rangesOf (S.toList (kOwed k))) .&&. largestReceived sp === S.lookupMax (kGot k)
+                 | (sp, k) <- steps ]
+       , conjoin [ counterexample (show pn) (fresh (receivePacket t0 pn True (fst (last steps))) === isNew pn end) | pn <- [0 .. top] ] ]
   where
-    exchange = frequency [(6, Arrives <$> choose (0, 119)), (3, pure SendAck), (1, pure SendOther), (3, PeerHas <$> choose (0, 20) <*> choose (0, 3))]
-    apply :: (Space, S.Set Word64, Integer, [Maybe Word64]) -> Exchange -> (Space, S.Set Word64, Integer, [Maybe Word64])
-    apply (sp, got, floor', sent) e = case e of
-      Arrives pn | toInteger pn > floor' -> (recv pn True sp, S.insert pn got, floor', sent)
-      Arrives pn -> (recv pn True sp, got, floor', sent)
-      SendAck | Just l <- S.lookupMax got -> (packetSentAcking (Just l) t0 False Nothing 50 [] sp, got, floor', sent ++ [Just l])
-      SendAck -> (sp, got, floor', sent)
-      SendOther -> (packetSent t0 True Nothing 50 sp, got, floor', sent ++ [Nothing])
-      PeerHas i more | i < length sent ->
-        let (before, rest) = splitAt i sent
+    exchange = frequency [(6, Arrives <$> choose (0, 119)), (1, ArriveApart <$> choose (1, 30)), (3, pure SendAck), (1, pure SendOther), (3, PeerHas <$> choose (0, 20) <*> choose (0, 3))]
+    isNew pn k = toInteger pn > kFloor k && pn `S.notMember` kGot k
+    apply :: (Space, Known) -> Exchange -> (Space, Known)
+    apply (sp, k) e = case e of
+      Arrives pn -> arrive (sp, k) pn
+      ArriveApart n -> let from = maybe 0 (+ 2) (S.lookupMax (kGot k)) in foldl' arrive (sp, k) (take n [from, from + 2 ..])
+      SendAck | Just l <- S.lookupMax (kGot k) -> (packetSentAcking (Just l) t0 False Nothing 50 [] sp, k { kSent = kSent k ++ [Just l] })
+      SendAck -> (sp, k)
+      SendOther -> (packetSent t0 True Nothing 50 sp, k { kSent = kSent k ++ [Nothing] })
+      PeerHas i more | i < length (kSent k) ->
+        let (before, rest) = splitAt i (kSent k)
             (named, after) = splitAt (more + 1) rest
             seen = maximum (map (maybe (-1) toInteger) named)
-            capped = min seen (maybe (-1) toInteger (S.lookupMax got) - 1)
+            capped = min seen (maybe (-1) toInteger (S.lookupMax (kGot k)) - 1)
             sp' = either (error . show) snd (ackReceived [(fromIntegral i, fromIntegral (i + length named - 1))] sp)
         -- acknowledged once: their records are gone, and again changes nothing
-        in (sp', got, max floor' capped, before ++ map (const Nothing) named ++ after)
-      PeerHas _ _ -> (sp, got, floor', sent)
+        in (sp', k { kOwed = S.filter ((> capped) . toInteger) (kOwed k), kSent = before ++ map (const Nothing) named ++ after })
+      PeerHas _ _ -> (sp, k)
+    arrive (sp, k) pn
+      | isNew pn k =
+          let got' = S.insert pn (kGot k)
+              owed' = S.insert pn (kOwed k)
+              above f = S.filter ((> f) . toInteger)
+              floor' = maybe (kFloor k) (toInteger . snd) (pastCap (above (kFloor k) got'))
+          in (recv pn True sp, k { kGot = got', kFloor = floor', kOwed = maybe owed' (\(_, hi) -> above (toInteger hi) owed') (pastCap owed') })
+      | otherwise = (recv pn True sp, k)
+    -- the 65th range from the top, if there is one
+    pastCap s = case drop maxAckRanges (rangesOf (S.toList s)) of
+      r : _ -> Just r
+      [] -> Nothing
 
 -- | The peer acknowledges one packet of ours.
 acked1 :: Word64 -> Space -> Space
@@ -188,6 +216,22 @@ forgetEdges = conjoin
   , counterexample "the same, both declared lost before"
       (fmap (receivedRanges . snd) (ackReceived [(0, 1)] (declareLost (ms 1) [0, 1] (packetSentAcking Nothing t0 True Nothing 50 [CarriedMaxData 0] (packetSentAcking (Just 2) t0 True Nothing 50 [CarriedMaxData 0] (got [0, 2, 4])))))
         === Right [(4, 4)])
+  , counterexample "a late packet below them: taken, acknowledged, and then a duplicate"
+      (let late = got' [3] (acked1 0 (acking 5 (got [0, 1, 2, 4, 5]))) in conjoin
+        [ receivedRanges late === [(5, 5), (3, 3)]
+        , map (\pn -> fresh (receivePacket t0 pn True late)) [0 .. 6] === [False, False, False, False, False, False, True] ])
+  , counterexample "64 late ones, each by itself: all acknowledged, and one more drops the lowest, which is still a duplicate"
+      (let gaps = got ([0, 2 .. 126] ++ [127 .. 130])
+           apart = acked1 0 (acking 130 gaps)
+           -- every second gap filled, so those seen make fewer ranges
+           late n = got' (take n [1, 5 .. 125] ++ take (n - 32) [132, 134 ..]) apart
+       in conjoin
+        [ length (receivedRanges (late 63)) === 64
+        , last (receivedRanges (late 63)) === (1, 1)
+        , length (receivedRanges (late 64)) === 64
+        , last (receivedRanges (late 64)) === (5, 5)
+        , counterexample "1" (not (fresh (receivePacket t0 1 True (late 64))))
+        , counterexample "3" (fresh (receivePacket t0 3 True (late 64))) ])
   , counterexample "declared lost, then acknowledged"
       (receivedRanges (acked1 0 (declareLost (ms 1) [0] (got' [6] (packetSentAcking (Just 4) t0 True Nothing 50 [CarriedMaxData 0] (got [0, 2, 4])))))
         === [(6, 6)])
@@ -307,8 +351,6 @@ spaceNoThunks = ioProperty $ do
   -- an ACK of ours up to 135, inside no range, acknowledged; and one inside
   -- the last range
   let forgets l sp = evaluate (acked1 (nextPacketNumber sp) (packetSentAcking (Just l) t0 False Nothing 50 [] sp))
-  -- looked at first: the forgetting below compares against the floor of
-  -- 'received', which would force it
   before <- mapM thunkPaths [received, acked]
   forgot <- forgets 135 received
   forgotPart <- forgets 141 (recv 142 True (recv 141 True received))

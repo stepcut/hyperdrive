@@ -84,7 +84,8 @@ data SpaceKind = InitialSpace | HandshakeSpace | ApplicationSpace
 data Space = Space
   { spKind            :: !SpaceKind
     -- received
-  , spRanges          :: ![AckRange]       -- ^ highest first, at most 'maxAckRanges'
+  , spRanges          :: ![AckRange]       -- ^ those to acknowledge, highest first, at most 'maxAckRanges'
+  , spSeen            :: ![AckRange]       -- ^ all received above the floor, the same way
   , spFloor           :: !(Maybe Word64)    -- ^ every packet number up to this is a duplicate
   , spUnacked         :: !Int               -- ^ ack-eliciting packets received since our last ACK
   , spReordered       :: !Bool              -- ^ one arrived out of order since our last ACK
@@ -110,7 +111,7 @@ data Space = Space
   } deriving (Eq, Show)
 
 newSpace :: SpaceKind -> Space
-newSpace kind = Space kind [] Nothing 0 False Nothing Nothing 0 M.empty Set.empty Nothing M.empty 0 0 M.empty Nothing (0, 64)
+newSpace kind = Space kind [] [] Nothing 0 False Nothing Nothing 0 M.empty Set.empty Nothing M.empty 0 0 M.empty Nothing (0, 64)
                       0 M.empty False
 
 -- | The three spaces of a connection.
@@ -142,7 +143,8 @@ overSpaces f (Spaces i h a) = Spaces (f i) (f h) (f a)
 ------------------------------------------------------------------------
 -- Received packets
 
--- | Q9: at most 64 ranges of packet numbers remembered per space.
+-- | Q9: at most 64 ranges of packet numbers remembered per space, and
+-- at most 64 acknowledged.
 maxAckRanges :: Int
 maxAckRanges = 64
 
@@ -167,12 +169,18 @@ isAckEliciting f = case f of
 -- # A receiver MUST discard a newly unprotected packet unless it is
 -- # certain that it has not processed another packet with the same
 -- # packet number from the same packet number space.
+--
+-- Those seen are kept apart from those still acknowledged, as msquic
+-- does, so that a packet far behind the others, from a slower path say,
+-- is taken when it comes, though what is around it is no longer
+-- acknowledged (docs/quic-design.md, step 5, question 2).
 receivePacket :: Time -> Word64 -> Bool -> Space -> Received
 receivePacket now pn eliciting sp
   | maybe False (pn <=) (spFloor sp) = Duplicate
-  | any (\(lo, hi) -> lo <= pn && pn <= hi) (spRanges sp) = Duplicate
+  | seenIn (spSeen sp) = Duplicate
   | otherwise = Fresh sp
-      { spRanges = ranges'
+      { spRanges = fst (cap (insertRange pn (spRanges sp)))
+      , spSeen = seen'
       , spFloor = floor'
       , spUnacked = spUnacked sp + (if eliciting then 1 else 0)
       , spReordered = spReordered sp || (eliciting && outOfOrder)
@@ -184,21 +192,32 @@ receivePacket now pn eliciting sp
     outOfOrder = case largestReceived sp of
       Nothing -> False
       Just l -> pn < l || pn > l + 1
-    (ranges', floor') = cap (insertRange pn (spRanges sp))
-    -- When the oldest range is dropped to keep 64, everything up to its
-    -- top is treated as already seen, so the discard above stays certain.
+    -- highest first, so a packet above them all is found new at once
+    seenIn rs = case rs of
+      (lo, hi) : rest -> pn <= hi && (pn >= lo || seenIn rest)
+      [] -> False
+    -- When the lowest range seen is dropped to keep 64, everything up to
+    -- its top is treated as already seen, so the discard above stays
+    -- certain.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.3
+    -- # A receiver MUST retain an ACK Range unless it can ensure that it will
+    -- # not subsequently accept packets with numbers in that range.
+    -- # Maintaining a minimum packet number that increases as ranges are
+    -- # discarded is one way to achieve this with minimal state.
+    (seen', dropped) = cap (insertRange pn (spSeen sp))
+    floor' = case dropped of
+      (_, top) : _ -> Just top
+      [] -> spFloor sp
+    -- the kept spine forced: it was a selector over the split until the
+    -- next packet or garbage collection (space-leak review L-9)
     cap rs
-      | length rs <= maxAckRanges = (rs, spFloor sp)
-      | otherwise = let (keep, dropped) = splitAt maxAckRanges rs
-                    -- the floor forced: unforced, it held the dropped ranges
-                    -- until the next packet (space-leak review L-9). The kept
-                    -- spine too, a selector over the split until the next
-                    -- packet or garbage collection
-                    in length keep `seq` (keep, Just $! maximum (maybe 0 id (spFloor sp) : map snd dropped))
+      | length rs <= maxAckRanges = (rs, [])
+      | otherwise = let (keep, rest) = splitAt maxAckRanges rs in length keep `seq` (keep, rest)
 
 -- | The peer has an ACK of ours with this Largest Acknowledged: the
--- packets up to it are no longer acknowledged, and everything up to it is
--- a duplicate.
+-- packets up to it are no longer acknowledged. They are still among
+-- those seen.
 -- Without this every lost packet's number, a gap for good, kept its two
 -- ranges apart until the cap: 64 ranges in each ACK on any lossy link
 -- (the full review of step 4, L3).
@@ -209,23 +228,19 @@ receivePacket now pn eliciting sp
 -- # acknowledging packets less than or equal to the Largest Acknowledged
 -- # field in the sent ACK frame.
 --
--- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.3
--- # A receiver MUST retain an ACK Range unless it can ensure that it will
--- # not subsequently accept packets with numbers in that range.
--- # Maintaining a minimum packet number that increases as ranges are
--- # discarded is one way to achieve this with minimal state.
---
 -- The largest received is always kept: packet numbers are decoded from
 -- it, and each ACK should name it (Section 13.2.3).
 --
--- A packet never received, below the floor, is discarded if it comes
--- after all: more than a round trip behind a later one (Section 13.2.4:
--- "this algorithm allows for a minimum of 1 RTT of reordering").
+-- A packet that comes after all, below this, is acknowledged until the
+-- next ACK the peer is known to have. If that ACK was sent before the
+-- packet came, and no other since, the packet is never acknowledged and
+-- the peer sends its frames again (Section 13.2.4: "this algorithm allows
+-- for a minimum of 1 RTT of reordering").
 forgetReceived :: Word64 -> Space -> Space
 forgetReceived seen sp = case largestReceived sp of
-  Just largest | largest > 0, let floor' = min seen (largest - 1), maybe True (floor' >) (spFloor sp) ->
-    let keep = above floor' (spRanges sp)
-    in length keep `seq` sp { spRanges = keep, spFloor = Just floor' }
+  Just largest | largest > 0 ->
+    let keep = above (min seen (largest - 1)) (spRanges sp)
+    in length keep `seq` sp { spRanges = keep }
   _ -> sp
   where
     above f rs = case rs of

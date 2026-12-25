@@ -1595,8 +1595,9 @@ without a dependency cycle. Instead:
       the oldest range, every packet at or below it is treated as a
       duplicate (RFC 9000 §12.3: a duplicate is discarded, MUST);
     - once the peer acknowledges a packet of ours with an ACK in it, what
-      that ACK named, and everything below, is forgotten the same way
-      (RFC 9000 §13.2.4; "ACK ranges the peer has seen", at the end);
+      that ACK named, and everything below, is no longer acknowledged
+      (RFC 9000 §13.2.4; "ACK ranges the peer has seen", at the end). It
+      is still remembered as seen (step 5, part 5d-i);
     - a duplicate packet is discarded before its frames are looked at
       (review G, M1).
   - **Ack-eliciting** means any frame but ACK, PADDING and
@@ -11966,6 +11967,11 @@ the plan names.
 
 ## ACK ranges the peer has seen (2026-12-24)
 
+*Since part 5d-i of step 5, what is forgotten here is no longer
+acknowledged, but it raises no floor: a late packet is taken. What
+follows on the floor, the cost, ngtcp2 and path validation is as it was
+before that.*
+
 The full review of step 4 (L3) found that every lossy link brings our
 ACKs to the cap of 64 ranges in time, and keeps them there: a packet
 number lost is a gap for good, since what it carried is sent again under
@@ -11980,7 +11986,7 @@ were 64; the test allows 10.
 - **The largest received always stays,** though the peer may have seen it
   acknowledged: packet numbers are decoded from it, and each ACK should
   name it (Section 13.2.3).
-- **The cost: a late packet is discarded.** One never received, that
+- **The cost (until 5d-i): a late packet is discarded.** One never received, that
   arrives once we know the peer has our ACK of a later one, is taken for
   a duplicate. The RFC gives this way of doing it (Section 13.2.3's
   "minimum packet number") and its price, "a minimum of 1 RTT of
@@ -11999,7 +12005,7 @@ were 64; the test allows 10.
   the largest number in an ACK of ours that the peer has acknowledged.
   It now ends about a quarter of that differential's scenarios early, so
   3,000 are run where there were 2,000.
-- **To decide with path validation:** a client that probes a path slower
+- **To decide with path validation** (decided: 5d-i)**:** a client that probes a path slower
   than the one it goes on using, by more than about a round trip of the
   old one, has its PATH_CHALLENGE discarded here for as long as the old
   path is busy. RFC 9000 Section 12.3 warns of it: "Any minimum needs to
@@ -12634,3 +12640,47 @@ connection has ended; five mutants more. Recorded:
   connection's; the driver's buffers could spare the first. Were there
   more than one endpoint to a process, they would have to share the three
   keys, or a client's token could reach one that does not know it.
+
+### As built: part 5d-i (2026-12-24)
+
+Each space keeps two sets of ranges, as msquic does (question 2): those
+to acknowledge, trimmed once the peer has an ACK of ours, and all those
+seen, which only the cap of 64 bounds. A duplicate is a packet among those
+seen, or at or below the floor, and only the cap raises the floor. So a
+packet from a slower path is taken when it comes, acknowledged at once
+(it is out of order) and a duplicate after that.
+
+- **Both sets have the cap.** Those to acknowledge are nearly always few,
+  but late packets, each by itself, can make more ranges of them than
+  there are of those seen. What that cap drops is not acknowledged and
+  raises nothing.
+- **The cost:** on a lossy link the seen set fills to its 64 ranges and
+  stays there, as the one set did before the L3 fix: about 5 KiB for each
+  space. A packet above them all, the usual one, is found new at the first,
+  though both sets are still walked to count them at each packet. Only a
+  packet that adds a range needs that, so step 6 may spare the rest if a
+  timing shows it.
+  The ACKs stay as small as they were: the lossy transfer's test still
+  allows 10 ranges.
+- **How late a packet may be:** 64 gaps. At 5% loss that is about 1,300
+  packets behind the newest. The length of the peer's packet numbers may
+  allow less: one of a single octet is decoded right only within about 128
+  of the largest received, and otherwise fails to open.
+- **A packet may go unacknowledged** if it comes late and, before we send
+  an ACK, the peer acknowledges an older ACK of ours that passed it. Then
+  its frames are sent again. The RFC's way of trimming has this price
+  (Section 13.2.4), and it was so before.
+- **Against ngtcp2** the known difference is gone, with the bookkeeping it
+  needed: both take the packet, whether or not the peer has acknowledged
+  our ACK of later ones. The key update differential is back to 2,000
+  scenarios, and a survey found only the older known differences.
+- `scripts/harness-trace` shows no difference from before.
+
+Fable reviewed the build (`~/src/quic-survey/fable-step5d1-build-review.md`):
+nothing high or medium, six low. Taken: two mutants (the top of a range
+seen, the floor kept when nothing is dropped), a fixed test for the
+second, and corrections here. Recorded: were the unacknowledged late packet
+above to matter for paths, the lowest number taken since our last ACK
+would bound the trimming.
+
+18 mutants new or changed and one of the ngtcp2 comparison, all caught.

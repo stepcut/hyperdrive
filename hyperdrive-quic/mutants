@@ -417,8 +417,8 @@ why: everything up to the floor is a duplicate, the floor included
 + | maybe False (pn <) (spFloor sp) = Duplicate
 
 why: a range's lowest packet number was received
-- any (\(lo, hi) -> lo <= pn && pn <= hi) (spRanges sp) = Duplicate
-+ any (\(lo, hi) -> lo < pn && pn <= hi) (spRanges sp) = Duplicate
+- (lo, hi) : rest -> pn <= hi && (pn >= lo || seenIn rest)
++ (lo, hi) : rest -> pn <= hi && (pn > lo || seenIn rest)
 
 why: a packet of only ACKs is not acknowledged (RFC 9000 Section 13.2.1)
 - , spUnacked = spUnacked sp + (if eliciting then 1 else 0)
@@ -440,13 +440,13 @@ why: the next packet number is in order; one more is a gap
 - Just l -> pn < l || pn > l + 1
 + Just l -> pn < l || pn > l + 2
 
-why: 64 ranges are kept, not 63
-- | length rs <= maxAckRanges = (rs, spFloor sp)
-+ | length rs < maxAckRanges = (rs, spFloor sp)
+why: when one is dropped 64 ranges are kept, not 63
+- let (keep, rest) = splitAt maxAckRanges rs in
++ let (keep, rest) = splitAt (maxAckRanges - 1) rs in
 
 why: a dropped range's top was received, so the floor is there
-- in length keep `seq` (keep, Just $! maximum (maybe 0 id (spFloor sp) : map snd dropped))
-+ in length keep `seq` (keep, Just $! maximum (maybe 0 id (spFloor sp) : map fst dropped))
+- (_, top) : _ -> Just top
++ (top, _) : _ -> Just top
 
 why: a packet joining two ranges merges them
 - merge ((l1, h1) : (l2, h2) : more) | l1 == h2 + 1 = (l2, h1) : more
@@ -1302,9 +1302,9 @@ why: the oldest unacknowledged arrival is forced, not a thunk over the previous 
 - , spFirstUnackedAt = if eliciting then Just $! maybe now id (spFirstUnackedAt sp) else spFirstUnackedAt sp
 + , spFirstUnackedAt = if eliciting then Just (maybe now id (spFirstUnackedAt sp)) else spFirstUnackedAt sp
 
-why: the floor is forced, not a thunk holding the dropped ranges (L-9)
-- in length keep `seq` (keep, Just $! maximum (maybe 0 id (spFloor sp) : map snd dropped))
-+ in length keep `seq` (keep, Just (maximum (maybe 0 id (spFloor sp) : map snd dropped)))
+why: the kept ranges are forced, not a selector holding the dropped ones (L-9)
+- in length keep `seq` (keep, rest)
++ in (keep, rest)
 
 # Q13 transport parameters in the core defaults
 
@@ -4031,28 +4031,60 @@ why: once the peer has an ACK of ours, what it named is forgotten (RFC 9000 Sect
 + , (maybe id (const id) ackSeen sp)
 
 why: the largest received is always kept: packet numbers are decoded from it
-- let floor' = min seen (largest - 1), maybe
-+ let floor' = seen, maybe
+- let keep = above (min seen (largest - 1)) (spRanges sp)
++ let keep = above seen (spRanges sp)
 
 why: only the largest itself is kept, not the one under it
-- let floor' = min seen (largest - 1), maybe
-+ let floor' = min seen (largest - 2), maybe
+- let keep = above (min seen (largest - 1)) (spRanges sp)
++ let keep = above (min seen (largest - 2)) (spRanges sp)
 
 why: packet 0 alone is the largest: nothing is under it
-- | largest > 0, let floor'
-+ | let floor'
-
-why: an older ACK, acknowledged later, does not lower the floor
-- maybe True (floor' >) (spFloor sp) ->
-+ True ->
+- Just largest | largest > 0 ->
++ Just largest ->
 
 why: a packet of ours without an ACK tells the peer nothing
 - (SentPacket pn now eliciting gen carried size eliciting False acking)
 + (SentPacket pn now eliciting gen carried size eliciting False (largestReceived sp))
 
-why: what is forgotten is below the floor, so that it is a duplicate if it comes again
-- in length keep `seq` sp { spRanges = keep, spFloor = Just floor' }
-+ in length keep `seq` sp { spRanges = keep }
+why: a packet never received, below what is forgotten, is still taken (step 5, part 5d-i)
+- in length keep `seq` sp { spRanges = keep }
++ in length keep `seq` sp { spRanges = keep, spFloor = max (spFloor sp) (Just (min seen (largest - 1))) }
+
+why: what is forgotten is still a duplicate if it comes again (5d-i)
+- | seenIn (spSeen sp) = Duplicate
++ | seenIn (spRanges sp) = Duplicate
+
+why: and stays one: the seen are not trimmed with the others (5d-i)
+- in length keep `seq` sp { spRanges = keep }
++ in length keep `seq` sp { spRanges = keep, spSeen = keep }
+
+why: at 64 ranges seen the lowest is dropped (5d-i)
+- | length rs <= maxAckRanges = (rs, [])
++ | length rs <= maxBound = (rs, [])
+
+why: the floor rises when a range seen is dropped (5d-i)
+- (_, top) : _ -> Just top
++ (_, _) : _ -> spFloor sp
+
+why: the ranges to acknowledge have the cap too: late packets can make more of them than there are seen (5d-i)
+- { spRanges = fst (cap (insertRange pn (spRanges sp)))
++ { spRanges = insertRange pn (spRanges sp)
+
+why: what is acknowledged is not all that was seen (5d-i)
+- { spRanges = fst (cap (insertRange pn (spRanges sp)))
++ { spRanges = seen'
+
+why: a range's highest packet number was received, the largest of all among them (Fable's review of 5d-i)
+- (lo, hi) : rest -> pn <= hi && (pn >= lo || seenIn rest)
++ (lo, hi) : rest -> pn < hi && (pn >= lo || seenIn rest)
+
+why: the floor stays when a packet drops no range (Fable's review of 5d-i)
+- [] -> spFloor sp
++ [] -> Nothing
+
+why: a packet between two ranges seen is looked for below the first (5d-i)
+- (lo, hi) : rest -> pn <= hi && (pn >= lo || seenIn rest)
++ (lo, hi) : rest -> pn <= hi && pn >= lo
 
 why: a range the floor falls inside keeps what is above it
 - | hi > f -> let lo' = f + 1 in lo' `seq` [(lo', hi)]
@@ -4067,8 +4099,8 @@ why: a range just above the floor is kept
 + | hi > f + 1 -> let lo' = f + 1 in lo' `seq` [(lo', hi)]
 
 why: the ranges are forced, not a thunk holding the old ones
-- in length keep `seq` sp { spRanges = keep, spFloor = Just floor' }
-+ in sp { spRanges = keep, spFloor = Just floor' }
+- in length keep `seq` sp { spRanges = keep }
++ in sp { spRanges = keep }
 
 why: an ACK declared lost, then acknowledged, was seen
 - max m (sentAckLargest p)) Nothing acked) late
