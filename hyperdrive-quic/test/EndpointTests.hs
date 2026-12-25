@@ -1,0 +1,935 @@
+{-# LANGUAGE OverloadedStrings #-}
+-- | The endpoint (docs/quic-design.md, "Step 5: the endpoint", part
+-- 5b): against a model with random datagrams and events, and each check
+-- and number by itself. The model never parses: it is told what each
+-- datagram is, and keeps plain lists.
+module EndpointTests (endpointTests) where
+
+import Data.Bits (shiftL, shiftR, (.|.))
+import qualified Data.ByteString as B
+import qualified Data.ByteString.Char8 as BC
+import qualified Data.ByteString.Internal as BI
+import Data.ByteString (ByteString)
+import Data.List (mapAccumL, nub)
+import Data.Maybe (isJust)
+import Data.Word (Word16, Word64, Word8)
+import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
+import Foreign.Ptr (minusPtr)
+import Hyperdrive.QUIC.Connection.Types
+import Hyperdrive.QUIC.Endpoint
+import Hyperdrive.QUIC.Error
+import Hyperdrive.QUIC.Time
+import Hyperdrive.QUIC.Varint (encodeVarint)
+import Test.QuickCheck hiding (Result)
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.QuickCheck (QuickCheckTests(..), testProperty)
+import Test.Tasty (adjustOption)
+import Thunks (thunkPaths)
+
+endpointTests :: TestTree
+endpointTests = testGroup "Endpoint (step 5, part 5b)"
+  [ adjustOption (\(QuickCheckTests n) -> QuickCheckTests (max 2000 n)) $
+      testProperty "random datagrams and events: as the model, and nothing left at the end" againstModel
+  , testGroup "a datagram"
+    [ testProperty "the default port rule" (once portRule)
+    , testProperty "a port that is dropped is dropped before its connection is looked for" (once portFirst)
+    , testProperty "a throttled port is no matter to a connection" (once throttledRoute)
+    , testProperty "a short header to an ID of ours is routed at any size, never answered with a reset" (once liveNeverReset)
+    , testProperty "a stateless reset's size, for every trigger" (once resetSizes)
+    , testProperty "a client's reset is found under any header, and never answered" (once resetForms)
+    , testProperty "one too short for a reset, or from an address with no token, is not hashed" (once notHashed)
+    , testProperty "Version Negotiation echoes IDs of 255 octets, from 1200 octets, never in answer to one" (once versions)
+    , testProperty "a client's first ID has 8 octets or more, with a token too" (once shortIds)
+    , testProperty "its original ID routes Initials only, from its address only" (once originalId)
+    , testProperty "after a Retry the first flight's route is the Retry's ID; a late first Initial is a new one, by the limits" (once afterRetry)
+    ]
+  , testGroup "admission"
+    [ testProperty "the policy, by a table" (once policy)
+    , testProperty "the default limits, reached one by one" (once defaultLimits)
+    , testProperty "an IPv4 address mapped into IPv6 is the IPv4 one; a /64 is one address" (once prefixes)
+    , testProperty "shutdown refuses, and connections go on" (once shutdown)
+    ]
+  , testGroup "buckets"
+    [ testProperty "a flood of resets leaves Retry its own" (once apart)
+    , testProperty "the default rates" (once defaultRates)
+    , testProperty "after n tokens, the next comes when the rate gives it, not a nanosecond before" refill
+    , testProperty "the greatest gap, a clock that goes back, and a rate of 0" (once bucketEdges)
+    ]
+  , testGroup "what is kept"
+    [ testProperty "what a connection keeps of its first datagram is copied" (once copied)
+    , testProperty "no thunk after connections came and went" (once noThunks)
+    , testProperty "nor when nobody looked inside the outputs" (once noThunksUnforced)
+    , testProperty "two connections with one reset token: the last has it, and closing the first leaves it" (once sharedToken)
+    ]
+  ]
+
+------------------------------------------------------------------------
+-- Datagrams
+
+-- | What a datagram is, for 'build' and for the model.
+data Shape
+  = Init ByteString TokenKind Int          -- ^ destination ID, token, size
+  | LongTo Word8 ByteString                -- ^ a long header's first octet, destination ID
+  | ShortTo ByteString Int                 -- ^ destination ID, size
+  | Reset ByteString Int                   -- ^ a client's, with this token
+  | OtherVersionTo ByteString Int
+  | Versions
+  | NoFixedBit Int
+  | Cut                                    -- ^ an Initial that ends in its header
+  | Empty
+  | EndingIn ByteString Shape              -- ^ its last 16 octets replaced: for a long header only
+  deriving Show
+
+data TokenKind = Absent | Good ByteString | Bad | Foreign
+  deriving (Eq, Show)
+
+tokenOctets :: TokenKind -> ByteString
+tokenOctets k = case k of
+  Absent -> ""
+  Good odcid -> "good" <> odcid
+  Bad -> "bad"
+  Foreign -> "foreign"
+
+clientScid :: ByteString
+clientScid = "client"
+
+build :: Shape -> ByteString
+build shape = case shape of
+  Init dcid k size -> long 0xc0 1 dcid (encodeVarint (fromIntegral (B.length t)) <> t) size
+    where t = tokenOctets k
+  LongTo b dcid -> long b 1 dcid "" 1200
+  ShortTo dcid size -> fill size (B.cons 0x41 dcid)
+  Reset t size -> fill (size - 16) "\x5a" <> t
+  OtherVersionTo dcid size -> fill size (invariant 0xc0 0x0a0a0a0a dcid)
+  Versions -> fill 1200 (invariant 0xc0 0 "original")
+  NoFixedBit size -> fill size "\x01"
+  Cut -> B.take 22 (build (Init "original" Absent 1200))
+  Empty -> ""
+  EndingIn t s -> let bs = build s in B.dropEnd 16 bs <> t
+  where
+    fill n bs = B.take n (bs <> B.replicate n 0x33)
+    long b version dcid extra size =
+      let h = invariant b version dcid <> extra
+          len = size - B.length h - 2
+      in fill size (h <> B.pack [0x40 .|. fromIntegral (len `shiftR` 8), fromIntegral len])
+
+invariant :: Word8 -> Word64 -> ByteString -> ByteString
+invariant b version dcid = B.concat
+  [ B.singleton b, B.drop 4 (octets8 version)
+  , B.singleton (fromIntegral (B.length dcid)), dcid
+  , B.singleton (fromIntegral (B.length clientScid)), clientScid ]
+
+octets8 :: Word64 -> ByteString
+octets8 n = B.pack [ fromIntegral (n `shiftR` s) | s <- [56, 48 .. 0] ]
+
+------------------------------------------------------------------------
+-- The shell
+
+-- | The number of IDs made, and how the next question for IDs is
+-- answered.
+data Shell = Shell { made :: Word64, quirk :: Quirk }
+
+data Quirk = Straight | Collides | WrongLength | OneMore
+  deriving (Eq, Show, Enum, Bounded)
+
+ourId :: Word64 -> (ConnectionId, ResetToken)
+ourId n = (ConnectionId (octets8 (0xe7 `shiftL` 56 .|. n)), ResetToken (octets8 0 <> octets8 n))
+
+hashOf :: ByteString -> TokenHash
+hashOf t = TokenHash (B.reverse t)
+
+entropyOf :: Word64 -> ByteString
+entropyOf n = "entropy" <> octets8 n
+
+data Question = Hashed | Opened | Prepared | Made
+  deriving (Eq, Show)
+
+-- | The answer to a question, if the output is one. A quirk bends one
+-- answer and is gone.
+respond :: Endpoint -> Shell -> EOutput -> Maybe (Question, Shell, EInput)
+respond e sh out = case out of
+  EHashToken path bs -> Just (Hashed, sh, ETokenHashed path bs (hashOf (B.takeEnd 16 bs)))
+  EOpenToken inc -> Just (Opened, sh, ETokenOpened inc (check (inToken inc)))
+  EPrepare a -> Just (Prepared, sh', EPrepared a (Fresh i True (entropyOf (made sh'))))
+    where (sh', i) = one (ids' (1 :: Int))
+  EMakeIds w -> Just (Made, sh', EIdsMade w ids)
+    where (sh', ids) = ids' (idsMissing w)
+  _ -> Nothing
+  where
+    check t | Just odcid <- B.stripPrefix "good" t = RetryTokenValid (ConnectionId odcid)
+            | t == "bad" = RetryTokenInvalid
+            | otherwise = NoToken
+    one (s, is) = (s, firstOf is)
+    new n = [ ourId (made sh + k) | k <- [1 .. fromIntegral n] ]
+    ids' n = case quirk sh of
+      Collides | countIds (endpointCounts e) > 0 -> bent (taken : new (n - 1)) (n - 1)
+      WrongLength -> bent ((ConnectionId "\xe7short", ResetToken "") : new (n - 1)) (n - 1)
+      OneMore -> bent (new (n + 1)) (n + 1)
+      _ -> bent (new n) n
+      where bent xs k = (Shell (made sh + fromIntegral k) Straight, xs)
+    -- an ID that routes now: found by asking the endpoint
+    taken = firstOf [ i | k <- [made sh, made sh - 1 .. 1], let i@(ConnectionId c, _) = ourId k
+                     , [ERoute _ _ _] <- [snd (endpointStep (Time 0) (EDatagram (from 50000) (build (ShortTo c 100))) e)] ]
+
+-- | One input with every question it leads to answered: what was asked,
+-- and the outputs at the end.
+settle :: Time -> EInput -> (Endpoint, Shell) -> ((Endpoint, Shell), ([Question], [EOutput]))
+settle now = go (0 :: Int)
+  where
+    go n input (e, sh)
+      | n > 10 = error "questions without end"
+      | otherwise =
+          let (e', outs) = endpointStep now input e
+          in case outs of
+               [o] | Just (q, sh', a) <- respond e' sh o ->
+                 let (st, (qs, r)) = go (n + 1) a (e', sh') in (st, (q : qs, r))
+               _ -> ((e', sh), ([], outs))
+
+------------------------------------------------------------------------
+-- The model
+
+data MConn = MConn
+  { mHandle :: Int, mAddr :: Address, mFirst :: ByteString
+  , mIds :: [ByteString], mHandshake :: Maybe Bool
+  , mGiven :: [(Address, ByteString)]   -- ^ its client's tokens, also those another has given since
+  }
+  deriving Show
+
+data Model = Model
+  { mNext   :: Int
+  , mConns  :: [MConn]
+  , mTokens :: [((Address, ByteString), Int)]
+  , mReplies, mRefusals, mThrottled :: (Rational, Rational)   -- ^ what is in it, and since when, in seconds
+  , mShut   :: Bool }
+
+testSettings :: EndpointSettings
+testSettings = defaultEndpointSettings
+  { esAdmission = AdmissionSettings
+      { maxConnections = 7, retryAbove = 4, retryAbovePerPrefix = 2
+      , validatedAbovePerPrefix = 2, dropAbove = 6, alwaysRetry = False }
+  , esReplies = BucketSettings 4 5
+  , esRefusals = BucketSettings 3 2
+  , esThrottled = BucketSettings 2 1 }
+
+newModel :: Model
+newModel = Model 0 [] [] (4, 0) (3, 0) (2, 0) False
+
+seconds :: Time -> Rational
+seconds (Time t) = fromIntegral t / 1000000000
+
+-- | A token from a bucket of a size and a rate.
+draw :: Rational -> Rational -> Time -> (Rational, Rational) -> Maybe (Rational, Rational)
+draw size rate now (held, at)
+  | level >= 1 = Just (level - 1, seconds now)
+  | otherwise = Nothing
+  where level = min size (held + rate * (seconds now - at))
+
+-- | A datagram's fate, by what it is. The number is of the IDs made
+-- when it came.
+fate :: Time -> Address -> Shape -> Shell -> Model -> (Model, ([Question], [EOutput]))
+fate now addr shape sh m
+  | addrPort addr < 1024 = (m, ([], [EDropped PortRule]))
+  | Just c <- route = (m, ([], [ERoute (ConnHandle c) path bs]))
+  | hashes, Just c <- lookup (addr, B.takeEnd 16 bs) (mTokens m) = (m, ([Hashed], [EResetDetected (ConnHandle c)]))
+  | addrPort addr == 5353 = case draw 2 1 now (mThrottled m) of
+      Nothing -> (m, (asked, [EDropped ThrottledPort]))
+      Just b -> rest m { mThrottled = b } shape
+  | otherwise = rest m shape
+  where
+    path = PathInfo server addr
+    bs = build shape
+    hashes = B.length bs >= 21 && addr `elem` map (fst . fst) (mTokens m)
+    asked = [ Hashed | hashes ]
+    route = routed shape
+    routed s = case s of
+      ShortTo d _ -> byId d
+      LongTo _ d -> byId d
+      Init d _ _ | Just c <- byId d -> Just c
+                 | otherwise -> pick [ mHandle c | c <- mConns m, mAddr c == addr, mFirst c == d ]
+      EndingIn _ s' -> routed s'
+      _ -> Nothing
+    byId d = pick [ mHandle c | c <- mConns m, d `elem` mIds c ]
+    pick xs = case xs of { x : _ -> Just x; [] -> Nothing }
+    rest m1 s = case s of
+      Empty -> gone NotQuic
+      NoFixedBit _ -> gone NotQuic
+      Cut -> gone NotQuic
+      Versions -> gone StrayVersionNegotiation
+      EndingIn _ s' -> rest m1 s'
+      ShortTo d size -> resetFor size d
+      Reset _ size -> resetFor size (B.take 8 (B.drop 1 bs))
+      OtherVersionTo d size
+        | size < 1200 -> gone ShortUnknownVersion
+        | otherwise -> answered (ReplyVersions d clientScid)
+      LongTo _ _ -> gone NoConnection
+      Init d k size
+        | size < 1200 -> gone ShortInitial
+        | B.length d < 8 -> gone ShortConnectionId
+        | inProgress >= 6 -> gone HandshakesFull
+        | mShut m1 || length (mConns m1) >= 7 -> refused [] (ReplyRefuse bs connectionRefused)
+        | otherwise -> case k of
+            Good o | ofPrefix True >= 2 -> refused [Opened] (ReplyRefuse bs connectionRefused)
+                   | otherwise -> start [Opened] d (Just o)
+            Bad -> refused [Opened] (ReplyRefuse bs invalidToken)
+            _ | inProgress >= 4 || ofPrefix False >= 2 ->
+                  also [ Opened | k == Foreign ] (answered (ReplyRetry (ConnectionId d) (ConnectionId clientScid)))
+              | otherwise -> start [ Opened | k == Foreign ] d Nothing
+      where
+        gone cause = (m1, (asked, [EDropped cause]))
+        also qs (m', (q, o)) = (m', (q ++ qs, o))
+        answered r = case draw 4 5 now (mReplies m1) of
+          Nothing -> gone BucketEmpty
+          Just b -> (m1 { mReplies = b }, (asked, [ESend path r]))
+        refused qs r = also qs $ case draw 3 2 now (mRefusals m1) of
+          Nothing -> gone BucketEmpty
+          Just b -> (m1 { mRefusals = b }, (asked, [ESend path r]))
+        resetFor size d
+          | size < 22 = gone NoConnection
+          | otherwise = refused [] (ReplyReset (ConnectionId d) (if size <= 43 then size - 1 else 42))
+        inProgress = length [ () | c <- mConns m1, isJust (mHandshake c) ]
+        ofPrefix v = length [ () | c <- mConns m1, mHandshake c == Just v, samePrefix (mAddr c) addr ]
+        start qs d o =
+          let twice = quirk sh `elem` [WrongLength, Collides] && (quirk sh == WrongLength || not (null (mConns m1) || null (concatMap mIds (mConns m1))))
+              n = made sh + 1
+              h = mNext m1
+              conn = MConn h addr d [cidOf n] (Just (isJust o)) []
+          in ( m1 { mNext = h + 1, mConns = conn : mConns m1 }
+             , ( asked ++ qs ++ [ Prepared | twice ] ++ [Prepared]
+               , [ EAccepted (ConnHandle h) NewConn
+                     { ncPath = path, ncOurId = ourId n
+                     , ncOriginalDcid = ConnectionId (maybe d id o)
+                     , ncRetryScid = ConnectionId d <$ o
+                     , ncClientScid = ConnectionId clientScid
+                     , ncValidated = isJust o, ncSpin = True
+                     , ncEntropy = entropyOf (madeAfter n) } bs ] ) )
+        madeAfter n = if quirk sh == OneMore then n + 1 else n
+
+cidOf :: Word64 -> ByteString
+cidOf n = let (ConnectionId c, _) = ourId n in c
+
+samePrefix :: Address -> Address -> Bool
+samePrefix a b = key a == key b
+  where
+    key x = case addrIP x of
+      IPv4 v -> Left (fromIntegral v :: Word64)
+      IPv6 0 lo | lo >= 0xffff00000000, lo <= 0xffffffffffff -> Left (lo - 0xffff00000000)
+      IPv6 hi _ -> Right hi
+
+------------------------------------------------------------------------
+-- Random scenarios
+
+data Op
+  = Arrive Int Aim Quirk
+  | Wait Int                               -- ^ tenths of a second
+  | Completed Int
+  | Close Int
+  | Want Int Int Quirk
+  | Retire Int Int Int                     -- ^ by one connection, an ID of another's
+  | Token Int Int Int Bool                 -- ^ connection, address, token
+  | Shut
+  | Oversized Int
+  deriving Show
+
+-- | A datagram, with connections by number: those there are, taken in
+-- turn.
+data Aim = Plain Shape | AtId Int Int Bool Int | AtOldId Word64 Int | AtFirst Int TokenKind
+  deriving Show
+
+addresses :: [Address]
+addresses =
+  [ Address (IPv4 0x0a000001) 50000
+  , Address (IPv4 0x0a000001) 50001
+  , Address (IPv6 0 0xffff0a000001) 50000
+  , Address (IPv6 0x20010db800000001 1) 50000
+  , Address (IPv6 0x20010db800000001 2) 50000
+  , Address (IPv6 0x20010db800000002 1) 5353
+  , Address (IPv4 0x0a000002) 5353
+  , Address (IPv4 0x0a000003) 443 ]
+
+server :: Address
+server = Address (IPv4 0x7f000001) 4433
+
+clientTokens :: [ByteString]
+clientTokens = [tokenA, tokenB, BC.replicate 16 'c']
+
+tokenA, tokenB :: ByteString
+tokenA = BC.replicate 16 'a'
+tokenB = BC.replicate 16 'b'
+
+firstOf :: [a] -> a
+firstOf xs = case xs of { x : _ -> x; [] -> error "firstOf: none" }
+
+instance Arbitrary Op where
+  arbitrary = frequency
+    [ (20, Arrive <$> choose (0, length addresses - 1) <*> aim <*> aQuirk)
+    , (3, Wait <$> frequency [(4, choose (1, 6)), (1, choose (7, 50))])
+    , (3, Completed <$> small)
+    , (2, Close <$> small)
+    , (3, Want <$> small <*> choose (0, 4) <*> aQuirk)
+    , (3, Retire <$> small <*> small <*> small)
+    , (4, Token <$> small <*> choose (0, length addresses - 1) <*> choose (0, 2) <*> frequency [(3, pure True), (1, pure False)])
+    , (1, Oversized <$> choose (0, length addresses - 1)) ]
+    where
+      small = choose (0, 8)
+      aQuirk = frequency [(6, pure Straight), (1, elements [minBound ..])]
+      aim = frequency
+        [ (10, Plain <$> initial)
+        , (4, AtId <$> small <*> small <*> arbitrary <*> shortSize)
+        , (2, AtOldId <$> choose (1, 12) <*> shortSize)
+        , (2, AtFirst <$> small <*> kind)
+        , (8, Plain <$> other) ]
+      kind = frequency [(5, pure Absent), (3, Good <$> elements ["original", "another-one"]), (1, pure Bad), (1, pure Foreign)]
+      initial = Init <$> firstId <*> kind <*> frequency [(8, pure 1200), (1, pure 1199), (1, pure 1400)]
+      firstId = frequency [(9, (\n -> "client-" <> BC.pack (show n)) <$> choose (1 :: Int, 9)), (1, elements ["seven-7", "", "twenty-octets-of-one"])]
+      shortSize = elements [9, 21, 22, 28, 29, 43, 44, 45, 1200]
+      token = elements clientTokens
+      long = oneof
+        [ LongTo <$> elements [0xd0, 0xe0, 0xf0] <*> firstId
+        , OtherVersionTo <$> elements ["", "client-1", B.replicate 255 7] <*> elements [600, 1199, 1200]
+        , initial, pure Versions ]
+      other = oneof
+        [ Reset <$> token <*> elements [21, 22, 40, 100]
+        , EndingIn <$> token <*> long
+        , long
+        , ShortTo "nobody's" <$> shortSize
+        , NoFixedBit <$> elements [1, 21, 60]
+        , pure Cut
+        , pure Empty ]
+  shrink op = case op of
+    Arrive a i q | q /= Straight -> [Arrive a i Straight]
+    Want i n q | q /= Straight -> [Want i n Straight]
+    _ -> []
+
+newtype Scenario = Scenario [Op]
+  deriving Show
+
+instance Arbitrary Scenario where
+  arbitrary = do
+    n <- choose (1, 120)
+    ops <- vectorOf n arbitrary
+    -- a shutdown in one of four, somewhere in its second half
+    shut <- choose (0, 3 :: Int)
+    at <- choose (n `div` 2, n)
+    pure (Scenario (if shut == 0 then take at ops ++ [Shut] ++ drop at ops else ops))
+  shrink (Scenario ops) = Scenario <$> shrinkList shrink ops
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-14.1
+-- # A server MUST discard an Initial packet that is carried in a UDP
+-- # datagram with a payload that is smaller than the smallest allowed
+-- # maximum datagram size of 1200 bytes.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
+-- # Servers MUST drop incoming packets under all other circumstances.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8.1.3
+-- # When a server receives an Initial packet with an address validation
+-- # token, it MUST attempt to validate the token, unless it has already
+-- # completed address validation.
+againstModel :: Scenario -> Property
+againstModel (Scenario ops) =
+  tabulate "outcome" (concatMap names results) $
+  conjoin (zipWith same [0 :: Int ..] results) .&&. left === EndpointCounts 0 0 0 0 0 0 0
+  where
+    start = (Time 0, (newEndpoint testSettings (Time 0), Shell 0 Straight), newModel)
+    ((end, st, model), results) = mapAccumL run start ops
+    same i (op, got, want, counts, counts') =
+      counterexample ("step " ++ show i ++ ": " ++ show op) (got === want .&&. counts === counts')
+    left = endpointCounts (fst (foldl' (\s c -> fst (settle end (EConnClosed (ConnHandle (mHandle c))) s)) st (mConns model)))
+    names (_, (_, outs), _, _, _) = map (firstOf . words . show) outs ++ [ show c | EDropped c <- outs ]
+
+type Result = (Op, ([Question], [EOutput]), ([Question], [EOutput]), EndpointCounts, EndpointCounts)
+
+run :: (Time, (Endpoint, Shell), Model) -> Op -> ((Time, (Endpoint, Shell), Model), Result)
+run (now@(Time t), st@(e, sh), m) op = case op of
+  Arrive a i q ->
+    let addr = addresses !! a
+        shape = aimed i
+        sh' = sh { quirk = q }
+        (m', want) = fate now addr shape sh' m
+    in step now (e, sh') (EDatagram (PathInfo server addr) (build shape)) m' want
+  Wait n -> let now' = Time (t + fromIntegral n * 100000000)
+            in ((now', st, m), (op, ([], []), ([], []), endpointCounts e, counted m))
+  Completed i -> event (at i) EHandshakeCompleted (\c -> change c { mHandshake = Nothing })
+  Close i -> event (at i) EConnClosed
+    (\c -> m { mConns = [ x | x <- mConns m, mHandle x /= mHandle c ]
+             , mTokens = [ x | x <- mTokens m, snd x /= mHandle c ] })
+  Want i n q ->
+    let ids = [ made sh + k | k <- [1 .. fromIntegral n] ]
+        sh' = sh { quirk = q }
+        h = maybe 999 mHandle (at i)
+        want = case at i of
+          Nothing -> ([], [])
+          -- a bent answer has one good ID fewer, unless none was asked for
+          Just _ -> ( if q == WrongLength || (q == Collides && any (not . null . mIds) (mConns m))
+                        then (if n == 0 then [Made] else [Made, Made]) else [Made]
+                    , [EGiveIds (ConnHandle h) (map ourId ids)] )
+    in if n == 0 && q /= Straight
+         then run (now, st, m) (Want i n Straight)
+         else step now (e, sh') (EWantIds (ConnHandle h) n)
+                (maybe m (\c -> change c { mIds = mIds c ++ map cidOf ids }) (at i)) want
+  Retire i j k ->
+    let theirs = maybe [] mIds (at j)
+        cid = if null theirs then cidOf 999 else theirs !! (k `mod` length theirs)
+    in event (at i) (\h -> ERetireId h (ConnectionId cid)) (\c -> change c { mIds = filter (/= cid) (mIds c) })
+  Token i a k True ->
+    let key = (addresses !! a, clientTokens !! k)
+    in event (at i) (\h -> EPeerToken h (fst key) (hashOf (snd key)) True)
+         (\c -> (change c { mGiven = key : filter (/= key) (mGiven c) })
+                  { mTokens = (key, mHandle c) : filter ((/= key) . fst) (mTokens m) })
+  Token i a k False ->
+    let key = (addresses !! a, clientTokens !! k)
+    in event (at i) (\h -> EPeerToken h (fst key) (hashOf (snd key)) False)
+         (\c -> (change c { mGiven = filter (/= key) (mGiven c) })
+                  { mTokens = filter (/= (key, mHandle c)) (mTokens m) })
+  Shut -> step now st EShutdown m { mShut = True } ([], [])
+  Oversized a -> step now st (ETruncated (PathInfo server (addresses !! a))) m ([], [EDropped TruncatedDatagram])
+  where
+    at i = case mConns m of { [] -> Nothing; cs -> Just (cs !! (i `mod` length cs)) }
+    change c = m { mConns = [ if mHandle x == mHandle c then c else x | x <- mConns m ] }
+    -- one for a connection that never was, when there are none
+    event c input f = step now st (input (ConnHandle (maybe 999 mHandle c))) (maybe m f c) ([], [])
+    step now' s input m' want =
+      let (s', got) = settle now' input s
+      in ((now', s', m'), (op, got, want, endpointCounts (fst s'), counted m'))
+    aimed i = case i of
+      Plain s -> s
+      AtId c k isShort size -> case at c of
+        Just x | not (null (mIds x)) ->
+          let d = mIds x !! (k `mod` length (mIds x))
+          in if isShort then ShortTo d size else if even k then LongTo 0xe0 d else Init d Absent 1200
+        _ -> ShortTo "nobody's" size
+      AtOldId n size -> ShortTo (cidOf n) size
+      AtFirst c k -> maybe (Init "client-1" k 1200) (\x -> Init (mFirst x) k 1200) (at c)
+
+counted :: Model -> EndpointCounts
+counted m = EndpointCounts
+  { countConnections = length (mConns m)
+  , countIds = length (concatMap mIds (mConns m))
+  , countFirst = length (mConns m)
+  , countTokens = length (nub (map (fst . fst) (mTokens m)))
+  , countHandshakes = length progressing
+  , countPrefixes = length (firsts progressing)
+  , countKept = sum [ length (mIds c) + length (mGiven c) | c <- mConns m ] }
+  where
+    progressing = [ mAddr c | c <- mConns m, isJust (mHandshake c) ]
+    firsts xs = case xs of { [] -> []; a : as -> a : firsts (filter (not . samePrefix a) as) }
+
+------------------------------------------------------------------------
+-- By hand
+
+from :: Word16 -> PathInfo
+from port = PathInfo server (Address (IPv4 0x0a000001) port)
+
+fromHost :: Word64 -> PathInfo
+fromHost n = PathInfo server (Address (IPv4 (fromIntegral n)) 50000)
+
+type World = (Endpoint, Shell)
+
+world :: EndpointSettings -> World
+world s = (newEndpoint s (Time 0), Shell 0 Straight)
+
+sendTo :: Time -> PathInfo -> Shape -> World -> (World, [EOutput])
+sendTo now path shape w = snd <$> settle now (EDatagram path (build shape)) w
+
+tell :: EInput -> World -> World
+tell input w = fst (settle (Time 0) input w)
+
+-- | The last of several inputs' outcome.
+outcome :: Time -> PathInfo -> Shape -> World -> [EOutput]
+outcome now path shape = snd . sendTo now path shape
+
+hello :: ByteString -> Shape
+hello d = Init d Absent 1200
+
+-- | One connection, from 'from' 50000 with the ID "original".
+connected :: World
+connected = fst (sendTo (Time 0) (from 50000) (hello "original") (world defaultEndpointSettings))
+
+connection :: ConnHandle
+connection = ConnHandle 0
+
+portRule :: Property
+portRule = [ (p, defaultPortRule p) | p <- [0 .. maxBound], defaultPortRule p /= PortAllow ]
+  === [ (p, PortDrop) | p <- [0 .. 1023] ] ++ [ (p, PortThrottle) | p <- [1900, 3702, 5353, 5355, 11211] ]
+
+portFirst :: Property
+portFirst = conjoin
+  [ outcome (Time 0) (from 443) (ShortTo (cidOf 1) 100) connected === [EDropped PortRule]
+  , outcome (Time 0) (from 443) (hello "client-1") connected === [EDropped PortRule] ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-21.5.6
+-- # Endpoints MAY
+-- # choose to avoid sending datagrams to these ports or not send
+-- # datagrams that match these patterns prior to validating the
+-- # destination address.
+throttledRoute :: Property
+throttledRoute = conjoin
+  [ counterexample "throttled when for no connection" $
+      (nobody, drop 10 (take 11 fates)) === (10, [[EDropped ThrottledPort]])
+  , outcome (Time 0) (from 5353) (ShortTo (cidOf 1) 100) empty === [ERoute connection (from 5353) (build (ShortTo (cidOf 1) 100))] ]
+  where
+    (empty, fates) = mapAccumL (\w _ -> sendTo (Time 0) (from 5353) (NoFixedBit 50) w) connected [1 :: Int .. 12]
+    nobody = length (takeWhile (== [EDropped NotQuic]) fates)
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2
+-- # If
+-- # the packet has a non-zero-length Destination Connection ID
+-- # corresponding to an existing connection, QUIC processes that packet
+-- # accordingly.
+liveNeverReset :: Property
+liveNeverReset = conjoin
+  [ counterexample (show size) $
+      outcome (Time 0) (from port) (ShortTo (cidOf 1) size) connected === [ERoute connection (from port) (build (ShortTo (cidOf 1) size))]
+  | size <- [9 .. 60], port <- [50000, 40000] ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3
+-- # An
+-- # endpoint that sends a Stateless Reset in response to a packet that is
+-- # 43 bytes or shorter SHOULD send a Stateless Reset that is one byte
+-- # shorter than the packet it responds to.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3
+-- # An endpoint MUST NOT send a Stateless Reset that is three times or
+-- # more larger than the packet it receives to avoid being used for
+-- # amplification.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.3
+-- # An endpoint MUST ensure that every Stateless Reset that it sends is
+-- # smaller than the packet that triggered it, unless it maintains state
+-- # sufficient to prevent looping.
+resetSizes :: Property
+resetSizes = conjoin
+  [ counterexample (show size) $ outcome (Time 0) (from 50000) (ShortTo "nobody's" size) connected ===
+      if size < 22 then [EDropped NoConnection]
+      else [ESend (from 50000) (ReplyReset (ConnectionId "nobody's") (if size < 43 then size - 1 else 42))]
+  | size <- [9 .. 100] ++ [1200, 1500] ]
+
+withToken :: World
+withToken = tell (EPeerToken connection (pathRemote (from 50000)) (hashOf tokenA) True) connected
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1
+-- # However, the comparison MUST be performed
+-- # when the first packet in an incoming datagram either cannot be
+-- # associated with a connection or cannot be decrypted.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3
+-- # However, endpoints MUST treat any packet ending in a
+-- # valid stateless reset token as a Stateless Reset, as other QUIC
+-- # versions might allow the use of a long header.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1
+-- # An endpoint MUST NOT check for any stateless reset tokens associated
+-- # with connection IDs it has not used or for connection IDs that have
+-- # been retired.
+resetForms :: Property
+resetForms = conjoin
+  [ conjoin [ counterexample (show s) (outcome (Time 0) (from 50000) s withToken === [EResetDetected connection])
+            | s <- shapes ]
+  , counterexample "from another port" $
+      outcome (Time 0) (from 50001) (Reset t 40) withToken =/= [EResetDetected connection]
+  , counterexample "another token" $
+      outcome (Time 0) (from 50000) (Reset tokenB 21) withToken === [EDropped NoConnection]
+  , counterexample "no longer in use" $
+      outcome (Time 0) (from 50000) (Reset t 21)
+        (tell (EPeerToken connection (pathRemote (from 50000)) (hashOf t) False) withToken) === [EDropped NoConnection] ]
+  where
+    t = tokenA
+    shapes = [ Reset t n | n <- [21 .. 50] ] ++ map (EndingIn t)
+      [ hello "client-1", LongTo 0xe0 "client-1", LongTo 0xd0 "client-1", OtherVersionTo "client-1" 1200
+      , OtherVersionTo "client-1" 100, Versions, NoFixedBit 40, Cut ]
+
+notHashed :: Property
+notHashed = conjoin
+  [ asks (from 50000) (NoFixedBit 20) === []
+  , asks (from 50000) (NoFixedBit 21) === [Hashed]
+  , asks (from 50001) (NoFixedBit 21) === []
+  , counterexample "a routed one" $ asks (from 50000) (ShortTo (cidOf 1) 100) === [] ]
+  where asks path s = fst (snd (settle (Time 0) (EDatagram path (build s)) withToken))
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-6.1
+-- # An endpoint MUST NOT send a Version Negotiation packet
+-- # in response to receiving a Version Negotiation packet.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
+-- # Servers MUST drop smaller packets that specify unsupported versions.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
+-- # If a server receives a packet that indicates an unsupported version
+-- # and if the packet is large enough to initiate a new connection for
+-- # any supported version, the server SHOULD send a Version Negotiation
+-- # packet as described in Section 6.1.
+versions :: Property
+versions = conjoin
+  [ outcome (Time 0) (from 50000) (OtherVersionTo big 1200) connected === [ESend (from 50000) (ReplyVersions big clientScid)]
+  , outcome (Time 0) (from 50000) (OtherVersionTo big 1199) connected === [EDropped ShortUnknownVersion]
+  , counterexample "even to an ID of ours" $
+      outcome (Time 0) (from 50000) (OtherVersionTo (cidOf 1) 1200) connected === [ESend (from 50000) (ReplyVersions (cidOf 1) clientScid)]
+  , outcome (Time 0) (from 50000) Versions connected === [EDropped StrayVersionNegotiation] ]
+  where big = B.pack [0 .. 254]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-7.2
+-- # This Destination Connection ID MUST be at least 8 bytes in
+-- # length.
+shortIds :: Property
+shortIds = conjoin
+  [ counterexample (show (d, k)) $ outcome (Time 0) (from 50000) (Init d k 1200) (world defaultEndpointSettings) === [EDropped ShortConnectionId]
+  | n <- [0 .. 7], let d = B.replicate n 7, k <- [Absent, Good "original", Bad] ]
+  .&&. isAccept (outcome (Time 0) (from 50000) (hello (B.replicate 8 7)) (world defaultEndpointSettings))
+
+isAccept :: [EOutput] -> Bool
+isAccept outs = case outs of { [EAccepted {}] -> True; _ -> False }
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
+-- # Clients are not able to send Handshake packets prior to
+-- # receiving a server response, so servers SHOULD ignore any such
+-- # packets.
+originalId :: Property
+originalId = conjoin
+  [ outcome (Time 0) (from 50000) (hello "original") connected === [ERoute connection (from 50000) (build (hello "original"))]
+  , counterexample "0-RTT" $ outcome (Time 0) (from 50000) (LongTo 0xd0 "original") connected === [EDropped NoConnection]
+  , counterexample "Handshake" $ outcome (Time 0) (from 50000) (LongTo 0xe0 "original") connected === [EDropped NoConnection]
+  , counterexample "1-RTT" $ outcome (Time 0) (from 50000) (ShortTo "original" 21) connected === [EDropped NoConnection]
+  , counterexample "another port" $ property (isAccept (outcome (Time 0) (from 50001) (hello "original") connected))
+  , counterexample "once it has closed" $ property (isAccept (outcome (Time 0) (from 50000) (hello "original") (tell (EConnClosed connection) connected)))
+  , counterexample "after the handshake" $
+      outcome (Time 0) (from 50000) (hello "original") (tell (EHandshakeCompleted connection) connected)
+        === [ERoute connection (from 50000) (build (hello "original"))] ]
+
+afterRetry :: Property
+afterRetry = conjoin
+  [ outs1 === [ESend (from 50000) (ReplyRetry (ConnectionId "original") (ConnectionId clientScid))]
+  , case outs2 of
+      [EAccepted h nc bs] -> conjoin
+        [ h === connection, bs === build second
+        , ncOriginalDcid nc === ConnectionId "original", ncRetryScid nc === Just (ConnectionId "retry-id")
+        , ncValidated nc === True, ncOurId nc === ourId 1 ]
+      other -> counterexample (show other) False
+  , outcome (Time 0) (from 50000) second w2 === [ERoute connection (from 50000) (build second)]
+  , outcome (Time 0) (from 50000) (hello "original") w2 === outs1
+  , counterexample "a late first Initial, the limits relaxed" $ property (isAccept (outcome (Time 0) (from 50000) (hello "original") relaxed))
+  , counterexample "the setting off" $ property (isAccept (outcome (Time 0) (from 50000) (hello "original") (world defaultEndpointSettings))) ]
+  where
+    always = defaultEndpointSettings { esAdmission = defaultAdmissionSettings { alwaysRetry = True } }
+    second = Init "retry-id" (Good "original") 1200
+    -- the tenth other handshake draws the Retry, and is over when its token comes
+    (ten, _) = mapAccumL (\w n -> sendTo (Time 0) (from 50000) (hello ("client-" <> octets8 n)) w) (world defaultEndpointSettings) [1 .. 10]
+    relaxed = fst (sendTo (Time 0) (from 50000) second (tell (EHandshakeCompleted connection)
+      (fst (sendTo (Time 0) (from 50000) (hello "original") ten))))
+    (w1, outs1) = sendTo (Time 0) (from 50000) (hello "original") (world always)
+    (w2, outs2) = sendTo (Time 0) (from 50000) second w1
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8.1.2
+-- # In response to processing an Initial packet containing a token that
+-- # was provided in a Retry packet, a server cannot send another Retry
+-- # packet; it can only refuse the connection or permit it to proceed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8.1.2
+-- # Instead, the
+-- # server SHOULD immediately close (Section 10.2) the connection with an
+-- # INVALID_TOKEN error.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8.1.3
+-- # If the token is invalid, then the
+-- # server SHOULD proceed as if the client did not have a validated
+-- # address, including potentially sending a Retry packet.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8.1.3
+-- # If the validation succeeds, the server SHOULD then allow
+-- # the handshake to proceed.
+policy :: Property
+policy = conjoin
+  [ counterexample "unread" $ map (admitUnread s) [ok, ok { handshakesInProgress = 999 }, ok { handshakesInProgress = 1000 }
+      , ok { liveConnections = 9999 }, ok { liveConnections = 10000 }, ok { shuttingDown = True }
+      , ok { handshakesInProgress = 1000, shuttingDown = True }]
+      === [Nothing, Nothing, Just Drop, Nothing, Just Reject, Just Reject, Just Drop]
+  , counterexample "no token" $ map (\st -> admit s st NoToken) [ok, ok { handshakesInProgress = 99 }, ok { handshakesInProgress = 100 }
+      , ok { handshakesForPrefix = 9 }, ok { handshakesForPrefix = 10 }, ok { validatedForPrefix = 99 }]
+      === [Accept, Accept, SendRetry, Accept, SendRetry, Accept]
+  , counterexample "forced" $ admit s { alwaysRetry = True } ok NoToken === SendRetry
+  , counterexample "a valid token never draws a Retry" $
+      [ admit s { alwaysRetry = a } (AdmissionState 5000 n p v False) (RetryTokenValid (ConnectionId "original"))
+      | a <- [False, True], n <- [0, 999], p <- [0, 500], v <- [99, 100] ]
+      === concat (replicate 8 [Accept, Reject])
+  , counterexample "a bad one" $
+      [ admit s { alwaysRetry = a } (AdmissionState 5000 n 500 v False) RetryTokenInvalid | a <- [False, True], n <- [0, 999], v <- [0, 100] ]
+      === replicate 8 CloseInvalidToken ]
+  where
+    s = defaultAdmissionSettings
+    ok = AdmissionState 0 0 0 0 False
+
+-- | Connections from as many addresses, with or without a token.
+crowd :: Bool -> [Word64] -> World -> (World, [[EOutput]])
+crowd valid hosts w0 = mapAccumL (\w n -> sendTo (Time 0) (fromHost n) (Init "client-1" (if valid then Good "original" else Absent) 1200) w) w0 hosts
+
+defaultLimits :: Property
+defaultLimits = conjoin
+  [ counterexample "Retry above 100" $ map kindOf open === replicate 100 "accepted" ++ ["retry"]
+  , counterexample "dropped above 1000" $ map kindOf validated === replicate 1000 "accepted" ++ ["dropped"]
+  , counterexample "refused above 10,000" $ map kindOf many === replicate 10000 "accepted" ++ ["refused"]
+  , counterexample "one of an address's done lets another in" $
+      map kindOf perAddress === replicate 10 "accepted" ++ ["retry", "accepted"]
+  , counterexample "validated ones are apart, up to 100" $
+      map kindOf perAddressValid === replicate 100 "accepted" ++ ["refused"] ]
+  where
+    w = world defaultEndpointSettings
+    (_, open) = crowd False [1 .. 101] w
+    (_, validated) = crowd True [1 .. 1001] w
+    (_, many) = mapAccumL (\v n -> let (v', o) = crowd True [n] v in (tell (EHandshakeCompleted (ConnHandle (fromIntegral n - 1))) v', firstOf o)) w [1 .. 10001]
+    oneAddress k n = Init ("client-" <> octets8 n) k 1200
+    (full, first11) = mapAccumL (\v n -> sendTo (Time 0) (from 50000) (oneAddress Absent n) v) w [1 .. 11]
+    perAddress = first11 ++ [outcome (Time 0) (from 50000) (oneAddress Absent 12) (tell (EHandshakeCompleted (ConnHandle 3)) full)]
+    (_, perAddressValid) = mapAccumL (\v n -> sendTo (Time 0) (from 50000) (oneAddress (Good "original") n) v) full [101 .. 201]
+
+kindOf :: [EOutput] -> String
+kindOf outs = case outs of
+  [EAccepted {}] -> "accepted"
+  [ESend _ (ReplyRetry _ _)] -> "retry"
+  [ESend _ (ReplyRefuse _ e)] | e == connectionRefused -> "refused"
+  [EDropped HandshakesFull] -> "dropped"
+  other -> show other
+
+prefixes :: Property
+prefixes = conjoin
+  [ kinds [IPv4 0x0a000001, IPv6 0 0xffff0a000001] === replicate 10 "accepted" ++ ["retry"]
+  , kinds [IPv6 7 1, IPv6 7 2, IPv6 7 maxBound] === replicate 10 "accepted" ++ ["retry"]
+  , kinds [IPv6 7 1, IPv6 8 1] === replicate 11 "accepted"
+  , counterexample "not mapped" $ kinds [IPv4 0x0a000001, IPv6 0 0x0a000001] === replicate 11 "accepted"
+  , counterexample "not mapped" $ kinds [IPv4 0x0a000001, IPv6 1 0xffff0a000001] === replicate 11 "accepted" ]
+  where
+    kinds ips = map kindOf (snd (mapAccumL (\w (ip, n) -> sendTo (Time 0) (PathInfo server (Address ip 50000)) (Init ("client-" <> octets8 n) Absent 1200) w)
+      (world defaultEndpointSettings) (zip (cycle ips) [1 .. 11])))
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
+-- # If a server refuses to accept a new connection, it SHOULD send an
+-- # Initial packet containing a CONNECTION_CLOSE frame with error code
+-- # CONNECTION_REFUSED.
+shutdown :: Property
+shutdown = conjoin
+  [ map kindOf refusals === replicate 100 "refused" ++ [show [EDropped BucketEmpty]]
+  , counterexample "its token is not opened" $ fst (snd (settle (Time 0) (EDatagram (from 50001) (build (Init "client-1" Bad 1200))) down)) === []
+  , outcome (Time 0) (from 50000) (ShortTo (cidOf 1) 100) down === [ERoute connection (from 50000) (build (ShortTo (cidOf 1) 100))]
+  , snd (snd (settle (Time 0) (EWantIds connection 2) down)) === [EGiveIds connection [ourId 2, ourId 3]] ]
+  where
+    down = tell EShutdown connected
+    (_, refusals) = crowd False [1 .. 101] down
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-6.1
+-- # A server MAY limit the number of Version Negotiation packets it
+-- # sends.
+apart :: Property
+apart = conjoin
+  [ map length [ [ () | [ESend _ _] <- floods ], [ () | [EDropped BucketEmpty] <- floods ] ] === [100, 20]
+  , outcome (Time 0) (from 50000) (OtherVersionTo "client-1" 1200) flooded === [ESend (from 50000) (ReplyVersions "client-1" clientScid)]
+  , map length [ [ () | [ESend _ _] <- replies ], [ () | [EDropped BucketEmpty] <- replies ] ] === [1000, 10] ]
+  where
+    (flooded, floods) = mapAccumL (\w _ -> sendTo (Time 0) (from 50000) (ShortTo "nobody's" 100) w) connected [1 :: Int .. 120]
+    (_, replies) = mapAccumL (\w _ -> sendTo (Time 0) (from 50000) (OtherVersionTo "client-1" 1200) w) connected [1 :: Int .. 1010]
+
+defaultRates :: Property
+defaultRates = conjoin
+  [ counterexample name (sentAfter shape port === (size, more))
+  | (name, shape, port, size, more) <-
+      [ ("resets", ShortTo "nobody's" 100, 50000, 100, 1)
+      , ("replies", OtherVersionTo "client-1" 1200, 50000, 1000, 100)
+      , ("throttled", OtherVersionTo "client-1" 1200, 5353, 10, 1) ] ]
+  where
+    -- how many are answered at once, and how many more a tenth of a second later:
+    -- in a second the smallest bucket is full again at any rate
+    sentAfter shape port =
+      let burst now w = length . filter isSent <$> mapAccumL (\v _ -> sendTo now (from port) shape v) w [1 :: Int .. 1100]
+          (w1, n1) = burst (Time 0) (world defaultEndpointSettings)
+      in (n1, snd (burst (Time 100000000) w1))
+    isSent outs = case outs of { [ESend _ _] -> True; _ -> False }
+
+bucketWorld :: BucketSettings -> World
+bucketWorld b = world defaultEndpointSettings { esRefusals = b }
+
+drawn :: Time -> World -> (World, Bool)
+drawn now w = (== 1) . length . filter sent <$> sendTo now (from 50000) (ShortTo "nobody's" 100) w
+  where sent o = case o of { ESend _ _ -> True; _ -> False }
+
+refill :: Property
+refill = forAll (choose (1, 20)) $ \size -> forAll (choose (1, 2000)) $ \rate -> forAll (choose (0, 2 * fromIntegral size)) $ \n ->
+  let b = BucketSettings size rate
+      wait = (fromIntegral n * 1000000000 + fromIntegral rate - 1) `div` fromIntegral rate :: Word64
+      takes now k w = mapAccumL (\v _ -> drawn now v) w [1 .. k :: Int]
+      count = length . filter id . snd
+      emptied = fst (takes (Time 5) (fromIntegral size) (bucketWorld b))
+      available = min (fromIntegral size) n
+  in conjoin
+       [ snd (drawn (Time 5) emptied) === False
+       , count (takes (Time (5 + wait)) (n + 2) emptied) === available
+       , n > 0 ==> count (takes (Time (4 + wait)) (n + 2) emptied) === min (fromIntegral size) (n - 1) ]
+
+bucketEdges :: Property
+bucketEdges = conjoin
+  [ counterexample "the greatest gap fills it, no more" $
+      take2 (Time maxBound) (exhausted (BucketSettings 1 maxBound)) === [True, False]
+  , counterexample "a thousand-millionth of a token short" $
+      [ take2 (Time t) (exhausted (BucketSettings 1 1)) | t <- [999999999, 1000000000] ] === [[False, False], [True, False]]
+  , counterexample "a clock that goes back gives nothing, then or later" $
+      let (w, a) = drawn (Time 0) (exhausted' (Time 1000000000) (BucketSettings 1 1))
+          (_, b) = drawn (Time 1500000000) w
+      in (a, b) === (False, False)
+  , counterexample "nor when one was taken with it back" $
+      let w1 = fst (drawn (Time 1000000000) (bucketWorld (BucketSettings 2 1)))
+          w2 = fst (drawn (Time 0) w1)
+      in take2 (Time 1000000000) w2 === [False, False]
+  , counterexample "a rate of 0" $ take2 (Time maxBound) (exhausted (BucketSettings 1 0)) === [False, False]
+  , counterexample "a size of 0" $ take2 (Time maxBound) (bucketWorld (BucketSettings 0 5)) === [False, False] ]
+  where
+    take2 now w = snd (mapAccumL (\v _ -> drawn now v) w [1, 2 :: Int])
+    exhausted = exhausted' (Time 0)
+    exhausted' now b = fst (drawn now (bucketWorld b))
+
+copied :: Property
+copied = conjoin [ counterexample (show k) (all (not . sliceOf) (kept k)) | k <- [Absent, Good "original"] ]
+  where
+    kept k = case outcome (Time 0) (from 50000) (Init "client-1" k 1200) (world defaultEndpointSettings) of
+      [EAccepted _ nc bs] -> [ (bs, c) | ConnectionId c <- [ncOriginalDcid nc | k == Absent] ++ [ncClientScid nc] ++ maybe [] pure (ncRetryScid nc) ]
+      other -> error (show other)
+    sliceOf (BI.BS whole n, BI.BS part _) = let d = unsafeForeignPtrToPtr part `minusPtr` unsafeForeignPtrToPtr whole in d >= 0 && d < n
+
+noThunks :: Property
+noThunks = ioProperty $ do
+  paths <- e `seq` thunkPaths e
+  pure (counterexample (unlines (map unwords paths)) (null paths))
+  where
+    (e, _) = foldl' (flip busy) (world defaultEndpointSettings) [0 .. 60]
+    busy n w0 =
+      let h = ConnHandle n
+          path = from (50000 + fromIntegral (n `mod` 7))
+          (w1, _) = sendTo (Time (fromIntegral n * 1000000)) path (Init ("client-" <> octets8 (fromIntegral n)) (if even n then Absent else Good "original") 1200) w0
+          w2 = foldl' (flip tell) w1
+            [ EWantIds h 3, EPeerToken h (pathRemote path) (hashOf tokenA) True
+            , EPeerToken h (pathRemote path) (hashOf tokenB) True
+            , ERetireId h (fst (ourId (4 * fromIntegral n + 2))) ]
+          w3 = if n `mod` 3 == 0 then w2 else tell (EHandshakeCompleted h) w2
+          w4 = if n `mod` 4 == 0 then tell (EConnClosed h) w3 else tell (EPeerToken h (pathRemote path) (hashOf tokenA) False) w3
+      in fst (sendTo (Time 5) path (ShortTo "nobody's" 100) (fst (sendTo (Time 5) path (OtherVersionTo "x" 1200) w4)))
+
+-- | 'settle' forces every output, and so what the state shares with
+-- them; here only the questions' own fields are looked at.
+noThunksUnforced :: Property
+noThunksUnforced = ioProperty $ do
+  paths <- end `seq` thunkPaths end
+  pure (counterexample (unlines (map unwords paths)) (null paths))
+  where
+    end = foldl' (\e i -> fst (endpointStep (Time 0) i e)) begun
+      [ EPeerToken connection (pathRemote (from 50000)) (hashOf tokenA) True
+      , EIdsMade (IdsWanted connection 2 []) [ourId 7, ourId 8] ]
+    begun = foldl' start (newEndpoint defaultEndpointSettings (Time 0)) [(50000, 1), (50001, 2)]
+    start e (port, n) = case endpointStep (Time 0) (EDatagram (from port) (build (hello "original"))) e of
+      (e', [EPrepare a]) -> fst (endpointStep (Time 0) (EPrepared a (Fresh (ourId n) True (entropyOf n))) e')
+      _ -> error "not admitted"
+
+sharedToken :: Property
+sharedToken = conjoin
+  [ outcome (Time 0) (from 50000) (Reset t 40) both === [EResetDetected (ConnHandle 1)]
+  , outcome (Time 0) (from 50000) (Reset t 40) (tell (EConnClosed connection) both) === [EResetDetected (ConnHandle 1)]
+  , counterexample "gone with the one that had it" $
+      [ h | EResetDetected h <- outcome (Time 0) (from 50000) (Reset t 40) (tell (EConnClosed (ConnHandle 1)) both) ] === [] ]
+  where
+    t = tokenA
+    second = fst (sendTo (Time 0) (from 50000) (hello "client-2") withToken)
+    both = tell (EPeerToken (ConnHandle 1) (pathRemote (from 50000)) (hashOf t) True) second

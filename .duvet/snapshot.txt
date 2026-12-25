@@ -725,6 +725,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    connection IDs indicated by the previous Retire Prior To value.
 
   SECTION: [Matching Packets to Connections](#section-5.2)
+    TEXT[implementation,test]: If
+    TEXT[implementation,test]:    the packet has a non-zero-length Destination Connection ID
+    TEXT[implementation,test]:    corresponding to an existing connection, QUIC processes that packet
+    TEXT[implementation,test]:    accordingly.
     TEXT[!MAY]:    Invalid packets that lack strong integrity protection, such as
     TEXT[!MAY]:    Initial, Retry, or Version Negotiation, MAY be discarded.
     TEXT[!MUST]: An
@@ -741,25 +745,25 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]:    initially selected, it MUST discard that packet.
 
   SECTION: [Server Packet Handling](#section-5.2.2)
-    TEXT[!SHOULD]:    If a server receives a packet that indicates an unsupported version
-    TEXT[!SHOULD]:    and if the packet is large enough to initiate a new connection for
-    TEXT[!SHOULD]:    any supported version, the server SHOULD send a Version Negotiation
-    TEXT[!SHOULD]:    packet as described in Section 6.1.
+    TEXT[!SHOULD,implementation,test]:    If a server receives a packet that indicates an unsupported version
+    TEXT[!SHOULD,implementation,test]:    and if the packet is large enough to initiate a new connection for
+    TEXT[!SHOULD,implementation,test]:    any supported version, the server SHOULD send a Version Negotiation
+    TEXT[!SHOULD,implementation,test]:    packet as described in Section 6.1.
     TEXT[!MAY]: A server MAY limit the number of
     TEXT[!MAY]:    packets to which it responds with a Version Negotiation packet.
-    TEXT[!MUST,test]:    Servers MUST drop smaller packets that specify unsupported versions.
+    TEXT[!MUST,implementation,test]:    Servers MUST drop smaller packets that specify unsupported versions.
     TEXT[!SHOULD]: Servers SHOULD respond with a Version
     TEXT[!SHOULD]:    Negotiation packet, provided that the datagram is sufficiently long.
-    TEXT[!SHOULD]:    If a server refuses to accept a new connection, it SHOULD send an
-    TEXT[!SHOULD]:    Initial packet containing a CONNECTION_CLOSE frame with error code
-    TEXT[!SHOULD]:    CONNECTION_REFUSED.
+    TEXT[!SHOULD,implementation,test]:    If a server refuses to accept a new connection, it SHOULD send an
+    TEXT[!SHOULD,implementation,test]:    Initial packet containing a CONNECTION_CLOSE frame with error code
+    TEXT[!SHOULD,implementation,test]:    CONNECTION_REFUSED.
     TEXT[!MAY,exception]:    If the packet is a 0-RTT packet, the server MAY buffer a limited
     TEXT[!MAY,exception]:    number of these packets in anticipation of a late-arriving Initial
     TEXT[!MAY,exception]:    packet.
-    TEXT[!SHOULD]: Clients are not able to send Handshake packets prior to
-    TEXT[!SHOULD]:    receiving a server response, so servers SHOULD ignore any such
-    TEXT[!SHOULD]:    packets.
-    TEXT[!MUST]:    Servers MUST drop incoming packets under all other circumstances.
+    TEXT[!SHOULD,implementation,test]: Clients are not able to send Handshake packets prior to
+    TEXT[!SHOULD,implementation,test]:    receiving a server response, so servers SHOULD ignore any such
+    TEXT[!SHOULD,implementation,test]:    packets.
+    TEXT[!MUST,implementation,test]:    Servers MUST drop incoming packets under all other circumstances.
 
   SECTION: [Considerations for Simple Load Balancers](#section-5.2.3)
     TEXT[!SHOULD]:    A server in a deployment that does not implement a solution to
@@ -777,10 +781,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD,exception]:    necessary.
 
   SECTION: [Sending Version Negotiation Packets](#section-6.1)
-    TEXT[!MUST]: An endpoint MUST NOT send a Version Negotiation packet
-    TEXT[!MUST]:    in response to receiving a Version Negotiation packet.
-    TEXT[!MAY]:    A server MAY limit the number of Version Negotiation packets it
-    TEXT[!MAY]:    sends.
+    TEXT[!MUST,implementation,test]: An endpoint MUST NOT send a Version Negotiation packet
+    TEXT[!MUST,implementation,test]:    in response to receiving a Version Negotiation packet.
+    TEXT[!MAY,implementation,test]:    A server MAY limit the number of Version Negotiation packets it
+    TEXT[!MAY,implementation,test]:    sends.
 
   SECTION: [Handling Version Negotiation Packets](#section-6.2)
     TEXT[!MUST,exception]:    A client that supports only this version of QUIC MUST abandon the
@@ -945,9 +949,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]: This token MUST be repeated by the client in all
     TEXT[!MUST,exception]:    Initial packets it sends for that connection after it receives the
     TEXT[!MUST,exception]:    Retry packet.
-    TEXT[!SHOULD]: Instead, the
-    TEXT[!SHOULD]:    server SHOULD immediately close (Section 10.2) the connection with an
-    TEXT[!SHOULD]:    INVALID_TOKEN error.
+    TEXT[implementation,test]:    In response to processing an Initial packet containing a token that
+    TEXT[implementation,test]:    was provided in a Retry packet, a server cannot send another Retry
+    TEXT[implementation,test]:    packet; it can only refuse the connection or permit it to proceed.
+    TEXT[!SHOULD,implementation,test]: Instead, the
+    TEXT[!SHOULD,implementation,test]:    server SHOULD immediately close (Section 10.2) the connection with an
+    TEXT[!SHOULD,implementation,test]:    INVALID_TOKEN error.
 
   SECTION: [Address Validation for Future Connections](#section-8.1.3)
     TEXT[!MAY,exception]:    A server MAY provide clients with an address validation token during
@@ -988,14 +995,14 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]:    attempts.
     TEXT[!SHOULD,exception]:    A client SHOULD NOT reuse a token from a NEW_TOKEN frame for
     TEXT[!SHOULD,exception]:    different connection attempts.
-    TEXT[!MUST]:    When a server receives an Initial packet with an address validation
-    TEXT[!MUST]:    token, it MUST attempt to validate the token, unless it has already
-    TEXT[!MUST]:    completed address validation.
-    TEXT[!SHOULD]: If the token is invalid, then the
-    TEXT[!SHOULD]:    server SHOULD proceed as if the client did not have a validated
-    TEXT[!SHOULD]:    address, including potentially sending a Retry packet.
-    TEXT[!SHOULD]: If the validation succeeds, the server SHOULD then allow
-    TEXT[!SHOULD]:    the handshake to proceed.
+    TEXT[!MUST,implementation,test]:    When a server receives an Initial packet with an address validation
+    TEXT[!MUST,implementation,test]:    token, it MUST attempt to validate the token, unless it has already
+    TEXT[!MUST,implementation,test]:    completed address validation.
+    TEXT[!SHOULD,implementation,test]: If the token is invalid, then the
+    TEXT[!SHOULD,implementation,test]:    server SHOULD proceed as if the client did not have a validated
+    TEXT[!SHOULD,implementation,test]:    address, including potentially sending a Retry packet.
+    TEXT[!SHOULD,implementation,test]: If the validation succeeds, the server SHOULD then allow
+    TEXT[!SHOULD,implementation,test]:    the handshake to proceed.
     TEXT[!MAY,exception]:    Clients MAY use tokens obtained on one connection for any connection
     TEXT[!MAY,exception]:    attempt using the same version.
 
@@ -1401,13 +1408,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD,implementation,test]:    bytes longer than the minimum connection ID length that it requests
     TEXT[!SHOULD,implementation,test]:    the peer to include in its packets, adding PADDING frames as
     TEXT[!SHOULD,implementation,test]:    necessary.
-    TEXT[!SHOULD]: An
-    TEXT[!SHOULD]:    endpoint that sends a Stateless Reset in response to a packet that is
-    TEXT[!SHOULD]:    43 bytes or shorter SHOULD send a Stateless Reset that is one byte
-    TEXT[!SHOULD]:    shorter than the packet it responds to.
-    TEXT[!MUST]:    An endpoint MUST NOT send a Stateless Reset that is three times or
-    TEXT[!MUST]:    more larger than the packet it receives to avoid being used for
-    TEXT[!MUST]:    amplification.
+    TEXT[!SHOULD,implementation,test]: An
+    TEXT[!SHOULD,implementation,test]:    endpoint that sends a Stateless Reset in response to a packet that is
+    TEXT[!SHOULD,implementation,test]:    43 bytes or shorter SHOULD send a Stateless Reset that is one byte
+    TEXT[!SHOULD,implementation,test]:    shorter than the packet it responds to.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST NOT send a Stateless Reset that is three times or
+    TEXT[!MUST,implementation,test]:    more larger than the packet it receives to avoid being used for
+    TEXT[!MUST,implementation,test]:    amplification.
     TEXT[!MUST]:    Endpoints MUST discard packets that are too small to be valid QUIC
     TEXT[!MUST]:    packets.
     TEXT[implementation]: To give an example, with the set of AEAD functions defined
@@ -1415,9 +1422,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[implementation]:    are never valid.
     TEXT[!MUST]:    Endpoints MUST send Stateless Resets formatted as a packet with a
     TEXT[!MUST]:    short header.
-    TEXT[!MUST]: However, endpoints MUST treat any packet ending in a
-    TEXT[!MUST]:    valid stateless reset token as a Stateless Reset, as other QUIC
-    TEXT[!MUST]:    versions might allow the use of a long header.
+    TEXT[!MUST,implementation,test]: However, endpoints MUST treat any packet ending in a
+    TEXT[!MUST,implementation,test]:    valid stateless reset token as a Stateless Reset, as other QUIC
+    TEXT[!MUST,implementation,test]:    versions might allow the use of a long header.
     TEXT[!MAY]:    An endpoint MAY send a Stateless Reset in response to a packet with a
     TEXT[!MAY]:    long header.
 
@@ -1426,9 +1433,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[test]:    bytes of the UDP datagram.
     TEXT[!MAY]:    Endpoints MAY skip this check if any packet from a datagram is
     TEXT[!MAY]:    successfully processed.
-    TEXT[!MUST,implementation]: However, the comparison MUST be performed
-    TEXT[!MUST,implementation]:    when the first packet in an incoming datagram either cannot be
-    TEXT[!MUST,implementation]:    associated with a connection or cannot be decrypted.
+    TEXT[!MUST,implementation,test]: However, the comparison MUST be performed
+    TEXT[!MUST,implementation,test]:    when the first packet in an incoming datagram either cannot be
+    TEXT[!MUST,implementation,test]:    associated with a connection or cannot be decrypted.
     TEXT[!MUST,implementation,test]:    An endpoint MUST NOT check for any stateless reset tokens associated
     TEXT[!MUST,implementation,test]:    with connection IDs it has not used or for connection IDs that have
     TEXT[!MUST,implementation,test]:    been retired.
@@ -1458,9 +1465,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY,implementation]:    a connection error of type PROTOCOL_VIOLATION.
 
   SECTION: [Looping](#section-10.3.3)
-    TEXT[!MUST]:    An endpoint MUST ensure that every Stateless Reset that it sends is
-    TEXT[!MUST]:    smaller than the packet that triggered it, unless it maintains state
-    TEXT[!MUST]:    sufficient to prevent looping.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST ensure that every Stateless Reset that it sends is
+    TEXT[!MUST,implementation,test]:    smaller than the packet that triggered it, unless it maintains state
+    TEXT[!MUST,implementation,test]:    sufficient to prevent looping.
 
   SECTION: [Error Handling](#section-11)
     TEXT[!SHOULD]:    An endpoint that detects an error SHOULD signal the existence of that
@@ -1963,8 +1970,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]:    ID field of subsequent packets that it sends.
     TEXT[!MAY]:    A server MAY send Retry packets in response to Initial and 0-RTT
     TEXT[!MAY]:    packets.
-    TEXT[!MUST]: A server MUST NOT send more than one Retry
-    TEXT[!MUST]:    packet in response to a single UDP datagram.
+    TEXT[!MUST,implementation]: A server MUST NOT send more than one Retry
+    TEXT[!MUST,implementation]:    packet in response to a single UDP datagram.
 
   SECTION: [Handling a Retry Packet](#section-17.2.5.2)
     TEXT[!MUST,implementation,test]:    A client MUST accept and process at most one Retry packet for each
@@ -2326,10 +2333,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY,exception]:    including values from NEW_TOKEN frames in Initial packets or by only
     TEXT[!MAY,exception]:    sending probing frames in packets prior to completing address
     TEXT[!MAY,exception]:    validation.
-    TEXT[!MAY]: Endpoints MAY
-    TEXT[!MAY]:    choose to avoid sending datagrams to these ports or not send
-    TEXT[!MAY]:    datagrams that match these patterns prior to validating the
-    TEXT[!MAY]:    destination address.
+    TEXT[!MAY,implementation,test]: Endpoints MAY
+    TEXT[!MAY,implementation,test]:    choose to avoid sending datagrams to these ports or not send
+    TEXT[!MAY,implementation,test]:    datagrams that match these patterns prior to validating the
+    TEXT[!MAY,implementation,test]:    destination address.
     TEXT[!MAY]: Endpoints MAY retire connection IDs containing
     TEXT[!MAY]:    patterns known to be problematic without using them.
 

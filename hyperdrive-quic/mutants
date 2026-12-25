@@ -4501,3 +4501,441 @@ file: src/Hyperdrive/QUIC/Connection/Types.hs
 why: our limit as sent is the one held to
 - , tpActiveConnectionIdLimit = 4 }
 + , tpActiveConnectionIdLimit = 5 }
+
+file: src/Hyperdrive/QUIC/Endpoint.hs
+
+why: the port rule comes before everything
+- | esPortRule (eSettings e) (addrPort remote) == PortDrop = (e, [EDropped PortRule])
++ | False = (e, [EDropped PortRule])
+
+why: a datagram for a connection is its
+- | Just c <- routeOf remote bs e = (e, [ERoute (ConnHandle c) path bs])
++ | False, Just c <- routeOf remote bs e = (e, [ERoute (ConnHandle c) path bs])
+
+why: a client's reset can have 21 octets
+- | B.length bs >= smallestReset, M.member remote (eTokens e) = (e, [EHashToken path bs])
++ | B.length bs > smallestReset, M.member remote (eTokens e) = (e, [EHashToken path bs])
+
+why: too short for a reset is not hashed
+- | B.length bs >= smallestReset, M.member remote (eTokens e) = (e, [EHashToken path bs])
++ | M.member remote (eTokens e) = (e, [EHashToken path bs])
+
+why: hashing is only for addresses with tokens
+- | B.length bs >= smallestReset, M.member remote (eTokens e) = (e, [EHashToken path bs])
++ | B.length bs >= smallestReset = (e, [EHashToken path bs])
+
+why: a long header may be a reset
+- | B.length bs >= smallestReset, M.member remote (eTokens e) = (e, [EHashToken path bs])
++ | B.length bs >= smallestReset, not (isLong bs), M.member remote (eTokens e) = (e, [EHashToken path bs])
+
+why: a token counts for its address only
+- ETokenHashed path bs h -> case M.lookup (pathRemote path) (eTokens e) >>= M.lookup h of
++ ETokenHashed path bs h -> case M.lookup h (M.unions (M.elems (eTokens e))) of
+
+why: a long header's destination ID can be ours
+- | Just c <- ours (packetDcid p) -> Just c
++ | False, Just c <- ours (packetDcid p) -> Just c
+
+why: a client goes on with its original ID in Initials
+- | packetType p == Initial -> M.lookup (remote, packetDcid p) (eFirst e)
++ | False -> M.lookup (remote, packetDcid p) (eFirst e)
+
+why: and in nothing else
+- | packetType p == Initial -> M.lookup (remote, packetDcid p) (eFirst e)
++ | True -> M.lookup (remote, packetDcid p) (eFirst e)
+
+why: a live connection's token is never given away for a short packet
+- | not (isLong bs) = ours (shortDcid bs)
++ | not (isLong bs) = if B.length bs < 30 then Nothing else ours (shortDcid bs)
+
+why: a throttled port is held to its bucket
+- Nothing -> (e, [EDropped ThrottledPort])
++ Nothing -> answer now path bs e
+
+why: what is taken from the throttled ports' bucket is gone
+- Just b -> answer now path bs e { eThrottled = b }
++ Just _ -> answer now path bs e
+
+why: the other ports are not held to it
+- | esPortRule (eSettings e) (addrPort (pathRemote path)) == PortThrottle
++ | esPortRule (eSettings e) (addrPort (pathRemote path)) /= PortDrop
+
+why: Version Negotiation is never answered
+- VersionNegotiationReceived -> dropped StrayVersionNegotiation
++ VersionNegotiationReceived -> reply now path (ReplyVersions B.empty B.empty) e
+
+why: Version Negotiation is not larger than what it answers
+- | size < smallestInitial -> dropped ShortUnknownVersion
++ | size < smallestInitial - 1 -> dropped ShortUnknownVersion
+
+why: 1200 octets are enough for it
+- | size < smallestInitial -> dropped ShortUnknownVersion
++ | size <= smallestInitial -> dropped ShortUnknownVersion
+
+why: only an Initial starts a connection
+- | packetType p /= Initial -> dropped NoConnection
++ | packetType p == Retry -> dropped NoConnection
+
+why: an Initial comes in 1200 octets
+- | size < smallestInitial -> dropped ShortInitial
++ | size < smallestInitial - 1 -> dropped ShortInitial
+
+why: 1200 are enough
+- | size < smallestInitial -> dropped ShortInitial
++ | size <= smallestInitial -> dropped ShortInitial
+
+why: a client's ID has 8 octets
+- | B.length (packetDcid p) < 8 -> dropped ShortConnectionId
++ | B.length (packetDcid p) < 7 -> dropped ShortConnectionId
+
+why: 8 are enough
+- | B.length (packetDcid p) < 8 -> dropped ShortConnectionId
++ | B.length (packetDcid p) < 9 -> dropped ShortConnectionId
+
+why: without the fixed bit it is not QUIC
+- | not (testBit (BU.unsafeIndex bs 0) 6) = dropped NotQuic
++ | False = dropped NotQuic
+
+why: a reset for 21 octets would not be smaller
+- | size <= smallestReset = dropped NoConnection
++ | size < smallestReset = dropped NoConnection
+
+why: 22 octets are answered
+- | size <= smallestReset = dropped NoConnection
++ | size <= smallestReset + 1 = dropped NoConnection
+
+why: a reset is smaller than what it answers
+- (min 42 (size - 1))) e
++ (min 42 size)) e
+
+why: and never larger than 42
+- (min 42 (size - 1))) e
++ (min 43 (size - 1))) e
+
+why: a full house is seen before the token is opened
+- Just verdict -> verdictOn now inc Nothing verdict e
++ Just verdict | B.null (inToken inc) -> verdictOn now inc Nothing verdict e
+
+why: no token, no question
+- | B.null (inToken inc) -> decide now inc NoToken e
++ | False -> decide now inc NoToken e
+
+why: a token is opened
+- | otherwise -> (e, [EOpenToken inc])
++ | otherwise -> decide now inc NoToken e
+
+why: too many handshakes draw nothing
+- | handshakesInProgress st >= dropAbove s = Just Drop
++ | handshakesInProgress st > dropAbove s = Just Drop
+
+why: shutdown lets no one in
+- | shuttingDown st || liveConnections st >= maxConnections s = Just Reject
++ | liveConnections st >= maxConnections s = Just Reject
+
+why: the most connections are the most
+- | shuttingDown st || liveConnections st >= maxConnections s = Just Reject
++ | shuttingDown st || liveConnections st > maxConnections s = Just Reject
+
+why: a Retry token that is no longer good closes
+- RetryTokenInvalid -> CloseInvalidToken
++ RetryTokenInvalid -> SendRetry
+
+why: an address with tokens has a limit too
+- | validatedForPrefix st >= validatedAbovePerPrefix s -> Reject
++ | validatedForPrefix st > validatedAbovePerPrefix s -> Reject
+
+why: which counts those with tokens
+- | validatedForPrefix st >= validatedAbovePerPrefix s -> Reject
++ | handshakesForPrefix st >= validatedAbovePerPrefix s -> Reject
+
+why: Retry can be for all
+- | alwaysRetry s || handshakesInProgress st >= retryAbove s
++ | handshakesInProgress st >= retryAbove s
+
+why: Retry starts at its limit
+- | alwaysRetry s || handshakesInProgress st >= retryAbove s
++ | alwaysRetry s || handshakesInProgress st > retryAbove s
+
+why: and at an address's
+- || handshakesForPrefix st >= retryAbovePerPrefix s -> SendRetry
++ || handshakesForPrefix st > retryAbovePerPrefix s -> SendRetry
+
+why: validated handshakes do not send an address to Retry
+- || handshakesForPrefix st >= retryAbovePerPrefix s -> SendRetry
++ || handshakesForPrefix st + validatedForPrefix st >= retryAbovePerPrefix s -> SendRetry
+
+why: a mapped IPv4 address is the IPv4 one
+- IPv6 0 lo | lo `shiftR` 32 == 0xffff -> Prefix4 (fromIntegral lo)
++ IPv6 0 lo | False -> Prefix4 (fromIntegral lo)
+
+why: nothing else is
+- IPv6 0 lo | lo `shiftR` 32 == 0xffff -> Prefix4 (fromIntegral lo)
++ IPv6 _ lo | lo `shiftR` 32 == 0xffff -> Prefix4 (fromIntegral lo)
+
+why: ::/64's other addresses are IPv6
+- IPv6 0 lo | lo `shiftR` 32 == 0xffff -> Prefix4 (fromIntegral lo)
++ IPv6 0 lo -> Prefix4 (fromIntegral lo)
+
+why: a /64 is one address
+- IPv6 hi _ -> Prefix6 hi
++ IPv6 hi lo -> Prefix6 (hi * 31 + lo)
+
+why: a token is a whole one
+- | level < oneToken = Nothing
++ | level < oneToken - 1 = Nothing
+
+why: a whole one is enough
+- | level < oneToken = Nothing
++ | level <= oneToken = Nothing
+
+why: one is taken
+- | otherwise = Just (Bucket (level - oneToken) (max now at))
++ | otherwise = Just (Bucket level (max now at))
+
+why: a clock that goes back refills nothing twice
+- | otherwise = Just (Bucket (level - oneToken) (max now at))
++ | otherwise = Just (Bucket (level - oneToken) now)
+
+why: a bucket holds no more than its size
+- level | rate > 0 && elapsed > room `div` rate = bucketCap s
++ level | False = bucketCap s
+
+why: a rate of 0 is no division
+- level | rate > 0 && elapsed > room `div` rate = bucketCap s
++ level | elapsed > room `div` rate = bucketCap s
+
+why: the rate counts
+- | otherwise = held + elapsed * rate
++ | otherwise = held + elapsed
+
+why: buckets begin full
+- , eReplies = fullBucket (esReplies s) now
++ , eReplies = Bucket 0 now
+
+why: buckets begin full
+- , eRefusals = fullBucket (esRefusals s) now
++ , eRefusals = Bucket 0 now
+
+why: buckets begin full
+- , eThrottled = fullBucket (esThrottled s) now
++ , eThrottled = Bucket 0 now
+
+why: replies have a bucket
+- Just b -> (e { eReplies = b }, [ESend path r])
++ Just _ -> (e, [ESend path r])
+
+why: refusals have one
+- Just b -> (e { eRefusals = b }, [ESend path r])
++ Just _ -> (e, [ESend path r])
+
+why: a flood of resets leaves Retry its own
+- Just b -> (e { eRefusals = b }, [ESend path r])
++ Just b -> (e { eRefusals = b, eReplies = b }, [ESend path r])
+
+why: a refusal is taken from the refusals' bucket
+- Reject -> refuse now (inPath inc) (ReplyRefuse (inDatagram inc) connectionRefused) e
++ Reject -> reply now (inPath inc) (ReplyRefuse (inDatagram inc) connectionRefused) e
+
+why: and INVALID_TOKEN too
+- CloseInvalidToken -> refuse now (inPath inc) (ReplyRefuse (inDatagram inc) invalidToken) e
++ CloseInvalidToken -> reply now (inPath inc) (ReplyRefuse (inDatagram inc) invalidToken) e
+
+why: a client learns that its token was the reason
+- CloseInvalidToken -> refuse now (inPath inc) (ReplyRefuse (inDatagram inc) invalidToken) e
++ CloseInvalidToken -> refuse now (inPath inc) (ReplyRefuse (inDatagram inc) connectionRefused) e
+
+why: a Retry's connection knows the client's original ID
+- RetryTokenValid odcid -> Just odcid
++ RetryTokenValid _ -> Just (inDcid inc)
+
+why: an ID that routes already is another connection's
+- | IM.notMember k (eOurIds e) -> Just k
++ | True -> Just k
+
+why: our IDs have one length
+- Just k | IM.notMember k (eOurIds e) -> Just k
++ Just k | IM.notMember k (eOurIds e) -> Just k; Nothing -> Just 0
+
+why: a new connection has its first ID routed
+- , eOurIds = IM.insert k c (eOurIds e)
++ , eOurIds = eOurIds e
+
+why: and knows it, to forget it
+- { enIds = [k], enFirst = key, enHandshake = Just validated, enTokens = S.empty } (eConns e)
++ { enIds = [], enFirst = key, enHandshake = Just validated, enTokens = S.empty } (eConns e)
+
+why: whether its address was validated is remembered
+- { enIds = [k], enFirst = key, enHandshake = Just validated, enTokens = S.empty } (eConns e)
++ { enIds = [k], enFirst = key, enHandshake = Just False, enTokens = S.empty } (eConns e)
+
+why: a client's repeated Initial starts nothing
+- , eFirst = M.insert key c (eFirst e)
++ , eFirst = eFirst e
+
+why: handshakes are counted
+- , eHandshakes = eHandshakes e + 1
++ , eHandshakes = eHandshakes e
+
+why: and for each address
+- , ePrefixes = M.insertWith plus (prefixOf remote) (one validated) (ePrefixes e) }
++ , ePrefixes = ePrefixes e }
+
+why: the connection is told of the Retry
+- , ncRetryScid = ConnectionId dcid <$ original
++ , ncRetryScid = Nothing
+
+why: and that the address is validated
+- , ncValidated = validated
++ , ncValidated = False
+
+why: the datagram's buffer is not kept
+- !dcid = B.copy dcidSlice
++ !dcid = dcidSlice
+
+why: nor until its key is compared
+- !dcid = B.copy dcidSlice
++ dcid = B.copy dcidSlice
+
+why: whether it was validated is no thunk
+- !validated = original /= Nothing
++ validated = original /= Nothing
+
+why: the datagram's buffer is not kept
+- , ncClientScid = ConnectionId (B.copy scid)
++ , ncClientScid = ConnectionId scid
+
+why: handshakes over are counted off
+- , eHandshakes = eHandshakes e - 1
++ , eHandshakes = eHandshakes e
+
+why: once only
+- { eConns = IM.insert c en { enHandshake = Nothing } (eConns e)
++ { eConns = IM.insert c en (eConns e)
+
+why: an address without handshakes is forgotten
+- InProgress x y | a == x && b == y -> Nothing
++ InProgress x y | a == x && b == y && a < 0 -> Nothing
+
+why: an address with others is not
+- InProgress x y | a == x && b == y -> Nothing
++ InProgress x y | a == x || b == y -> Nothing
+
+why: a closed connection's entry goes
+- { eConns = IM.delete c (eConns e)
++ { eConns = eConns e
+
+why: and its IDs
+- , eOurIds = foldr IM.delete (eOurIds e) (enIds en)
++ , eOurIds = eOurIds e
+
+why: and its original ID
+- , eFirst = M.delete (enFirst en) (eFirst e)
++ , eFirst = eFirst e
+
+why: and its client's tokens
+- , eTokens = foldr (forget c) (eTokens e) (S.toList (enTokens en)) }
++ , eTokens = eTokens e }
+
+why: and its handshake, if it was in progress
+- where e = handshakeOver c en e0
++ where e = e0
+
+why: a token another connection has given since stays
+- (\c' -> if c' == c then Nothing else Just c') t ts)
++ (\_ -> Nothing) t ts)
+
+why: an address without tokens is forgotten
+- where nonEmpty ts = if M.null ts then Nothing else Just ts
++ where nonEmpty ts = Just ts
+
+why: a connection retires its own IDs only
+- Just k | k `elem` enIds en -> e
++ Just k -> e
+
+why: a retired ID routes no more
+- , eOurIds = IM.delete k (eOurIds e) }
++ , eOurIds = eOurIds e }
+
+why: and is forgotten
+- where !ids = strictly (filter (/= k) (enIds en))
++ where !ids = enIds en
+
+why: what is left of the IDs is no thunk
+- where !ids = strictly (filter (/= k) (enIds en))
++ where ids = filter (/= k) (enIds en)
+
+why: a token no longer in use is not looked for
+- , eTokens = forget c (addr, t) (eTokens e) }
++ , eTokens = eTokens e }
+
+why: the newest connection has a token two have given
+- , eTokens = M.insertWith M.union addr (M.singleton t c) (eTokens e) }
++ , eTokens = M.insertWith (flip M.union) addr (M.singleton t c) (eTokens e) }
+
+why: an address has several tokens
+- , eTokens = M.insertWith M.union addr (M.singleton t c) (eTokens e) }
++ , eTokens = M.insert addr (M.singleton t c) (eTokens e) }
+
+why: a connection's tokens are known, to forget them
+- { eConns = IM.insert c en { enTokens = S.insert (addr, t) (enTokens en) } (eConns e)
++ { eConns = eConns e
+
+why: IDs are asked for a connection that is there
+- | known h -> (e, [EMakeIds (IdsWanted h n [])])
++ | True -> (e, [EMakeIds (IdsWanted h n [])])
+
+why: what is missing is asked for again
+- | missing > 0 -> (e, [EMakeIds wanted { idsMissing = missing, idsMade = routed }])
++ | False -> (e, [EMakeIds wanted { idsMissing = missing, idsMade = routed }])
+
+why: and those made are kept
+- | missing > 0 -> (e, [EMakeIds wanted { idsMissing = missing, idsMade = routed }])
++ | missing > 0 -> (e, [EMakeIds wanted { idsMissing = missing }])
+
+why: no more are routed than asked for
+- | n > 0, Just k <- freshNumber (fst new) ep =
++ | Just k <- freshNumber (fst new) ep =
+
+why: IDs given are routed
+- ( ep { eOurIds = IM.insert k c (eOurIds ep)
++ ( ep { eOurIds = eOurIds ep
+
+why: and known, to forget them
+- , eConns = IM.adjust (\en -> let !ids = enIds en in en { enIds = k : ids }) c (eConns ep) }
++ , eConns = eConns ep }
+
+why: and hold no entry of before
+- , eConns = IM.adjust (\en -> let !ids = enIds en in en { enIds = k : ids }) c (eConns ep) }
++ , eConns = IM.adjust (\en -> en { enIds = k : enIds en }) c (eConns ep) }
+
+why: a truncated datagram is not read
+- ETruncated _ -> (e, [EDropped TruncatedDatagram])
++ ETruncated _ -> (e, [])
+
+why: shutdown is remembered
+- EShutdown -> (e { eShutdown = True }, [])
++ EShutdown -> (e, [])
+
+why: connections are counted
+- , eLive = eLive e + 1
++ , eLive = eLive e
+
+why: and counted off
+- , eLive = eLive e - 1
++ , eLive = eLive e
+
+why: a token out of use is not kept with its connection
+- { eConns = IM.insert c en { enTokens = S.delete (addr, t) (enTokens en) } (eConns e)
++ { eConns = eConns e
+
+why: the default rate of resets and refusals
+- , esRefusals = BucketSettings 100 10
++ , esRefusals = BucketSettings 100 100
+
+why: of Version Negotiation and Retry
+- , esReplies = BucketSettings 1000 1000
++ , esReplies = BucketSettings 1000 1
+
+why: of the throttled ports
+- , esThrottled = BucketSettings 10 10
++ , esThrottled = BucketSettings 10 1000

@@ -452,10 +452,16 @@ data Discard = Truncated | FixedBitZero | ConnectionIdTooLong
 
 -- | One per listening socket, or one shared by a process's sockets per
 -- core (Q3). Its caps and counts are per endpoint. Owners never touch
--- it: they post `EndpointEvent`s to the dispatcher's inbox and wake the
+-- it: they post their events to the dispatcher's inbox and wake the
 -- dispatcher, which waits for the socket *or* its inbox, so events are
 -- applied even when no datagram arrives (third review ERROR 2).
+--
+-- Built in step 5, part 5b (Hyperdrive.QUIC.Endpoint), as it is here.
+-- The shell answers a question before it gives the next input.
 data Endpoint                                  -- abstract
+
+newEndpoint :: EndpointSettings -> Time -> Endpoint
+newEndpoint = undefined
 
 endpointStep :: Time -> EInput -> Endpoint -> (Endpoint, [EOutput])
 endpointStep = undefined
@@ -463,23 +469,34 @@ endpointStep = undefined
 data EInput
   = EDatagram PathInfo ByteString                 -- the endpoint parses the invariant header (RFC 8999)
   | ETruncated PathInfo                           -- MSG_TRUNC: counted and dropped
-  | ETokenOpened IncomingId TokenCheck            -- the shell's answer to `EOpenToken` (third review CONCERN 4)
-  | EIdsMade ConnHandle [(ConnectionId, ResetToken)]  -- the shell's answer to `EMakeIds`
-  | EEvent ConnHandle EndpointEvent               -- from an owner
-  | ETick                                         -- token buckets
   | EShutdown                                     -- refuse new connections
-  deriving (Show)
+    -- the shell's answers
+  | ETokenHashed PathInfo ByteString TokenHash
+  | ETokenOpened Incoming TokenCheck
+  | EPrepared Admitted Fresh
+  | EIdsMade IdsWanted [(ConnectionId, ResetToken)]
+    -- from the owners
+  | EHandshakeCompleted ConnHandle                -- leaves the handshakes-in-progress count
+  | EConnClosed ConnHandle                        -- routes, tokens and counts removed
+  | EWantIds ConnHandle Int                       -- answered with `EGiveIds`
+  | ERetireId ConnHandle ConnectionId             -- one PTO after the client retires it (Q9)
+  | EPeerToken ConnHandle Address TokenHash Bool
+      -- add/remove a client's reset token, hashed, for the remote address
+      -- it is used with: RFC 9000 §10.3.1 forbids checking tokens of IDs
+      -- not used or retired (third review CONCERN 1)
 
 data EOutput
   = ERoute ConnHandle PathInfo ByteString          -- to an owner's inbox (bounded, Q3)
-  | EAccepted NewConn PathInfo ByteString          -- start an owner with `newConn`, then this first datagram
+  | EAccepted ConnHandle NewConn ByteString        -- start an owner with `newConn`, then this first datagram
   | EGiveIds ConnHandle [(ConnectionId, ResetToken)] -- into the owner's inbox as `LocalIds` (third review ERROR 2)
-  | EMakeIds ConnHandle Int                        -- ask the shell for IDs and their tokens
-  | EOpenToken IncomingId PathInfo ByteString      -- ask the shell to open a token (bound to the address, Q7)
-  | ESend PathInfo StatelessReply                  -- the endpoint shell builds and seals it
   | EResetDetected ConnHandle                      -- into the owner's inbox as `PeerReset`
+  | ESend PathInfo StatelessReply                  -- the endpoint shell builds and seals it
   | EDropped DropCause                             -- counted (CONCERN 16)
-  deriving (Show)
+    -- questions, which carry what is needed to go on
+  | EHashToken PathInfo ByteString                 -- the datagram's last 16 octets
+  | EOpenToken Incoming                            -- bound to the address (Q7)
+  | EPrepare Admitted                              -- an ID, the spin bit's draw and entropy
+  | EMakeIds IdsWanted
 
 -- | The endpoint's crypto shell (third review, part of CONCERN 1): the
 -- reset key and the token key live in C, and the pure endpoint asks.
@@ -497,38 +514,51 @@ data EndpointShell m = EndpointShell
       -- INVALID_TOKEN closes sealed with Initial keys
   }
 
--- | What owners tell the endpoint.
+-- | What a connection's core tells the endpoint; the owner adds its
+-- handle and hashes the token (R5).
 data EndpointEvent
   = WantIds Int                                   -- answered with `EGiveIds`
   | RetireId ConnectionId                         -- one PTO after the client retires it (Q9)
   | PeerToken PathInfo ResetToken Bool
-      -- add/remove a client reset token for the remote address it is
-      -- used with. Added when we first send with that client ID, again
-      -- for each new remote address, removed when the ID is retired:
-      -- RFC 9000 §10.3.1 forbids checking tokens of IDs not used or
-      -- retired (third review CONCERN 1)
-  | HandshakeCompleted                            -- leaves the handshakes-in-progress count (renamed: the frame is HANDSHAKE_DONE)
-  | ConnClosed                                    -- routes, tokens and counts removed
+  | HandshakeCompleted                            -- the frame is HANDSHAKE_DONE
+  | ConnClosed
   deriving (Show)
 
-newtype ConnHandle = ConnHandle Word64 deriving (Eq, Ord, Show)
-newtype IncomingId = IncomingId Word64 deriving (Eq, Ord, Show)
+newtype ConnHandle = ConnHandle Int deriving (Eq, Ord, Show)
 
-data IncomingInfo = IncomingInfo
-  { incomingDcid  :: ConnectionId                 -- routable for Initials until the connection closes
-  , incomingScid  :: ConnectionId
-  , incomingToken :: TokenCheck
-  } deriving (Show)
+newtype TokenHash = TokenHash ByteString deriving (Eq, Ord, Show)
+
+-- | An Initial for no connection.
+data Incoming = Incoming
+  { inPath :: PathInfo, inDcid :: ConnectionId, inScid :: ConnectionId
+  , inToken :: ByteString, inDatagram :: ByteString }
 
 data TokenCheck
-  = NoToken
-  | RetryTokenValid ConnectionId ConnectionId      -- the original DCID, our Retry SCID
+  = NoToken                                        -- also a token not of the Retry type (§8.1.3)
+  | RetryTokenValid ConnectionId                   -- the original DCID
   | RetryTokenInvalid
-  | OtherTokenIgnored                              -- a token not of the Retry type: no token (§8.1.3)
   deriving (Show)
 
--- | The admission policy, pure, with its own tests and mutants.
-admit :: AdmissionSettings -> AdmissionState -> PathInfo -> IncomingInfo -> Admission
+data Admitted = Admitted Incoming (Maybe ConnectionId)  -- the original DCID, after a Retry
+data Fresh = Fresh { freshId :: (ConnectionId, ResetToken), freshSpin :: Bool, freshEntropy :: ByteString }
+data IdsWanted = IdsWanted { idsFor :: ConnHandle, idsMissing :: Int, idsMade :: [(ConnectionId, ResetToken)] }
+
+data EndpointSettings = EndpointSettings
+  { esAdmission :: AdmissionSettings
+  , esPortRule  :: Word16 -> PortVerdict           -- Q8
+  , esReplies   :: BucketSettings                  -- Version Negotiation and Retry
+  , esRefusals  :: BucketSettings                  -- resets and refusals
+  , esThrottled :: BucketSettings                  -- datagrams for no connection from throttled ports
+  }
+data PortVerdict = PortAllow | PortThrottle | PortDrop
+data BucketSettings = BucketSettings { bucketSize :: Word32, bucketPerSecond :: Word32 }
+
+-- | The admission policy, pure, with its own tests and mutants: what is
+-- decided before the token is opened, and the rest.
+admitUnread :: AdmissionSettings -> AdmissionState -> Maybe Admission
+admitUnread = undefined
+
+admit :: AdmissionSettings -> AdmissionState -> TokenCheck -> Admission
 admit = undefined
 
 data Admission
@@ -537,34 +567,37 @@ data Admission
   deriving (Eq, Show)
 
 data AdmissionSettings = AdmissionSettings        -- third review CONCERN 5
-  { maxConnections       :: Int                    -- per endpoint (Q9)
-  , retryAbove           :: Int                    -- handshakes in progress (Q7: 100)
-  , retryAbovePerPrefix  :: Int                    -- one IPv4 address or IPv6 /64 (Q7: 10)
-  , dropAbove            :: Int                    -- handshakes in progress (Q7: 1000)
-  , alwaysRetry          :: Bool                   -- the setting that forces Retry (Q7)
+  { maxConnections          :: Int                 -- per endpoint (Q9)
+  , retryAbove              :: Int                 -- handshakes in progress (Q7: 100)
+  , retryAbovePerPrefix     :: Int                 -- one IPv4 address or IPv6 /64 (Q7: 10)
+  , validatedAbovePerPrefix :: Int                 -- the same, with a valid token (100)
+  , dropAbove               :: Int                 -- handshakes in progress (Q7: 1000)
+  , alwaysRetry             :: Bool                -- the setting that forces Retry (Q7)
   } deriving (Show)
 
 data AdmissionState = AdmissionState
   { liveConnections      :: Int
   , handshakesInProgress :: Int
-  , handshakesForPrefix  :: Int
+  , handshakesForPrefix  :: Int                    -- without a valid token
+  , validatedForPrefix   :: Int                    -- with one
   , shuttingDown         :: Bool
   } deriving (Show)
 
 data StatelessReply
-  = VersionNegotiation ConnectionId ConnectionId
-  | Retry ConnectionId ConnectionId ConnectionId  -- original DCID, new SCID (random), client SCID
-  | StatelessReset ConnectionId Int               -- the trigger's DCID; size
-  | RefuseConnection ConnectionId ConnectionId ErrorCode   -- CONNECTION_REFUSED, or INVALID_TOKEN
-  deriving (Show)
+  = ReplyVersions ByteString ByteString            -- the client's IDs, up to 255 octets
+  | ReplyRetry ConnectionId ConnectionId           -- original DCID, client SCID; the new SCID is the shell's
+  | ReplyReset ConnectionId Int                    -- the trigger's DCID; size
+  | ReplyRefuse ByteString ErrorCode          -- the datagram, authenticated first; CONNECTION_REFUSED or INVALID_TOKEN
 
 data DropCause
-  = PortRule | ThrottledPort | BucketEmpty | InboxFull | BufferBudget
-  | TruncatedDatagram | NotQuic | ShortUnknownVersion | NoConnection
+  = PortRule | ThrottledPort | BucketEmpty
+  | TruncatedDatagram | NotQuic | StrayVersionNegotiation
+  | ShortUnknownVersion | ShortInitial | ShortConnectionId | NoConnection
       -- `TruncatedDatagram` and `NotQuic` were `Truncated` and
       -- `Unparseable`, names the connection's `Discard` and
       -- `DropReason` now have
-  | HandshakesFull | DuringShutdown
+  | HandshakesFull
+      -- and the driver's own (step 6): a full inbox, the buffer budget
   deriving (Eq, Show, Enum, Bounded)
 
 ------------------------------------------------------------------------

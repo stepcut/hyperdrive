@@ -12145,7 +12145,8 @@ again for its 10 s, by the same address with the same IDs only, and the
 first-flight route sends such a copy to the connection it already made:
 that is how we "limit" replay (Section 8.1.4). After a Retry that route
 has the Retry's source ID, not the original one: a late copy of the
-client's first Initial draws another Retry (F15). A Retry's source ID is
+client's first Initial draws another Retry (F15; not always, see "As
+built: part 5b"). A Retry's source ID is
 compared with the client's destination ID, and drawn again if equal
 (Section 17.2.5.1) (F16). New C: HMAC-SHA256 only.
 
@@ -12463,3 +12464,79 @@ the room of 36. Recorded: the first two points above, and for **5d**:
 `connResetTokens` and the shell's `isReset` must become per path, as
 Section 10.3.1 ties a token to the remote address it was used with; so
 must the ID in use and the spin bit.
+
+### As built: part 5b (2026-12-24)
+
+`Endpoint.hs`: `endpointStep :: Time -> EInput -> Endpoint -> (Endpoint,
+[EOutput])`, pure, with `admit` and `admitUnread` beside it as functions
+of the settings and the counts. No shell yet: that is 5c. What the plan
+and the sketch did not say, or said otherwise:
+
+- **Questions carry their subject.** `EHashToken`, `EOpenToken`,
+  `EPrepare` and `EMakeIds` hold all that is needed to go on, and the
+  answer brings it back; the endpoint keeps nothing while it waits, so no
+  question can be left behind and `IncomingId` is gone. In return **the
+  shell must answer a question before it gives the next input.**
+- **The order of checks:** a dropped port; our connections; a client's
+  reset; a throttled port's bucket; and only then what may be answered.
+  The reset is looked for before Version Negotiation too, since Section
+  10.3 has any packet that ends in a valid token be one. It is hashed only
+  for 21 octets or more from an address some connection has a token for.
+- **A short header to a live ID of ours is routed however short it is.**
+  Were it answered with a reset, the reset would give that connection's
+  token to whoever sent the packet, and end the connection.
+- **Throttled ports limit only datagrams for no connection,** one bucket
+  for all of them (10, 10 a second): a client behind such a port keeps
+  its connection.
+- **Two reply buckets:** Version Negotiation and Retry (1000, 1000 a
+  second), and resets and refusals (100, 10 a second). There is no tick;
+  a bucket is worked out from the step's time.
+- **`Drop`, shutdown and the most connections are decided before a token
+  is opened,** so a full server spends nothing on tokens.
+- **The limits count the connection being let in:** with the defaults the
+  101st handshake draws a Retry, the 11th of an address, and the 1001st
+  is dropped. Handshakes with a valid token are counted apart, 100 to an
+  address, and one over is refused: it cannot be sent a second Retry.
+- **A destination ID under 8 octets is dropped always.** After a Retry the
+  ID is our own, of 8.
+- **An ID from the shell that routes already, or is not of 8 octets, is
+  asked for again.** `EWantIds n` is answered with exactly `n`, as 5a
+  needs.
+- **A refusal carries the datagram,** for the shell to authenticate before
+  it answers. If that fails, the token from the bucket is spent all the
+  same.
+- **Every datagram has one fate:** a route, a new connection, a reset
+  detected, a reply or one `EDropped`. The driver counts the drops.
+- **Left to step 6:** `InboxFull` and `BufferBudget`, which are the
+  driver's. A `DuringShutdown` cause was not needed.
+- **Client-chosen IDs are looked up in an ordered map,** by address and
+  ID, not a hashed one (D6): nothing a client picks makes it slow.
+
+The tests hold the endpoint to a separately written model over random
+datagrams and events, with a shell that answers at once and at times
+wrongly, and check each number by itself, with 109 mutants.
+
+Fable reviewed the build (`~/src/quic-survey/fable-step5b-build-review.md`):
+nothing high, two medium, six low. Fixed: the live connections are
+counted, where `IM.size` walked the whole table for each Initial; three
+thunks that were left when nobody looked at the outputs, one of which held
+the first datagram; and tests for the default rates and for what an entry
+keeps. Recorded:
+
+- **A late copy of the first Initial after a Retry is not always sent
+  another Retry,** as the plan had it (F15). It is admitted by the limits
+  of the moment, so once they have relaxed it starts a second connection,
+  which the client ignores and the handshake deadline ends. Routing the
+  original ID as well would mend only one order of arrival.
+- **Resets and refusals share a bucket (Q8),** so ten spoofed 22-octet
+  datagrams a second keep every refusal from being sent; those clients
+  wait for their own timers. A third bucket would part them.
+- **An IPv6 /64 is little to an attacker:** ten of them with tokens can
+  hold the 1000 handshakes that `dropAbove` allows. The prefix length
+  could become a setting, with step 6's configuration.
+- **For 5c:** the shell gives up after a few IDs asked for again; its loop
+  of questions runs for the owners' events too; it copies `ERoute`'s and
+  `EAccepted`'s datagrams for the owner and builds replies before the
+  buffer is used again (what the outputs carry are slices); the reset
+  key, the token-hash key and the Retry key are drawn apart; and a Retry's
+  new ID is compared with the client's.

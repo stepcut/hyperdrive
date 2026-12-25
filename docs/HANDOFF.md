@@ -35,7 +35,9 @@ planned** (the last section of docs/quic-design.md), reviewed twice by
 Fable, its five questions decided by the user as recommended. **Part 5a,
 connection IDs in the core, is built** (2026-12-24) and reviewed by Fable
 (`fable-step5a-build-review.md`; its "As built" says what 5c and 5d must
-heed). Part 5b, the pure endpoint, is next.
+heed). **Part 5b, the pure endpoint (`Endpoint.hs`), is built** (2026-12-24)
+and reviewed by Fable (`fable-step5b-build-review.md`; its "As built" has
+a list for 5c). Part 5c, the endpoint's shell, is next.
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and
@@ -168,7 +170,7 @@ L5 and L7 were left.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 5: the endpoint** (routing, Version Negotiation, Retry,
-   stateless reset, connection IDs, paths), in parts 5a to 5e; 5b next.
+   stateless reset, connection IDs, paths), in parts 5a to 5e; 5c next.
 2. Then step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s
    default become 1472), step 7

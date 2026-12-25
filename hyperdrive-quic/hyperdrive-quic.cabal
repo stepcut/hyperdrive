@@ -34,6 +34,7 @@ library
   exposed-modules:  Hyperdrive.QUIC.Connection
                     Hyperdrive.QUIC.Connection.Types
                     Hyperdrive.QUIC.ConnectionIds
+                    Hyperdrive.QUIC.Endpoint
                     Hyperdrive.QUIC.Error
                     Hyperdrive.QUIC.Frame
                     Hyperdrive.QUIC.Keys
@@ -75,6 +76,7 @@ test-suite hyperdrive-quic-tests
                     CongestionTests
                     ConnectionIdsTests
                     ConnectionTests
+                    EndpointTests
                     FrameTests
                     KeysTests
                     KeyUpdateTests
