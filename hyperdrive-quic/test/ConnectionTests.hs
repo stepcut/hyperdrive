@@ -260,7 +260,7 @@ first ty = case ty of
   _ -> 0x40
 
 opening :: Level -> Word64 -> Opening
-opening lvl pn = Opening lvl pn Current (first (case lvl of InitialSpace -> Initial; HandshakeSpace -> Handshake; _ -> OneRtt)) clientScid
+opening lvl pn = Opening lvl pn Current (first (case lvl of InitialSpace -> Initial; HandshakeSpace -> Handshake; _ -> OneRtt)) clientScid 0
 
 opened :: Level -> Word64 -> [Frame] -> Input
 opened lvl pn fs = PacketOpened path (opening lvl pn) (encodeFrames fs)
@@ -324,7 +324,7 @@ settingsDefaults = defaultConnSettings === ConnSettings
       { tpMaxIdleTimeout = 30000, tpInitialMaxData = 1048576
       , tpInitialMaxStreamDataBidiLocal = 1048576                              -- 3b-ii: our own bidirectional streams'
       , tpInitialMaxStreamDataBidiRemote = 1048576, tpInitialMaxStreamDataUni = 4096
-      , tpInitialMaxStreamsBidi = 100, tpInitialMaxStreamsUni = 8 }
+      , tpInitialMaxStreamsBidi = 100, tpInitialMaxStreamsUni = 8, tpActiveConnectionIdLimit = 4 }
   , csBufferedMax = 10                                                       -- Q9
   , csAckDelay = milliseconds 20                                             -- Q11
   , csAmplification = 3                                                      -- RFC 9000 Section 8.1
@@ -353,7 +353,7 @@ ourParameters =
         , tpInitialMaxStreamDataBidiLocal = 1048576, tpInitialMaxStreamDataBidiRemote = 1048576
         , tpInitialMaxStreamDataUni = 4096, tpInitialMaxStreamsBidi = 100, tpInitialMaxStreamsUni = 8
         , tpAckDelayExponent = 3, tpMaxAckDelay = 25, tpDisableActiveMigration = False
-        , tpPreferredAddress = Nothing, tpActiveConnectionIdLimit = 2
+        , tpPreferredAddress = Nothing, tpActiveConnectionIdLimit = 4
         , tpInitialSourceConnectionId = Nothing, tpRetrySourceConnectionId = Nothing }
   in conjoin
        [ s === Right ours' { tpOriginalDestinationConnectionId = Just (bytesOf original)
@@ -416,7 +416,7 @@ serverToken = conjoin
 sourceHeld :: Property
 sourceHeld =
   let -- the client has opened the server's first Initial, from ours
-      c = fst (feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])] client)
+      c = fst (feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Ping])] client)
       cHs = fst (feed [Tls [TlsKeys HandshakeSpace Read (KeyId 3)]] c)
   in conjoin
        [ connPeerId c === ours
@@ -460,9 +460,9 @@ packetNumber :: Property
 packetNumber =
   let later = fst (feed [opened InitialSpace 300 [Ping]] server)
   in conjoin
-       [ planOpen server (fromClient Initial) 0xc0 5 1 === OpenWith (KeyId 1) (Opening InitialSpace 5 Current 0xc0 clientScid)
+       [ planOpen server (fromClient Initial) 0xc0 5 1 === OpenWith (KeyId 1) (Opening InitialSpace 5 Current 0xc0 clientScid 0)
          -- 0x2d near 300 with one octet: 301 (RFC 9000 Appendix A.3)
-       , planOpen later (fromClient Initial) 0xc0 0x2d 1 === OpenWith (KeyId 1) (Opening InitialSpace 301 Current 0xc0 clientScid)
+       , planOpen later (fromClient Initial) 0xc0 0x2d 1 === OpenWith (KeyId 1) (Opening InitialSpace 301 Current 0xc0 clientScid 0)
        , planOpen server (fromClient Handshake) 0xe0 0 1 === DropPacket NoKeysYet ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2
@@ -552,8 +552,8 @@ keyUpdate :: Property
 keyUpdate =
   -- the next keys open 10, below the highest of the current phase (RFC 9001 Section 6.4)
   let s = fst (feed [onConfirmed [Ping] ] serverDone)
-      s2 = fst (feed [PacketOpened path (Opening ApplicationSpace 20 Current 0x40 (ConnectionId B.empty)) (encodeFrames [Ping])] s)
-      (_, outs) = feed [PacketOpened path (Opening ApplicationSpace 10 Next 0x44 (ConnectionId B.empty)) (encodeFrames [Ping])] s2
+      s2 = fst (feed [PacketOpened path (Opening ApplicationSpace 20 Current 0x40 (ConnectionId B.empty) 0) (encodeFrames [Ping])] s)
+      (_, outs) = feed [PacketOpened path (Opening ApplicationSpace 10 Next 0x44 (ConnectionId B.empty) 0) (encodeFrames [Ping])] s2
   in closedWith outs === Just (keyUpdateError)
 
 afterEnd :: Property
@@ -616,7 +616,7 @@ meaningInOrder = conjoin
 decodingFirst :: Property
 decodingFirst =
   let payload = encodeFrames [NewToken (B.pack [1])] <> B.pack [0x1f]
-      (_, outs) = feed [PacketOpened path (Opening ApplicationSpace 0 Current 0x40 (ConnectionId B.empty)) payload] serverDone
+      (_, outs) = feed [PacketOpened path (Opening ApplicationSpace 0 Current 0x40 (ConnectionId B.empty) 0) payload] serverDone
   in closeOf outs === Just (frameEncodingError, 0x1f)
 
 -- | CRYPTO, then a frame refused: by the decoder (a STREAM frame, not
@@ -683,13 +683,13 @@ serverDone = fst (feed [Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys 
                             , TlsDone hq (paramsOf Client) ]] serverHs)
 
 onConfirmed :: [Frame] -> Input
-onConfirmed fs = PacketOpened path (Opening ApplicationSpace 0 Current 0x40 (ConnectionId B.empty)) (encodeFrames fs)
+onConfirmed fs = PacketOpened path (Opening ApplicationSpace 0 Current 0x40 (ConnectionId B.empty) 0) (encodeFrames fs)
 
 -- | A client that has the server's first Initial (from ours), its
 -- Handshake keys, and TLS complete.
 clientDone :: Conn
 clientDone = fst (feed
-  [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])
+  [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Ping])
   , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
   , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
         , TlsDone hq (paramsOf Server) ] ] client)
@@ -743,7 +743,7 @@ tlsChecks =
       badIds = encodeTransportParameters defaultTransportParameters { tpInitialSourceConnectionId = Just (B.pack [1]) } []
       clientBadIds = snd (feed [Tls [TlsDone hq (encodeTransportParameters defaultTransportParameters
                          { tpInitialSourceConnectionId = Just (bytesOf ours), tpOriginalDestinationConnectionId = Just (bytesOf (cid 9)) } [])]]
-                         (fst (feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])] client)))
+                         (fst (feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Ping])] client)))
   in conjoin
        [ closedWith (done (B.pack [1, 2]) (paramsOf Client)) === Just (cryptoError 120)
        , closedWith (done hq (B.pack [0x01])) === Just (transportParameterError)
@@ -854,7 +854,7 @@ retryActed =
 retryDiscarded :: Property
 retryDiscarded =
   let once1 = fst (feed [RetryReceived retryId (B.pack [9])] clientHello)
-      afterInitial = fst (feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])] clientHello)
+      afterInitial = fst (feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Ping])] clientHello)
       d c tok scid = dropped (snd (feed [RetryReceived scid tok] c))
   in conjoin
        [ d once1 (B.pack [9]) (cid 0x45) === [RetryDiscarded]
@@ -869,7 +869,7 @@ retryDiscarded =
 
 -- | A 1-RTT packet from the client, numbered.
 oneRtt :: Word64 -> [Frame] -> Input
-oneRtt n fs = PacketOpened path (Opening ApplicationSpace n Current 0x40 (ConnectionId B.empty)) (encodeFrames fs)
+oneRtt n fs = PacketOpened path (Opening ApplicationSpace n Current 0x40 (ConnectionId B.empty) 0) (encodeFrames fs)
 
 -- | Frames in packets numbered from 1, one each, each in a datagram of
 -- 1200 octets: the fixture's address is not validated, and each
@@ -1504,7 +1504,7 @@ serverLimits f = encodeTransportParameters (f tp) []
 -- parameters: what it emitted at completion too.
 clientOf :: ConnSettings -> (TransportParameters -> TransportParameters) -> (Conn, [Output])
 clientOf settings f = feed
-  [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])
+  [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Ping])
   , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
   , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
         , TlsDone hq (serverLimits f) ] ]
@@ -2528,7 +2528,7 @@ ctlClientPadding =
   let cl = clientWith (\tp -> tp { tpInitialMaxStreamsBidi = 1, tpInitialMaxStreamDataBidiRemote = 100 })
       (c1, _) = feed [StreamSend (StreamId 0) [octets 5000] False] cl
       (_, outs) = feed [ oneRtt 1 [Crypto 0 "t", MaxStreamData 0 5000]
-                       , PacketOpened path (Opening InitialSpace 1 Current 0xc0 ours) (encodeFrames [Ping]) ] c1
+                       , PacketOpened path (Opening InitialSpace 1 Current 0xc0 ours 0) (encodeFrames [Ping]) ] c1
       mixed = [ (datagramSize d, [ fs | p <- ps, outKey p == KeyId 6, Right fs <- [decodeFrames OneRtt (outPayload p)] ])
               | Transmit _ ds <- outs, d@(OutDatagram ps) <- ds, any (\p -> outKey p == KeyId 2) ps ]
   in case mixed of
@@ -3000,7 +3000,7 @@ earlyResendNot =
   let cryptoIn key outs = [ off | Transmit _ ds <- outs, OutDatagram ps <- ds, p <- ps, outKey p == key
                                 , Right fs <- [decodeFrames (if key == KeyId 2 then Initial else Handshake) (outPayload p)]
                                 , Crypto off _ <- fs ]
-      fromServer pn fs = PacketOpened path (Opening InitialSpace pn Current 0xc0 ours) (encodeFrames fs)
+      fromServer pn fs = PacketOpened path (Opening InitialSpace pn Current 0xc0 ours 0) (encodeFrames fs)
       (k1, _) = feed [fromServer 0 [Crypto 0 "sh"]] clientHello
       (_, kDup) = feedAt (atMs 50) [fromServer 1 [Crypto 0 "sh"]] k1
       keys = Tls [TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3)]
@@ -3149,7 +3149,7 @@ ackInitialPast =
       cl = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
                      (either error fst (newClient st t0 (ClientStart path original clientScid "localhost" False B.empty))))
       (c1, _) = feed [Tls [TlsSend InitialSpace hello]] cl
-      (c2, o2) = feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])] c1
+      (c2, o2) = feed [PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Ping])] c1
       acks = [ fs | Transmit _ ds <- o2, OutDatagram ps <- ds, p <- ps, outKey p == KeyId 2
                   , Right fs <- [decodeFrames Initial (outPayload p)], not (null [ () | Ack {} <- fs ]) ]
   in conjoin

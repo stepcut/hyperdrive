@@ -96,7 +96,7 @@ module Driver
 
 import Control.Concurrent (forkIO, threadDelay, threadWaitRead)
 import App (App, Command, Event(..), step)
-import Control.Monad (forM, forM_, unless, when)
+import Control.Monad (forM, forM_, replicateM, unless, when)
 import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
@@ -704,6 +704,10 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
   -- plan review, M1)
   ended <- isJust <$> readIORef (rEnded r)
   unless ended $ feedApp r (Outputs outs)
+  -- the IDs asked for, as the endpoint will give them (step 5, part 5a)
+  forM_ [ k | ToEndpoint (WantIds k) <- outs ] $ \k -> do
+    ids <- replicateM k ((,) <$> (ConnectionId <$> randomBytes 8) <*> (ResetToken <$> randomBytes 16))
+    inputNow r (LocalIds ids)
 
 -- | Our close, read from what the core built: its write keys went in the
 -- entry that sealed it. Its packet numbers are new the first time, and

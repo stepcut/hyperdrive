@@ -32,8 +32,10 @@ main line is HTTP/3. QUIC step 2 (the handshake, parts 1-6, to
 2026-12-10), step 3 (streams and flow control, 2026-12-10 to 12-16) and
 step 4 (loss recovery, to 2026-12-24) are done. Step 5, the endpoint, is
 planned** (the last section of docs/quic-design.md), reviewed twice by
-Fable, its five questions decided by the user as recommended. Part 5a,
-connection IDs in the core, is next.
+Fable, its five questions decided by the user as recommended. **Part 5a,
+connection IDs in the core, is built** (2026-12-24) and reviewed by Fable
+(`fable-step5a-build-review.md`; its "As built" says what 5c and 5d must
+heed). Part 5b, the pure endpoint, is next.
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and
@@ -166,7 +168,7 @@ L5 and L7 were left.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 5: the endpoint** (routing, Version Negotiation, Retry,
-   stateless reset, connection IDs, paths), in parts 5a to 5e.
+   stateless reset, connection IDs, paths), in parts 5a to 5e; 5b next.
 2. Then step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s
    default become 1472), step 7
@@ -183,11 +185,6 @@ asks of steps 5, 6 and 7 is in "Order of work".
   (part 3d-iii): probably the shell's ACK sent on draining, fixed in
   4d-iv, which failed runs 1 and 2 the same way; its output was not
   kept, so this is not certain.
-- Interop runs 9 and 10 (idle) expect the end at 1 s; with every core
-  busy the round trip can reach 180 ms, and three PTOs, which RFC 9000
-  Section 10.1 makes the least idle timeout, pass 1 s. One failure in 8
-  such passes, both sides ending late as they should. The runs should
-  allow for three PTOs.
 - The CI log upload is untried until a run fails.
 
 **Other candidates the user has been offered (2026-12-09):**

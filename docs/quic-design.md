@@ -12423,3 +12423,43 @@ Decided 2026-12-24: all five as recommended.
   stands.
 - **F24, the RTT from a challenge:** a MAY; the first ACK on the new path
   gives a sample as soon.
+
+### As built: part 5a (2026-12-24)
+
+`ConnectionIds.hs` holds both tables, ours (`Ours`) and the peer's
+(`Peers`), pure and without paths; `Connection.hs` sends and reads the two
+frames, and the shell's walk of a datagram looks for the stateless reset.
+The harness and the interop driver answer `WantIds` until 5c's endpoint
+does. What the plan did not say, or said otherwise:
+
+- **After a Retire Prior To** the ID in use is the lowest live one, not
+  always the frame's own: an ID given earlier and still live is as good.
+- **`WantIds n` is answered once, with exactly `n` IDs.** Any missing are
+  not asked for again. Two retirements in one packet ask twice. 5c must
+  keep to this.
+- **Long headers** carry the peer's handshake ID as their source
+  whichever of its IDs is in use, so that ID is kept (`handshakeId`) and
+  compared, retired or not.
+- **The preferred_address's ID** is taken as sequence number 1, though the
+  address is not used: it counts toward our limit.
+- **The spin bit's octet.** With packet-number skipping off the core asks
+  for one octet of entropy, not none, so that a new ID draws a new bit.
+- **The 30 octets.** `minShort` is 30 because our IDs have 8 octets; it
+  must follow if they ever change. An ACK alone is lengthened by its ACK
+  Delay's encoding, since PADDING would put it in flight. A packet that
+  may need lengthening waits until there is room for 36.
+- **The reset's comparison** reads the datagram as it came, not the
+  receive buffer that is unmasked in place, so the last 16 octets need no
+  copy taken first.
+
+Interop runs 9 and 10 (idle) now expect the end at the later of 1 s and
+three PTOs (RFC 9000 Section 10.1); run 10 failed once on a busy machine
+with a slow first round trip, both sides being right.
+
+Fable reviewed the build (`~/src/quic-survey/fable-step5a-build-review.md`):
+nothing high or medium, seven low. Fixed: the source ID above, the spin
+bit's entropy, a lookup that built lists for each packet, and a test for
+the room of 36. Recorded: the first two points above, and for **5d**:
+`connResetTokens` and the shell's `isReset` must become per path, as
+Section 10.3.1 ties a token to the remote address it was used with; so
+must the ID in use and the spin bit.

@@ -25,6 +25,9 @@ module Hyperdrive.QUIC.Connection
   , connOriginalDcid
   , connOurId
   , connPeerId
+  , connOurIds
+  , connPeerIds
+  , connResetTokens
   , connPeerParameters
   , connSpace
   , connKeys
@@ -61,9 +64,11 @@ import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
 import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection.Types
+import Hyperdrive.QUIC.ConnectionIds (Ours, Peers)
+import qualified Hyperdrive.QUIC.ConnectionIds as I
 import Hyperdrive.QUIC.Error
-import Hyperdrive.QUIC.Frame (Frame, FrameError(..), decodeFrames, encodeFrame, encodeStreamLast, encodeStreamPieces, maxOffset,
-                               streamFrameOverhead, streamLastOverhead)
+import Hyperdrive.QUIC.Frame (Frame, FrameError(..), decodeFrames, encodeAckLongDelay, encodeFrame, encodeStreamLast, encodeStreamPieces,
+                               maxOffset, streamFrameOverhead, streamLastOverhead)
 import qualified Hyperdrive.QUIC.Frame as F
 import Hyperdrive.QUIC.Keys (KeyAction(..), KeyId, Keys, ReadChoice(..))
 import qualified Hyperdrive.QUIC.Keys as K
@@ -97,8 +102,10 @@ data Conn = Conn
   , cAckOnlyRun    :: !Int                   -- ^ 1-RTT packets of ACKs without anything ack-eliciting, in a row
   , cKeys          :: !Keys
   , cDiscarded     :: ![Level]               -- ^ levels whose keys are gone (RFC 9001 Section 4.9)
-  , cOurId         :: !ConnectionId          -- ^ our Source Connection ID
-  , cPeerId        :: !ConnectionId          -- ^ the Destination Connection ID we send to
+  , cOurId         :: !ConnectionId          -- ^ our Source Connection ID in the handshake
+  , cPeerId        :: !ConnectionId          -- ^ the Destination Connection ID we send to: of 'cPeerIds', the one in use
+  , cOurIds        :: !Ours                  -- ^ our IDs, 'cOurId' the first (step 5, part 5a)
+  , cPeerIds       :: !Peers                 -- ^ the peer's, from the handshake's completion (part 5a)
   , cOriginalDcid  :: !ConnectionId          -- ^ the client's first Destination Connection ID
   , cRetryScid     :: !(Maybe ConnectionId)
   , cResetToken    :: !(Maybe ResetToken)    -- ^ a server's, for its parameters
@@ -207,7 +214,7 @@ blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   { cRole = role, cSettings = settings, cState = Handshaking, cPath = path
   , cSpaces = S.newSpaces, cRecovery = R.newRecovery (csInitialRtt settings) (congestionFor settings), cHandshakeAcked = False
   , cProbes = 0, cProbeSpaces = [], cEntropy = B.copy entropy, cAckOnlyRun = 0, cKeys = K.noKeys, cDiscarded = []
-  , cOurId = ours, cPeerId = peer, cOriginalDcid = original, cRetryScid = Nothing
+  , cOurId = ours, cPeerId = peer, cOurIds = I.newOurs ours, cPeerIds = I.noPeers, cOriginalDcid = original, cRetryScid = Nothing
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
   , cCrypto = M.fromList [ (l, St.newSend cryptoLimit) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
   , cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
@@ -322,10 +329,13 @@ admitPacket c size firstDcid p
     dcid = packetDcid p
     -- a server takes Initials sent to the client's original ID, or to the
     -- Retry's, until it has answered
-    ours = dcid == our
+    -- a short header's may be any of our IDs, one retired within the PTO
+    -- among them; a long header's is the handshake's
+    ours = (if packetType p == OneRtt then isJust (I.sequenceOf dcid (cOurIds c)) else dcid == our)
       || (cRole c == Server && packetType p == Initial
           && (dcid == original || Just (ConnectionId dcid) == cRetryScid c))
-    ConnectionId peer = cPeerId c
+    -- the handshake's, whichever of the peer's is in use now
+    ConnectionId peer = fromMaybe (cPeerId c) (I.handshakeId (cPeerIds c))
     wrongSource lvl = lvl /= ApplicationSpace && cPeerKnown c && packetScid p /= peer
       && (cRole c == Client || lvl == InitialSpace)
     -- = https://www.rfc-editor.org/rfc/rfc9000#section-7.2
@@ -350,7 +360,8 @@ planOpen c p first truncated pnLen = case levelOf (packetType p) of
     let pn = decodePacketNumber (S.largestReceived (spaceOf lvl c)) truncated (8 * pnLen)
         phase = lvl == ApplicationSpace && keyPhase first
     in case K.chooseRead lvl phase pn (cKeys c) of
-         ReadWith k gen -> OpenWith k (Opening lvl pn gen first (ConnectionId (packetScid p)))
+         ReadWith k gen -> OpenWith k (Opening lvl pn gen first (ConnectionId (packetScid p))
+                                            (fromMaybe 0 (I.sequenceOf (packetDcid p) (cOurIds c))))
          NoReadKey -> DropPacket NoKeysYet
 
 ------------------------------------------------------------------------
@@ -493,6 +504,12 @@ input' now input = case input of
   StopSending (StreamId sid) code -> unlessClosing (withCode code (stopSending sid code))
   StreamPriority (StreamId sid) p -> unlessClosing (streamPriority sid p)
   StreamRelease (StreamId sid) -> unlessClosing (streamRelease sid)
+  LocalIds ids -> unlessClosing (modify (\c -> c { cOurIds = I.issue ids (cOurIds c) }))
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1
+  -- # If the last 16 bytes of the datagram are identical in value to a
+  -- # stateless reset token, the endpoint MUST enter the draining period
+  -- # and not send any further packets on this connection.
+  PeerReset -> enterDraining ResetByPeer
   Shutdown code phrase -> unlessClosing (withCode code (enterClosing (ApplicationCode code) phrase))
 
 -- | A packet opened, which arrived at the time given: the step's, or a
@@ -943,7 +960,9 @@ recoveryContext c = R.Context
 probeSize :: Conn -> Level -> Int
 probeSize c lvl
   | lvl == InitialSpace = minDatagram
-  | otherwise = let (pn, pnLen) = numbered (spaceOf lvl c)
+  | lvl == ApplicationSpace = max minShortRoom least
+  | otherwise = least
+  where least = let (pn, pnLen) = numbered (spaceOf lvl c)
                 in B.length (packetHeader c lvl False pnLen pn (pnLen + 2)) + 1 + 4 + tagLength
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2
@@ -1013,6 +1032,14 @@ expire now = do
       modify (\c' -> c' { cKeys = keys', cPreviousUntil = Nothing })
       mapM_ keyAction actions
     _ -> pure ()
+  -- our IDs the peer retired a PTO ago: the endpoint routes them no
+  -- more, and is asked for those held back while too many waited
+  when (cState c0 < Closing) $ do
+    let (gone, ours) = I.expired now (cOurIds c0)
+    unless (null gone) $ do
+      modify (\c' -> c' { cOurIds = ours })
+      mapM_ (emit . ToEndpoint . RetireId) gone
+      askForIds
   c <- get
   -- both silent; the earlier one's reason, and on a tie the deadline's
   -- (sortOn is stable)
@@ -1175,7 +1202,9 @@ closePacket code phrase lvl = do
       let sp = spaceOf lvl c
           (pn, pnLen) = numbered sp
           frames = encodeFrame (closeFrame code phrase lvl)
-          payload = frames <> B.replicate (4 - pnLen - B.length frames) 0
+          -- long enough to be answered by a stateless reset ('minShort')
+          short = if lvl == ApplicationSpace then minShort - B.length (packetHeader c lvl phase pnLen pn 0) - tagLength else 0
+          payload = frames <> B.replicate (max (4 - pnLen) short - B.length frames) 0
           size = B.length (packetHeader c lvl phase pnLen pn (B.length payload + tagLength)) + B.length payload + tagLength
           sp' = S.packetSent (cNow c) False (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size sp
       modify $ \c' -> (setSpace lvl sp' c')
@@ -1250,8 +1279,8 @@ enterDraining reason = do
     emit (DrainingUntil until')
 
 -- | The earliest timer: closing's or draining's end; otherwise the ACK
--- timer, the idle timeout, the handshake's deadline, old keys' end and
--- loss detection's timer.
+-- timer, the idle timeout, the handshake's deadline, old keys' end, a
+-- retired ID's and loss detection's timer.
 deadline :: Time -> S ()
 deadline now = do
   c <- get
@@ -1260,7 +1289,7 @@ deadline now = do
         _ -> Nothing
       timers
         | cState c >= Closing = [cEnd c]
-        | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
+        | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, I.nextExpiry (cOurIds c), fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
       -- probes owed go at the next Timeout, at once
       probesAt = if cProbes c > 0 then Just now else Nothing
   case [ t | Just t <- timers ] of
@@ -1301,11 +1330,13 @@ discardLevel lvl = do
 -- with 'addEntropy' before a step. A hint: the core never waits, and
 -- without them it skips no packet number. Each skip draws 8 octets, and
 -- skips grow exponentially rarer, so after the first few this is
--- almost always 0.
+-- almost always 0. A new ID of the peer's draws one, for its spin bit
+-- ('peerIdsNow'), with skipping off too.
 entropyWanted :: Conn -> Int
 entropyWanted c
-  | csSkipPacketNumbers (cSettings c) && cState c < Closing = max 0 (entropyKept - B.length (cEntropy c))
+  | cState c < Closing = max 0 (kept - B.length (cEntropy c))
   | otherwise = 0
+  where kept = if csSkipPacketNumbers (cSettings c) then entropyKept else 1
 
 -- | Random octets for the core, given before a step, not as a step's
 -- input: a step of its own would run the timers and send, before the
@@ -1397,7 +1428,7 @@ received now arrival op payload c = do
               else Right (c, [])
       let (c2, outs0) = c1
           c3 = setSpace lvl sp (firstServerInitial lvl c2)
-      (c4, outs) <- foldFrames arrival lvl carrying frames c3
+      (c4, outs) <- foldFrames arrival lvl carrying (opOurSequence op) frames c3
       Right (Just (c4, outs0 ++ outs))
   where
     toOutput a = case a of
@@ -1430,16 +1461,17 @@ received now arrival op payload c = do
       | otherwise = c'
 
 -- | The frames in order; for 1-RTT, with the generation of the keys
--- that sealed their packet.
-foldFrames :: Time -> Level -> Maybe Word64 -> [Frame] -> Conn -> Either Stop (Conn, [Output])
-foldFrames arrival lvl carrying = go []
+-- that sealed their packet, and the sequence number of the ID of ours it
+-- came to.
+foldFrames :: Time -> Level -> Maybe Word64 -> Word64 -> [Frame] -> Conn -> Either Stop (Conn, [Output])
+foldFrames arrival lvl carrying cameTo = go []
   where
     go acc [] c = Right (c, reverse acc)
-    go acc (f : fs) c = frame arrival lvl carrying f c >>= \(c', outs) -> go (reverse outs ++ acc) fs c'
+    go acc (f : fs) c = frame arrival lvl carrying cameTo f c >>= \(c', outs) -> go (reverse outs ++ acc) fs c'
 
 -- | A frame of a packet that arrived at the time given.
-frame :: Time -> Level -> Maybe Word64 -> Frame -> Conn -> Either Stop (Conn, [Output])
-frame arrival lvl carrying f c = case f of
+frame :: Time -> Level -> Maybe Word64 -> Word64 -> Frame -> Conn -> Either Stop (Conn, [Output])
+frame arrival lvl carrying cameTo f c = case f of
   F.Padding _ -> Right (c, [])
   F.Ping -> Right (c, [])
   F.Ack largest delay ranges _ ->
@@ -1530,11 +1562,20 @@ frame arrival lvl carrying f c = case f of
     let (c'', outs') = stopSendingReceived sid e c' in Right (c'', outs ++ outs')
   F.MaxData n -> Right (maxData n c, [])
   F.MaxStreams k n -> Right (maxStreams k n c)
-  -- DATA_BLOCKED and STREAMS_BLOCKED ask nothing of us (R5); connection
-  -- IDs and paths are later steps' (docs/quic-design.md, step 2 part 3,
-  -- D4): checked by the decoder, acknowledged, otherwise ignored until
-  -- then.
+  -- copied: the frame's are slices of the packet
+  F.NewConnectionId n prior i t ->
+    either (faulty 0x18) (\peers -> Right (peerIdsNow peers c))
+      (I.peerIssued n prior (ConnectionId (B.copy i)) (ResetToken (B.copy t)) (cPeerIds c))
+  -- accepted for a PTO more, which packets sent before the retirement
+  -- take to come
+  F.RetireConnectionId n ->
+    either (faulty 0x19) (\ours -> Right (askingForIds c { cOurIds = ours }))
+      (I.peerRetired (addDuration (cNow c) (pto c)) cameTo n (cOurIds c))
+  -- DATA_BLOCKED and STREAMS_BLOCKED ask nothing of us (R5); paths are
+  -- part 5d's (docs/quic-design.md, "Step 5: the endpoint"): checked by
+  -- the decoder, acknowledged, otherwise ignored until then.
   _ -> Right (c, [])
+  where faulty ty (I.Fault code why) = Left (Fail code (Just ty) why)
 
 ------------------------------------------------------------------------
 -- Streams (step 3)
@@ -1740,6 +1781,8 @@ streamsAcked lvl newly acked c0 =
         S.CarriedMaxStreams sk n | n == byKind sk (cPeerLimit c) -> (c { cStreamsAgain = setKind sk False (cStreamsAgain c) }, fr)
         S.CarriedCrypto off len -> (c { cCrypto = M.adjust (snd . St.sendAcked off len False) lvl (cCrypto c) }, fr)
         S.CarriedHandshakeDone -> (c { cDoneAcked = True, cSendDone = False }, fr)
+        S.CarriedNewId n -> (c { cOurIds = I.issueAcked n (cOurIds c) }, fr)
+        S.CarriedRetireId n -> (c { cPeerIds = I.retireAcked n (cPeerIds c) }, fr)
         _ -> (c, fr)
       touched = Set.fromList ([ sid | S.CarriedStream sid _ _ _ <- ranges ] ++ [ sid | S.CarriedReset sid <- ranges ])
       (c2, writable) = answerWaiting (foldr freeIfEnded c1 (Set.toAscList touched))
@@ -1920,6 +1963,8 @@ recordsAgain lvl ps c0 = foldl' (flip again) c0 [ k | p <- ps, k <- S.sentCarrie
       S.CarriedStreamsBlocked sk v | v == byKind sk (cOurLimit c), byKind sk (cStreamsBlockedAt c) == Just v, byKind sk (cOurNext c) > v ->
         c { cStreamsBlockedAt = setKind sk Nothing (cStreamsBlockedAt c) }
       S.CarriedHandshakeDone | not (cDoneAcked c) -> c { cSendDone = True }
+      S.CarriedNewId n -> c { cOurIds = I.issueLost n (cOurIds c) }
+      S.CarriedRetireId n -> c { cPeerIds = I.retireLost n (cPeerIds c) }
       S.CarriedPing n | Set.member n (cPingsOut c), n `notElem` cPing c -> c { cPing = cPing c ++ [n] }
       _ -> c
 
@@ -2141,6 +2186,12 @@ handshakeDone alpn raw = do
           -- how many streams the application may open (R3)
           emit (PeerStreamLimit Bidirectional (tpInitialMaxStreamsBidi tp))
           emit (PeerStreamLimit Unidirectional (tpInitialMaxStreamsUni tp))
+          -- the IDs each side has, and those we give the peer (part 5a)
+          let peers = I.newPeers (tpActiveConnectionIdLimit (csParameters (cSettings c))) (cPeerId c)
+                        (ResetToken <$> tpStatelessResetToken tp) (I.preferredId <$> tpPreferredAddress tp)
+          modify (\c' -> c' { cPeerIds = peers, cOurIds = I.wantUpTo (tpActiveConnectionIdLimit tp) (cOurIds c') })
+          forM_ (I.tokenInUse peers) $ \t -> emit (ToEndpoint (PeerToken (cPath c) t True))
+          askForIds
           when (cRole c == Server) $ do
             modify (\c' -> (confirm c') { cTlsFreed = True, cSendDone = True })
             -- the Handshake ACK of the client's Finished goes with the
@@ -2149,6 +2200,33 @@ handshakeDone alpn raw = do
             discardLevel HandshakeSpace
             emit HandshakeConfirmed
             emit (ToEndpoint HandshakeCompleted)
+
+-- | The endpoint asked for the IDs the peer is short of ('I.ask').
+askForIds :: S ()
+askForIds = S $ \c -> let (c', outs) = askingForIds c in ((), c', (outs ++))
+
+askingForIds :: Conn -> (Conn, [Output])
+askingForIds c = case I.ask (cOurIds c) of
+  (0, _) -> (c, [])
+  (n, ours) -> (c { cOurIds = ours }, [ToEndpoint (WantIds n)])
+
+-- | The peer's IDs after a frame. If the one in use was retired, the
+-- packets go to another from now on, with a spin bit of its own (Section
+-- 17.4: "chosen independently for each connection ID"; the old one's
+-- without entropy), and the endpoint is told which token to look for.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1
+-- # An endpoint MUST NOT check for any stateless reset tokens associated
+-- # with connection IDs it has not used or for connection IDs that have
+-- # been retired.
+peerIdsNow :: Peers -> Conn -> (Conn, [Output])
+peerIdsNow peers c
+  | Just (_, i) <- I.inUse peers, i /= cPeerId c =
+      let spun = maybe c (\(w, rest) -> c { cSpin = odd w, cEntropy = rest }) (B.uncons (cEntropy c))
+      in ( spun { cPeerIds = peers, cPeerId = i }
+         , [ ToEndpoint (PeerToken (cPath c) t True) | Just t <- [I.tokenInUse peers] ]
+           ++ [ ToEndpoint (PeerToken (cPath c) t False) | Just t <- [I.tokenInUse (cPeerIds c)] ] )
+  | otherwise = (c { cPeerIds = peers }, [])
 
 -- | Buffered 1-RTT packets go back through the shell once they can be
 -- opened.
@@ -2684,7 +2762,7 @@ packet now lvl room cryptoAllowed probing elicitOk = do
           -- packet had anything to carry (not for the send loop's last
           -- look, which finds nothing owed)
           if not allowed then Nothing <$ unless (B.null frames) (modify (\c' -> c' { cLimitClose = True }))
-          else if frameRoom < 4 || B.null frames || afterFixed < 0 then pure Nothing else do
+          else if frameRoom < 4 || (lvl == ApplicationSpace && room < minShortRoom) || B.null frames || afterFixed < 0 then pure Nothing else do
             -- = https://www.rfc-editor.org/rfc/rfc9001#section-5.4.2
             -- # To ensure that sufficient data is available for sampling, packets are
             -- # padded so that the combined lengths of the encoded packet number and
@@ -2693,7 +2771,16 @@ packet now lvl room cryptoAllowed probing elicitOk = do
             --
             -- The padding goes first: a STREAM frame without a Length
             -- runs to the packet's end.
-            let payload = B.replicate (4 - pnLen - B.length frames) 0 <> frames
+            --
+            -- A 1-RTT packet is made 'minShort' long, by PADDING too, or,
+            -- an ACK alone, by its ACK Delay's length: PADDING would put
+            -- it in flight, and nothing would acknowledge it. An ACK
+            -- has 5 octets itself, enough to be sampled
+            let short = if lvl == ApplicationSpace then minShort - B.length (header 0) - tagLength else 0
+                payload
+                  | eliciting = B.replicate (max (4 - pnLen) short - B.length frames) 0 <> frames
+                  | B.length frames < short = maybe B.empty encodeAckLongDelay ack
+                  | otherwise = frames
                 size = B.length (header (B.length payload + tagLength)) + B.length payload + tagLength
                 sp'' = (if isJust ack then S.ackSent else id)
                          (S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp)
@@ -2708,6 +2795,25 @@ packet now lvl room cryptoAllowed probing elicitOk = do
               , cStreamBlockedDue = cStreamBlockedDue cStream } sentControl
             when skipping (modify drawSkip)
             pure (Just (Built lvl key pn pnLen header payload eliciting))
+
+-- | The least size of a 1-RTT packet, so that the peer can answer any
+-- with a stateless reset that looks like a packet of its own: 22 octets
+-- and the 8 of the IDs our endpoint makes. A 1-RTT packet to a peer with
+-- an empty ID would be shorter.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3
+-- # To achieve that end,
+-- # the endpoint SHOULD ensure that all packets it sends are at least 22
+-- # bytes longer than the minimum connection ID length that it requests
+-- # the peer to include in its packets, adding PADDING frames as
+-- # necessary.
+minShort :: Int
+minShort = 30
+
+-- | The room without which no 1-RTT packet is built: an ACK alone, one
+-- octet short of 'minShort', grows by the 7 of a longer ACK Delay.
+minShortRoom :: Int
+minShortRoom = minShort - 1 + 7
 
 -- | The 1-RTT packets of ACKs alone in a row after which the next is
 -- made ack-eliciting: quic-go's 19 (quiche's 24).
@@ -2763,6 +2869,10 @@ controlFrames c =
   ++ [ (S.CarriedStreamsBlocked k limit, encodeFrame (F.StreamsBlocked k limit))
      | k <- [Bidirectional, Unidirectional], let limit = byKind k (cOurLimit c)
      , byKind k (cOurNext c) > limit, byKind k (cStreamsBlockedAt c) /= Just limit ]
+  -- our new IDs, none asking the peer to retire another (Retire Prior To
+  -- 0), and the peer's that are retired (step 5, part 5a)
+  ++ [ (S.CarriedNewId n, encodeFrame (F.NewConnectionId n 0 i t)) | (n, ConnectionId i, ResetToken t) <- I.issuing (cOurIds c) ]
+  ++ [ (S.CarriedRetireId n, encodeFrame (F.RetireConnectionId n)) | n <- I.retiring (cPeerIds c) ]
 
 -- | The connection's credit spent, at a limit not yet reported, with a
 -- stream in the schedule that its own limit would let send.
@@ -2787,6 +2897,8 @@ settle k c = case k of
   S.CarriedStreamDataBlocked s _ -> c { cStreamBlockedDue = Set.delete s (cStreamBlockedDue c) }
   S.CarriedStreamsBlocked sk v -> c { cStreamsBlockedAt = setKind sk (Just v) (cStreamsBlockedAt c) }
   S.CarriedMaxStreams sk n -> c { cPeerLimit = setKind sk n (cPeerLimit c), cStreamsAgain = setKind sk False (cStreamsAgain c) }
+  S.CarriedNewId n -> c { cOurIds = I.issueSent n (cOurIds c) }
+  S.CarriedRetireId n -> c { cPeerIds = I.retireSent n (cPeerIds c) }
   _ -> c
 
 -- | STREAM frames for the room left in a 1-RTT packet, from the streams
@@ -2967,8 +3079,8 @@ packetHeader c lvl phase pnLen pn len = case lvl of
   -- # independently for each packet or chosen independently for each
   -- # connection ID.
   --
-  -- Disabled (docs/quic-design.md, "The spin bit, disabled"): the connection's
-  -- random bit, while it has one connection ID for its peer.
+  -- Disabled (docs/quic-design.md, "The spin bit, disabled"): a random
+  -- bit for each of the peer's connection IDs ('peerIdsNow').
   ApplicationSpace -> shortHeader peer (cSpin c) phase pnLen pn
   where
     ConnectionId peer = cPeerId c
@@ -3027,6 +3139,18 @@ connOurId = cOurId
 
 connPeerId :: Conn -> ConnectionId
 connPeerId = cPeerId
+
+connOurIds :: Conn -> Ours
+connOurIds = cOurIds
+
+connPeerIds :: Conn -> Peers
+connPeerIds = cPeerIds
+
+-- | The tokens a stateless reset may end with, for the shell to compare
+-- with a datagram whose first packet did not open: those of the peer's
+-- IDs in use, none once nothing would come of it.
+connResetTokens :: Conn -> [ResetToken]
+connResetTokens c = [ t | cState c < Draining, Just t <- [I.tokenInUse (cPeerIds c)] ]
 
 connPeerParameters :: Conn -> Maybe TransportParameters
 connPeerParameters = cPeerParams

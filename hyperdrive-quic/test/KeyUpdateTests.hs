@@ -123,7 +123,7 @@ serverWith st =
   let c0 = fst (newConn st t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing peerScid True False B.empty))
   in feedAt t0 [ Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
                      , TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3) ]
-               , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 peerScid) (encodeFrames [Ping])
+               , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 peerScid 0) (encodeFrames [Ping])
                , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
                      , TlsDone hq (peerParams Client) ] ] c0
 
@@ -134,7 +134,7 @@ server conf = fst (serverWith (settings conf 1000))
 clientComplete :: ConnSettings -> Conn
 clientComplete st = fst (feedAt t0
   [ Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]
-  , PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])
+  , PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Ping])
   , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
   , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
         , TlsDone hq (peerParams Server) ] ]
@@ -153,7 +153,7 @@ peerParams role = encodeTransportParameters params []
 
 -- | A 1-RTT packet from the peer, opened with a generation.
 peer :: Word64 -> Generation -> [Frame] -> Input
-peer pn gen fs = PacketOpened path (Opening ApplicationSpace pn gen 0x40 peerScid) (encodeFrames fs)
+peer pn gen fs = PacketOpened path (Opening ApplicationSpace pn gen 0x40 peerScid 0) (encodeFrames fs)
 
 -- | A 1-RTT packet from the peer with its Key Phase bit, opened as the
 -- shell would: 'planOpen' chooses the key. The key, and the input.
@@ -584,7 +584,7 @@ peerTwice =
 -- The integrity limit
 
 undecryptable :: Input
-undecryptable = PacketUndecryptable path (Opening ApplicationSpace 99 Current 0x40 peerScid)
+undecryptable = PacketUndecryptable path (Opening ApplicationSpace 99 Current 0x40 peerScid 0)
 
 -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.6
 -- # If the total number of received packets that fail
@@ -622,7 +622,7 @@ integrityCounting =
       -- handshaking, limit 1: two Initials that fail
       h = fst (feedAt t0 [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
                  (fst (newConn (settings 1000 1) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing peerScid True False B.empty))))
-      bad = PacketUndecryptable path (Opening InitialSpace 1 Current 0xc0 peerScid)
+      bad = PacketUndecryptable path (Opening InitialSpace 1 Current 0xc0 peerScid 0)
       (h1, _) = feedAt (at 10) [bad] h
       (h2, ho) = feedAt (at 20) [bad] h1
   in conjoin

@@ -90,7 +90,7 @@ spinBit = conjoin [ counterexample (show (side, spin)) (check side spin) | side 
   where
     -- two packets from the peer, one with each spin bit, then a third:
     -- ACKs owed, and sent
-    peer pn bit = PacketOpened path (Opening ApplicationSpace pn Current (if bit then 0x60 else 0x40) clientScid) (encodeFrames [Ping])
+    peer pn bit = PacketOpened path (Opening ApplicationSpace pn Current (if bit then 0x60 else 0x40) clientScid 0) (encodeFrames [Ping])
     check side spin =
       let (c, before) = if side == "server" then confirmedSpinning 0 0 spin else (clientCompleteSpinning spin, [])
           (_, after) = feed [peer 0 True, peer 1 False, peer 2 True, (Probe 0)] c
@@ -182,7 +182,7 @@ clientComplete = clientCompleteSpinning False
 
 clientCompleteSpinning :: Bool -> Conn
 clientCompleteSpinning spin = fst (feed
-  [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])
+  [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Ping])
   , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
   , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
         , TlsDone hq serverParams ] ] (clientSpinning spin))
@@ -192,7 +192,7 @@ clientCompleteSpinning spin = fst (feed
       , tpOriginalDestinationConnectionId = Just (bytesOf original) } []
 
 opened :: Level -> Word64 -> [Frame] -> Input
-opened lvl pn fs = PacketOpened path (Opening lvl pn Current firstOctet clientScid) (encodeFrames fs)
+opened lvl pn fs = PacketOpened path (Opening lvl pn Current firstOctet clientScid 0) (encodeFrames fs)
   where firstOctet = case lvl of
           InitialSpace -> 0xc0
           HandshakeSpace -> 0xe0
@@ -413,7 +413,7 @@ entryDatagram =
 undecryptable :: Property
 undecryptable =
   let (c, _) = feed [Shutdown 0 B.empty] serverDone
-      (_, outs) = feed [DatagramArrived path 1200, PacketUndecryptable path (Opening ApplicationSpace 1 Current 0x40 clientScid)] c
+      (_, outs) = feed [DatagramArrived path 1200, PacketUndecryptable path (Opening ApplicationSpace 1 Current 0x40 clientScid 0)] c
   in conjoin [ sends outs === 0, [ r | Dropped r <- outs ] === [Undecryptable] ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
@@ -600,14 +600,14 @@ notProcessed =
       -- the handshake: an Initial processed, then one with its reserved
       -- bits set, which only a forger sends
       h1 = fst (feedAt (at 100) (datagram InitialSpace 0 [Ping]) (serverWith 5000 True))
-      forged = PacketOpened path (Opening InitialSpace 1 Current 0xcc clientScid) (encodeFrames [Ping])
+      forged = PacketOpened path (Opening InitialSpace 1 Current 0xcc clientScid 0) (encodeFrames [Ping])
       after c i = let (c', outs) = feedAt (at 400) [i] c
                   in (outs, closed (snd (feedAt (at 5100) [Timeout] c')))
       check name c i why =
         let (outs, end') = after c i
         in counterexample name ([ r | Dropped r <- outs ] === [why] .&&. end' === [IdleTimeout])
   in conjoin
-       [ check "undecryptable" s1 (PacketUndecryptable path (Opening ApplicationSpace 1 Current 0x40 clientScid)) Undecryptable
+       [ check "undecryptable" s1 (PacketUndecryptable path (Opening ApplicationSpace 1 Current 0x40 clientScid 0)) Undecryptable
        , check "dropped by the shell" s1 (PacketDropped WrongConnectionId) WrongConnectionId
        , check "at a discarded level" s1 (opened InitialSpace 5 [Ping]) KeysDiscarded
        , check "a forged Initial" h1 forged ForgeableInitial ]

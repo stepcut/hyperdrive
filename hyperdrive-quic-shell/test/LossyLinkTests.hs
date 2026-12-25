@@ -587,17 +587,19 @@ overIsOver = ioProperty $ do
 
 -- | 15 ms each way and an initial RTT of 10 ms: the server's flight
 -- arrives at 30 ms, when the client's first PTO is due. The flight goes
--- first, so what the client sends then has its Finished; the timer
--- first would send an Initial alone.
+-- first, so what the client sends then has its Finished, and its
+-- connection IDs with it; the timer first would send an Initial alone.
 deliveryFirst :: Property
 deliveryFirst = ioProperty $ do
   let way = noFaults { faDelay = ms 15 }
   out <- runScenario (setupFor Handshake 1 (way, way)) { suInitialRtt = ms 10 } [] productionLimit
   sent <- records (ouLink out)
   ok <- linkOk (ouLink out)
-  let first = take 1 [ map pkLevel (rPkts r) | r <- sent, rFrom r == TheClient, rTime r == later t0 30 ]
+  let first = take 1 [ rPkts r | r <- sent, rFrom r == TheClient, rTime r == later t0 30 ]
       before = [ rTime r | r <- sent, rFrom r == TheClient, rTime r < later t0 30 ]
-  pure (ouCheck out .&&. ok .&&. all (== t0) before .&&. first === [[S.InitialSpace, S.HandshakeSpace]])
+  pure (ouCheck out .&&. ok .&&. all (== t0) before
+        .&&. map (map pkLevel) first === [[S.InitialSpace, S.HandshakeSpace, S.ApplicationSpace]]
+        .&&. [ () | [_, _, p] <- first, NewConnectionId {} <- fromMaybe [] (pkFrames p) ] === [(), (), ()])
 
 seedNames :: Property
 seedNames = conjoin

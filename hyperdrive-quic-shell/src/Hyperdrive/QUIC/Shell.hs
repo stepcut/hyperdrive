@@ -69,6 +69,7 @@ import Foreign.Storable (peekByteOff, pokeByteOff)
 import Hyperdrive.QUIC.Connection (Conn)
 import qualified Hyperdrive.QUIC.Connection as C
 import Hyperdrive.QUIC.Connection.Types
+import Hyperdrive.QUIC.ConnectionIds (resetMatches)
 import Hyperdrive.QUIC.Keys (KeyId(..))
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), parseDatagram, parsePacket, retryPseudoPacket)
 import qualified Hyperdrive.QUIC.Packet as P
@@ -213,7 +214,7 @@ receive sh now path dgram = entry sh now $ \st -> do
           (_, Parsed p) : _ -> packetDcid p
           _ -> B.empty
     _ <- pure $! length packets
-    walk now path buf bs firstDcid packets st2
+    walk now path buf bs dgram firstDcid packets st2
 
 -- | Any other input: 'Timeout', 'Shutdown'.
 input :: Shell -> Time -> Input -> IO Sent
@@ -425,30 +426,61 @@ intoBuffer bs st = do
 -- # not available or for any other reason), the receiver MAY either
 -- # discard or buffer the packet for later processing and MUST attempt to
 -- # process the remaining packets.
-walk :: Time -> PathInfo -> Ptr Word8 -> ByteString -> ByteString -> [(Int, Parsed)] -> St -> IO St
-walk now path buf bs firstDcid = go
+--
+-- If the first is not opened, the datagram may be a stateless reset: its
+-- end is compared as it came, not as the buffer has it, unmasked. One
+-- that is ends the walk.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1
+-- # However, the comparison MUST be performed
+-- # when the first packet in an incoming datagram either cannot be
+-- # associated with a connection or cannot be decrypted.
+walk :: Time -> PathInfo -> Ptr Word8 -> ByteString -> ByteString -> ByteString -> [(Int, Parsed)] -> St -> IO St
+walk now path buf bs dgram firstDcid packets st0 = case packets of
+  [] -> pure st0
+  first : rest -> do
+    (fate, st) <- packet first st0
+    if fate == Unopened && isReset st then stepCore now PeerReset st else foldIO (\s p -> snd <$> packet p s) st rest
   where
-    go [] st = pure st
-    go ((i, parsed) : rest) st = packet i parsed st >>= go rest
-    packet i parsed st = case parsed of
-      Discarded P.TooShortToSample -> stepCore now (PacketDropped TooShortToSample) st
-      Discarded d -> stepCore now (PacketDropped (Unparseable d)) st
-      OtherVersion {} -> stepCore now (PacketDropped UnknownVersion) st
-      VersionNegotiationReceived -> stepCore now (PacketDropped UnknownVersion) st
+    isReset st = B.length dgram >= leastReset && resetMatches (B.takeEnd 16 dgram) (C.connResetTokens (stConn st))
+    packet (i, parsed) st = case parsed of
+      Discarded P.TooShortToSample -> notOpened (stepCore now (PacketDropped TooShortToSample) st)
+      Discarded d -> notOpened (stepCore now (PacketDropped (Unparseable d)) st)
+      OtherVersion {} -> notOpened (stepCore now (PacketDropped UnknownVersion) st)
+      VersionNegotiationReceived -> notOpened (stepCore now (PacketDropped UnknownVersion) st)
       Parsed p
-        | packetType p == Retry -> retryPacket now buf bs i p st
+        | packetType p == Retry -> notOpened (retryPacket now buf bs i p st)
         | otherwise -> admitted now Nothing path buf (B.length bs) i firstDcid p st
+
+-- | The least a stateless reset has: five octets that look like a short
+-- header's packet, and the token.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3
+-- # To give an example, with the set of AEAD functions defined
+-- # in [QUIC-TLS], short header packets that are smaller than 21 bytes
+-- # are never valid.
+leastReset :: Int
+leastReset = 21
+
+-- | What became of a packet: opened, or kept to be; or neither, so that
+-- its datagram may be a stateless reset.
+data Fate = OpenedOrKept | Unopened
+  deriving (Eq)
+
+notOpened, openedOrKept :: IO St -> IO (Fate, St)
+notOpened = fmap ((,) Unopened)
+openedOrKept = fmap ((,) OpenedOrKept)
 
 -- | One packet, admitted by the core or not, then opened; a buffered
 -- one replayed with its arrival time (step 4, part 4a-ii).
-admitted :: Time -> Maybe Time -> PathInfo -> Ptr Word8 -> Int -> Int -> ByteString -> Packet -> St -> IO St
+admitted :: Time -> Maybe Time -> PathInfo -> Ptr Word8 -> Int -> Int -> ByteString -> Packet -> St -> IO (Fate, St)
 admitted now arrival path buf size i firstDcid p st =
   case C.admitPacket (stConn st) size firstDcid p of
-    Refuse r -> stepCore now (PacketDropped r) st
+    Refuse r -> notOpened (stepCore now (PacketDropped r) st)
     -- a copy, still protected, taken before anything is unmasked
     Buffer -> do
       copy <- B.packCStringLen (castPtr (buf `plusPtr` i), packetEnd p - i)
-      stepCore now (PacketBuffered path (fromMaybe now arrival) copy) st
+      openedOrKept (stepCore now (PacketBuffered path (fromMaybe now arrival) copy) st)
     Unmask k -> do
       maskKeys <- keyOf k st
       let len = packetEnd p - i
@@ -456,21 +488,21 @@ admitted now arrival path buf size i firstDcid p st =
       unmasked <- unmaskInPlace maskKeys (buf `plusPtr` i) len pnAt
       case unmasked of
         -- the parser already refused packets too short to sample
-        Nothing -> stepCore now (PacketDropped TooShortToSample) st
+        Nothing -> notOpened (stepCore now (PacketDropped TooShortToSample) st)
         Just (first, truncated, pnLen) -> case C.planOpen (stConn st) p first truncated pnLen of
-          DropPacket r -> stepCore now (PacketDropped r) st
+          DropPacket r -> notOpened (stepCore now (PacketDropped r) st)
           OpenWith k' op -> do
             keys <- keyOf k' st
             let hdrLen = pnAt + pnLen
             opened <- Q.openInPlace keys (opNumber op) (buf `plusPtr` i) hdrLen len
             case opened of
-              Nothing -> stepCore now (PacketUndecryptable path op) st
+              Nothing -> notOpened (stepCore now (PacketUndecryptable path op) st)
               Just n -> do
                 -- copies of what the core keeps (review C2)
                 plain <- B.packCStringLen (castPtr (buf `plusPtr` (i + hdrLen)), n)
                 let ConnectionId scid = opScid op
                     op' = op { opScid = ConnectionId (B.copy scid) }
-                stepCore now (maybe (PacketOpened path op' plain) (\t -> PacketOpenedAt t path op' plain) arrival) st
+                openedOrKept (stepCore now (maybe (PacketOpened path op' plain) (\t -> PacketOpenedAt t path op' plain) arrival) st)
 
 -- | A Retry: for us (part 3.3 review G3), its integrity tag right (RFC
 -- 9001 Section 5.8), then to the core, which decides whether to act on
@@ -506,7 +538,7 @@ drainReplays now st = case stReplays st of
       view <- BU.unsafePackCStringLen (castPtr buf, B.length bs)
       let shortLen = let ConnectionId ours = C.connOurId (stConn st1) in B.length ours
       case parsePacket shortLen view 0 of
-        Parsed p -> admitted now (Just t) path buf (B.length bs) 0 (packetDcid p) p st1
+        Parsed p -> snd <$> admitted now (Just t) path buf (B.length bs) 0 (packetDcid p) p st1
         _ -> bug "a buffered packet no longer parses"
     drainReplays now st2
 

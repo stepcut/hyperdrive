@@ -336,6 +336,7 @@ data Link = Link
   , lFaults    :: IORef (M.Map End (Faults, LinkWay)) -- ^ what the link does to what each side sends; none, nothing (4d-ii)
   , lSocket    :: IORef (M.Map End Int)               -- ^ the largest datagram each side's socket takes; none, any (4e-ii)
   , lRefused   :: IORef [(End, [(Level, Word64)], Int)] -- ^ those it refused, not yet told: newest first ('tellRefused')
+  , lIds       :: IORef Word64                          -- ^ the connection IDs given to either side (step 5, part 5a)
   }
 
 shellOf :: Link -> End -> Shell
@@ -371,7 +372,7 @@ newLinkOver faults now initialId server client firstSent = do
          <*> newIORef 0
          <*> newIORef (M.fromList [ x | Just (seed, s, c) <- [faults], x <- [ (TheServer, (s, newLinkWay s (2 * seed)))
                                                                          , (TheClient, (c, newLinkWay c (2 * seed + 1))) ] ])
-         <*> newIORef M.empty <*> newIORef []
+         <*> newIORef M.empty <*> newIORef [] <*> newIORef 0
   record l TheClient firstSent
   pure l
 
@@ -631,7 +632,7 @@ deliverOuts l e d = do
   modifyIORef (lDelivered l) ((now, e, d) :)
   sent <- receive (shellOf l e) now (if e == TheServer then path else clientPath) d
   record l e sent
-  pure (snd sent)
+  (snd sent ++) <$> giveIds l e (snd sent)
 
 -- | What was queued for a side, delivered in order (what that sends is
 -- queued, not delivered).
@@ -660,7 +661,17 @@ inputOuts l e i = do
   now <- readIORef (lNow l)
   sent <- input (shellOf l e) now i
   record l e sent
-  pure (snd sent)
+  (snd sent ++) <$> giveIds l e (snd sent)
+
+-- | The IDs a side asked for, given at once, as its endpoint would, and
+-- what that gave back (step 5, part 5a): 8 octets, each of its own.
+giveIds :: Link -> End -> [Output] -> IO [Output]
+giveIds l e outs = case sum [ n | ToEndpoint (WantIds n) <- outs ] of
+  0 -> pure []
+  n -> do
+    first <- atomicModifyIORef' (lIds l) (\k -> (k + fromIntegral n, k))
+    inputOuts l e (LocalIds [ (ConnectionId (idOf 0xe7 k), ResetToken (idOf 0xa7 k <> idOf 0xa8 k)) | k <- take n [first ..] ])
+  where idOf b k = B.pack (b : [ fromIntegral (k `shiftR` s) | s <- [48, 40 .. 0] ])
 
 -- | Delivers everything in order; when nothing is in flight, moves the
 -- clock to the earlier timer and fires it (part 3.3 review G6); until

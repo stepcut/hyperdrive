@@ -18,6 +18,7 @@ module Hyperdrive.QUIC.Frame
   , FrameError(..)
   , decodeFrames
   , encodeFrame
+  , encodeAckLongDelay
   , encodeFrames
   , encodeStreamPieces
   , encodeStreamLast
@@ -332,6 +333,32 @@ permitted pt ty
   | ty == 0x07 || ty == 0x1b || ty == 0x1e = pt == OneRtt   -- NEW_TOKEN, PATH_RESPONSE, HANDSHAKE_DONE: ___1
   | otherwise = pt == ZeroRtt || pt == OneRtt           -- __01, CONNECTION_CLOSE 0x1d among them
 
+-- | An ACK frame, its ACK Delay's octets given.
+ackWith :: ByteString -> Word64 -> [AckRange] -> Maybe (Word64, Word64, Word64) -> ByteString
+ackWith delay largest ranges ecn = B.concat $
+  [ encodeVarint (if ecn == Nothing then 0x02 else 0x03), encodeVarint largest, delay
+  , encodeVarint (fromIntegral (max 0 (length ranges - 1))) ]
+  ++ (case ranges of
+        [] -> [encodeVarint 0]
+        (low, high) : rest -> encodeVarint (high - low) : go low rest)
+  ++ maybe [] (\(a, b, c) -> [encodeVarint a, encodeVarint b, encodeVarint c]) ecn
+  where
+    go _ [] = []
+    go prevLow ((low, high) : rest) = encodeVarint (prevLow - high - 2) : encodeVarint (high - low) : go low rest
+
+-- | An ACK frame with its ACK Delay in 8 octets, any other frame as
+-- 'encodeFrame' has it. It lengthens a packet of an ACK alone, which
+-- PADDING would put in flight (RFC 9002 Section 2) where the ACK is not.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-16
+-- # Values do not need to be encoded on the minimum number of bytes
+-- # necessary, with the sole exception of the Frame Type field; see
+-- # Section 12.4.
+encodeAckLongDelay :: Frame -> ByteString
+encodeAckLongDelay f = case f of
+  Ack largest delay ranges ecn -> ackWith (encodeVarintLength 8 delay) largest ranges ecn
+  _ -> encodeFrame f
+
 -- | A frame's encoding. A STREAM frame always carries its Length (and
 -- its Offset when not 0), so frames can follow it.
 --
@@ -342,16 +369,7 @@ encodeFrame :: Frame -> ByteString
 encodeFrame f = case f of
   Padding n -> B.replicate n 0
   Ping -> v 0x01
-  Ack largest delay ranges ecn -> B.concat $
-    [ v (if ecn == Nothing then 0x02 else 0x03), v largest, v delay
-    , v (fromIntegral (max 0 (length ranges - 1))) ]
-    ++ (case ranges of
-          [] -> [v 0]
-          (low, high) : rest -> v (high - low) : go low rest)
-    ++ maybe [] (\(a, b, c) -> [v a, v b, v c]) ecn
-    where
-      go _ [] = []
-      go prevLow ((low, high) : rest) = v (prevLow - high - 2) : v (high - low) : go low rest
+  Ack largest delay ranges ecn -> ackWith (v delay) largest ranges ecn
   ResetStream s e n -> B.concat [v 0x04, v s, v e, v n]
   StopSending s e -> B.concat [v 0x05, v s, v e]
   Crypto off d -> B.concat [v 0x06, v off, v (len d), d]

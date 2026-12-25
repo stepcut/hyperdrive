@@ -47,8 +47,8 @@ why: the Retry tag covers the client's original Destination Connection ID (RFC 9
 + expected <- Q.retryIntegrityTag (retryPseudoPacket ours body)
 
 why: a packet too short to sample is its own drop, not a failed decryption (decided 2026-12-04)
-- Discarded P.TooShortToSample -> stepCore now (PacketDropped TooShortToSample) st
-+ Discarded P.TooShortToSample -> stepCore now (PacketDropped Undecryptable) st
+- Discarded P.TooShortToSample -> notOpened (stepCore now (PacketDropped TooShortToSample) st)
++ Discarded P.TooShortToSample -> notOpened (stepCore now (PacketDropped Undecryptable) st)
 
 why: a step's Transmit is sealed before its Replay is performed, so packet numbers leave in order (part 3.3 review C1)
 - Replay ps -> pure st { stReplays = stReplays st ++ ps }
@@ -59,16 +59,16 @@ why: after TLS completes, its CRYPTO is read by the post-handshake call, which r
 + | stTlsDone st -> T.handshake s >>= pure . fmap (const Nothing)
 
 why: a packet that fails authentication counts toward the integrity limit (RFC 9001 Section 6.6)
-- Nothing -> stepCore now (PacketUndecryptable path op) st
-+ Nothing -> stepCore now (PacketDropped Undecryptable) st
+- Nothing -> notOpened (stepCore now (PacketUndecryptable path op) st)
++ Nothing -> notOpened (stepCore now (PacketDropped Undecryptable) st)
 
 why: every packet of a datagram is processed, not only the first (RFC 9000 Section 12.2)
-- go ((i, parsed) : rest) st = packet i parsed st >>= go rest
-+ go ((i, parsed) : _) st = packet i parsed st
+- foldIO (\s p -> snd <$> packet p s) st rest
++ pure (const st rest)
 
 why: a datagram's packets in order, each's TLS step before the next is admitted (part 3 review E1)
-- go ((i, parsed) : rest) st = packet i parsed st >>= go rest
-+ go ((i, parsed) : rest) st = go rest st >>= packet i parsed
+- walk now path buf bs dgram firstDcid packets st0 = case packets of
++ walk now path buf bs dgram firstDcid packets st0 = case reverse packets of
 
 why: the plaintext is copied out of the receive buffer, which the next datagram overwrites (part 3.3 review C2)
 - plain <- B.packCStringLen (castPtr (buf `plusPtr` (i + hdrLen)), n)
@@ -391,7 +391,7 @@ why: a client's peer has validated it on a Handshake ACK only, not an Initial AC
 + let c0 = if True then c { cHandshakeAcked = True } else c
 
 why: the Deadline includes loss recovery's timer (G4)
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, I.nextExpiry (cOurIds c), fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
 + | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, probesAt, cPaceAt c]
 
 why: the probes owed are counted down as they go, or the timer is held for ever (C3)
@@ -669,3 +669,51 @@ file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Space.hs
 why: without it a lossy link's ACKs fill with 64 ranges, one for each number lost
 - , (maybe id forgetReceived ackSeen sp)
 + , (maybe id (const id) ackSeen sp)
+
+# Stateless resets (step 5, part 5a)
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: a datagram ending in the token in use, its first packet not opened, is a reset
+- if fate == Unopened && isReset st then
++ if False then
+
+why: a datagram whose first packet opens is not
+- if fate == Unopened && isReset st then
++ if isReset st then
+
+why: the walk ends there
+- then stepCore now PeerReset st else
++ then stepCore now PeerReset st >>= \st' -> foldIO (\s p -> snd <$> packet p s) st' rest else
+
+why: one under 21 octets is no reset
+- B.length dgram >= leastReset &&
++ True &&
+
+why: one of 21 is
+- leastReset = 21
++ leastReset = 22
+
+why: a packet to an ID not ours may be one
+- Refuse r -> notOpened (stepCore now (PacketDropped r) st)
++ Refuse r -> openedOrKept (stepCore now (PacketDropped r) st)
+
+why: and one that does not open
+- Nothing -> notOpened (stepCore now (PacketUndecryptable path op) st)
++ Nothing -> openedOrKept (stepCore now (PacketUndecryptable path op) st)
+
+why: and one the parser refuses
+- Discarded d -> notOpened (
++ Discarded d -> openedOrKept (
+
+why: and one too short to be a packet at all
+- Discarded P.TooShortToSample -> notOpened (
++ Discarded P.TooShortToSample -> openedOrKept (
+
+why: and one of another version
+- OtherVersion {} -> notOpened (
++ OtherVersion {} -> openedOrKept (
+
+why: and one that looks like a Version Negotiation
+- VersionNegotiationReceived -> notOpened (
++ VersionNegotiationReceived -> openedOrKept (

@@ -24,6 +24,7 @@ frameTests rfc = testGroup "Frame (RFC 9000 Sections 12.4, 19)"
   , testProperty "Section 20.1's transport error codes, read from the RFC" (once (errorCodes rfc))
   , testProperty "frames written are decoded back" prop_roundTrip
   , testProperty "ACK ranges from any set of packet numbers" prop_ackRanges
+  , testProperty "an ACK with a long ACK Delay is read back the same, in 8 octets for its delay" prop_longDelay
   , testProperty "every truncation of a frame is FRAME_ENCODING_ERROR" prop_truncated
   , testProperty "a packet with no frames is PROTOCOL_VIOLATION" (once noFrames)
   , testProperty "a bad frame after good ones fails the whole packet" prop_goodThenBad
@@ -229,6 +230,15 @@ prop_ackRanges (SetOf s) ecn =
          a === f
          .&&. S.fromList (concat [ [lo .. hi] | (lo, hi) <- ackRanges a ]) === s
        other -> counterexample (show other) False
+
+prop_longDelay :: SetOf -> Bool -> Property
+prop_longDelay (SetOf s) ecn = forAll (oneof [choose (0, 63), choose (0, maxVarint)]) $ \delay ->
+  let f = case ackOf (S.toList s) (if ecn then Just (1, 2, 3) else Nothing) of
+        Ack n _ ranges counts -> Ack n delay ranges counts
+        other -> other
+      grown = 8 - B.length (encodeVarint delay)
+  in decodeFrames OneRtt (encodeAckLongDelay f) === Right [f]
+     .&&. B.length (encodeAckLongDelay f) === B.length (encodeFrame f) + grown
 
 prop_truncated :: F -> Property
 prop_truncated (F f) =

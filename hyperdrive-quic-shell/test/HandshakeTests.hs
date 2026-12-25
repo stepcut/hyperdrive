@@ -130,7 +130,7 @@ confirmedBoth = ioProperty $ do
     .&&. counterexample "the server's endpoint told once" ([ () | ToEndpoint HandshakeCompleted <- so ] === [()])
     .&&. counterexample "the client's parameters, as it sent them" (connPeerParameters s === params TP.Client c)
     .&&. counterexample "the server's parameters, as it sent them" (connPeerParameters c === params TP.Server s)
-    .&&. counterexample "HANDSHAKE_DONE acknowledged" (S.largestAcked (connSpace ApplicationSpace s) === Just 0)
+    .&&. counterexample "HANDSHAKE_DONE acknowledged" (S.largestAcked (connSpace ApplicationSpace s) === Just 1)   -- and its connection IDs, in 1
     .&&. counterexample "TLS's secrets wiped when freed" (wiped === Just True)
     .&&. counterexample "nothing dropped" (dropsOf so ++ dropsOf co === [])
     .&&. ok
@@ -289,21 +289,22 @@ earlyProbe = ioProperty $ do
                        , Ack { ackLargest = a } <- fromMaybe [] (pkFrames pk) ]
   pure $
     counterexample "two PINGs" (length pings === 2)
-    .&&. buffered === 2
+    .&&. buffered === 3   -- the client's connection IDs before them
     .&&. counterexample "the server acknowledged both" (any (>= 1) serverAcks)
     .&&. counterexample "the client not closed" (closedWith co === [])
     .&&. p
 
 -- | Early 1-RTT sealed by the test (part 3.3 review E1b): the buffer's
 -- limit. Nothing the server sends after is delivered, since it
--- acknowledges packets the client never sent.
+-- acknowledges packets the client never sent. The client's own packet 0,
+-- its connection IDs, is the first of the ten.
 elevenPings :: Property
 elevenPings = ioProperty $ do
   l <- start defaultSetup
   fin <- untilFinished l
   (keys, phase) <- clientOneRtt l
   ConnectionId sid <- connOurId <$> connOf l TheServer
-  forM_ [0 .. 10] $ \pn -> sealOneRtt keys phase sid pn (encodeFrames [Ping]) >>= deliver l TheServer
+  forM_ [1 .. 10] $ \pn -> sealOneRtt keys phase sid pn (encodeFrames [Ping]) >>= deliver l TheServer
   s1 <- connOf l TheServer
   deliver l TheServer fin
   s2 <- connOf l TheServer

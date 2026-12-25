@@ -40,7 +40,7 @@ recoveryTests = testGroup "loss recovery (step 4, part 4a)"
     ]
   , testGroup "part 4a-ii"
     [ testProperty "a skip drawn from the first entropy, in [0, 64), the next in [64, 128); the entropy asked for again" (once skipDrawn)
-    , testProperty "no entropy, no skip; entropy late: the skip drawn from the next number on; skipping off: none, none asked for" (once skipEntropy)
+    , testProperty "no entropy, no skip; entropy late: the skip drawn from the next number on; skipping off: none, and one octet asked for" (once skipEntropy)
     , testProperty "an ACK of a skipped number is a PROTOCOL_VIOLATION (RFC 9000 Section 21.4)" (once ackOfSkipped)
     , testProperty "a skipped number an ACK passes is forgotten; one ACKed later then acknowledges nothing" (once skipPassed)
     , testProperty "skips count in the packet threshold (A.10)" (once skipThreshold)
@@ -430,14 +430,14 @@ serverAtWith st entropy valid = fst (feedAt t0
   (fst (newConn st t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid valid False entropy))))
 
 fromClient :: Level -> Word64 -> [Frame] -> Input
-fromClient lvl pn fs = PacketOpened path (Opening lvl pn Current firstOctet clientScid) (encodeFrames fs)
+fromClient lvl pn fs = PacketOpened path (Opening lvl pn Current firstOctet clientScid 0) (encodeFrames fs)
   where firstOctet = case lvl of
           InitialSpace -> 0xc0
           HandshakeSpace -> 0xe0
           ApplicationSpace -> 0x40
 
 fromServer :: Level -> Word64 -> [Frame] -> Input
-fromServer lvl pn fs = PacketOpened path (Opening lvl pn Current (if lvl == InitialSpace then 0xc0 else 0xe0) ours) (encodeFrames fs)
+fromServer lvl pn fs = PacketOpened path (Opening lvl pn Current (if lvl == InitialSpace then 0xc0 else 0xe0) ours 0) (encodeFrames fs)
 
 -- | A client that sent its ClientHello; Initial keys 1 and 2.
 clientSent :: Conn
@@ -643,9 +643,9 @@ appAfterConfirmed =
         , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
               , TlsDone "hq-interop" serverParams ] ] clientSent)
       (c1, o1) = feedAt t0 [(Probe 0)] complete
-      (c2, _) = feedAt (at 20) [PacketOpened path (Opening ApplicationSpace 0 Current 0x40 ours) (encodeFrames [HandshakeDone])] c1
+      (c2, _) = feedAt (at 20) [PacketOpened path (Opening ApplicationSpace 0 Current 0x40 ours 0) (encodeFrames [HandshakeDone])] c1
       pingPn = maximum [ outNumber p | OutDatagram ps <- datagramsOf o1, p <- ps, outKey p == KeyId 6 ]
-      (c3, _) = feedAt (at 25) [PacketOpened path (Opening ApplicationSpace 1 Current 0x40 ours) (encodeFrames [Ack pingPn 0 [(pingPn, pingPn)] Nothing])] c2
+      (c3, _) = feedAt (at 25) [PacketOpened path (Opening ApplicationSpace 1 Current 0x40 ours 0) (encodeFrames [Ack pingPn 0 [(pingPn, pingPn)] Nothing])] c2
       rec = connRecovery c2
       Duration p = R.ptoPeriod (milliseconds 25) rec
   in conjoin
@@ -888,20 +888,21 @@ skipDrawn =
 
 -- | Without entropy nothing is skipped in 70 packets; 8 octets given at
 -- packet 20 draw from 20 on (the range [0, 64) from there); with
--- skipping off, entropy is neither used nor asked for.
+-- skipping off none is used here, and one octet kept for the spin bit.
 skipEntropy :: Property
 skipEntropy =
   let bare = serverConfirmed plainParams
       (c1, o1) = feedAt (at 1) (replicate 19 (Probe 0)) bare
       (c2, o2) = feedAt (at 2) (replicate 50 (Probe 0)) (addEntropy (bits64 91) c1)
       off = serverConfirmedWith settings { csSkipPacketNumbers = False } (bits64 10) plainParams
+      offBare = serverConfirmedWith settings { csSkipPacketNumbers = False } B.empty plainParams
       (c3, o3) = feedAt (at 1) (replicate 15 (Probe 0)) off
   in conjoin
        [ counterexample "none drawn" (S.nextSkip (appSpace bare) === Nothing .&&. entropyWanted bare === 16)
        , oneRttNumbers o1 === [1 .. 19]
        , counterexample "drawn from 20 on: 20 + 91 mod 44" (S.skippedNumbers (appSpace c2) === [23])
        , oneRttNumbers o2 === [20 .. 22] ++ [24 .. 70]
-       , counterexample "skipping off" (oneRttNumbers o3 === [1 .. 15] .&&. S.skippedNumbers (appSpace c3) === [] .&&. entropyWanted c3 === 0)
+       , counterexample "skipping off: an octet for the spin bit" (entropyWanted offBare === 1 .&&. oneRttNumbers o3 === [1 .. 15] .&&. S.skippedNumbers (appSpace c3) === [] .&&. entropyWanted c3 === 0)
        , counterexample "c1 untouched" (S.skippedNumbers (appSpace c1) === []) ]
 
 -- | Every CONNECTION_CLOSE frame we sealed: its code and frame type.
@@ -1006,7 +1007,7 @@ replayedArrival :: Property
 replayedArrival =
   let (s1, o1) = feedAt t0 [(Probe 0)] (serverConfirmed plainParams)
       p1 = maximum (oneRttNumbers o1)
-      replay = PacketOpenedAt (at 10) path (Opening ApplicationSpace 1 Current 0x40 clientScid)
+      replay = PacketOpenedAt (at 10) path (Opening ApplicationSpace 1 Current 0x40 clientScid 0)
                  (encodeFrames [Ack p1 0 [(p1, p1)] Nothing, Ping])
       (s2, o2) = feedAt (at 50) [replay] s1
   in conjoin
@@ -1035,7 +1036,7 @@ noSampleFromFuture :: Property
 noSampleFromFuture =
   let (s1, o1) = feedAt (at 20) [(Probe 0)] (serverConfirmed plainParams)
       p1 = maximum (oneRttNumbers o1)
-      replay = PacketOpenedAt (at 10) path (Opening ApplicationSpace 1 Current 0x40 clientScid)
+      replay = PacketOpenedAt (at 10) path (Opening ApplicationSpace 1 Current 0x40 clientScid 0)
                  (encodeFrames [Ack p1 0 [(p1, p1)] Nothing])
       (s2, _) = feedAt (at 30) [replay] s1
   in R.firstRttSample (connRecovery s2) === Nothing

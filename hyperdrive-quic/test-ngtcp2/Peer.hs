@@ -164,7 +164,7 @@ ourServerWith tp =
       (c, outs) = foldl' (\(cn, acc) i -> let (cn', o) = feed (Time t0ns) i cn in (cn', acc ++ o)) (c0, [])
         [ Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
               , TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3) ]
-        , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 peer) (encodeFrames [Ping])
+        , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 peer 0) (encodeFrames [Ping])
         , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
               , TlsDone "hq-interop" params ] ]
   in (c, outs)

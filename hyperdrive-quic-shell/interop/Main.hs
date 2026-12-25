@@ -540,14 +540,18 @@ refusesAlpn = do
 -- Runs 9 and 10: idle
 
 -- | Both sides end on their own idle timeout of 1 s, silently: ours
--- 1000-1100 ms after the last datagram we received, with nothing
+-- 1000-1100 ms after the last datagram we received, or three PTOs and up
+-- to 100 ms after it where those are longer (a slow first round trip, on
+-- a busy machine; RFC 9000 Section 10.1), with nothing
 -- ack-eliciting sent after it and no close at all; aioquic's its own,
 -- 950-1150 ms after its last receipt. aioquic ends about 20 ms after
 -- us, our ACK delay (part 4c review G4).
 idleEnded :: Run -> [Dgram] -> [Output] -> M.Map String String -> IO Property
 idleEnded r ds outs rep = do
   ended <- runEnded r
-  let ins = [ d | d <- ds, dWay d == In ]
+  Duration pto3 <- threePtoOf True r
+  let due = max 1000 (pto3 `div` 1000000)
+      ins = [ d | d <- ds, dWay d == In ]
       lastIn = last ins
       Time e = fromMaybe (Time 0) ended
       Time l = dTime lastIn
@@ -559,7 +563,7 @@ idleEnded r ds outs rep = do
     [ says rep "handshake" "completed"
     , says rep "terminated" "0x1,0x0,Idle timeout"
     , [ r' | Closed r' <- outs ] === [IdleTimeout]
-    , counterexample ("ours ended " ++ show ms ++ " ms after the last datagram") (ms >= 1000 && ms <= 1100)
+    , counterexample ("ours ended " ++ show ms ++ " ms after the last datagram, due after " ++ show due) (ms >= due && ms <= due + 100)
     , counterexample ("aioquic's ended " ++ show theirs ++ " ms after its last") (theirs >= 950 && theirs <= 1150)
     , counterexample "nothing ack-eliciting of ours after the last datagram received" (eliciting === [])
     , counterexample "no close of ours" (map dBytes (ourCloses ds) === [] .&&. [ () | SealClose _ <- outs ] === []) ]

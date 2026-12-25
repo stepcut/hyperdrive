@@ -137,7 +137,7 @@ runScenario events =
   in (reverse (runRecord r2), runTls r2)
 
 packetAt :: Level -> Word64 -> [Frame] -> Input
-packetAt lvl pn fs = PacketOpened path (Opening lvl pn Current (firstOf lvl) (if lvl == ApplicationSpace then ConnectionId B.empty else clientScid)) (encodeFrames fs)
+packetAt lvl pn fs = PacketOpened path (Opening lvl pn Current (firstOf lvl) (if lvl == ApplicationSpace then ConnectionId B.empty else clientScid) 0) (encodeFrames fs)
   where
     firstOf l = case l of
       InitialSpace -> 0xc0

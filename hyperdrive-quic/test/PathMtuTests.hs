@@ -220,7 +220,7 @@ feed = feedAt t0
 
 -- | A 1-RTT packet from the peer, numbered.
 oneRtt :: Word64 -> [Frame] -> Input
-oneRtt n fs = PacketOpened path (Opening ApplicationSpace n Current 0x40 (ConnectionId B.empty)) (encodeFrames fs)
+oneRtt n fs = PacketOpened path (Opening ApplicationSpace n Current 0x40 (ConnectionId B.empty) 0) (encodeFrames fs)
 
 -- | The peer's packet of this number, acknowledging all of ours up to
 -- the last given but those of the list.
@@ -244,7 +244,7 @@ serverWith :: ConnSettings -> ByteString -> (TransportParameters -> TransportPar
 serverWith st entropy f = fst (feed
   [ Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
         , TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3) ]
-  , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 peerId) (encodeFrames [Ping])
+  , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 peerId 0) (encodeFrames [Ping])
   , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
         , TlsDone "hq-interop" (encodeTransportParameters (f params) []) ]
   , oneRtt 0 [Stream 0 0 "GET" True] ]
@@ -325,7 +325,7 @@ probeConfirmed =
       params = defaultTransportParameters { tpInitialSourceConnectionId = Just oursId, tpOriginalDestinationConnectionId = Just originalId }
       (c1, o1) = feed
         [ Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]
-        , PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Ping])
+        , PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Ping])
         , Tls [TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)]
         , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
               , TlsDone "hq-interop" (encodeTransportParameters params []) ]

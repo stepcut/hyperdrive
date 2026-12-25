@@ -275,12 +275,12 @@ why: NEW_TOKEN, PATH_RESPONSE and HANDSHAKE_DONE are only in 1-RTT packets (Tabl
 + | ty == 0x07 || ty == 0x1b = pt == OneRtt   -- NEW_TOKEN, PATH_RESPONSE, HANDSHAKE_DONE: ___1
 
 why: the encoder writes ECN counts with type 0x03
-- [ v (if ecn == Nothing then 0x02 else 0x03), v largest, v delay
-+ [ v 0x02, v largest, v delay
+- [ encodeVarint (if ecn == Nothing then 0x02 else 0x03), encodeVarint largest, delay
++ [ encodeVarint 0x02, encodeVarint largest, delay
 
 why: the encoder writes the gap less two (Section 19.3.1)
-- go prevLow ((low, high) : rest) = v (prevLow - high - 2) : v (high - low) : go low rest
-+ go prevLow ((low, high) : rest) = v (prevLow - high - 1) : v (high - low) : go low rest
+- go prevLow ((low, high) : rest) = encodeVarint (prevLow - high - 2) :
++ go prevLow ((low, high) : rest) = encodeVarint (prevLow - high - 1) :
 
 why: a STREAM frame with an offset sets OFF
 - [ v (0x08 .|. (if off /= 0 then 0x04 else 0) .|. 0x02 .|. (if fin then 0x01 else 0))
@@ -949,8 +949,8 @@ why: HANDSHAKE_DONE is ack-eliciting (RFC 9002 Section 2)
 + owedEliciting = ping || not (B.null cryptoBytes)
 
 why: at least 4 - pnLen octets of frames, for the sample (RFC 9001 Section 5.4.2; review E3)
-- let payload = B.replicate (4 - pnLen - B.length frames) 0 <> frames
-+ let payload = frames
+- | eliciting = B.replicate (max (4 - pnLen) short - B.length frames) 0 <> frames
++ | eliciting = B.replicate (short - B.length frames) 0 <> frames
 
 why: an ACK sent clears what is owed
 - sp'' = (if isJust ack then S.ackSent else id)
@@ -1327,8 +1327,8 @@ why: the client may open Q9's 100 request streams
 + , tpInitialMaxStreamsBidi = 0
 
 why: and Q9's 8 unidirectional streams
-- , tpInitialMaxStreamsUni = 8 }
-+ , tpInitialMaxStreamsUni = 3 }
+- , tpInitialMaxStreamsUni = 8
++ , tpInitialMaxStreamsUni = 3
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -1381,7 +1381,7 @@ why: a packet in the step at the deadline processed (the timers are checked firs
 +       if False then when (isPacket input) (emit (Dropped AfterClose)) else do
 
 why: the Deadline output without the handshake's deadline (part 5)
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, I.nextExpiry (cOurIds c), fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
 + | otherwise = [ackAt, idleAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
 
 why: a client's CONNECTION_CLOSE in an Initial dropped as forgeable (part 5, question 4: acted on, as every surveyed server does)
@@ -1497,7 +1497,7 @@ why: a second update does not re-arm the previous keys' timer (part 6 review 7)
 + , cPreviousUntil = Just (fromMaybe (addDuration now (threePto c')) (cPreviousUntil c'))
 
 why: the previous keys' timer not in the Deadline (part 6)
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, I.nextExpiry (cOurIds c), fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
 + | otherwise = [ackAt, idleAt c, handshakeAt c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
 
 why: the peer's update leaves the acknowledgement of our previous generation standing (part 6)
@@ -2786,7 +2786,7 @@ why: a datagram can unblock a server (A.6)
 + when False $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
 
 why: loss detection's timer is among the deadlines
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, I.nextExpiry (cOurIds c), fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
 + | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, probesAt, cPaceAt c]
 
 why: discarding keys resets loss recovery's timer (A.11)
@@ -2882,12 +2882,12 @@ why: skipping can be turned off for tests
 + | False = c
 
 why: the entropy asked for is what is missing, not the whole
-- | csSkipPacketNumbers (cSettings c) && cState c < Closing = max 0 (entropyKept - B.length (cEntropy c))
-+ | csSkipPacketNumbers (cSettings c) && cState c < Closing = entropyKept
+- | cState c < Closing = max 0 (kept - B.length (cEntropy c))
++ | cState c < Closing = kept
 
-why: none asked for with skipping off
-- | csSkipPacketNumbers (cSettings c) && cState c < Closing = max 0 (entropyKept - B.length (cEntropy c))
-+ | cState c < Closing = max 0 (entropyKept - B.length (cEntropy c))
+why: one octet, for the spin bit, with skipping off
+- where kept = if csSkipPacketNumbers (cSettings c) then entropyKept else 1
++ where kept = entropyKept
 
 why: the number due is skipped when a 1-RTT packet is numbered
 - skipping = lvl == ApplicationSpace && S.skipDue sp
@@ -3580,7 +3580,7 @@ why: held by the burst limit, the Deadline 1 ms on
 + Burst -> Nothing
 
 why: the pacer's Deadline among the timers
-- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
+- | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, I.nextExpiry (cOurIds c), fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
 + | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, fst <$> R.lossTimer (cRecovery c), probesAt]
 
 why: the verdict reaches loss recovery: held by the pacer is not application-limited (4c-i's dropped mutant, now decisive)
@@ -4091,3 +4091,413 @@ why: an ACK sent is remembered with its packet, for when the peer has it
 why: a packet that carried no ACK is not one the peer learns from
 - S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) now
 + S.packetSentAcking (S.largestReceived sp) now
+
+# Connection IDs and stateless resets (step 5, part 5a)
+
+file: src/Hyperdrive/QUIC/ConnectionIds.hs
+
+why: never more of ours than 4, whatever the peer takes
+- maxOurs = 4
++ maxOurs = 5
+
+why: a peer that retires each ID as it comes would have us route without end
+- maxWaiting = 8
++ maxWaiting = 1000
+
+why: and 8 is how many may wait, not 9
+- M.size (oursWaiting o) < maxWaiting = (short
++ M.size (oursWaiting o) <= maxWaiting = (short
+
+why: never more than the peer's limit
+- fromIntegral (min limit (fromIntegral maxOurs))
++ fromIntegral (max 0 (min 4 (fromIntegral maxOurs :: Word64)))
+
+why: a side with an empty ID issues none
+- | ourEmpty o = o
++ | False = o
+
+why: what is asked for and not yet given is not asked for again
+- where short = oursTarget o - M.size (oursLive o) - oursAsked o
++ where short = oursTarget o - M.size (oursLive o)
+
+why: the endpoint may not give more than were asked for
+- (take (oursAsked o0) ids)
++ (take (max 100 (oursAsked o0)) ids)
+
+why: each ID's sequence number is one more than the last's
+- , oursNext = oursNext o + 1, oursAsked
++ , oursNext = oursNext o + 2, oursAsked
+
+why: an ID just given is owed its frame
+- OurId i (Just t) Owed) (oursLive o)
++ OurId i (Just t) Sent) (oursLive o)
+
+why: a packet may come to a new ID of ours
+- (\n (OurId (ConnectionId i) _ _) other -> if i == d then Just n else other)
++ (\n (OurId (ConnectionId i) _ _) other -> if i == d && n == 0 then Just n else other)
+
+why: and to one retired less than a PTO ago
+- (\n (Waiting _ (ConnectionId i)) other -> if i == d then Just n else other)
++ (\_ (Waiting _ (ConnectionId _)) other -> other)
+
+why: a frame sent is not sent again with each packet
+- (issued (const Sent) n o)
++ (issued id n o)
+
+why: the count of IDs sent does not fall as a lost one goes again
+- { oursSent = max (oursSent o) (n + 1) }
++ { oursSent = n + 1 }
+
+why: one acknowledged after it was declared lost is not sent again
+- issueLost = issued (\s -> if s == Acked then Acked else Owed)
++ issueLost = issued (const Owed)
+
+why: a lost NEW_CONNECTION_ID is sent again
+- issueLost = issued (\s -> if s == Acked then Acked else Owed)
++ issueLost = issued id
+
+why: an ID acknowledged is owed no more
+- issueAcked = issued (const Acked)
++ issueAcked = issued id
+
+why: a side with an empty ID has none to retire
+- | ourEmpty o = Left (Fault protocolViolation "RETIRE
++ | False = Left (Fault protocolViolation "RETIRE
+
+why: the peer cannot retire an ID it was never sent
+- | n >= oursSent o = Left
++ | n > oursSent o = Left
+
+why: nor one we have made and not sent
+- | n >= oursSent o = Left
++ | n >= oursNext o = Left
+
+why: nor the one its own packet came to
+- | n == packetTo = Left
++ | False = Left
+
+why: an ID retired is accepted for a PTO more
+- oursWaiting = M.insert n (Waiting until' i) (oursWaiting o) }
++ oursWaiting = oursWaiting o }
+
+why: an ID retired no longer counts as one the peer has
+- Right o { oursLive = M.delete n (oursLive o), oursWaiting
++ Right o { oursLive = oursLive o, oursWaiting
+
+why: the first to end sets the timer
+- ts -> Just (minimum ts)
++ ts -> Just (maximum ts)
+
+why: an ID ends at the timer, not after it
+- (\(Waiting t _) -> now >= t)
++ (\(Waiting t _) -> now > t)
+
+why: and only those whose time has come
+- (\(Waiting t _) -> now >= t)
++ (\_ -> True)
+
+why: an honest peer makes few gaps: 16 ranges is not closed on
+- maxRetiredRanges = 16
++ maxRetiredRanges = 8
+
+why: a peer that leaves gaps has them kept without end
+- maxRetiredRanges = 16
++ maxRetiredRanges = 1000
+
+why: a server's token for its handshake ID is looked for
+- (0, PeerId i token) :
++ (0, PeerId i Nothing) :
+
+why: a server's preferred_address counts as an ID issued
+- | Just (p, t) <- [preferred] ])
++ | Just (p, t) <- [preferred], False ])
+
+why: the preferred ID is of sequence number 1
+- [ (1, PeerId p (Just t)) |
++ [ (2, PeerId p (Just t)) |
+
+why: the preferred ID comes after both addresses
+- (B.drop 25 bs)
++ (B.drop 24 bs)
+
+why: a peer with an empty ID may issue none
+- | or [ B.null e | PeerId (ConnectionId e) _ <- M.elems (peersLive p) ] =
++ | or [ False | PeerId (ConnectionId _) _ <- M.elems (peersLive p) ] =
+
+why: a sequence number used for another ID
+- if m == n then i' /= i || t /= Just token else
++ if m == n then t /= Just token else
+
+why: an ID repeated with another token
+- if m == n then i' /= i || t /= Just token else
++ if m == n then i' /= i else
+
+why: an ID repeated under another number
+- else i' == i || t == Just token
++ else t == Just token
+
+why: a token shared by two IDs
+- else i' == i || t == Just token
++ else i' == i
+
+why: a smaller Retire Prior To does not lower the largest seen
+- p1 <- if prior > peersPrior p
++ p1 <- if True
+
+why: Retire Prior To retires those below it, not itself
+- (takeWhile (< prior) (M.keys (peersLive p)))
++ (takeWhile (<= prior) (M.keys (peersLive p)))
+
+why: and all of those below it
+- (takeWhile (< prior) (M.keys (peersLive p)))
++ (take 1 (M.keys (peersLive p)))
+
+why: the largest Retire Prior To is remembered for those that come late
+- p { peersPrior = prior }
++ p
+
+why: one retired that comes again is not taken again
+- p2 <- if | any (\(lo, hi) -> n >= lo && n <= hi) (peersRetired p1) -> Right p1
++ p2 <- if | False -> Right p1
+
+why: a late one below Retire Prior To is retired
+- | n < peersPrior p1 -> retire n p1
++ | n < peersPrior p1 -> Right p1
+
+why: and is not kept
+- | n < peersPrior p1 -> retire n p1
++ | False -> retire n p1
+
+why: more IDs than our limit closes
+- if | M.size (peersLive p2) > peersLimit p2 -> Left
++ if | M.size (peersLive p2) > peersLimit p2 + 1 -> Left
+
+why: as many as our limit does not
+- if | M.size (peersLive p2) > peersLimit p2 -> Left
++ if | M.size (peersLive p2) >= peersLimit p2 -> Left
+
+why: the limit's own error
+- Left (Fault connectionIdLimitError "more connection IDs than our limit")
++ Left (Fault protocolViolation "more connection IDs than our limit")
+
+why: the ID in use, retired, is left
+- -> Right p2 { peersUsed = m }
++ -> m `seq` Right p2
+
+why: retirements not acknowledged are bounded, or a peer that acknowledges nothing fills our memory
+- > 2 * peersLimit p =
++ > 200 * peersLimit p =
+
+why: at twice our limit, which an honest peer may reach
+- > 2 * peersLimit p =
++ >= 2 * peersLimit p =
+
+why: those sent count too
+- | Set.size owed + Set.size (peersOut p) > 2
++ | Set.size owed > 2
+
+why: 16 ranges are allowed, 17 not
+- | length ranges > maxRetiredRanges = Left
++ | length ranges >= maxRetiredRanges = Left
+
+why: an ID retired is dropped
+- Right p { peersLive = M.delete n (peersLive p), peersRetired
++ Right p { peersLive = peersLive p, peersRetired
+
+why: a retirement is remembered
+- peersRetired = ranges, peersOwed = owed }
++ peersOwed = owed }
+
+why: a retirement is owed its frame
+- peersRetired = ranges, peersOwed = owed }
++ peersRetired = ranges }
+
+why: a RETIRE_CONNECTION_ID sent is not sent again with each packet
+- retireSent n p = p { peersOwed = Set.delete n (peersOwed p), peersOut
++ retireSent n p = p { peersOwed = peersOwed p, peersOut
+
+why: one sent is still counted until it is acknowledged
+- peersOwed = Set.delete n (peersOwed p), peersOut = Set.insert n (peersOut p) }
++ peersOwed = Set.delete n (peersOwed p) }
+
+why: a RETIRE_CONNECTION_ID lost after it was acknowledged is not sent again
+- | Set.member n (peersOut p) = p { peersOut
++ | True = p { peersOut
+
+why: a lost RETIRE_CONNECTION_ID is sent again
+- peersOut = Set.delete n (peersOut p), peersOwed = Set.insert n (peersOwed p) }
++ peersOut = Set.delete n (peersOut p) }
+
+why: an acknowledged one is counted no more
+- retireAcked n p = p { peersOwed = Set.delete n (peersOwed p), peersOut = Set.delete n (peersOut p) }
++ retireAcked n p = p { peersOwed = Set.delete n (peersOwed p) }
+
+why: acknowledged after it was declared lost, it is not sent again
+- retireAcked n p = p { peersOwed = Set.delete n (peersOwed p), peersOut = Set.delete n (peersOut p) }
++ retireAcked n p = p { peersOut = Set.delete n (peersOut p) }
+
+why: any of the tokens may match
+- resetMatches trailing = foldl' (\found (ResetToken t) -> same t .|. found) False
++ resetMatches trailing = foldl' (\_ (ResetToken t) -> same t) False
+
+why: a match is of all 16 octets
+- same t = B.length t == B.length trailing && B.foldl'
++ same t = B.foldl'
+
+why: every octet counts
+- B.foldl' (.|.) 0 (B.packZipWith xor t trailing) == 0
++ B.foldl' (\_ x -> x) 0 (B.packZipWith xor t trailing) == 0
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a packet to an ID we issued is ours
+- (if packetType p == OneRtt then isJust (I.sequenceOf dcid (cOurIds c)) else dcid == our)
++ (dcid == our)
+
+why: a long header's packet is to the handshake's ID alone
+- (if packetType p == OneRtt then isJust (I.sequenceOf dcid (cOurIds c)) else dcid == our)
++ (isJust (I.sequenceOf dcid (cOurIds c)))
+
+why: a retirement of its own packet's ID is seen by the ID it came to
+- (fromMaybe 0 (I.sequenceOf (packetDcid p) (cOurIds c)))
++ 0
+
+why: a long header's Source Connection ID is compared with the handshake's ID, not the one in use
+- ConnectionId peer = fromMaybe (cPeerId c) (I.handshakeId (cPeerIds c))
++ ConnectionId peer = cPeerId c
+
+why: a NEW_CONNECTION_ID's error names its frame type
+- either (faulty 0x18) (\peers -> Right (peerIdsNow peers c))
++ either (faulty 0x19) (\peers -> Right (peerIdsNow peers c))
+
+why: a RETIRE_CONNECTION_ID's too
+- either (faulty 0x19) (\ours ->
++ either (faulty 0x18) (\ours ->
+
+why: a stateless reset ends the connection
+- PeerReset -> enterDraining ResetByPeer
++ PeerReset -> pure ()
+
+why: silently: no close is sent to a peer that has lost the connection
+- PeerReset -> enterDraining ResetByPeer
++ PeerReset -> enterClosing (ApplicationCode 0) B.empty
+
+why: the endpoint is told to route a retired ID no more
+- mapM_ (emit . ToEndpoint . RetireId) gone
++ pure ()
+
+why: and is asked for the IDs held back while too many waited
+- mapM_ (emit . ToEndpoint . RetireId) gone
++ mapM_ (emit . ToEndpoint . RetireId) gone >> modify (\c' -> c' { cOurIds = snd (I.ask (cOurIds c')) })
+
+why: a retired ID's end has a timer
+- I.nextExpiry (cOurIds c), fst <$>
++ fst <$>
+
+why: a retired ID is accepted for a PTO
+- (I.peerRetired (addDuration (cNow c) (pto c)) cameTo
++ (I.peerRetired (addDuration (cNow c) (milliseconds 1)) cameTo
+
+why: an ID acknowledged is not sent again when its packet is lost
+- S.CarriedNewId n -> (c { cOurIds = I.issueAcked n (cOurIds c) }, fr)
++ S.CarriedNewId _ -> (c, fr)
+
+why: nor a retirement, and it leaves the bound
+- S.CarriedRetireId n -> (c { cPeerIds = I.retireAcked n (cPeerIds c) }, fr)
++ S.CarriedRetireId _ -> (c, fr)
+
+why: a lost NEW_CONNECTION_ID is owed again
+- S.CarriedNewId n -> c { cOurIds = I.issueLost n (cOurIds c) }
++ S.CarriedNewId _ -> c
+
+why: a lost RETIRE_CONNECTION_ID is owed again
+- S.CarriedRetireId n -> c { cPeerIds = I.retireLost n (cPeerIds c) }
++ S.CarriedRetireId _ -> c
+
+why: a NEW_CONNECTION_ID sent is not sent again with each packet
+- S.CarriedNewId n -> c { cOurIds = I.issueSent n (cOurIds c) }
++ S.CarriedNewId _ -> c
+
+why: nor is a RETIRE_CONNECTION_ID
+- S.CarriedRetireId n -> c { cPeerIds = I.retireSent n (cPeerIds c) }
++ S.CarriedRetireId _ -> c
+
+why: the token in the server's transport parameters is its handshake ID's
+- (ResetToken <$> tpStatelessResetToken tp)
++ Nothing
+
+why: the ID in a preferred_address is one the server issued
+- (I.preferredId <$> tpPreferredAddress tp)
++ Nothing
+
+why: the peer's limit, not ours
+- I.wantUpTo (tpActiveConnectionIdLimit tp) (cOurIds c')
++ I.wantUpTo (tpActiveConnectionIdLimit (csParameters (cSettings c'))) (cOurIds c')
+
+why: the endpoint is told the server's token
+- forM_ (I.tokenInUse peers) $ \t -> emit (ToEndpoint (PeerToken (cPath c) t True))
++ pure ()
+
+why: a retired ID is replaced
+- Right (askingForIds c { cOurIds = ours })
++ Right (c { cOurIds = ours }, [])
+
+why: packets go to the ID now in use
+- | Just (_, i) <- I.inUse peers, i /= cPeerId c =
++ | Just (_, i) <- I.inUse peers, i /= cPeerId c, False =
+
+why: a new ID has a spin bit of its own
+- (\(w, rest) -> c { cSpin = odd w, cEntropy = rest })
++ (\(_, rest) -> c { cEntropy = rest })
+
+why: the entropy is used once
+- (\(w, rest) -> c { cSpin = odd w, cEntropy = rest })
++ (\(w, _) -> c { cSpin = odd w })
+
+why: the endpoint is told the new token
+- [ ToEndpoint (PeerToken (cPath c) t True) | Just t <- [I.tokenInUse peers] ]
++ []
+
+why: and to forget the old one, which may not be looked for
+- ++ [ ToEndpoint (PeerToken (cPath c) t False) | Just t <- [I.tokenInUse (cPeerIds c)] ] )
++ )
+
+why: once draining no token is looked for
+- [ t | cState c < Draining, Just t
++ [ t | Just t
+
+why: a 1-RTT packet too short could not be answered by a stateless reset
+- minShort = 30
++ minShort = 29
+
+why: an ACK alone is lengthened by its delay's encoding: PADDING would put it in flight
+- | B.length frames < short = maybe B.empty encodeAckLongDelay ack
++ | False = B.empty
+
+why: PADDING makes a small 1-RTT packet long enough
+- | eliciting = B.replicate (max (4 - pnLen) short - B.length frames) 0 <> frames
++ | eliciting = B.replicate (4 - pnLen - B.length frames) 0 <> frames
+
+why: a close is made as long
+- short = if lvl == ApplicationSpace then minShort - B.length (packetHeader c lvl phase pnLen pn 0) - tagLength else 0
++ short = 0
+
+why: a longer packet still fits its room
+- (lvl == ApplicationSpace && room < minShortRoom) ||
++ False ||
+
+file: src/Hyperdrive/QUIC/Frame.hs
+
+why: the long delay is the same delay
+- ackWith (encodeVarintLength 8 delay) largest
++ ackWith (encodeVarintLength 8 0) largest
+
+why: 8 octets: 7 more bring the least ACK to 30
+- ackWith (encodeVarintLength 8 delay) largest
++ ackWith (encodeVarintLength 4 (min 1000000000 delay)) largest
+
+file: src/Hyperdrive/QUIC/Connection/Types.hs
+
+why: our limit as sent is the one held to
+- , tpActiveConnectionIdLimit = 4 }
++ , tpActiveConnectionIdLimit = 5 }

@@ -133,7 +133,7 @@ serverWith settings = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKe
 -- ClientHello) and has given it to TLS.
 afterHello :: ConnSettings -> Conn
 afterHello settings = fst (feed [ DatagramArrived path 1200
-                                , PacketOpened path (Opening InitialSpace 0 Current 0xc0 clientScid) (encodeFrames [Crypto 0 "hello"]) ]
+                                , PacketOpened path (Opening InitialSpace 0 Current 0xc0 clientScid 0) (encodeFrames [Crypto 0 "hello"]) ]
                                 (serverWith settings))
 
 serverHello, serverFlight :: ByteString
@@ -183,7 +183,7 @@ firstFlight =
 noSendWhileAskingTls :: Property
 noSendWhileAskingTls =
   let (_, outs) = feed [ DatagramArrived path 1200
-                       , PacketOpened path (Opening InitialSpace 0 Current 0xc0 clientScid) (encodeFrames [Crypto 0 "hello"]) ]
+                       , PacketOpened path (Opening InitialSpace 0 Current 0xc0 clientScid 0) (encodeFrames [Crypto 0 "hello"]) ]
                        (serverWith defaultConnSettings)
   in conjoin [ transmitted outs === [], [ b | TlsProvide _ b <- outs ] === ["hello"] ]
 
@@ -200,10 +200,10 @@ amplification =
       first = sum (map datagramSize (transmitted outs1))
       -- the client's next datagram: an Initial ACK, padded
       (c2, outs2) = feed [ DatagramArrived path 1200
-                         , PacketOpened path (Opening InitialSpace 1 Current 0xc0 clientScid) (encodeFrames [Ack 0 0 [(0, 0)] Nothing]) ] c1
+                         , PacketOpened path (Opening InitialSpace 1 Current 0xc0 clientScid 0) (encodeFrames [Ack 0 0 [(0, 0)] Nothing]) ] c1
       second = sum (map datagramSize (transmitted outs2))
       (_, outs3) = feed [ DatagramArrived path 50
-                        , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 clientScid) (encodeFrames [Ping]) ] c2
+                        , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 clientScid 0) (encodeFrames [Ping]) ] c2
       ss = concatMap readDatagram (transmitted (outs1 ++ outs2 ++ outs3))
   in conjoin
        [ counterexample (show (first, second)) (first <= 3600 .&&. first > 3600 - 1200)
@@ -227,7 +227,7 @@ smallAllowance =
 confirmed :: (Conn, [Output])
 confirmed = feed [ answer
                  , DatagramArrived path 1200
-                 , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 clientScid) (encodeFrames [Crypto 0 "finished"])
+                 , PacketOpened path (Opening HandshakeSpace 0 Current 0xe0 clientScid 0) (encodeFrames [Crypto 0 "finished"])
                  , Tls [ TlsKeys ApplicationSpace Read (KeyId 5), TlsDone hq clientParams ] ]
                  (afterHello defaultConnSettings)
   where clientParams = encodeTransportParameters defaultTransportParameters { tpInitialSourceConnectionId = Just (bytesOf clientScid) } []
@@ -243,15 +243,15 @@ handshakeDone =
       oneRtt = [ s | d <- transmitted outs, s <- readDatagram d, sType s == OneRtt ]
       (_, later) = feed [Timeout] c
   in conjoin
-       [ [ [ f | f <- sFrames s, f /= Padding 2, f /= Padding 1 ] | s <- oneRtt ] === [[HandshakeDone]]
+       [ [ sFrames s | s <- oneRtt ] === [[Padding 3, HandshakeDone]]   -- and to 30 octets (step 5, part 5a)
        , counterexample "four octets from the packet number" (all (\s -> sPnLen s + B.length (sPayload s) >= 4) oneRtt)
        , transmitted later === [] ]
 
 ackTimer :: Property
 ackTimer =
   let (c, _) = confirmed
-      one = PacketOpened path (Opening ApplicationSpace 0 Current 0x40 (ConnectionId B.empty)) (encodeFrames [Ping])
-      two = PacketOpened path (Opening ApplicationSpace 1 Current 0x40 (ConnectionId B.empty)) (encodeFrames [Ping])
+      one = PacketOpened path (Opening ApplicationSpace 0 Current 0x40 (ConnectionId B.empty) 0) (encodeFrames [Ping])
+      two = PacketOpened path (Opening ApplicationSpace 1 Current 0x40 (ConnectionId B.empty) 0) (encodeFrames [Ping])
       (c1, outs1) = feed [one] c
       acks os = [ f | d <- transmitted os, s <- readDatagram d, f@Ack {} <- sFrames s ]
       (_, early) = feedAt (addDuration t0 (milliseconds 19)) [Timeout] c1
@@ -292,7 +292,7 @@ clientDiscards :: Property
 clientDiscards =
   let (c, _) = feed [Tls [TlsSend InitialSpace "hello"]] client
       -- the server's Initial, then the client's Handshake keys and Finished
-      (c1, _) = feed [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Crypto 0 "sh"]) ] c
+      (c1, _) = feed [ PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Crypto 0 "sh"]) ] c
       (c2, outs) = feed [ Tls [ TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)
                               , TlsSend HandshakeSpace "finished" ] ] c1
       ss = concatMap readDatagram (transmitted outs)
@@ -315,7 +315,7 @@ isTransmit o = case o of
 clientComplete :: Conn
 clientComplete = fst (feed
   [ Tls [TlsSend InitialSpace "hello"]
-  , PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours) (encodeFrames [Crypto 0 "sh"])
+  , PacketOpened path (Opening InitialSpace 0 Current 0xc0 ours 0) (encodeFrames [Crypto 0 "sh"])
   , Tls [ TlsKeys HandshakeSpace Read (KeyId 3), TlsKeys HandshakeSpace Write (KeyId 4)
         , TlsSend HandshakeSpace "finished"
         , TlsKeys ApplicationSpace Read (KeyId 5), TlsKeys ApplicationSpace Write (KeyId 6)
@@ -395,13 +395,13 @@ packetNumbers =
 packetNumberLength :: Property
 packetNumberLength =
   let (c, _) = confirmed
-      ping pn = PacketOpened path (Opening ApplicationSpace pn Current 0x40 (ConnectionId B.empty)) (encodeFrames [Ping])
+      ping pn = PacketOpened path (Opening ApplicationSpace pn Current 0x40 (ConnectionId B.empty) 0) (encodeFrames [Ping])
       -- 600 packets from the client, so the server sends 300 ACKs
       (c1, outs1) = feed (map ping [0 .. 599]) c
       sent1 = [ s | d <- transmitted outs1, s <- readDatagram d ]
       lastSent = maximum (map sNumber sent1)
       -- the client acknowledges them all, and the next ACK is short again
-      acked = PacketOpened path (Opening ApplicationSpace 600 Current 0x40 (ConnectionId B.empty))
+      acked = PacketOpened path (Opening ApplicationSpace 600 Current 0x40 (ConnectionId B.empty) 0)
                 (encodeFrames [Ack lastSent 0 [(0, lastSent)] Nothing, Ping])
       (_, outs2) = feed [acked, ping 601] c1
       sent2 = [ s | d <- transmitted outs2, s <- readDatagram d ]

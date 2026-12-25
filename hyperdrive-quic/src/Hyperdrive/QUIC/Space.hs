@@ -17,6 +17,7 @@ module Hyperdrive.QUIC.Space
   , isAckEliciting
   , largestReceived
   , receivedRanges
+  , insertRange
   , maxAckRanges
     -- * Acknowledgements owed
   , AckOwed(..)
@@ -340,6 +341,8 @@ data Carried
   | CarriedCrypto !Word64 !Word64                 -- ^ CRYPTO at the space's level, its offset and length (step 4, part 4b)
   | CarriedPing !Word64                           -- ^ the application's PING, its number ('Probe', part 4b-ii)
   | CarriedMtuProbe !Int                          -- ^ a path MTU probe, its datagram's size (4e): owed again never
+  | CarriedNewId !Word64                          -- ^ NEW_CONNECTION_ID, its sequence number (step 5, part 5a)
+  | CarriedRetireId !Word64                       -- ^ RETIRE_CONNECTION_ID, its sequence number (step 5, part 5a)
   deriving (Eq, Show)
 
 nextPacketNumber :: Space -> Word64

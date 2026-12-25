@@ -33,6 +33,7 @@ library
   ghc-options:      -O2
   exposed-modules:  Hyperdrive.QUIC.Connection
                     Hyperdrive.QUIC.Connection.Types
+                    Hyperdrive.QUIC.ConnectionIds
                     Hyperdrive.QUIC.Error
                     Hyperdrive.QUIC.Frame
                     Hyperdrive.QUIC.Keys
@@ -72,6 +73,7 @@ test-suite hyperdrive-quic-tests
   main-is:          Main.hs
   other-modules:    ClosingTests
                     CongestionTests
+                    ConnectionIdsTests
                     ConnectionTests
                     FrameTests
                     KeysTests

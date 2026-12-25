@@ -123,6 +123,9 @@ data ConnSettings = ConnSettings
 -- T4's on TCP: a peer that keeps sending valid Initials restarts the
 -- idle timer, but cannot hold a handshake open past it (part 5).
 --
+-- The peer may give us 4 connection IDs at once
+-- (@active_connection_id_limit@): one to move to and more in reserve.
+--
 -- The RFC's defaults for these are 0, which lets the client open no
 -- stream and send nothing. @max_ack_delay@ 25 ms and
 -- @ack_delay_exponent@ 3 are the RFC's defaults and are not sent.
@@ -141,7 +144,8 @@ defaultConnSettings = ConnSettings
       , tpInitialMaxStreamDataBidiRemote = 1048576
       , tpInitialMaxStreamDataUni = 4096
       , tpInitialMaxStreamsBidi = 100
-      , tpInitialMaxStreamsUni = 8 }
+      , tpInitialMaxStreamsUni = 8
+      , tpActiveConnectionIdLimit = 4 }
   , csBufferedMax = 10
   , csAckDelay = milliseconds 20
   , csAmplification = 3
@@ -200,6 +204,8 @@ data Opening = Opening
   , opGeneration :: !Generation
   , opFirst      :: !Word8        -- ^ the first octet, header protection removed
   , opScid       :: !ConnectionId -- ^ a long header's Source Connection ID; empty for 1-RTT
+  , opOurSequence :: !Word64      -- ^ the sequence number of the ID of ours it came to; 0 for a client's
+                                  --   first Destination Connection ID, or a Retry's (step 5, part 5a)
   } deriving (Eq, Show)
 
 data OpenPlan
@@ -298,6 +304,10 @@ data Input
                                                       --   once, after our sending part ended (a fin or a reset);
                                                       --   read no more, as 'StopSending' but with no frame; the
                                                       --   stream freed once both parts are terminal (part 3c)
+  | LocalIds ![(ConnectionId, ResetToken)]            -- ^ the endpoint's answer to 'WantIds': the next IDs of ours
+  | PeerReset                                         -- ^ a datagram the shell found to be a stateless reset: its first
+                                                      --   packet did not open and it ends with a token of
+                                                      --   'connResetTokens' (step 5, part 5a)
   deriving (Eq, Show)
 
 data Output
@@ -356,14 +366,23 @@ data Misuse
 data EndpointEvent
   = HandshakeCompleted   -- ^ the interface's HandshakeDone, renamed: the frame has that name
   | ConnClosed
+  | WantIds !Int         -- ^ make so many connection IDs of ours, as long as the handshake's, each with
+                         --   its reset token, and route them here: answered by one 'LocalIds' with
+                         --   exactly as many: any missing are not asked for again (part 5a)
+  | RetireId !ConnectionId
+                         -- ^ one of our IDs no longer routes here: the peer retired it a PTO ago (part 5a)
+  | PeerToken !PathInfo !ResetToken !Bool
+                         -- ^ the reset token of a peer's ID that came into use on a path (True) or
+                         --   out of it: a stateless reset may come under no ID we know (part 5a)
   deriving (Eq, Show)
 
--- | Why a connection ended. A stateless reset comes with step 5.
+-- | Why a connection ended.
 data CloseReason
   = ClosedByUs !CloseCode !ByteString     -- ^ the code and reason we sent
   | ClosedByPeer !CloseCode !ByteString   -- ^ the peer's CONNECTION_CLOSE
   | IdleTimeout                           -- ^ silently (RFC 9000 Section 10.1)
   | HandshakeTimeout                      -- ^ silently: not completed by 'csHandshakeTimeout' (part 5)
+  | ResetByPeer                           -- ^ the peer's stateless reset (RFC 9000 Section 10.3.1): it has lost the connection
   deriving (Eq, Show)
 
 -- | A CONNECTION_CLOSE's code: of type 0x1c, with the frame type that
