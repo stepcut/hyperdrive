@@ -88,11 +88,23 @@ import Hyperdrive.Priority (Priority)
 import Hyperdrive.Schedule (Schedule)
 import qualified Hyperdrive.Schedule as Sch
 
+-- | What belongs to one path, with its recovery context
+-- ('R.contextInUse') beside it in 'cRecovery'.
+data Path = Path
+  { pInfo          :: !PathInfo
+  , pPeerId        :: !ConnectionId          -- ^ the Destination Connection ID we send to: of 'cPeerIds', the one in use
+  , pReceived      :: !Int                   -- ^ octets received, for the amplification limit
+  , pSent          :: !Int                   -- ^ octets sent, likewise
+  , pValidated     :: !Bool                  -- ^ the peer's address (RFC 9000 Section 8.1)
+  , pSpin          :: !Bool                  -- ^ the spin bit we send, random for the connection ID
+  , pMtu           :: !PathMtu               -- ^ the datagrams the path carries, and the search for larger (4e)
+  }
+
 data Conn = Conn
   { cRole          :: !Role
   , cSettings      :: !ConnSettings
   , cState         :: !State
-  , cPath          :: !PathInfo
+  , cPath          :: !Path                  -- ^ the path in use (step 5, part 5d-ii)
   , cSpaces        :: !Spaces
   , cRecovery      :: !R.Recovery            -- ^ the RTT, loss detection and the PTO (step 4, part 4a)
   , cHandshakeAcked :: !Bool                 -- ^ a Handshake ACK received: at a client, the server has validated us
@@ -103,7 +115,6 @@ data Conn = Conn
   , cKeys          :: !Keys
   , cDiscarded     :: ![Level]               -- ^ levels whose keys are gone (RFC 9001 Section 4.9)
   , cOurId         :: !ConnectionId          -- ^ our Source Connection ID in the handshake
-  , cPeerId        :: !ConnectionId          -- ^ the Destination Connection ID we send to: of 'cPeerIds', the one in use
   , cOurIds        :: !Ours                  -- ^ our IDs, 'cOurId' the first (step 5, part 5a)
   , cPeerIds       :: !Peers                 -- ^ the peer's, from the handshake's completion (part 5a)
   , cOriginalDcid  :: !ConnectionId          -- ^ the client's first Destination Connection ID
@@ -114,10 +125,6 @@ data Conn = Conn
   , cToken         :: !ByteString            -- ^ a client's Initial token, from a Retry
   , cCrypto        :: !(M.Map Level St.Send)  -- ^ each level's CRYPTO from TLS, kept until acknowledged (step 4,
                                              --   part 4b, F29; a client's Initial is sent again after a Retry, review E5)
-  , cReceived      :: !Int                   -- ^ octets received, for the amplification limit
-  , cSent          :: !Int                   -- ^ octets sent, likewise
-  , cValidated     :: !Bool                  -- ^ the peer's address (RFC 9000 Section 8.1)
-  , cSpin          :: !Bool                  -- ^ the spin bit we send, random for the connection ID
   , cBuffered      :: ![(PathInfo, Time, ByteString)]   -- ^ early 1-RTT packets, newest first
   , cPeerParams    :: !(Maybe TransportParameters)
   , cTlsDone       :: !Bool
@@ -130,7 +137,6 @@ data Conn = Conn
   , cEarlyResent   :: !Bool                  -- ^ a server's early resend on a duplicate Initial was made (4b-ii)
   , cConfirmedAt   :: !(Maybe Time)          -- ^ when the handshake was confirmed (4c: persistent congestion's gate)
   , cSendStop      :: !SendStop              -- ^ why the last send stopped (4c: the application-limited verdict)
-  , cPathMtu       :: !PathMtu               -- ^ the datagrams the path carries, and the search for larger (4e)
   , cBurstSent     :: !Int                   -- ^ ack-eliciting octets sent in this send, for the burst limit (4c-ii)
   , cPaceAt        :: !(Maybe Time)          -- ^ when the pacer or the burst limit lets the next datagram go (4c-ii)
   , cNow           :: !Time                  -- ^ the step's time
@@ -211,16 +217,17 @@ held (S g) = S $ \c -> let (a, c', o) = g c in ((a, o []), c', id)
 
 blank :: Role -> ConnSettings -> Time -> PathInfo -> ConnectionId -> ConnectionId -> ConnectionId -> Bool -> ByteString -> Conn
 blank role settings now path ours peer original spin entropy = drawSkip $ Conn
-  { cRole = role, cSettings = settings, cState = Handshaking, cPath = path
+  { cRole = role, cSettings = settings, cState = Handshaking
+  , cPath = Path { pInfo = path, pPeerId = peer, pReceived = 0, pSent = 0, pValidated = False, pSpin = spin, pMtu = PM.newPathMtu }
   , cSpaces = S.newSpaces, cRecovery = R.newRecovery (csInitialRtt settings) (congestionFor settings), cHandshakeAcked = False
   , cProbes = 0, cProbeSpaces = [], cEntropy = B.copy entropy, cAckOnlyRun = 0, cKeys = K.noKeys, cDiscarded = []
-  , cOurId = ours, cPeerId = peer, cOurIds = I.newOurs ours, cPeerIds = I.noPeers, cOriginalDcid = original, cRetryScid = Nothing
+  , cOurId = ours, cOurIds = I.newOurs ours, cPeerIds = I.noPeers, cOriginalDcid = original, cRetryScid = Nothing
   , cResetToken = Nothing, cPeerKnown = False, cRetrySeen = False, cToken = B.empty
   , cCrypto = M.fromList [ (l, St.newSend cryptoLimit) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
-  , cReceived = 0, cSent = 0, cValidated = False, cSpin = spin, cBuffered = []
+  , cBuffered = []
   , cPeerParams = Nothing, cTlsDone = False, cTlsFreed = False, cSendDone = False, cDoneAcked = False, cGotDone = False, cPing = []
   , cPingsOut = Set.empty, cEarlyResent = False, cConfirmedAt = Nothing, cSendStop = Drained
-  , cPathMtu = PM.newPathMtu, cBurstSent = 0, cPaceAt = Nothing
+  , cBurstSent = 0, cPaceAt = Nothing
   , cNow = now, cIdleFrom = now, cStarted = now, cElicitingSent = False, cEnd = Nothing, cEndReason = Nothing
   , cCloseSize = 0, cCloseSent = False, cEntryDatagram = False, cAnswerCount = 0
   , cPreviousUntil = Nothing, cPhaseAcked = Nothing, cLimitClose = False
@@ -234,15 +241,20 @@ blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   , cPeerLimit = (tpInitialMaxStreamsBidi (csParameters settings), tpInitialMaxStreamsUni (csParameters settings))
   , cPeerFreed = (0, 0), cStreamsAgain = (False, False) }
 
+-- | The path in use changed.
+onPath :: (Path -> Path) -> Conn -> Conn
+onPath f c = c { cPath = f (cPath c) }
+
 -- | A server connection. Its Initial keys come from the client's
 -- original Destination Connection ID, or after a Retry from the Retry's
 -- Source Connection ID (RFC 9001 Section 5.2).
 newConn :: ConnSettings -> Time -> NewConn -> (Conn, [Output])
 newConn settings now nc =
   let (ours, token) = ncOurId nc
-      c = (blank Server settings now (ncPath nc) ours (ncClientScid nc) (ncOriginalDcid nc) (ncSpin nc) (ncEntropy nc))
+      c = (onPath (\p -> p { pValidated = ncValidated nc })
+            (blank Server settings now (ncPath nc) ours (ncClientScid nc) (ncOriginalDcid nc) (ncSpin nc) (ncEntropy nc)))
             { cRetryScid = ncRetryScid nc, cResetToken = Just token
-            , cPeerKnown = True, cValidated = ncValidated nc }
+            , cPeerKnown = True }
   in (c, [InitialKeys (maybe (ncOriginalDcid nc) id (ncRetryScid nc))])
 
 -- | A client connection, for tests. TLS starts with an empty provide,
@@ -335,7 +347,7 @@ admitPacket c size firstDcid p
       || (cRole c == Server && packetType p == Initial
           && (dcid == original || Just (ConnectionId dcid) == cRetryScid c))
     -- the handshake's, whichever of the peer's is in use now
-    ConnectionId peer = fromMaybe (cPeerId c) (I.handshakeId (cPeerIds c))
+    ConnectionId peer = fromMaybe (pPeerId (cPath c)) (I.handshakeId (cPeerIds c))
     wrongSource lvl = lvl /= ApplicationSpace && cPeerKnown c && packetScid p /= peer
       && (cRole c == Client || lvl == InitialSpace)
     -- = https://www.rfc-editor.org/rfc/rfc9000#section-7.2
@@ -424,7 +436,7 @@ step now input c
 input' :: Time -> Input -> S ()
 input' now input = case input of
   DatagramArrived _ n -> do
-    modify (\c -> c { cReceived = cReceived c + n, cEntryDatagram = False })
+    modify (\c -> (onPath (\p -> p { pReceived = pReceived p + n }) c) { cEntryDatagram = False })
     -- a server the amplification limit held: its timer again, and fired
     -- now if it has passed (RFC 9002 A.6, step 4 F8b)
     st <- cState <$> get
@@ -1206,7 +1218,7 @@ closePacket code phrase lvl = do
           short = if lvl == ApplicationSpace then minShort - B.length (packetHeader c lvl phase pnLen pn 0) - tagLength else 0
           payload = frames <> B.replicate (max (4 - pnLen) short - B.length frames) 0
           size = B.length (packetHeader c lvl phase pnLen pn (B.length payload + tagLength)) + B.length payload + tagLength
-          sp' = S.packetSent (cNow c) False (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size sp
+          sp' = S.packetSent (R.contextInUse (cRecovery c)) (cNow c) False (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size sp
       modify $ \c' -> (setSpace lvl sp' c')
         { cKeys = (if lvl == ApplicationSpace then K.sealed else id) (cKeys c') }
       pure (Just (Built lvl key pn pnLen (packetHeader c lvl phase pnLen pn) payload False))
@@ -1217,8 +1229,8 @@ sendClose :: S ()
 sendClose = do
   c <- get
   when (cCloseSize c > 0 && cCloseSize c <= allowance c) $ do
-    modify (\c' -> c' { cSent = cSent c' + cCloseSize c', cCloseSent = True })
-    emit (SendClose (cPath c))
+    modify (\c' -> (sentOctets (cCloseSize c') c') { cCloseSent = True })
+    emit (SendClose (pInfo (cPath c)))
 
 -- | A packet that opened while we are closing: the peer's close moves us
 -- to draining; anything else counts toward an answer, which goes after
@@ -1400,7 +1412,7 @@ opened arrival _ op payload = do
         -- # Handshake packet and a server MUST discard Initial keys when it first
         -- # successfully processes a Handshake packet.
         when (cRole c == Server && lvl == HandshakeSpace) $ do
-          modify (\c'' -> c'' { cValidated = True })
+          modify (onPath (\p -> p { pValidated = True }))
           discardLevel InitialSpace
         confirmIfDone
 
@@ -1457,7 +1469,7 @@ received now arrival op payload c = do
     -- Initial (RFC 9000 Section 7.2)
     firstServerInitial lvl c'
       | cRole c' == Client, lvl == InitialSpace, not (cPeerKnown c') =
-          c' { cPeerId = opScid op, cPeerKnown = True }
+          (onPath (\p -> p { pPeerId = opScid op }) c') { cPeerKnown = True }
       | otherwise = c'
 
 -- | The frames in order; for 1-RTT, with the generation of the keys
@@ -1874,33 +1886,36 @@ lostRecords lvl lost = recordsAgain lvl [ p | p <- lost, not (S.sentTaken p) ] .
 -- declares ('mtuLost').
 mtuAcked :: [S.SentPacket] -> Conn -> Conn
 mtuAcked acked c
-  | pmSize pm == pmSize (cPathMtu c) = c { cPathMtu = pm }
-  | otherwise = c { cPathMtu = pm, cRecovery = R.onMtu (pmSize pm) (cRecovery c) }
+  | pmSize pm == pmSize (pMtu (cPath c)) = withMtu pm c
+  | otherwise = (withMtu pm c) { cRecovery = R.onMtu (pmSize pm) (cRecovery c) }
   where pm = foldl' (\m (pn, size) -> PM.probeAcked pn size m) large
                [ (S.sentNumber p, size) | p <- acked, S.CarriedMtuProbe size <- S.sentCarried p ]
-        large = foldl' (flip PM.largeAcked) (cPathMtu c) [ S.sentNumber p | p <- acked, S.sentSize p > PM.minDatagram ]
+        large = foldl' (flip PM.largeAcked) (pMtu (cPath c)) [ S.sentNumber p | p <- acked, S.sentSize p > PM.minDatagram ]
 
 -- | The path MTU probe among packets that one event declared lost; and
 -- the others in flight, whose sizes may say that the path has shrunk.
 mtuLost :: [S.SentPacket] -> Conn -> Conn
 mtuLost lost c
-  | PM.pmBursts pm >= PM.maxBursts = fallBack c { cPathMtu = pm }
-  | otherwise = c { cPathMtu = pm }
+  | PM.pmBursts pm >= PM.maxBursts = fallBack (withMtu pm c)
+  | otherwise = withMtu pm c
   where pm = PM.lossEvent [ (S.sentNumber p, S.sentSize p) | p <- lost, S.sentInFlight p, not (S.isMtuProbe p) ]
-               (foldl' (flip PM.probeLost) (cPathMtu c) [ S.sentNumber p | p <- lost, S.isMtuProbe p ])
+               (foldl' (flip PM.probeLost) (pMtu (cPath c)) [ S.sentNumber p | p <- lost, S.isMtuProbe p ])
 
 -- | The path has shrunk: datagrams of 1200 again, if they were larger,
 -- and a new search later (docs/quic-design.md, "Plan: part 4e", P2). The
 -- window stays: what was lost has had its response.
 fallBack :: Conn -> Conn
 fallBack c
-  | pmSize (cPathMtu c) <= PM.minDatagram = c
-  | otherwise = c { cPathMtu = PM.fall (cNow c) (mtuSizes c) (S.nextPacketNumber (spaceOf ApplicationSpace c)) (cPathMtu c)
-                  , cRecovery = R.onMtu PM.minDatagram (cRecovery c) }
+  | pmSize (pMtu (cPath c)) <= PM.minDatagram = c
+  | otherwise = (withMtu (PM.fall (cNow c) (mtuSizes c) (S.nextPacketNumber (spaceOf ApplicationSpace c)) (pMtu (cPath c))) c)
+                  { cRecovery = R.onMtu PM.minDatagram (cRecovery c) }
+
+withMtu :: PathMtu -> Conn -> Conn
+withMtu pm = onPath (\p -> p { pMtu = pm })
 
 -- | The sizes a search of the connection's path tries.
 mtuSizes :: Conn -> [Int]
-mtuSizes c = PM.probeSizes (addrIP (pathRemote (cPath c)))
+mtuSizes c = PM.probeSizes (addrIP (pathRemote (pInfo (cPath c))))
                (maybe 0 tpMaxUdpPayloadSize (cPeerParams c)) (csMaxDatagram (cSettings c))
 
 -- | The socket refused a datagram for its size. Its packets were never
@@ -1928,14 +1943,14 @@ sendFailed now pkts size
         let c' = setSpace lvl sp c
         in recordsAgain lvl [ p | not (S.sentTaken p) ] c' { cRecovery = R.onPacketUnsent (recoveryContext c') now (cSpaces c') (cRecovery c') }
       | otherwise = c
-    shrunk c = if size <= pmSize (cPathMtu c) then fallBack c else c
-    cut c = c { cPathMtu = PM.refused size (cPathMtu c) }
+    shrunk c = if size <= pmSize (pMtu (cPath c)) then fallBack c else c
+    cut = onPath (\p -> p { pMtu = PM.refused size (pMtu p) })
 
 -- | The handshake is confirmed, and the search for the path's datagram
 -- size starts (Q12).
 confirm :: Conn -> Conn
-confirm c = c { cState = Confirmed, cConfirmedAt = Just (cNow c)
-              , cPathMtu = PM.search (mtuSizes c) (S.nextPacketNumber (spaceOf ApplicationSpace c)) (cPathMtu c) }
+confirm c = (withMtu (PM.search (mtuSizes c) (S.nextPacketNumber (spaceOf ApplicationSpace c)) (pMtu (cPath c))) c)
+  { cState = Confirmed, cConfirmedAt = Just (cNow c) }
 
 -- | What packets carried, owed again from the state now, as
 -- 'lostRecords' has it: for a lost packet, a probe's content and the
@@ -2164,7 +2179,7 @@ handshakeDone :: ByteString -> ByteString -> S ()
 handshakeDone alpn raw = do
   c <- get
   let peerRole = if cRole c == Server then Client else Server
-      ConnectionId peer = cPeerId c
+      ConnectionId peer = pPeerId (cPath c)
       ConnectionId original = cOriginalDcid c
       ids = ConnectionIds
         { cidPeerInitialSource = peer
@@ -2187,10 +2202,10 @@ handshakeDone alpn raw = do
           emit (PeerStreamLimit Bidirectional (tpInitialMaxStreamsBidi tp))
           emit (PeerStreamLimit Unidirectional (tpInitialMaxStreamsUni tp))
           -- the IDs each side has, and those we give the peer (part 5a)
-          let peers = I.newPeers (tpActiveConnectionIdLimit (csParameters (cSettings c))) (cPeerId c)
+          let peers = I.newPeers (tpActiveConnectionIdLimit (csParameters (cSettings c))) (pPeerId (cPath c))
                         (ResetToken <$> tpStatelessResetToken tp) (I.preferredId <$> tpPreferredAddress tp)
           modify (\c' -> c' { cPeerIds = peers, cOurIds = I.wantUpTo (tpActiveConnectionIdLimit tp) (cOurIds c') })
-          forM_ (I.tokenInUse peers) $ \t -> emit (ToEndpoint (PeerToken (cPath c) t True))
+          forM_ (I.tokenInUse peers) $ \t -> emit (ToEndpoint (PeerToken (pInfo (cPath c)) t True))
           askForIds
           when (cRole c == Server) $ do
             modify (\c' -> (confirm c') { cTlsFreed = True, cSendDone = True })
@@ -2221,11 +2236,11 @@ askingForIds c = case I.ask (cOurIds c) of
 -- # been retired.
 peerIdsNow :: Peers -> Conn -> (Conn, [Output])
 peerIdsNow peers c
-  | Just (_, i) <- I.inUse peers, i /= cPeerId c =
-      let spun = maybe c (\(w, rest) -> c { cSpin = odd w, cEntropy = rest }) (B.uncons (cEntropy c))
-      in ( spun { cPeerIds = peers, cPeerId = i }
-         , [ ToEndpoint (PeerToken (cPath c) t True) | Just t <- [I.tokenInUse peers] ]
-           ++ [ ToEndpoint (PeerToken (cPath c) t False) | Just t <- [I.tokenInUse (cPeerIds c)] ] )
+  | Just (_, i) <- I.inUse peers, i /= pPeerId (cPath c) =
+      let spun = maybe c (\(w, rest) -> (onPath (\p -> p { pSpin = odd w }) c) { cEntropy = rest }) (B.uncons (cEntropy c))
+      in ( (onPath (\p -> p { pPeerId = i }) spun) { cPeerIds = peers }
+         , [ ToEndpoint (PeerToken (pInfo (cPath c)) t True) | Just t <- [I.tokenInUse peers] ]
+           ++ [ ToEndpoint (PeerToken (pInfo (cPath c)) t False) | Just t <- [I.tokenInUse (cPeerIds c)] ] )
   | otherwise = (c { cPeerIds = peers }, [])
 
 -- | Buffered 1-RTT packets go back through the shell once they can be
@@ -2266,7 +2281,7 @@ retry scid token = do
     -- # discard a Retry packet that contains a Source Connection ID field
     -- # that is identical to the Destination Connection ID field of its
     -- # Initial packet.
-    | scid == cPeerId c -> emit (Dropped RetryDiscarded)
+    | scid == pPeerId (cPath c) -> emit (Dropped RetryDiscarded)
     | otherwise -> do
         -- the old Initial keys freed, new ones from the Retry's ID; the
         -- same ClientHello again from offset 0, the packet numbers kept
@@ -2298,8 +2313,8 @@ retry scid token = do
             rtt = case sentTimes of
               [] -> csInitialRtt (cSettings c)
               ts -> max R.retryRttFloor (since (cNow c) (minimum ts))
-        modify $ \c' -> c'
-          { cKeys = keys', cPeerId = scid, cRetryScid = Just scid, cToken = token, cRetrySeen = True
+        modify $ \c' -> (onPath (\p -> p { pPeerId = scid }) c')
+          { cKeys = keys', cRetryScid = Just scid, cToken = token, cRetrySeen = True
           , cSpaces = S.withSpace InitialSpace (S.forgetSent (spaceOf InitialSpace c')) (cSpaces c')
           , cCrypto = M.adjust St.sendRestart InitialSpace (cCrypto c')
           , cRecovery = R.newRecovery rtt (congestionFor (cSettings c')), cProbes = 0, cProbeSpaces = [] }
@@ -2319,7 +2334,7 @@ retry scid token = do
 -- # within the maximum datagram size to avoid the datagram being
 -- # fragmented or dropped [RFC8085].
 maxDatagram :: Conn -> Int
-maxDatagram c = pmSize (cPathMtu c)
+maxDatagram c = pmSize (pMtu (cPath c))
 
 -- | AEAD expansion: the 16-octet tag of every QUIC suite.
 tagLength :: Int
@@ -2341,7 +2356,7 @@ send now = do
   (sent, keyActions) <- held (datagrams before False [])
   modify (\c' -> let st = sendStop c' in c' { cSendStop = st, cPaceAt = paceAt now st c' })
   c <- get
-  unless (null sent) $ emit (Transmit (cPath c) sent)
+  unless (null sent) $ emit (Transmit (pInfo (cPath c)) sent)
   mapM_ emit keyActions
   where
     -- a PTO's probes first, filled with what is owed (RFC 9002 Section
@@ -2371,19 +2386,24 @@ send now = do
 -- # from that address.
 allowance :: Conn -> Int
 allowance c
-  | cRole c == Client || cValidated c = maxBound
+  | cRole c == Client || pValidated (cPath c) = maxBound
   | otherwise =
-      let limit = csAmplification (cSettings c) * cReceived c
-      in maybe limit (min limit) (csFlightCap (cSettings c)) - cSent c
+      let limit = csAmplification (cSettings c) * pReceived (cPath c)
+      in maybe limit (min limit) (csFlightCap (cSettings c)) - pSent (cPath c)
+
+-- | Octets sent on the path in use, which 'allowance' counts.
+sentOctets :: Int -> Conn -> Conn
+sentOctets n = onPath (\p -> p { pSent = pSent p + n })
 
 -- | NewReno at the datagram size, with a test's initial window if it
 -- sets one ('csInitialWindow').
 congestionFor :: ConnSettings -> CC.Congestion
 congestionFor st = maybe id (\w cc -> cc { CC.ccWindow = w }) (csInitialWindow st) (CC.newReno minDatagram)
 
--- | The bytes in flight across the spaces.
-inFlightAll :: Conn -> Int
-inFlightAll c = sum [ S.bytesInFlight (spaceOf l c) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
+-- | The bytes in flight in the recovery context in use, across the
+-- spaces.
+inFlightNow :: Conn -> Int
+inFlightNow c = R.inFlight (R.contextInUse (cRecovery c)) (cSpaces c)
 
 -- | Whether the congestion window admits an ack-eliciting datagram of
 -- the size given, 'maxDatagram' or a path MTU probe's: a whole datagram
@@ -2402,7 +2422,7 @@ inFlightAll c = sum [ S.bytesInFlight (spaceOf l c) | l <- [InitialSpace, Handsh
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-7.5
 -- # Probe packets MUST NOT be blocked by the congestion controller.
 windowRoom :: Int -> Conn -> Bool
-windowRoom size c = inFlightAll c + size <= CC.ccWindow (R.congestion (cRecovery c))
+windowRoom size c = inFlightNow c + size <= CC.ccWindow (R.congestion (cRecovery c))
 
 -- | Why a send stopped, once it has: something ack-eliciting still owed
 -- and held by the amplification allowance (judged first: the budget is
@@ -2477,7 +2497,7 @@ paceRoom size c
 -- connection does not wake (G4).
 paceAt :: Time -> SendStop -> Conn -> Maybe Time
 paceAt now st c = case st of
-  Pacer -> Just (R.pacerReadyAt now (max (maxDatagram c) (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
+  Pacer -> Just (R.pacerReadyAt now (max (maxDatagram c) (CC.ccWindow (R.congestion (cRecovery c)) - inFlightNow c)) (cRecovery c))
   Burst -> Just (addDuration now R.granularity)
   _ -> Nothing
 
@@ -2508,7 +2528,7 @@ datagram now before probe = do
   if null packets then pure Nothing else do
     let built = pad (cRole c) packets
         dg = OutDatagram (map finish built)
-    modify (\c' -> c' { cSent = cSent c' + datagramSize dg })
+    modify (sentOctets (datagramSize dg))
     -- the padding went into the last packet after its record was
     -- written (step 4, R C5); then loss recovery is told of each packet
     -- (RFC 9002 A.5), with the allowance after the datagram
@@ -2579,7 +2599,7 @@ accounted now paced built dg = do
 mtuProbe :: Time -> S (Maybe OutDatagram)
 mtuProbe now = do
   c <- get
-  case PM.nextProbe now (cPathMtu c) of
+  case PM.nextProbe now (pMtu (cPath c)) of
     Just size | S.nextPacketNumber (spaceOf ApplicationSpace c) >= csMtuProbeAfter (cSettings c)
               , R.ptoCount (cRecovery c) == 0
               , windowRoom size c, paceRoom size c, recordRoom c -> do
@@ -2601,10 +2621,9 @@ mtuProbe now = do
               room = size - B.length (header 0) - tagLength
               b = Built ApplicationSpace key pn pnLen header (ping <> B.replicate (room - B.length ping) 0) True
               dg = OutDatagram [finish b]
-          modify $ \c' -> setSpace ApplicationSpace
-            (S.packetSentCarrying now True (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c'
-              { cKeys = K.sealed (cKeys c'), cAckOnlyRun = 0
-              , cPathMtu = PM.probeSent pn size (cPathMtu c'), cSent = cSent c' + size }
+          modify $ \c' -> withMtu (PM.probeSent pn size (pMtu (cPath c'))) $ sentOctets size $ (setSpace ApplicationSpace
+            (S.packetSentCarrying (R.contextInUse (cRecovery c)) now True (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c')
+              { cKeys = K.sealed (cKeys c'), cAckOnlyRun = 0 }
           when skipping $ modify drawSkip
           accounted now True [(b, True)] dg
           pure (Just dg)
@@ -2783,7 +2802,7 @@ packet now lvl room cryptoAllowed probing elicitOk = do
                   | otherwise = frames
                 size = B.length (header (B.length payload + tagLength)) + B.length payload + tagLength
                 sp'' = (if isJust ack then S.ackSent else id)
-                         (S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp)
+                         (S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) (R.contextInUse (cRecovery c)) now eliciting (if lvl == ApplicationSpace then Just (K.writeGeneration (cKeys c)) else Nothing) size carried sp)
             modify $ \c' -> foldr settle (setSpace lvl sp'' c')
               { cKeys = (if lvl == ApplicationSpace && isJust ack then K.ackSentInPhase else id)
                           ((if lvl == ApplicationSpace then K.sealed else id) (cKeys c'))
@@ -3081,9 +3100,9 @@ packetHeader c lvl phase pnLen pn len = case lvl of
   --
   -- Disabled (docs/quic-design.md, "The spin bit, disabled"): a random
   -- bit for each of the peer's connection IDs ('peerIdsNow').
-  ApplicationSpace -> shortHeader peer (cSpin c) phase pnLen pn
+  ApplicationSpace -> shortHeader peer (pSpin (cPath c)) phase pnLen pn
   where
-    ConnectionId peer = cPeerId c
+    ConnectionId peer = pPeerId (cPath c)
     ConnectionId ours = cOurId c
     token = if cRole c == Client then cToken c else B.empty
 
@@ -3138,7 +3157,7 @@ connOurId :: Conn -> ConnectionId
 connOurId = cOurId
 
 connPeerId :: Conn -> ConnectionId
-connPeerId = cPeerId
+connPeerId = pPeerId . cPath
 
 connOurIds :: Conn -> Ours
 connOurIds = cOurIds
@@ -3183,7 +3202,7 @@ connSendStop = cSendStop
 
 -- | The datagrams the path carries, and the search for larger (4e).
 connPathMtu :: Conn -> PathMtu
-connPathMtu = cPathMtu
+connPathMtu = pMtu . cPath
 
 -- | For the same: the octets the amplification limit allows ('maxBound'
 -- if none).
@@ -3206,10 +3225,10 @@ connKeys :: Conn -> Keys
 connKeys = cKeys
 
 connReceived :: Conn -> Int
-connReceived = cReceived
+connReceived = pReceived . cPath
 
 connValidated :: Conn -> Bool
-connValidated = cValidated
+connValidated = pValidated . cPath
 
 connDiscarded :: Conn -> [Level]
 connDiscarded = cDiscarded
@@ -3218,7 +3237,7 @@ connBuffered :: Conn -> Int
 connBuffered = length . cBuffered
 
 connSent :: Conn -> Int
-connSent = cSent
+connSent = pSent . cPath
 
 -- | Octets held for sending: the connection's count, and the sum over
 -- the sending parts, which it must equal.

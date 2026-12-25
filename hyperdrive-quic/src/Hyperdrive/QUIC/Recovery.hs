@@ -18,6 +18,15 @@
 -- B.8), fed by the same events: an ACK's losses and the loss timer's are
 -- a congestion event, and in the application space may establish
 -- persistent congestion; newly acknowledged packets grow the window.
+--
+-- From step 5's part 5d-ii what belongs to a path, the RTT, the window
+-- and the pacer, is a context ('PathRecovery'), and each sent packet
+-- names the one it was sent in. One is in use; the others are put away as
+-- they were. A packet of one put away is found lost by that context's
+-- RTT, and its ACK or its loss takes its octets out of that context's
+-- flight, but neither samples an RTT nor changes a window, in any context:
+-- the ACK came by another path. The PTO's count, the timer and the time
+-- of the last ack-eliciting packet are the connection's.
 module Hyperdrive.QUIC.Recovery
   ( Recovery
   , newRecovery
@@ -33,6 +42,15 @@ module Hyperdrive.QUIC.Recovery
   , onDatagramReceived
   , onSpaceDiscarded
   , onMtu
+    -- * The paths' contexts (step 5, part 5d-ii)
+  , onNewAddress
+  , onReturn
+  , forgetContexts
+  , contextInUse
+  , contexts
+  , inContext
+  , inFlight
+  , unanswered
     -- * What the connection and the tests read
   , latestRtt
   , smoothedRtt
@@ -62,12 +80,13 @@ module Hyperdrive.QUIC.Recovery
   ) where
 
 import Data.List (sortOn)
+import qualified Data.IntMap.Strict as IM
 import Data.Maybe (isJust)
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Congestion (Congestion, SendStop)
 import qualified Hyperdrive.QUIC.Congestion as CC
 import Hyperdrive.QUIC.Frame (AckRange)
-import Hyperdrive.QUIC.Space (AckError, Acked(..), SentPacket(..), Space, SpaceKind(..), Spaces)
+import Hyperdrive.QUIC.Space (AckError, Acked(..), ContextId(..), SentPacket(..), Space, SpaceKind(..), Spaces, firstContext)
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Time
 
@@ -88,19 +107,28 @@ setIn k v (PerSpace i h a) = case k of
   ApplicationSpace -> PerSpace i h v
 
 data Recovery = Recovery
-  { rLatest        :: !Duration
-  , rSmoothed      :: !Duration
-  , rVar           :: !Duration
-  , rMin           :: !Duration                    -- ^ meaningful once there is a first sample
-  , rFirst         :: !(Maybe Time)                -- ^ when the first RTT sample was taken
+  { rInUse         :: !ContextId                   -- ^ the context packets are sent in
+  , rPath          :: !PathRecovery                -- ^ its state
+  , rAway          :: !(IM.IntMap PathRecovery)    -- ^ the others', as they were when put away
+  , rNext          :: !Int                         -- ^ the next context's number
   , rPtoCount      :: !Int
   , rLossTime      :: !(PerSpace (Maybe Time))
   , rLastEliciting :: !(PerSpace (Maybe Time))     -- ^ time_of_last_ack_eliciting_packet
   , rTimer         :: !(Maybe (Time, TimerMode))   -- ^ the loss detection timer
   , rBlocked       :: !Bool                        -- ^ the last setting found a server at the amplification limit (A.6)
+  } deriving (Eq, Show)
+
+-- | A context: what is kept for a path, or for the paths that share it.
+data PathRecovery = PathRecovery
+  { rLatest        :: !Duration
+  , rSmoothed      :: !Duration
+  , rVar           :: !Duration
+  , rMin           :: !Duration                    -- ^ meaningful once there is a first sample
+  , rFirst         :: !(Maybe Time)                -- ^ when the first RTT sample was taken
   , rCongestion    :: !Congestion                  -- ^ the window (part 4c)
   , rTokens        :: !Int                         -- ^ the pacer's tokens, octets (part 4c-ii)
   , rRefilled      :: !(Maybe Time)                -- ^ when they were last refilled; Nothing: full at the next refill
+  , rUnanswered    :: !Bool                        -- ^ no packet sent in it has been acknowledged (part 5d-ii)
   } deriving (Eq, Show)
 
 -- | What the timer does when it fires: declare losses in a space, or
@@ -119,11 +147,23 @@ data TimerMode = LossMode !SpaceKind | PtoMode !SpaceKind
 -- # estimator is reset, the estimator is initialized using the initial RTT;
 -- # see Section 6.2.2.
 newRecovery :: Duration -> Congestion -> Recovery
-newRecovery (Duration initial) cc = Recovery
+newRecovery initial cc = Recovery
+  { rInUse = firstContext, rPath = newPathRecovery initial cc, rAway = IM.empty, rNext = 1
+  , rPtoCount = 0, rLossTime = PerSpace Nothing Nothing Nothing
+  , rLastEliciting = PerSpace Nothing Nothing Nothing, rTimer = Nothing, rBlocked = False }
+
+newPathRecovery :: Duration -> Congestion -> PathRecovery
+newPathRecovery (Duration initial) cc = PathRecovery
   { rLatest = Duration 0, rSmoothed = Duration initial, rVar = Duration (initial `div` 2), rMin = Duration 0
-  , rFirst = Nothing, rPtoCount = 0, rLossTime = PerSpace Nothing Nothing Nothing
-  , rLastEliciting = PerSpace Nothing Nothing Nothing, rTimer = Nothing, rBlocked = False
-  , rCongestion = cc, rTokens = 0, rRefilled = Nothing }
+  , rFirst = Nothing, rCongestion = cc, rTokens = 0, rRefilled = Nothing, rUnanswered = True }
+
+-- | The context in use changed.
+overPath :: (PathRecovery -> PathRecovery) -> Recovery -> Recovery
+overPath f r = r { rPath = f (rPath r) }
+
+-- | Whether a packet was sent in the context in use.
+sentHere :: Recovery -> SentPacket -> Bool
+sentHere r p = sentContext p == rInUse r
 
 -- | What the connection knows that the timer depends on.
 data Context = Context
@@ -223,26 +263,27 @@ onAckReceived :: Context -> Time -> SpaceKind -> Word64 -> Duration -> [AckRange
 onAckReceived ctx now k largest delay ranges life sps r = do
   (acked, sp1) <- S.acknowledge largest ranges (S.pruneLost now life (S.spaceIn k sps))
   let newly = ackedSent acked
-      before = inFlight sps
-  if null newly then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r) else do
+      before = inFlight (rInUse r) sps
+      r0 = answered (ackedLost acked) (answered newly r)
+  if null newly then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r0) else do
     -- no sample from an ACK of a packet sent after the ACK arrived: only a
     -- replayed packet's arrival can be earlier than a send, and only a
     -- peer acknowledging what it cannot have received makes one; 'since'
     -- would give 0 and pin min_rtt there (Fable's review of 4a-ii, C2)
     let r1 = case newly of
-          p : _ | sentNumber p == largest, any sentAckEliciting newly, sentAt p <= now
-                -> updateRtt ctx now (since now (sentAt p)) delay r
-          _ -> r
+          p : _ | sentNumber p == largest, any sentAckEliciting newly, sentAt p <= now, sentHere r p
+                -> overPath (updateRtt ctx now (since now (sentAt p)) delay) r0
+          _ -> r0
         (lost, sp2, r2) = detectLost now k sp1 r1
         -- A.7: the losses (B.8), then the acknowledged (B.5)
         r2' = onLost ctx now k lost r2
         -- B.5's verdict, inside OnPacketAcked after OnPacketsLost: on the
         -- window those losses left and the bytes in flight before this
         -- ACK's removals (Fable's review of 4c-i, C2)
-        limited = applicationLimited (ctxSendStop ctx) before (rCongestion r2')
+        limited = applicationLimited (ctxSendStop ctx) before (congestion r2')
         -- lowest first: congestion avoidance's remainder depends on the
         -- order, which B.5 leaves open
-        r2'' = r2' { rCongestion = CC.onAcked limited (sortOn sentNumber newly) (rCongestion r2') }
+        r2'' = overCongestion (CC.onAcked limited (sortOn sentNumber (filter (sentHere r) newly))) r2'
         r3 = if ctxPeerValidated ctx then r2'' { rPtoCount = 0 } else r2''
         sps' = S.withSpace k sp2 sps
     Right (AckOutcome newly (ackedLost acked) lost, sps', setTimer ctx now sps' r3)
@@ -268,7 +309,7 @@ onAckReceived ctx now k largest delay ranges life sps r = do
 -- (step 4, R G5): ignoring the acknowledgment delay for Initial packets,
 -- and ignoring an RTT sample that the delay would take below min_rtt
 -- before confirmation.
-updateRtt :: Context -> Time -> Duration -> Duration -> Recovery -> Recovery
+updateRtt :: Context -> Time -> Duration -> Duration -> PathRecovery -> PathRecovery
 updateRtt ctx now latest@(Duration l) delay r = case rFirst r of
   Nothing -> r { rLatest = latest, rMin = latest, rSmoothed = latest, rVar = Duration (l `div` 2), rFirst = Just now }
   Just _ ->
@@ -299,19 +340,29 @@ updateRtt ctx now latest@(Duration l) delay r = case rFirst r of
 -- # packets as lost too early, this time threshold MUST be set to at
 -- # least the local timer granularity, as indicated by the kGranularity
 -- # constant.
+--
+-- The RTT is that of the context each packet was sent in.
 detectLost :: Time -> SpaceKind -> Space -> Recovery -> ([SentPacket], Space, Recovery)
 detectLost now k sp r = case S.largestAcked sp of
   Nothing -> ([], sp, r { rLossTime = setIn k Nothing (rLossTime r) })
   Just largest ->
-    let delay = max granularity (timeThreshold (max (rLatest r) (rSmoothed r)))
-        lostBy p = addDuration (sentAt p) delay <= now || largest >= sentNumber p + packetThreshold
+    let here = lossDelay (rPath r)
+        -- a context is forgotten with nothing in flight, so one that is
+        -- gone is a packet's of ACKs alone: any delay does for it
+        delay p | sentHere r p = here
+                | ContextId c <- sentContext p = maybe here lossDelay (IM.lookup c (rAway r))
+        lostBy p = addDuration (sentAt p) (delay p) <= now || largest >= sentNumber p + packetThreshold
         (lost, waiting) = foldr (\p (l, w) -> if lostBy p then (p : l, w) else (l, p : w)) ([], []) (S.sentUpTo largest sp)
         lossAt = case waiting of
           [] -> Nothing
-          _ -> Just $! minimum [ addDuration (sentAt p) delay | p <- waiting ]
+          _ -> Just $! minimum [ addDuration (sentAt p) (delay p) | p <- waiting ]
     in ( reverse lost
        , if null lost then sp else S.declareLost now (map sentNumber lost) sp
        , r { rLossTime = setIn k lossAt (rLossTime r) } )
+
+-- | A.10's loss_delay.
+lossDelay :: PathRecovery -> Duration
+lossDelay r = max granularity (timeThreshold (max (rLatest r) (rSmoothed r)))
 
 -- | What the timer did when it fired (A.9): losses declared in a space;
 -- a probe of each space with ack-eliciting packets in flight; or a
@@ -388,17 +439,21 @@ onSpaceDiscarded ctx now k sps r =
 
 -- | The maximum datagram size changed ('CC.onMtu').
 onMtu :: Int -> Recovery -> Recovery
-onMtu mds r = r { rCongestion = CC.onMtu mds (rCongestion r) }
+onMtu mds = overCongestion (CC.onMtu mds)
 
--- | The bytes in flight across the spaces.
-inFlight :: Spaces -> Int
-inFlight sps = sum [ S.bytesInFlight (S.spaceIn k sps) | k <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
+overCongestion :: (Congestion -> Congestion) -> Recovery -> Recovery
+overCongestion f = overPath (\r -> r { rCongestion = f (rCongestion r) })
+
+-- | The bytes in flight in a context, across the spaces.
+inFlight :: ContextId -> Spaces -> Int
+inFlight on sps = sum [ S.bytesInFlightIn on (S.spaceIn k sps) | k <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
 
 -- | B.8's OnPacketsLost, the bytes in flight left to the spaces: a
 -- congestion event at the newest lost packet in flight; then, in the
 -- application space, persistent congestion, which collapses the window
 -- and restarts the RTT estimate. A path MTU probe's loss is no
--- congestion event (part 4e).
+-- congestion event (part 4e). Nor is that of a packet sent in a context
+-- not in use.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-14.4
 -- # Loss of
@@ -410,11 +465,14 @@ inFlight sps = sum [ S.bytesInFlight (S.spaceIn k sps) | k <- [InitialSpace, Han
 -- # A sender that is already in a recovery period stays in it and does
 -- # not reenter it.
 onLost :: Context -> Time -> SpaceKind -> [SentPacket] -> Recovery -> Recovery
-onLost ctx now k lost r =
-  let cc1 = case [ sentAt p | p <- lost, sentInFlight p, not (S.isMtuProbe p) ] of
+onLost ctx now k everyLost r0 = overPath lose r0
+ where
+  lost = filter (sentHere r0) everyLost
+  lose r =
+   let cc1 = case [ sentAt p | p <- lost, sentInFlight p, not (S.isMtuProbe p) ] of
         [] -> rCongestion r
         ts -> CC.onCongestionEvent now (maximum ts) (rCongestion r)
-  in if k == ApplicationSpace && persistent ctx lost r
+   in if k == ApplicationSpace && persistent ctx lost r
        then r { rCongestion = CC.onPersistentCongestion cc1, rFirst = Nothing }
        else r { rCongestion = cc1 }
 
@@ -455,12 +513,12 @@ onLost ctx now k lost r =
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-7.6.1
 -- # (smoothed_rtt + max(4*rttvar, kGranularity) + max_ack_delay) *
 -- # kPersistentCongestionThreshold
-persistent :: Context -> [SentPacket] -> Recovery -> Bool
+persistent :: Context -> [SentPacket] -> PathRecovery -> Bool
 persistent ctx lost r = case (rFirst r, ctxConfirmed ctx) of
   (Just first, Just conf) -> any (spans first conf) (runs (sortOn sentNumber lost))
   _ -> False
   where
-    Duration period = times persistentThreshold (ptoPeriod (ctxMaxAckDelay ctx) r)
+    Duration period = times persistentThreshold (pathPeriod (ctxMaxAckDelay ctx) r)
     spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
       ts@(_ : _ : _) -> let Time a = minimum ts; Time b = maximum ts in toInteger b - toInteger a > toInteger period
       _ -> False
@@ -479,13 +537,79 @@ persistentThreshold :: Integer
 persistentThreshold = 3
 
 ------------------------------------------------------------------------
+-- The paths' contexts (step 5, part 5d-ii)
+
+-- | The connection's packets go to another IP address from now on: in a
+-- new context, given the initial RTT and window, the one in use put away;
+-- or still in the one in use, if nothing sent in it was ever acknowledged
+-- (ngtcp2's rule), or a client moving from address to address would get a
+-- new window at each. That one departs from Section 9.4's MUST NOT, as an
+-- ACK for the address before counts for the new one. It takes over no RTT
+-- and no growth of the window, which only ACKs give, but a window a loss
+-- has halved stays so. The PTO's count starts again: a packet came from
+-- the new address just now.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.4
+-- # Packets sent on the old path MUST NOT contribute to
+-- # congestion control or RTT estimation for the new path.
+onNewAddress :: Context -> Time -> Duration -> Congestion -> Spaces -> Recovery -> Recovery
+onNewAddress ctx now initial cc sps r
+  | unanswered r = moved ctx now sps r
+  | otherwise = moved ctx now sps r
+      { rInUse = ContextId (rNext r), rPath = newPathRecovery initial cc, rAway = away r, rNext = rNext r + 1 }
+
+-- | The connection's packets go to a path of this context again, which
+-- is as it was put away; the PTO's count starts again. Nothing if the
+-- context is not kept: 'forgetContexts' was not told of the path.
+onReturn :: Context -> Time -> ContextId -> Spaces -> Recovery -> Maybe Recovery
+onReturn ctx now on sps r = moved ctx now sps <$> inContext on r
+
+moved :: Context -> Time -> Spaces -> Recovery -> Recovery
+moved ctx now sps r = setTimer ctx now sps r { rPtoCount = 0 }
+
+-- | The contexts put away with the one in use among them.
+away :: Recovery -> IM.IntMap PathRecovery
+away r = let ContextId c = rInUse r in IM.insert c (rPath r) (rAway r)
+
+-- | Recovery with this context the one in use, if it is kept.
+inContext :: ContextId -> Recovery -> Maybe Recovery
+inContext on@(ContextId c) r
+  | on == rInUse r = Just r
+  | otherwise = (\p -> r { rInUse = on, rPath = p, rAway = IM.delete c (away r) }) <$> IM.lookup c (rAway r)
+
+contextInUse :: Recovery -> ContextId
+contextInUse = rInUse
+
+-- | Every context kept, by number.
+contexts :: Recovery -> [ContextId]
+contexts = map ContextId . IM.keys . away
+
+-- | Whether no packet sent in the context in use was acknowledged.
+unanswered :: Recovery -> Bool
+unanswered = rUnanswered . rPath
+
+-- | Packets were acknowledged, late or not: their contexts are answered.
+answered :: [SentPacket] -> Recovery -> Recovery
+answered ps r
+  | not (unanswered r) && IM.null (rAway r) = r
+  | otherwise = (if any (sentHere r) ps then overPath heard r else r)
+      { rAway = foldl' (\m p -> let ContextId c = sentContext p in IM.adjust heard c m) (rAway r) ps }
+  where heard p = p { rUnanswered = False }
+
+-- | The contexts put away that no path given names and that have nothing
+-- in flight, gone.
+forgetContexts :: [ContextId] -> Spaces -> Recovery -> Recovery
+forgetContexts named sps r = r { rAway = IM.filterWithKey (\c _ -> kept (ContextId c)) (rAway r) }
+  where kept c = c `elem` named || inFlight c sps > 0
+
+------------------------------------------------------------------------
 -- The pacer (part 4c-ii)
 
 -- | Pacing is on, with the setting, from a smoothed RTT of 1 ms (decided:
 -- msquic's, s2n-quic's and picoquic's rule; the initial RTT before a
 -- sample). Off, bursts are limited instead (the connection's).
 pacingOn :: Bool -> Recovery -> Bool
-pacingOn setting r = setting && rSmoothed r >= milliseconds 1
+pacingOn setting r = setting && smoothedRtt r >= milliseconds 1
 
 -- | The bucket's capacity: 2 ms at the rate 1.25 x window / smoothed_rtt,
 -- at least the initial window's octets, at most 256 datagrams (F7, R S2).
@@ -494,7 +618,10 @@ pacingOn setting r = setting && rSmoothed r >= milliseconds 1
 -- # A sender with knowledge that the network path to the
 -- # receiver can absorb larger bursts MAY use a higher limit.
 pacerCapacity :: Recovery -> Int
-pacerCapacity r =
+pacerCapacity = capacity . rPath
+
+capacity :: PathRecovery -> Int
+capacity r =
   let cc = rCongestion r
       mds = CC.ccMds cc
       Duration srtt = rSmoothed r
@@ -512,8 +639,8 @@ pacerCapacity r =
 -- # A sender SHOULD pace sending of all in-flight packets based on input
 -- # from the congestion controller.
 pacerRefill :: Time -> Recovery -> Recovery
-pacerRefill now r =
-  let cap = pacerCapacity r
+pacerRefill now = overPath $ \r ->
+  let cap = capacity r
       Duration srtt = rSmoothed r
       w = toInteger (CC.ccWindow (rCongestion r))
       tokens = case rRefilled r of
@@ -527,10 +654,10 @@ pacerRefill now r =
 
 -- | An ack-eliciting datagram of this size sent: its tokens spent.
 pacerSpend :: Int -> Recovery -> Recovery
-pacerSpend n r = r { rTokens = max 0 (rTokens r - n) }
+pacerSpend n = overPath (\r -> r { rTokens = max 0 (rTokens r - n) })
 
 pacerTokens :: Recovery -> Int
-pacerTokens = rTokens
+pacerTokens = rTokens . rPath
 
 -- | When the bucket next holds the octets given, or its capacity if
 -- less, never earlier than 1 ms from now (quinn waits for the capacity,
@@ -539,8 +666,9 @@ pacerTokens = rTokens
 -- wait for tokens the window would not let it spend (Fable's review of
 -- 4c-ii, C1).
 pacerReadyAt :: Time -> Int -> Recovery -> Time
-pacerReadyAt now want r =
-  let cap = min want (pacerCapacity r)
+pacerReadyAt now want rec =
+  let r = rPath rec
+      cap = min want (capacity r)
       Duration srtt = rSmoothed r
       w = toInteger (CC.ccWindow (rCongestion r))
       need = max 0 (toInteger cap - toInteger (rTokens r))
@@ -580,7 +708,7 @@ ptoTimeAndSpace ctx now sps r
   | not (anyEliciting sps) = Just (addDuration now base, if ctxHandshakeKeys ctx then HandshakeSpace else InitialSpace)
   | otherwise = go [InitialSpace, HandshakeSpace, ApplicationSpace] Nothing
   where
-    base = backedOff (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity))
+    base = backedOff (pathPeriod (Duration 0) (rPath r))
     backedOff d = timesPow2 d (rPtoCount r)
     go [] best = best
     go (k : ks) best
@@ -619,13 +747,13 @@ setTimer ctx now sps r = case earliestLoss r of
 -- Reading
 
 latestRtt, smoothedRtt, rttVar, minRtt :: Recovery -> Duration
-latestRtt = rLatest
-smoothedRtt = rSmoothed
-rttVar = rVar
-minRtt = rMin
+latestRtt = rLatest . rPath
+smoothedRtt = rSmoothed . rPath
+rttVar = rVar . rPath
+minRtt = rMin . rPath
 
 firstRttSample :: Recovery -> Maybe Time
-firstRttSample = rFirst
+firstRttSample = rFirst . rPath
 
 ptoCount :: Recovery -> Int
 ptoCount = rPtoCount
@@ -644,7 +772,7 @@ amplificationBlocked = rBlocked
 
 -- | The congestion controller's state.
 congestion :: Recovery -> Congestion
-congestion = rCongestion
+congestion = rCongestion . rPath
 
 -- | B.5's IsAppOrFlowControlLimited, as the core decides it: on why the
 -- last send stopped and the bytes in flight before an ACK's removals
@@ -660,7 +788,10 @@ applicationLimited = CC.applicationLimited
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-6.2.1
 -- # PTO = smoothed_rtt + max(4*rttvar, kGranularity) + max_ack_delay
 ptoPeriod :: Duration -> Recovery -> Duration
-ptoPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity)) ackDelay
+ptoPeriod ackDelay = pathPeriod ackDelay . rPath
+
+pathPeriod :: Duration -> PathRecovery -> Duration
+pathPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity)) ackDelay
 
 -- | An ACK frame's ACK Delay field in time: microseconds scaled by 2 to
 -- the peer's ack_delay_exponent (RFC 9000 Section 19.3); saturating.

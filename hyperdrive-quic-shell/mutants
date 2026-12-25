@@ -609,7 +609,7 @@ why: a size the feeder sees no probe acknowledged for is reported
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
 
 why: probes are sent beside a shell
-- case PM.nextProbe now (cPathMtu c) of
+- case PM.nextProbe now (pMtu (cPath c)) of
 + case Nothing of
 
 # A link with an MTU (step 4, part 4e-iii)
@@ -653,8 +653,8 @@ why: and so do four loss events, where the short datagrams bring ACKs
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
 
 why: the fourth of those loss events is the fall
-- | PM.pmBursts pm >= PM.maxBursts = fallBack c { cPathMtu = pm }
-+ | PM.pmBursts pm >= PM.maxBursts = c { cPathMtu = pm }
+- | PM.pmBursts pm >= PM.maxBursts = fallBack (withMtu pm c)
++ | PM.pmBursts pm >= PM.maxBursts = withMtu pm c
 
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/PathMtu.hs
 

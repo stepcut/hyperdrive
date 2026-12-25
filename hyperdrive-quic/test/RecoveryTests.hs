@@ -9,6 +9,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.List (nub, sort)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Word (Word64, Word8)
 import Data.Maybe (isJust, isNothing)
 import Hyperdrive.QUIC.Congestion (SendStop(..))
@@ -36,7 +37,8 @@ import Test.Tasty.QuickCheck (testProperty)
 recoveryTests :: TestTree
 recoveryTests = testGroup "loss recovery (step 4, part 4a)"
   [ testGroup "against RFC 9002 Appendix A"
-    [ testProperty "random sends, ACKs, timeouts, datagrams, discards: the same state after every event" prop_model
+    [ testProperty "random sends, ACKs, timeouts, datagrams, discards: the same state after every event" (prop_model False)
+    , testProperty "and with the packets' path changing among recovery contexts (step 5, part 5d-ii)" (prop_model True)
     ]
   , testGroup "part 4a-ii"
     [ testProperty "a skip drawn from the first entropy, in [0, 64), the next in [64, 128); the entropy asked for again" (once skipDrawn)
@@ -93,6 +95,9 @@ data Event
   | SendProbe Int                       -- ^ a path MTU probe of this size (4e)
   | MtuTo Int                           -- ^ the path's datagram size changes (4e)
   | Unsent SpaceKind Word64             -- ^ a packet recorded as sent never left (4e-ii)
+  | NewAddress Word64                   -- ^ packets go to another IP address, whose initial RTT is this (5d-ii)
+  | ReturnTo Int                        -- ^ they go to a path of this context
+  | ForgetBut [Int]                     -- ^ the contexts the paths kept name
   | StopAt SendStop                     -- ^ why the connection's last send stopped: the application-limited verdict (4c)
   deriving (Show)
 
@@ -107,6 +112,8 @@ data World = World
   , wHsAcked    :: Bool
   , wDiscarded  :: [SpaceKind]
   , wRetried    :: Bool
+  , wMoving     :: Bool        -- ^ the packets' path changes (part 5d-ii)
+  , wPlain      :: Set.Set (SpaceKind, Word64)  -- ^ sent carrying nothing: once lost, not remembered, so never late
   , wSpaces     :: S.Spaces
   , wRec        :: R.Recovery
   , wModel      :: M.Model
@@ -153,16 +160,16 @@ apply w ev = case ev of
   Send k el padded size carries ->
     let sp0 = S.spaceIn k (wSpaces w)
         pn = S.nextPacketNumber sp0
-        sp1 = S.packetSentCarrying (now' w) el Nothing size [ CarriedMaxData 0 | carries ] sp0
+        sp1 = S.packetSentCarrying (R.contextInUse (wRec w)) (now' w) el Nothing size [ CarriedMaxData 0 | carries ] sp0
         sp2 = if padded then S.packetPadded pn size sp1 else sp1
         inFlight = el || padded
-        w1 = w { wSpaces = S.withSpace k sp2 (wSpaces w)
+        w1 = w { wSpaces = S.withSpace k sp2 (wSpaces w), wPlain = if carries then wPlain w else Set.insert (k, pn) (wPlain w)
                , wAllowance = if wServer w && not (wValidated w) then wAllowance w - size else wAllowance w }
     in Right w1 { wRec = R.onPacketSent (ctx w1) (now' w1) k el inFlight (wSpaces w1) (wRec w1)
                 , wModel = M.onPacketSent False (env w1) (toInteger (wNow w1)) (toInteger pn) (toSpace k) el inFlight (toInteger size) (wModel w1) }
   SendProbe size ->
     let sp = S.spaceIn ApplicationSpace (wSpaces w)
-        w1 = w { wSpaces = S.withSpace ApplicationSpace (S.packetSentCarrying (now' w) True Nothing size [CarriedMtuProbe size] sp) (wSpaces w) }
+        w1 = w { wSpaces = S.withSpace ApplicationSpace (S.packetSentCarrying (R.contextInUse (wRec w)) (now' w) True Nothing size [CarriedMtuProbe size] sp) (wSpaces w) }
     in Right w1 { wRec = R.onPacketSent (ctx w1) (now' w1) ApplicationSpace True True (wSpaces w1) (wRec w1)
                 , wModel = M.onPacketSent True (env w1) (toInteger (wNow w1)) (toInteger (S.nextPacketNumber sp)) M.ApplicationData True True (toInteger size) (wModel w1) }
   Unsent k pn -> case S.unrecord (now' w) pn (S.spaceIn k (wSpaces w)) of
@@ -181,7 +188,8 @@ apply w ev = case ev of
          Left e -> Left ("our ACK failed: " ++ show e)
          Right (ao, sps, r) ->
            let (lost, m) = M.onAckReceived (env w1) (toInteger (wNow w1)) (toSpace k) (toInteger largest)
-                             [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] (toInteger delay) (limitedFor (M.max_datagram_size (wModel w1)) (wStop w1)) (wModel w1)
+                             [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] (toInteger delay) (limitedFor (M.max_datagram_size (wModel w1)) (wStop w1))
+                             (M.onLateAcked (toSpace k) [ toInteger pn | pn <- pns, (k, pn) `Set.notMember` wPlain w1 ] (wModel w1))
                ourLost = sort (map (toInteger . sentNumber) (R.aoLost ao))
            in if ourLost /= sort lost then Left ("lost on the ACK: ours " ++ show ourLost ++ ", the model's " ++ show lost)
               else Right w1 { wSpaces = sps, wRec = r, wModel = m }
@@ -197,6 +205,15 @@ apply w ev = case ev of
     let w1 = w { wSpaces = S.withSpace k (S.newSpace k) (wSpaces w), wDiscarded = k : wDiscarded w }
     in Right w1 { wRec = R.onSpaceDiscarded (ctx w1) (now' w1) k (wSpaces w1) (wRec w1)
                 , wModel = M.onPacketNumberSpaceDiscarded (env w1) (toInteger (wNow w1)) (toSpace k) (wModel w1) }
+  NewAddress rtt -> Right w
+    { wRec = R.onNewAddress (ctx w) (now' w) (Duration rtt) (CC.newReno mds) (wSpaces w) (wRec w)
+    , wModel = M.onNewContext (env w) (toInteger (wNow w)) (toInteger rtt) (toInteger mds) (wModel w) }
+  ReturnTo c -> maybe (Left ("our context " ++ show c ++ " is not kept")) Right (R.onReturn (ctx w) (now' w) (S.ContextId c) (wSpaces w) (wRec w)) >>= \r -> Right w
+    { wRec = r
+    , wModel = M.onContextReturned (env w) (toInteger (wNow w)) c (wModel w) }
+  ForgetBut cs -> Right w
+    { wRec = R.forgetContexts (map S.ContextId cs) (wSpaces w) (wRec w)
+    , wModel = M.onContextsForgotten cs (wModel w) }
   Confirm -> Right w { wConfirmed = Just (wNow w) }
   StopAt st -> Right w { wStop = st }
   HandshakeKeys -> Right w { wHsKeys = True }
@@ -249,11 +266,24 @@ eventLabels w w' ev =
   ++ [ "a packet in flight that never left" | Unsent {} <- [ev], M.bytes_in_flight (wModel w') < M.bytes_in_flight (wModel w) ]
   ++ [ "the timer changed by a packet that never left" | Unsent {} <- [ev], M.loss_detection_timer (wModel w') /= M.loss_detection_timer (wModel w) ]
   ++ [ "an application-limited ACK" | AckOf {} <- [ev], wStop w `elem` [Drained, Allowance] ]
+  -- the contexts (5d-ii)
+  ++ [ "a new context" | NewAddress _ <- [ev], M.current (wModel w') /= M.current (wModel w) ]
+  ++ [ "a new address, the context still fresh" | NewAddress _ <- [ev], M.current (wModel w') == M.current (wModel w) ]
+  ++ [ "a context returned to" | ReturnTo _ <- [ev], M.current (wModel w') /= M.current (wModel w) ]
+  ++ [ "a context forgotten" | ForgetBut _ <- [ev], Map.size (M.others (wModel w')) < Map.size (M.others (wModel w)) ]
+  ++ [ "a context kept for its packets in flight" | ForgetBut cs <- [ev], any (`notElem` cs) (Map.keys (M.others (wModel w'))) ]
+  ++ [ "an ACK of a packet of a context put away" | AckOf {} <- [ev], any away ackedNow' ]
+  ++ [ "an ACK across contexts" | AckOf {} <- [ev], any away ackedNow', not (all away ackedNow') ]
+  ++ [ "a packet of a context put away lost" | any away lostNow ]
+  ++ [ "packets of two contexts lost at once" | any away lostNow, not (all away lostNow) ]
   where
+    away p = M.sent_context p /= M.current (wModel w)
+    ackedNow' = [ p | (s, ps) <- Map.toList (M.sent_packets (wModel w)), p <- Map.elems ps, ackedNow s (M.packet_number p), M.in_flight p ]
     -- the octets the ACK newly acknowledged, so what else left flight was lost
     acked = case ev of
       AckOf k pns _ -> sum [ toInteger (sentSize p) | p <- S.sentUpTo (maximum pns) (S.spaceIn k (wSpaces w))
-                                                     , sentNumber p `elem` pns, sentInFlight p ]
+                                                     , sentNumber p `elem` pns, sentInFlight p
+                                                     , sentContext p == R.contextInUse (wRec w) ]
       _ -> 0
     -- what left the model's records and was not acknowledged
     lostNow = [ p | (s, ps) <- Map.toList (M.sent_packets (wModel w)), dropped s, p <- Map.elems ps, M.in_flight p
@@ -312,12 +342,16 @@ genEvent w = frequency $
   ++ [ (1, pure Skip) | ApplicationSpace `elem` open ]
   ++ [ (1, SendProbe <$> elements [1252, 1472]) | ApplicationSpace `elem` open ]
   ++ [ (1, MtuTo <$> elements [1200, 1252, 1472]) ]
+  ++ [ (1, NewAddress <$> elements [1000000, 10000000, 333000000]) | wMoving w ]
+  ++ [ (1, ReturnTo <$> elements others) | not (null others) ]
+  ++ [ (1, ForgetBut <$> sublistOf others) | not (null others) ]
   -- as a client takes one: before anything of the server's, once
   ++ [ (4, pure RetryIn) | not (wServer w), not (wRetried w), not (wHsKeys w), null (wDiscarded w)
                        , all (\k -> S.largestAcked (S.spaceIn k (wSpaces w)) == Nothing) kinds
                        , all (\k -> S.nextPacketNumber (S.spaceIn k (wSpaces w)) == 0) [HandshakeSpace, ApplicationSpace] ]
   where
     open = [ k | k <- kinds, k `notElem` wDiscarded w ]
+    others = Map.keys (M.others (wModel w))
     sentIn = [ k | k <- open, S.nextPacketNumber (S.spaceIn k (wSpaces w)) > 0 ]
     genSend = do
       k <- elements open
@@ -347,7 +381,7 @@ genWorld = do
   initial <- elements [1000000, 10000000, 333000000]
   let start = 1000000000
   pure World { wNow = start, wServer = server, wValidated = validated, wAllowance = 3600, wConfirmed = Nothing, wStop = Drained
-             , wHsKeys = False, wHsAcked = False, wDiscarded = [], wRetried = False, wSpaces = S.newSpaces
+             , wHsKeys = False, wHsAcked = False, wDiscarded = [], wRetried = False, wMoving = False, wPlain = Set.empty, wSpaces = S.newSpaces
              , wRec = R.newRecovery (Duration initial) (CC.newReno mds), wModel = M.initialize (toInteger initial) (toInteger mds) }
 
 -- | The core's application-limited predicate for the model, on the stop
@@ -363,8 +397,8 @@ mds = 1200
 
 -- | Each scenario must reach what it is for: every kind of firing, and
 -- losses on an ACK, a second RTT sample, a server held by the limit.
-prop_model :: Property
-prop_model = checkCoverage $ forAllBlind genWorld $ \w0 -> forAll (choose (1, 120 :: Int)) $ \n ->
+prop_model :: Bool -> Property
+prop_model moving = checkCoverage $ forAllBlind ((\w -> w { wMoving = moving }) <$> genWorld) $ \w0 -> forAll (choose (1, 120 :: Int)) $ \n ->
   counterexample ("server " ++ show (wServer w0) ++ ", validated " ++ show (wValidated w0)
                   ++ ", initial RTT " ++ show (R.smoothedRtt (wRec w0))) (go n w0 [] [])
   where
@@ -378,13 +412,19 @@ prop_model = checkCoverage $ forAllBlind genWorld $ \w0 -> forAll (choose (1, 12
         Right w'
           | ourView w' /= model w' -> pure (counterexample (unlines (map show past') ++ "ours:  " ++ show (ourView w') ++ "\nmodel: " ++ show (model w')) False)
           | otherwise -> go (n - 1) w' past' (seen ++ eventLabels w w' ev)
-    covering seen p = foldr (\(pct, l) -> cover pct (l `elem` seen) l) p
+    covering seen p = foldr (\(pct, l) -> cover pct (l `elem` seen) l) p (if moving then moves else still)
+    still =
       [ (20, "lost on an ACK"), (10, "lost on the timer"), (20, "a PTO probe"), (5, "an anti-deadlock probe")
       , (5, "a server held by the limit"), (20, "a second RTT sample"), (5, "a Retry"), (5, "a loss across a skip")
       , (20, "the window grew in slow start"), (2, "the window grew in congestion avoidance"), (10, "a congestion event")
       , (1, "persistent congestion"), (5, "a lost path MTU probe"), (2, "a path MTU probe lost alone")
       , (1, "a new datagram size raised the window")
       , (10, "a packet in flight that never left"), (5, "the timer changed by a packet that never left"), (10, "an application-limited ACK") ]
+    moves =
+      [ (10, "a new context"), (10, "a new address, the context still fresh"), (10, "a context returned to")
+      , (5, "a context forgotten"), (5, "a context kept for its packets in flight")
+      , (5, "an ACK of a packet of a context put away"), (2, "an ACK across contexts")
+      , (5, "a packet of a context put away lost"), (1, "packets of two contexts lost at once") ]
 
 ------------------------------------------------------------------------
 -- The connection
@@ -1045,7 +1085,7 @@ noSampleFromFuture =
 -- never drawn: the skip is drawn in [256, 512), from 300 on.
 skipAfterRange :: Property
 skipAfterRange =
-  let sp = iterate (S.packetSent t0 True Nothing 50) (S.newSpace ApplicationSpace) !! 300
+  let sp = iterate (S.packetSent S.firstContext t0 True Nothing 50) (S.newSpace ApplicationSpace) !! 300
   in conjoin
        [ S.nextSkip (S.scheduleSkip 0 sp) === Just 300
        , S.nextSkip (S.scheduleSkip 1000 sp) === Just (300 + 1000 `mod` 212) ]

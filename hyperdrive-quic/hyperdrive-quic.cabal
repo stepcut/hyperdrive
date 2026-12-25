@@ -82,6 +82,7 @@ test-suite hyperdrive-quic-tests
                     KeyUpdateTests
                     PacketTests
                     PathMtuTests
+                    PathTests
                     RecoveryTests
                     SendScenario
                     SendTests

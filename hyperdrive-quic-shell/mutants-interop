@@ -132,5 +132,5 @@ why: a path MTU probe is of the size it tries: run 23
 + room = size - B.length (header 0) - tagLength - 1
 
 why: the datagrams after the probe are of the size found: run 23
-- maxDatagram c = pmSize (cPathMtu c)
-+ maxDatagram c = min 1200 (pmSize (cPathMtu c))
+- maxDatagram c = pmSize (pMtu (cPath c))
++ maxDatagram c = min 1200 (pmSize (pMtu (cPath c)))

@@ -13,6 +13,7 @@ module RecoveryView
   ) where
 
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Word (Word64)
 import qualified Hyperdrive.QUIC.Congestion as CC
 import Hyperdrive.QUIC.Recovery (TimerMode(..))
@@ -32,7 +33,7 @@ data View = View
   , vLargest  :: [Maybe Integer]                        -- ^ of the spaces not discarded
   , vTimer    :: Maybe (Integer, String)
   , vBlocked  :: Bool
-  , vInFlight :: Integer
+  , vInFlight :: Integer                                -- ^ in the context in use
   , vOutstanding :: [[Integer]]                         -- ^ the numbers in flight, neither acknowledged nor lost,
                                                         --   of the spaces not discarded: which were declared lost
   , vWindow   :: Integer                                -- ^ B.3: congestion_window (part 4c)
@@ -40,6 +41,10 @@ data View = View
   , vRecovery :: Maybe Integer                          -- ^ congestion_recovery_start_time
   , vPending  :: Integer                                -- ^ congestion avoidance's remainder
   , vDatagram :: Integer                                -- ^ max_datagram_size (part 4e)
+  , vContext  :: Int                                    -- ^ the context in use (part 5d-ii)
+  , vContexts :: [(Int, (Integer, Integer, Integer, Integer), Maybe Integer, Integer, Integer, Bool)]
+      -- ^ each one's number, RTTs, first sample, window, bytes in flight,
+      -- and whether no packet of it was acknowledged
   } deriving (Eq, Show)
 
 kinds :: [SpaceKind]
@@ -60,7 +65,7 @@ time (Time t) = toInteger t
 -- | The core's, given the spaces discarded.
 ourView :: [SpaceKind] -> S.Spaces -> R.Recovery -> View
 ourView discarded sps r = View
-  { vRtt = (dur (R.latestRtt r), dur (R.smoothedRtt r), dur (R.rttVar r), dur (R.minRtt r))
+  { vRtt = rtts r
   , vFirst = time <$> R.firstRttSample r
   , vPto = R.ptoCount r
   , vLoss = [ time <$> R.lossTime k r | k <- kinds ]
@@ -68,13 +73,18 @@ ourView discarded sps r = View
   , vLargest = [ toInteger <$> S.largestAcked (S.spaceIn k sps) | k <- kinds, k `notElem` discarded ]
   , vTimer = (\(t, m) -> saturated (time t) (modeName m)) <$> R.lossTimer r
   , vBlocked = R.amplificationBlocked r
-  , vInFlight = toInteger (sum [ S.bytesInFlight (S.spaceIn k sps) | k <- kinds ])
+  , vInFlight = toInteger (R.inFlight (R.contextInUse r) sps)
   , vOutstanding = [ [ toInteger (S.sentNumber p) | p <- S.sentUpTo maxBound (S.spaceIn k sps), S.sentInFlight p ]
                    | k <- kinds, k `notElem` discarded ]
   , vWindow = toInteger (CC.ccWindow cc), vSsthresh = toInteger <$> CC.ccSsthresh cc
   , vRecovery = time <$> CC.ccRecoveryFrom cc, vPending = toInteger (CC.ccPending cc)
-  , vDatagram = toInteger (CC.ccMds cc) }
+  , vDatagram = toInteger (CC.ccMds cc)
+  , vContext = number (R.contextInUse r)
+  , vContexts = [ (number c, rtts its, time <$> R.firstRttSample its, toInteger (CC.ccWindow (R.congestion its)), toInteger (R.inFlight c sps), R.unanswered its)
+                | c <- R.contexts r, Just its <- [R.inContext c r] ] }
   where
+    number (S.ContextId n) = n
+    rtts x = (dur (R.latestRtt x), dur (R.smoothedRtt x), dur (R.rttVar x), dur (R.minRtt x))
     cc = R.congestion r
     modeName m = case m of
       LossMode k -> "loss " ++ show k
@@ -97,7 +107,7 @@ saturated t md
 -- | The model's, given the spaces discarded.
 modelView :: [SpaceKind] -> M.Model -> View
 modelView discarded m = View
-  { vRtt = (M.latest_rtt m, M.smoothed_rtt m, M.rttvar m, M.min_rtt m)
+  { vRtt = rtts m
   , vFirst = M.first_rtt_sample m
   , vPto = M.pto_count m
   , vLoss = [ at' (M.loss_time m) k | k <- kinds ]
@@ -110,8 +120,12 @@ modelView discarded m = View
                    | k <- kinds, k `notElem` discarded ]
   , vWindow = M.congestion_window m, vSsthresh = M.ssthresh m
   , vRecovery = M.congestion_recovery_start_time m, vPending = M.pending m
-  , vDatagram = M.max_datagram_size m }
+  , vDatagram = M.max_datagram_size m
+  , vContext = M.current m
+  , vContexts = [ (c, rtts its, M.first_rtt_sample its, M.congestion_window its, M.flightOf c m, c `Set.notMember` M.answered m)
+                | (c, its) <- Map.toAscList (Map.insert (M.current m) m (M.others m)) ] }
   where
+    rtts x = (M.latest_rtt x, M.smoothed_rtt x, M.rttvar x, M.min_rtt x)
     at' mp k = Map.findWithDefault Nothing (toSpace k) mp
     modeName md = case md of
       M.LossMode s -> "loss " ++ show (toKind s)

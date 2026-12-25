@@ -281,7 +281,7 @@ act say i h now what w = case what of
       | size == 0 = pure (departing (M.onWriteEnded env (toInteger now) . reclaim) w1)
       | S.nextPacketNumber sp /= fromIntegral pn = throwIO (Broken i ("ngtcp2 sent " ++ show pn ++ ", not the next number"))
       | otherwise =
-          let w2 = w1 { wSpaces = S.withSpace ApplicationSpace (S.packetSent (Time now) True Nothing size sp) (wSpaces w1) }
+          let w2 = w1 { wSpaces = S.withSpace ApplicationSpace (S.packetSent S.firstContext (Time now) True Nothing size sp) (wSpaces w1) }
           in pure (departing (modelSent . reclaim) w2
                { wRec = R.onPacketSent (context w2) (Time now) ApplicationSpace True True (wSpaces w2) (wRec w2), wPlain = modelSent (wPlain w2) })
       where

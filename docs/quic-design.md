@@ -12684,3 +12684,66 @@ above to matter for paths, the lowest number taken since our last ACK
 would bound the trimming.
 
 18 mutants new or changed and one of the ngtcp2 comparison, all caught.
+
+### As built: part 5d-ii (2026-12-25)
+
+What belongs to a path has a record of its own, with one path so far:
+`Path` in `Connection.hs` (its addresses, the peer's ID in use, the octets
+received and sent, whether it is validated, the spin bit, the path MTU
+search), and `PathRecovery` in `Recovery.hs`, a recovery context: the RTT,
+the window, the pacer, the time of the first RTT sample, and whether any
+packet sent in it was acknowledged. `Recovery` holds the context in use,
+those put away, by number, and what is the connection's: the PTO's count,
+the timer, the loss times and when an ack-eliciting packet was last sent.
+
+- **The switch is built and tested here, but not used.** `onNewAddress`,
+  `onReturn` and `forgetContexts` follow "Recovery contexts" above; nothing
+  in `Connection.hs` calls them until 5d-iii.
+- **The octets in flight stay in `Space`,** counted there by context,
+  where the plan moved them out. Every place that takes a packet in or out
+  of flight is in `Space`, and so the count cannot part from the packets. A
+  context with nothing in flight has no entry.
+- **When a context goes:** when no path names it and nothing sent in it is
+  in flight. The plan (F9) kept it while a lost record named it too, but a
+  lost record needs nothing of it: a late ACK changes no window and samples
+  no RTT, and it finds the context gone without harm.
+- **A Retry** forgets every packet sent and starts again from context 0,
+  the one place a number is used again.
+- **Sharing a fresh context** takes over no RTT and no growth, but a window
+  that a loss halved before any ACK stays halved, as in ngtcp2. The
+  departure from Section 9.4 is now in docs/quic-requirements.tsv.
+- **An ACK resets the PTO's count** (RFC 9002 Section 6.2.1) when it newly
+  acknowledges any packet, of a context put away too: the count is the
+  connection's, and the peer has been heard from.
+- **Persistent congestion** needs lost packets of consecutive numbers, all
+  of the context in use. A packet of another path between breaks the run,
+  as any gap does (step 4, C2), so after a return within the period it may
+  not be found. The next loss events still halve the window.
+- **For 5d-iii:** a PATH_CHALLENGE on a path not in use is to be out of
+  flight, and `Space` counts every ack-eliciting packet in flight: it
+  needs a way to record one that is not, which must not arm the PTO.
+  `onReturn` answers `Nothing` for a context not kept, which would be a bug
+  of ours: `forgetContexts` is to be given every path's.
+  `Path` gets its context's number then, as with one path
+  nothing would read it. Two paths can share a context and still differ in
+  their path MTU, so a loss or an ACK must be told to the search of the
+  path the packet was sent on, which its context alone does not name. And
+  that `Connection.hs` records packets in the context in use, and counts
+  that one's octets, no test can tell yet.
+
+The model of `test-model` has contexts too, written another way: each is a
+model of its own, with its own flight counted from the packets sent. The
+random comparison is now two properties, without moves and with them, as
+moves break up the long runs that persistent congestion needs. `PathTests`
+has each rule by itself.
+
+`scripts/harness-trace` shows no difference from before, and the ngtcp2
+comparison and the aioquic runs pass unchanged.
+
+Fable reviewed the build (`~/src/quic-survey/fable-step5d2-build-review.md`):
+nothing high or medium, nine low. Taken: `onReturn`'s `Nothing`, the model
+finding late ACKs by itself, two tests made sharper, the deviation's row,
+and the wording and notes above.
+
+87 mutants new or changed, one of the aioquic runs and four of the ngtcp2
+comparison, all caught.

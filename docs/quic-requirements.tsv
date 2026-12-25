@@ -195,7 +195,7 @@ rfc9000	section-9.3.2	2	MUST	MECHANICAL	silent close when nothing to revert to
 rfc9000	section-9.3.2	3	MAY	COVERED Q6	stateless reset for unknown connections
 rfc9000	section-9.3.3	1	MUST	COVERED Q14	"endpoints MUST validate the previously active path"
 rfc9000	section-9.3.3	2	SHOULD	MECHANICAL	answer with a non-probing packet
-rfc9000	section-9.4	1	MUST	MECHANICAL	per-path accounting
+rfc9000	section-9.4	1	MUST	DEVIATION F6	per-path accounting, but a context without an ACK yet is shared by the next address
 rfc9000	section-9.4	2	MUST	COVERED Q14	"reset when the IP address changed"
 rfc9000	section-9.4	3	MAY	COVERED Q14	"kept when only the port changed"
 rfc9000	section-9.4	4	MUST	GAP	see below (likely): the PATH_CHALLENGE timer is the one 8.2.4 lacks

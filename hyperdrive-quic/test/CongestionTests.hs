@@ -57,7 +57,7 @@ mds = 1200
 
 -- | A packet in flight, sent at the time given, of a datagram's size.
 pkt :: Word64 -> Time -> SentPacket
-pkt n t = SentPacket n t True Nothing [] mds True False Nothing
+pkt n t = SentPacket n t True Nothing [] mds True False Nothing S.firstContext
 
 at :: Word64 -> Time
 at ms = Time (1000000000 + ms * 1000000)
@@ -183,7 +183,7 @@ run c =
       send (sps, r) (t, el) =
         let sp = S.spaceIn k sps
             carried = [ S.CarriedMtuProbe mds | S.nextPacketNumber sp `elem` cMtuProbes c ]
-            sp' = S.packetSentCarrying (Time (t0 + t)) el Nothing mds carried sp
+            sp' = S.packetSentCarrying S.firstContext (Time (t0 + t)) el Nothing mds carried sp
             sps' = S.withSpace k sp' sps
         in (sps', R.onPacketSent ctx (Time (t0 + t)) k el el sps' r)
       start = send (S.newSpaces, R.newRecovery (milliseconds 333) (CC.newReno mds)) (0, True)
@@ -276,7 +276,7 @@ restartSample =
       k = ApplicationSpace
       -- a fresh space with one packet sent at 4000 ms and acknowledged at
       -- 4050 ms: a 50 ms sample on the restarted estimate
-      sp = S.packetSentCarrying (Time (t0 + ms 4000)) True Nothing mds [] (S.newSpace k)
+      sp = S.packetSentCarrying S.firstContext (Time (t0 + ms 4000)) True Nothing mds [] (S.newSpace k)
       sps = S.withSpace k sp S.newSpaces
   in case R.onAckReceived ctx (Time (t0 + ms 4050)) k 0 (Duration 0) [(0, 0)] (Duration 3600000000000) sps r of
        Left e -> counterexample (show e) False

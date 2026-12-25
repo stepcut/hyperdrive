@@ -445,7 +445,9 @@ diffView a z =
       , ("ssthresh", show (vSsthresh a), show (vSsthresh z))
       , ("recovery period", show (vRecovery a), show (vRecovery z))
       , ("avoidance's remainder", show (vPending a), show (vPending z))
-      , ("datagram size", show (vDatagram a), show (vDatagram z)) ]
+      , ("datagram size", show (vDatagram a), show (vDatagram z))
+      , ("context", show (vContext a), show (vContext z))
+      , ("contexts", show (vContexts a), show (vContexts z)) ]
   , x /= y ]
 
 isInitialKeys :: Output -> Bool

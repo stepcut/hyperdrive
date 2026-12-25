@@ -44,7 +44,10 @@ aioquic test now runs through it. Fable reviewed it
 **Part 5d-i, the received packet numbers
 (`Space.hs`: those seen apart from those to acknowledge), is built**
 (2026-12-24) and reviewed by Fable
-(`fable-step5d1-build-review.md`). Part 5d-ii, the per-path fields with one path, is next.
+(`fable-step5d1-build-review.md`). **Part 5d-ii, the per-path fields
+and recovery contexts with one path, is built** (2026-12-25) and
+reviewed by Fable (`fable-step5d2-build-review.md`); its "As built" says what 5d-iii must heed. Part 5d-iii, validation and migration,
+is next.
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and
@@ -177,7 +180,7 @@ L5 and L7 were left.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 5: the endpoint** (routing, Version Negotiation, Retry,
-   stateless reset, connection IDs, paths), in parts 5a to 5e; 5d-ii next.
+   stateless reset, connection IDs, paths), in parts 5a to 5e; 5d-iii next.
 2. Then step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s
    default become 1472), step 7

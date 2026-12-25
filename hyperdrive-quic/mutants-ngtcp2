@@ -159,12 +159,12 @@ why: and of the larger of the latest and the smoothed
 + (timeThreshold (rSmoothed r))
 
 why: and a millisecond at least
-- let delay = max granularity (timeThreshold
-+ let delay = max (Duration 0) (timeThreshold
+- lossDelay r = max granularity (timeThreshold (max (rLatest r) (rSmoothed r)))
++ lossDelay r = max (Duration 0) (timeThreshold (max (rLatest r) (rSmoothed r)))
 
 why: a packet is lost at its loss time, not after it
-- lostBy p = addDuration (sentAt p) delay <= now
-+ lostBy p = addDuration (sentAt p) delay < now
+- lostBy p = addDuration (sentAt p) (delay p) <= now
++ lostBy p = addDuration (sentAt p) (delay p) < now
 
 why: the loss timer is the earliest packet's
 - Just $! minimum [
@@ -203,8 +203,8 @@ why: a sample needs the frame's largest newly acknowledged
 + p : _ | any
 
 why: the packets acknowledged grow the window in the order sent
-- CC.onAcked limited (sortOn sentNumber newly)
-+ CC.onAcked limited newly
+- CC.onAcked limited (sortOn sentNumber (filter (sentHere r) newly))
++ CC.onAcked limited (filter (sentHere r) newly)
 
 why: the PTO runs from the last ack-eliciting packet
 - addDuration (maybe (Time 0) id (inSpace k (rLastEliciting r))) duration
@@ -219,8 +219,8 @@ why: a PTO doubles the next
 + let r' = r { rPtoCount = rPtoCount r }
 
 why: the variation's share of the PTO is a millisecond at least
-- backedOff (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity))
-+ backedOff (plusDuration (rSmoothed r) (times 4 (rVar r)))
+- pathPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity)) ackDelay
++ pathPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (times 4 (rVar r))) ackDelay
 
 why: max_ack_delay is backed off too
 - plusDuration base (backedOff (ctxMaxAckDelay ctx))

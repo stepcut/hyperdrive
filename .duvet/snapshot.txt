@@ -1171,8 +1171,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]:    send a non-probing packet in response.
 
   SECTION: [Loss Detection and Congestion Control](#section-9.4)
-    TEXT[!MUST]: Packets sent on the old path MUST NOT contribute to
-    TEXT[!MUST]:    congestion control or RTT estimation for the new path.
+    TEXT[!MUST,implementation,exception]: Packets sent on the old path MUST NOT contribute to
+    TEXT[!MUST,implementation,exception]:    congestion control or RTT estimation for the new path.
     TEXT[!MUST]:    On confirming a peer's ownership of its new address, an endpoint MUST
     TEXT[!MUST]:    immediately reset the congestion controller and round-trip time
     TEXT[!MUST]:    estimator for the new path to initial values (see Appendices A.3 and

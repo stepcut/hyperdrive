@@ -25,6 +25,8 @@ module Hyperdrive.QUIC.Space
   , ackFrame
   , ackSent
     -- * Sent packets
+  , ContextId(..)
+  , firstContext
   , SentPacket(..)
   , Carried(..)
   , nextPacketNumber
@@ -39,6 +41,7 @@ module Hyperdrive.QUIC.Space
   , AckError(..)
     -- * In flight and lost
   , bytesInFlight
+  , bytesInFlightIn
   , packetsInFlight
   , elicitingInFlight
   , sentUpTo
@@ -72,6 +75,7 @@ module Hyperdrive.QUIC.Space
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
+import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
 import Data.Word (Word64)
@@ -98,7 +102,8 @@ data Space = Space
   , spLargestAcked    :: !(Maybe Word64)                   -- ^ the largest the peer's ACKs name (RFC 9002 A.7's largest_acked_packet),
                                                            --   also for the packet number's length (RFC 9000 Section 17.1)
   , spLost            :: !(M.Map Word64 (Time, SentPacket)) -- ^ declared lost, with when: kept for a late ACK, at most 'maxLost'
-  , spInFlight        :: !Int                              -- ^ the octets of the sent packets in flight
+  , spInFlight        :: !(IM.IntMap Int)                  -- ^ the octets of the sent packets in flight, by their
+                                                           --   recovery context; none is there with 0
   , spElicitingInFlight :: !Int                            -- ^ how many of those are ack-eliciting
   , spSkipped         :: !(M.Map Word64 Time)              -- ^ numbers skipped, with when: until an ACK passes them
                                                            --   or their lifetime ends
@@ -111,7 +116,7 @@ data Space = Space
   } deriving (Eq, Show)
 
 newSpace :: SpaceKind -> Space
-newSpace kind = Space kind [] [] Nothing 0 False Nothing Nothing 0 M.empty Set.empty Nothing M.empty 0 0 M.empty Nothing (0, 64)
+newSpace kind = Space kind [] [] Nothing 0 False Nothing Nothing 0 M.empty Set.empty Nothing M.empty IM.empty 0 M.empty Nothing (0, 64)
                       0 M.empty False
 
 -- | The three spaces of a connection.
@@ -315,6 +320,17 @@ ackSent sp = sp { spUnacked = 0, spReordered = False, spFirstUnackedAt = Nothing
 ------------------------------------------------------------------------
 -- Sent packets
 
+-- | A recovery context: the RTT, the window and the pacer that belong to
+-- a path ('Hyperdrive.QUIC.Recovery', step 5, part 5d-ii). Numbered from
+-- 0 in a connection, and no number is used twice, but that a Retry, which
+-- forgets every packet sent, starts again from 0.
+newtype ContextId = ContextId Int
+  deriving (Eq, Ord, Show)
+
+-- | The context a connection starts with.
+firstContext :: ContextId
+firstContext = ContextId 0
+
 data SentPacket = SentPacket
   { sentNumber      :: !Word64
   , sentAt          :: !Time
@@ -326,6 +342,7 @@ data SentPacket = SentPacket
   , sentTaken       :: !Bool           -- ^ its records already owed again, for a probe or the early resend: its loss
                                        --   owes nothing more (step 4, part 4b-ii)
   , sentAckLargest  :: !(Maybe Word64) -- ^ the Largest Acknowledged of its ACK frame, if it carried one
+  , sentContext     :: !ContextId      -- ^ the recovery context it was sent in (step 5, part 5d-ii)
   } deriving (Eq, Show)
 
 -- | What a packet carried, kept for its acknowledgement and, from step
@@ -384,24 +401,33 @@ largestAcked = spLargestAcked
 maxForgettable :: Int
 maxForgettable = 1000
 
--- | A packet was sent with the next packet number: when, whether it is
--- ack-eliciting, its key generation, and its size. In flight if
+-- | A packet was sent with the next packet number: its recovery context,
+-- when, whether it is ack-eliciting, its key generation, and its size. In flight if
 -- ack-eliciting; 'packetPadded' adds one padded after it was built.
-packetSent :: Time -> Bool -> Maybe Word64 -> Int -> Space -> Space
-packetSent now eliciting gen size = packetSentCarrying now eliciting gen size []
+packetSent :: ContextId -> Time -> Bool -> Maybe Word64 -> Int -> Space -> Space
+packetSent on now eliciting gen size = packetSentCarrying on now eliciting gen size []
 
 -- | 'packetSent', with what the packet carried.
-packetSentCarrying :: Time -> Bool -> Maybe Word64 -> Int -> [Carried] -> Space -> Space
+packetSentCarrying :: ContextId -> Time -> Bool -> Maybe Word64 -> Int -> [Carried] -> Space -> Space
 packetSentCarrying = packetSentAcking Nothing
 
 -- | 'packetSentCarrying', with the Largest Acknowledged of the ACK
 -- frame the packet carried, if any.
-packetSentAcking :: Maybe Word64 -> Time -> Bool -> Maybe Word64 -> Int -> [Carried] -> Space -> Space
-packetSentAcking acking now eliciting gen size carried sp =
+packetSentAcking :: Maybe Word64 -> ContextId -> Time -> Bool -> Maybe Word64 -> Int -> [Carried] -> Space -> Space
+packetSentAcking acking on now eliciting gen size carried sp =
   let pn = spNext sp
-      sent = M.insert pn (SentPacket pn now eliciting gen carried size eliciting False acking) (spSent sp)
-      counted = if eliciting then sp { spInFlight = spInFlight sp + size, spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
+      sent = M.insert pn (SentPacket pn now eliciting gen carried size eliciting False acking on) (spSent sp)
+      counted = if eliciting then sp { spInFlight = flown on size (spInFlight sp), spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
   in pn `seq` forgettable (if eliciting then Nothing else Just pn) counted { spNext = pn + 1, spSent = sent }
+
+-- | Octets more, or fewer, in flight in a context; one with none left is
+-- taken out, so that what is there is what has packets in flight.
+flown :: ContextId -> Int -> IM.IntMap Int -> IM.IntMap Int
+flown (ContextId k) n = IM.alter (\was -> case maybe n (+ n) was of { 0 -> Nothing; now -> Just now }) k
+
+-- | Packets in flight, out of it.
+landed :: [SentPacket] -> IM.IntMap Int -> IM.IntMap Int
+landed ps flight = foldl' (\m p -> flown (sentContext p) (negate (sentSize p)) m) flight ps
 
 -- | A packet not in flight queued to be forgotten, and the oldest
 -- forgotten past 'maxForgettable'.
@@ -423,7 +449,7 @@ packetPadded pn size sp = case M.lookup pn (spSent sp) of
     let before = if sentInFlight p then sentSize p else 0
     in sp { spSent = M.insert pn p { sentSize = size, sentInFlight = True } (spSent sp)
           , spForgettable = Set.delete pn (spForgettable sp)
-          , spInFlight = spInFlight sp - before + size }
+          , spInFlight = flown (sentContext p) (size - before) (spInFlight sp) }
 
 data AckError
   = AcknowledgedUnsent !Word64
@@ -467,7 +493,7 @@ acknowledge largest ranges sp = case ranges of
                   { spSent = spSent sp `M.difference` acked
                   , spLost = spLost sp `M.difference` late
                   , spForgettable = foldr Set.delete (spForgettable sp) [ sentNumber p | p <- M.elems acked, not (sentInFlight p) ]
-                  , spInFlight = spInFlight sp - sum (map sentSize ackedOut)
+                  , spInFlight = landed ackedOut (spInFlight sp)
                   , spElicitingInFlight = spElicitingInFlight sp - length (filter sentAckEliciting ackedOut)
                   , spLargestAcked = largest'
                     -- a skipped number an ACK passes is forgotten: safe while
@@ -485,8 +511,14 @@ ackReceived ranges sp = case ranges of
   [] -> Right ([], sp)
   (_, largest) : _ -> fmap (\(a, sp') -> (ackedSent a, sp')) (acknowledge largest ranges sp)
 
+-- | The octets in flight, whatever their context.
 bytesInFlight :: Space -> Int
-bytesInFlight = spInFlight
+bytesInFlight = sum . spInFlight
+
+-- | The octets in flight in one context, which its window is held
+-- against.
+bytesInFlightIn :: ContextId -> Space -> Int
+bytesInFlightIn (ContextId k) = IM.findWithDefault 0 k . spInFlight
 
 elicitingInFlight :: Space -> Int
 elicitingInFlight = spElicitingInFlight
@@ -525,7 +557,7 @@ declareLost now pns sp =
   in sp { spSent = spSent sp `M.difference` gone
         , spLost = capped
         , spForgettable = foldr Set.delete (spForgettable sp) [ sentNumber p | p <- M.elems gone, not (sentInFlight p) ]
-        , spInFlight = spInFlight sp - sum (map sentSize lostOut)
+        , spInFlight = landed lostOut (spInFlight sp)
         , spElicitingInFlight = spElicitingInFlight sp - length (filter sentAckEliciting lostOut) }
 
 -- | A packet recorded as sent that never left (the socket refused its
@@ -545,7 +577,7 @@ unrecord now pn sp = case M.lookup pn (spSent sp) of
     { spForgettable = Set.delete pn (spForgettable sp)
     , spSent = M.delete pn (spSent sp)
     , spSkipped = M.insert pn now (spSkipped sp)
-    , spInFlight = if sentInFlight p then spInFlight sp - sentSize p else spInFlight sp
+    , spInFlight = if sentInFlight p then landed [p] (spInFlight sp) else spInFlight sp
     , spElicitingInFlight = if sentInFlight p && sentAckEliciting p then spElicitingInFlight sp - 1 else spElicitingInFlight sp })
 
 -- | Lost packets' records and skipped numbers past their lifetime
@@ -558,7 +590,7 @@ pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life > 
 -- | Every sent packet's record forgotten, the packet numbers going on: a
 -- client's Initial space after a Retry (RFC 9002 Section 6.3).
 forgetSent :: Space -> Space
-forgetSent sp = sp { spSent = M.empty, spLost = M.empty, spForgettable = Set.empty, spInFlight = 0, spElicitingInFlight = 0 }
+forgetSent sp = sp { spSent = M.empty, spLost = M.empty, spForgettable = Set.empty, spInFlight = IM.empty, spElicitingInFlight = 0 }
 
 -- | The packets sent and neither acknowledged nor declared lost, oldest
 -- first.

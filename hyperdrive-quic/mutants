@@ -743,7 +743,7 @@ why: a key update error in 1-RTT closes (RFC 9001 Sections 6.2, 6.4)
 + Left _ -> Right (c, [])
 
 why: a client takes the server's Source Connection ID from its first Initial (RFC 9000 Section 7.2)
-- c' { cPeerId = opScid op, cPeerKnown = True }
+- (onPath (\p -> p { pPeerId = opScid op }) c') { cPeerKnown = True }
 + c' { cPeerKnown = True }
 
 why: an ACK of a packet never sent is PROTOCOL_VIOLATION (RFC 9000 Section 13.1)
@@ -779,7 +779,7 @@ why: the peer's CONNECTION_CLOSE ends the connection
 + F.ConnectionClose _ _ _ -> Right (c, [])
 
 why: a server validates the address on a client's Handshake packet (RFC 9000 Section 8.1)
-- modify (\c'' -> c'' { cValidated = True })
+- modify (onPath (\p -> p { pValidated = True }))
 + modify id
 
 why: a server discards Initial keys on processing a Handshake packet (RFC 9001 Section 4.9.1)
@@ -855,7 +855,7 @@ why: a Retry with an empty token is discarded (RFC 9000 Section 17.2.5.2)
 + | False -> emit (Dropped RetryDiscarded)
 
 why: a Retry from our own Destination Connection ID is discarded (RFC 9000 Section 17.2.5.1)
-- | scid == cPeerId c -> emit (Dropped RetryDiscarded)
+- | scid == pPeerId (cPath c) -> emit (Dropped RetryDiscarded)
 + | False -> emit (Dropped RetryDiscarded)
 
 why: after a Retry, new Initial keys from its Source Connection ID (RFC 9001 Section 5.2)
@@ -867,7 +867,7 @@ why: closing frees every key (review G7)
 + pure ()
 
 why: datagram octets are counted for the amplification limit (RFC 9000 Section 8.1)
-- modify (\c -> c { cReceived = cReceived c + n, cEntryDatagram = False })
+- modify (\c -> (onPath (\p -> p { pReceived = pReceived p + n }) c) { cEntryDatagram = False })
 + modify (\c -> c { cEntryDatagram = False })
 
 file: src/Hyperdrive/QUIC/Connection.hs
@@ -881,15 +881,15 @@ why: the 1-RTT ACK timer is announced
 + S.AckAt _ | False -> Nothing
 
 why: a client has no amplification limit; a validated address neither
-- | cRole c == Client || cValidated c = maxBound
-+ | cValidated c = maxBound
+- | cRole c == Client || pValidated (cPath c) = maxBound
++ | pValidated (cPath c) = maxBound
 
 why: before validation, at most three times what was received (RFC 9000 Section 8.1)
-- let limit = csAmplification (cSettings c) * cReceived c
-+ let limit = (csAmplification (cSettings c) + 1) * cReceived c
+- let limit = csAmplification (cSettings c) * pReceived (cPath c)
++ let limit = (csAmplification (cSettings c) + 1) * pReceived (cPath c)
 
 why: what was sent counts against the allowance
-- in maybe limit (min limit) (csFlightCap (cSettings c)) - cSent c
+- in maybe limit (min limit) (csFlightCap (cSettings c)) - pSent (cPath c)
 + in maybe limit (min limit) (csFlightCap (cSettings c))
 
 why: an ACK delayed in 1-RTT is due when its time comes
@@ -901,7 +901,7 @@ why: an ack-eliciting Initial needs room for 1200 octets (the step 2 survey, Q1)
 + initialCrypto = True
 
 why: octets sent are counted
-- modify (\c' -> c' { cSent = cSent c' + datagramSize dg })
+- modify (sentOctets (datagramSize dg))
 + modify id
 
 why: a client discards Initial keys once it sends a Handshake packet (RFC 9001 Section 4.9.1)
@@ -1283,11 +1283,11 @@ why: active_connection_id_limit absent: 2 (Section 18.2)
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: the spin bit, disabled, is the connection's random bit (RFC 9000 Section 17.4), not a constant 0
-- ApplicationSpace -> shortHeader peer (cSpin c) phase pnLen pn
+- ApplicationSpace -> shortHeader peer (pSpin (cPath c)) phase pnLen pn
 + ApplicationSpace -> shortHeader peer False phase pnLen pn
 
 why: nor a constant 1
-- ApplicationSpace -> shortHeader peer (cSpin c) phase pnLen pn
+- ApplicationSpace -> shortHeader peer (pSpin (cPath c)) phase pnLen pn
 + ApplicationSpace -> shortHeader peer True phase pnLen pn
 
 # Space-leak review L-9 and L-10. The forcings that replace a selector
@@ -2530,8 +2530,8 @@ why: only an ack-eliciting packet is the last ack-eliciting packet (A.5)
 + | otherwise = setTimer ctx now sps (r { rLastEliciting = setIn k (Just now) (rLastEliciting r) })
 
 why: an ACK that newly acknowledges nothing does nothing more (A.7)
-- if null newly then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r) else do
-+ if False then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r) else do
+- if null newly then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r0) else do
++ if False then Right (AckOutcome [] (ackedLost acked) [], S.withSpace k sp1 sps, r0) else do
 
 why: a sample only when the largest acknowledged is newly acknowledged (RFC 9002 Section 5.1)
 - p : _ | sentNumber p == largest, any sentAckEliciting newly, sentAt p <= now
@@ -2574,24 +2574,24 @@ why: smoothed_rtt's weight is 7/8 (RFC 9002 Section 5.3)
 + sm' = clamp ((6 * toInteger sm + toInteger adjusted) `div` 8)
 
 why: the loss delay is at least kGranularity (RFC 9002 Section 6.1.2)
-- let delay = max granularity (timeThreshold (max (rLatest r) (rSmoothed r)))
-+ let delay = timeThreshold (max (rLatest r) (rSmoothed r))
+- lossDelay r = max granularity (timeThreshold (max (rLatest r) (rSmoothed r)))
++ lossDelay r = timeThreshold (max (rLatest r) (rSmoothed r))
 
 why: the loss delay is from the larger of latest_rtt and smoothed_rtt (RFC 9002 Section 6.1.2)
-- let delay = max granularity (timeThreshold (max (rLatest r) (rSmoothed r)))
-+ let delay = max granularity (timeThreshold (rSmoothed r))
+- lossDelay r = max granularity (timeThreshold (max (rLatest r) (rSmoothed r)))
++ lossDelay r = max granularity (timeThreshold (rSmoothed r))
 
 why: sent exactly the loss delay ago is lost (A.10: time_sent <= lost_send_time)
-- lostBy p = addDuration (sentAt p) delay <= now || largest >= sentNumber p + packetThreshold
-+ lostBy p = addDuration (sentAt p) delay < now || largest >= sentNumber p + packetThreshold
+- lostBy p = addDuration (sentAt p) (delay p) <= now || largest >= sentNumber p + packetThreshold
++ lostBy p = addDuration (sentAt p) (delay p) < now || largest >= sentNumber p + packetThreshold
 
 why: exactly kPacketThreshold below the largest is lost (A.10)
-- lostBy p = addDuration (sentAt p) delay <= now || largest >= sentNumber p + packetThreshold
-+ lostBy p = addDuration (sentAt p) delay <= now || largest > sentNumber p + packetThreshold
+- lostBy p = addDuration (sentAt p) (delay p) <= now || largest >= sentNumber p + packetThreshold
++ lostBy p = addDuration (sentAt p) (delay p) <= now || largest > sentNumber p + packetThreshold
 
 why: the loss time is the earliest (A.10)
-- _ -> Just $! minimum [ addDuration (sentAt p) delay | p <- waiting ]
-+ _ -> Just $! maximum [ addDuration (sentAt p) delay | p <- waiting ]
+- _ -> Just $! minimum [ addDuration (sentAt p) (delay p) | p <- waiting ]
++ _ -> Just $! maximum [ addDuration (sentAt p) (delay p) | p <- waiting ]
 
 why: the timer fires at its time, not after it
 - Just (t, _) | t <= now -> case earliestLoss r of
@@ -2642,16 +2642,16 @@ why: the anti-deadlock timer runs from now (A.8)
 + | not (anyEliciting sps) = Just (addDuration now (Duration 0), if ctxHandshakeKeys ctx then HandshakeSpace else InitialSpace)
 
 why: the PTO backs off (RFC 9002 Section 6.2.1)
-- base = backedOff (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity))
-+ base = plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity)
+- base = backedOff (pathPeriod (Duration 0) (rPath r))
++ base = pathPeriod (Duration 0) (rPath r)
 
 why: the PTO's variation term is four times rttvar (RFC 9002 Section 6.2.1)
-- base = backedOff (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity))
-+ base = backedOff (plusDuration (rSmoothed r) (max (times 2 (rVar r)) granularity))
+- pathPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity)) ackDelay
++ pathPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (max (times 2 (rVar r)) granularity)) ackDelay
 
 why: the PTO is at least kGranularity (RFC 9002 Section 6.2.1)
-- base = backedOff (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity))
-+ base = backedOff (plusDuration (rSmoothed r) (times 4 (rVar r)))
+- pathPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity)) ackDelay
++ pathPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (times 4 (rVar r))) ackDelay
 
 why: no PTO for Application Data before confirmation (RFC 9002 Section 6.2.1)
 - | k == ApplicationSpace, not (confirmed ctx) = best
@@ -2677,10 +2677,6 @@ why: no PTO while the limit leaves no room for its probe (RFC 9002 Section 6.2.2
 - | not (ctxCanProbe ctx k) -> r { rTimer = Nothing, rBlocked = True }
 + | False -> r { rTimer = Nothing, rBlocked = True }
 
-why: the PTO period is at least kGranularity (RFC 9002 Section 6.2.1)
-- ptoPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (max (times 4 (rVar r)) granularity)) ackDelay
-+ ptoPeriod ackDelay r = plusDuration (plusDuration (rSmoothed r) (times 4 (rVar r))) ackDelay
-
 why: the ACK Delay field is in microseconds (RFC 9000 Section 19.3)
 - decodeAckDelay scale field = Duration (clamp (toInteger field * 2 ^ min 64 scale * 1000))
 + decodeAckDelay scale field = Duration (clamp (toInteger field * 2 ^ min 64 scale * 100))
@@ -2688,16 +2684,16 @@ why: the ACK Delay field is in microseconds (RFC 9000 Section 19.3)
 file: src/Hyperdrive/QUIC/Space.hs
 
 why: an ack-eliciting packet counts toward bytes in flight (RFC 9002 Section 2)
-- counted = if eliciting then sp { spInFlight = spInFlight sp + size, spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
-+ counted = if False then sp { spInFlight = spInFlight sp + size, spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
+- counted = if eliciting then sp { spInFlight = flown on size (spInFlight sp), spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
++ counted = if False then sp { spInFlight = flown on size (spInFlight sp), spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
 
 why: a padded packet is in flight (RFC 9002 Section 2)
 - in sp { spSent = M.insert pn p { sentSize = size, sentInFlight = True } (spSent sp)
 + in sp { spSent = M.insert pn p { sentSize = size } (spSent sp)
 
 why: a padded packet's bytes count toward bytes in flight, once
-- , spInFlight = spInFlight sp - before + size }
-+ , spInFlight = spInFlight sp + size }
+- , spInFlight = flown (sentContext p) (size - before) (spInFlight sp) }
++ , spInFlight = flown (sentContext p) size (spInFlight sp) }
 
 why: a padded packet is not forgotten (step 4, R C4)
 - , spForgettable = Set.delete pn (spForgettable sp)
@@ -2712,7 +2708,7 @@ why: a late ACK reaches the lost packets kept (RFC 9000 Section 13.3)
 + late = M.empty
 
 why: an acknowledged packet leaves flight
-- , spInFlight = spInFlight sp - sum (map sentSize ackedOut)
+- , spInFlight = landed ackedOut (spInFlight sp)
 + , spInFlight = spInFlight sp
 
 why: an acknowledged ack-eliciting packet is no longer ack-eliciting in flight
@@ -2732,7 +2728,7 @@ why: the newest are kept
 + capped = if M.size kept > maxLost then M.take maxLost kept else kept
 
 why: a lost packet leaves flight
-- , spInFlight = spInFlight sp - sum (map sentSize lostOut)
+- , spInFlight = landed lostOut (spInFlight sp)
 + , spInFlight = spInFlight sp
 
 why: a lost ack-eliciting packet is no longer ack-eliciting in flight
@@ -2868,7 +2864,7 @@ why: a skipped number is kept for its lifetime only
 + , spSkipped = spSkipped sp }
 
 why: a Retry forgets the bytes in flight with the records (RFC 9002 Section 6.3)
-- forgetSent sp = sp { spSent = M.empty, spLost = M.empty, spForgettable = Set.empty, spInFlight = 0, spElicitingInFlight = 0 }
+- forgetSent sp = sp { spSent = M.empty, spLost = M.empty, spForgettable = Set.empty, spInFlight = IM.empty, spElicitingInFlight = 0 }
 + forgetSent sp = sp { spSent = M.empty, spLost = M.empty, spForgettable = Set.empty, spElicitingInFlight = 0 }
 
 file: src/Hyperdrive/QUIC/Connection.hs
@@ -3356,12 +3352,12 @@ why: three datagrams of room in congestion avoidance is fully used (re-review C1
 file: src/Hyperdrive/QUIC/Recovery.hs
 
 why: the core's application-limited verdict reaches the window
-- limited = applicationLimited (ctxSendStop ctx) before (rCongestion r2')
+- limited = applicationLimited (ctxSendStop ctx) before (congestion r2')
 + limited = False
 
 why: the verdict on the window the ACK's losses left (B.5 after B.8; Fable's review of 4c-i, C2)
-- limited = applicationLimited (ctxSendStop ctx) before (rCongestion r2')
-+ limited = applicationLimited (ctxSendStop ctx) before (rCongestion r)
+- limited = applicationLimited (ctxSendStop ctx) before (congestion r2')
++ limited = applicationLimited (ctxSendStop ctx) before (congestion r)
 
 why: the congestion event is at the newest lost packet in flight (B.8; C10)
 - let cc1 = case [ sentAt p | p <- lost, sentInFlight p, not (S.isMtuProbe p) ] of
@@ -3400,8 +3396,8 @@ why: kPersistentCongestionThreshold is 3
 + persistentThreshold = 2
 
 why: the duration's max_ack_delay term
-- Duration period = times persistentThreshold (ptoPeriod (ctxMaxAckDelay ctx) r)
-+ Duration period = times persistentThreshold (ptoPeriod (Duration 0) r)
+- Duration period = times persistentThreshold (pathPeriod (ctxMaxAckDelay ctx) r)
++ Duration period = times persistentThreshold (pathPeriod (Duration 0) r)
 
 why: any gap breaks a run (quinn's contiguity)
 - consecutive p (q : qs) | sentNumber q == sentNumber p + 1 = let (run, rest) = consecutive q qs in (q : run, rest)
@@ -3418,8 +3414,8 @@ why: the loss timer's losses are a congestion event too (B.8 from A.9)
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: a whole datagram must fit the window, with the RFC's equality admitted (quinn's rule, S1)
-- windowRoom size c = inFlightAll c + size <= CC
-+ windowRoom size c = inFlightAll c + size < CC
+- windowRoom size c = inFlightNow c + size <= CC
++ windowRoom size c = inFlightNow c + size < CC
 
 why: a probe datagram is not held by the window (Section 7.5)
 - elicitOk = not (null probe) || (windowRoom (maxDatagram c) c && paceRoom (maxDatagram c) c && recordRoom c)
@@ -3434,8 +3430,8 @@ why: a send held by the window says so: the verdict depends on it
 + | False = Window
 
 why: the confirmation time is recorded: persistent congestion's gate (C3)
-- confirm c = c { cState = Confirmed, cConfirmedAt = Just (cNow c)
-+ confirm c = c { cState = Confirmed
+- { cState = Confirmed, cConfirmedAt = Just (cNow c) }
++ { cState = Confirmed }
 
 why: under a hold, no PING after the ACK-only run (C6)
 - probe = (probing && cryptoAllowed) || (elicitOk && lvl == ApplicationSpace && cAckOnlyRun c >= maxAckOnly && ackDue now c lvl)
@@ -3477,10 +3473,6 @@ why: under a hold, the key update's PING is not added to an ACK (C6; Fable's rev
 - ping = appPing || (elicitOk && needPing && (isJust ack || done))
 + ping = appPing || (needPing && (isJust ack || done))
 
-why: the window counts every space's bytes in flight (C3)
-- inFlightAll c = sum [ S.bytesInFlight (spaceOf l c) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
-+ inFlightAll c = sum [ S.bytesInFlight (spaceOf l c) | l <- [ApplicationSpace] ]
-
 why: a send stopped by the amplification allowance says so (G1)
 - | allowance c < maxDatagram c = Allowance
 + | False = Allowance
@@ -3490,12 +3482,12 @@ why: a send stopped by the amplification allowance says so (G1)
 file: src/Hyperdrive/QUIC/Recovery.hs
 
 why: pacing from a smoothed RTT of 1 ms, not above it (decided)
-- pacingOn setting r = setting && rSmoothed r >= milliseconds 1
-+ pacingOn setting r = setting && rSmoothed r > milliseconds 1
+- pacingOn setting r = setting && smoothedRtt r >= milliseconds 1
++ pacingOn setting r = setting && smoothedRtt r > milliseconds 1
 
 why: pacing off when the setting says so (Q19)
-- pacingOn setting r = setting && rSmoothed r >= milliseconds 1
-+ pacingOn setting r = rSmoothed r >= milliseconds 1
+- pacingOn setting r = setting && smoothedRtt r >= milliseconds 1
++ pacingOn setting r = smoothedRtt r >= milliseconds 1
 
 why: the bucket at least the initial window (RFC 9002 Section 7.7's SHOULD)
 - in fromInteger (max (toInteger (CC.initialWindow mds)) (min (toInteger (256 * mds)) twoMs))
@@ -3522,8 +3514,8 @@ why: the bucket starts full
 + Nothing -> 0
 
 why: a datagram spends its tokens
-- pacerSpend n r = r { rTokens = max 0 (rTokens r - n) }
-+ pacerSpend _ r = r
+- pacerSpend n = overPath (\r -> r { rTokens = max 0 (rTokens r - n) })
++ pacerSpend _ = id
 
 why: the wait is at least 1 ms (quic-go's floor; quinn's 2 ms)
 - in addDuration now (max granularity (Duration (clamp wait)))
@@ -3572,7 +3564,7 @@ why: a send held by the pacer or the burst limit says which
 + | not (paceRoom (maxDatagram c) c) = Drained
 
 why: held by the pacer, the Deadline when the bucket holds a burst
-- Pacer -> Just (R.pacerReadyAt now (max (maxDatagram c) (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
+- Pacer -> Just (R.pacerReadyAt now (max (maxDatagram c) (CC.ccWindow (R.congestion (cRecovery c)) - inFlightNow c)) (cRecovery c))
 + Pacer -> Nothing
 
 why: held by the burst limit, the Deadline 1 ms on
@@ -3594,8 +3586,8 @@ why: the wait rounds up, or the bucket is a few octets short when it ends (Fable
 + wait = if w <= 0 then 0 else need * 4 * toInteger srtt `div` (5 * w)
 
 why: the wait is for the window's room when it is less than the capacity (C1)
-- let cap = min want (pacerCapacity r)
-+ let cap = pacerCapacity r
+- cap = min want (capacity r)
++ cap = capacity r
 
 why: the clock going backwards refills nothing (G6)
 - elapsed = min full (max 0 (toInteger t1 - toInteger t0))
@@ -3604,7 +3596,7 @@ why: the clock going backwards refills nothing (G6)
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: the pacer's wait is bounded by the window's room (C1)
-- Pacer -> Just (R.pacerReadyAt now (max (maxDatagram c) (CC.ccWindow (R.congestion (cRecovery c)) - inFlightAll c)) (cRecovery c))
+- Pacer -> Just (R.pacerReadyAt now (max (maxDatagram c) (CC.ccWindow (R.congestion (cRecovery c)) - inFlightNow c)) (cRecovery c))
 + Pacer -> Just (R.pacerReadyAt now (R.pacerCapacity (cRecovery c)) (cRecovery c))
 
 # Step 4, part 4c-iii: the count backstop
@@ -3798,8 +3790,8 @@ why: a path MTU probe acknowledged is the path's size
 + foldl' (\m (_, _) -> m) large
 
 why: a new datagram size is the congestion controller's too
-- cPathMtu = pm, cRecovery = R.onMtu (pmSize pm) (cRecovery c) }
-+ cPathMtu = pm }
+- | otherwise = (withMtu pm c) { cRecovery = R.onMtu (pmSize pm) (cRecovery c) }
++ | otherwise = withMtu pm c
 
 why: a path MTU probe lost is given to the search
 - not (S.sentTaken p) ] . mtuLost lost
@@ -3824,8 +3816,8 @@ why: loss recovery is told a path MTU probe is in flight
 + accounted now True [(b, False)] dg
 
 why: a path MTU probe is ack-eliciting and in flight in its space's records
-- (S.packetSentCarrying now True (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c'
-+ (S.packetSentCarrying now False (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c'
+- (S.packetSentCarrying (R.contextInUse (cRecovery c)) now True (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c')
++ (S.packetSentCarrying (R.contextInUse (cRecovery c)) now False (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c')
 
 file: src/Hyperdrive/QUIC/Space.hs
 
@@ -3932,8 +3924,8 @@ why: a refused packet's number is remembered, so an ACK of it is an error (RFC 9
 +     , spSkipped = spSkipped sp
 
 why: a refused packet is out of flight
-- , spInFlight = if sentInFlight p then spInFlight sp - sentSize p else spInFlight sp
-+ , spInFlight = spInFlight sp
+- spInFlight = if sentInFlight p then landed [p] (spInFlight sp) else spInFlight sp
++ spInFlight = spInFlight sp
 
 why: a refused packet's record goes
 - , spSent = M.delete pn (spSent sp)
@@ -3944,8 +3936,8 @@ why: a refused packet no longer arms the PTO
 + , spElicitingInFlight = spElicitingInFlight sp })
 
 why: a refused packet of ACKs alone was not in flight
-- , spInFlight = if sentInFlight p then spInFlight sp - sentSize p else spInFlight sp
-+ , spInFlight = spInFlight sp - sentSize p
+- spInFlight = if sentInFlight p then landed [p] (spInFlight sp) else spInFlight sp
++ spInFlight = landed [p] (spInFlight sp)
 
 file: src/Hyperdrive/QUIC/Recovery.hs
 
@@ -3960,7 +3952,7 @@ why: the third PTO in a row falls to 1200
 + c'
 
 why: four loss events in a row fall to 1200
-- | PM.pmBursts pm >= PM.maxBursts = fallBack c { cPathMtu = pm }
+- | PM.pmBursts pm >= PM.maxBursts = fallBack (withMtu pm c)
 + | False = c
 
 why: an ACK-only packet lost says nothing of the path
@@ -3976,7 +3968,7 @@ why: a packet of 1200 acknowledged says nothing of larger ones
 + p <- acked, S.sentSize p >= 0 ]
 
 why: a fall at 1200 is none
-- | pmSize (cPathMtu c) <= PM.minDatagram = c
+- | pmSize (pMtu (cPath c)) <= PM.minDatagram = c
 + | False = c
 
 why: the search after a fall starts from the path's next number
@@ -3984,20 +3976,20 @@ why: the search after a fall starts from the path's next number
 + PM.fall (cNow c) (mtuSizes c) 0
 
 why: the window counts in the datagram fallen to
-- , cRecovery = R.onMtu PM.minDatagram (cRecovery c) }
-+ , cRecovery = cRecovery c }
+- { cRecovery = R.onMtu PM.minDatagram (cRecovery c) }
++ { cRecovery = cRecovery c }
 
 why: a datagram of 1200 refused is a path that cannot carry QUIC (RFC 9000 Section 14.2)
 - | size <= PM.minDatagram = closeUs noViablePath
 + | size < PM.minDatagram = closeUs noViablePath
 
 why: a refused probe is no fall
-- if size <= pmSize (cPathMtu c) then fallBack c else c
-+ fallBack c
+- shrunk c = if size <= pmSize (pMtu (cPath c)) then fallBack c else c
++ shrunk c = fallBack c
 
 why: a refused datagram within the path's size is a fall
-- if size <= pmSize (cPathMtu c) then fallBack c else c
-+ c
+- shrunk c = if size <= pmSize (pMtu (cPath c)) then fallBack c else c
++ shrunk c = c
 
 why: the size refused is given up
 - (cut . shrunk .
@@ -4043,8 +4035,8 @@ why: packet 0 alone is the largest: nothing is under it
 + Just largest ->
 
 why: a packet of ours without an ACK tells the peer nothing
-- (SentPacket pn now eliciting gen carried size eliciting False acking)
-+ (SentPacket pn now eliciting gen carried size eliciting False (largestReceived sp))
+- (SentPacket pn now eliciting gen carried size eliciting False acking on)
++ (SentPacket pn now eliciting gen carried size eliciting False (largestReceived sp) on)
 
 why: a packet never received, below what is forgotten, is still taken (step 5, part 5d-i)
 - in length keep `seq` sp { spRanges = keep }
@@ -4117,12 +4109,12 @@ why: nor the last looked at of those declared lost
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: an ACK sent is remembered with its packet, for when the peer has it
-- S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) now
-+ S.packetSentAcking Nothing now
+- S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) (R.contextInUse (cRecovery c)) now
++ S.packetSentAcking Nothing (R.contextInUse (cRecovery c)) now
 
 why: a packet that carried no ACK is not one the peer learns from
-- S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) now
-+ S.packetSentAcking (S.largestReceived sp) now
+- S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) (R.contextInUse (cRecovery c)) now
++ S.packetSentAcking (S.largestReceived sp) (R.contextInUse (cRecovery c)) now
 
 # Connection IDs and stateless resets (step 5, part 5a)
 
@@ -4395,8 +4387,8 @@ why: a retirement of its own packet's ID is seen by the ID it came to
 + 0
 
 why: a long header's Source Connection ID is compared with the handshake's ID, not the one in use
-- ConnectionId peer = fromMaybe (cPeerId c) (I.handshakeId (cPeerIds c))
-+ ConnectionId peer = cPeerId c
+- ConnectionId peer = fromMaybe (pPeerId (cPath c)) (I.handshakeId (cPeerIds c))
++ ConnectionId peer = pPeerId (cPath c)
 
 why: a NEW_CONNECTION_ID's error names its frame type
 - either (faulty 0x18) (\peers -> Right (peerIdsNow peers c))
@@ -4467,7 +4459,7 @@ why: the peer's limit, not ours
 + I.wantUpTo (tpActiveConnectionIdLimit (csParameters (cSettings c'))) (cOurIds c')
 
 why: the endpoint is told the server's token
-- forM_ (I.tokenInUse peers) $ \t -> emit (ToEndpoint (PeerToken (cPath c) t True))
+- forM_ (I.tokenInUse peers) $ \t -> emit (ToEndpoint (PeerToken (pInfo (cPath c)) t True))
 + pure ()
 
 why: a retired ID is replaced
@@ -4475,23 +4467,23 @@ why: a retired ID is replaced
 + Right (c { cOurIds = ours }, [])
 
 why: packets go to the ID now in use
-- | Just (_, i) <- I.inUse peers, i /= cPeerId c =
-+ | Just (_, i) <- I.inUse peers, i /= cPeerId c, False =
+- | Just (_, i) <- I.inUse peers, i /= pPeerId (cPath c) =
++ | Just (_, i) <- I.inUse peers, i /= pPeerId (cPath c), False =
 
 why: a new ID has a spin bit of its own
-- (\(w, rest) -> c { cSpin = odd w, cEntropy = rest })
+- (\(w, rest) -> (onPath (\p -> p { pSpin = odd w }) c) { cEntropy = rest })
 + (\(_, rest) -> c { cEntropy = rest })
 
 why: the entropy is used once
-- (\(w, rest) -> c { cSpin = odd w, cEntropy = rest })
-+ (\(w, _) -> c { cSpin = odd w })
+- (\(w, rest) -> (onPath (\p -> p { pSpin = odd w }) c) { cEntropy = rest })
++ (\(w, _) -> onPath (\p -> p { pSpin = odd w }) c)
 
 why: the endpoint is told the new token
-- [ ToEndpoint (PeerToken (cPath c) t True) | Just t <- [I.tokenInUse peers] ]
+- [ ToEndpoint (PeerToken (pInfo (cPath c)) t True) | Just t <- [I.tokenInUse peers] ]
 + []
 
 why: and to forget the old one, which may not be looked for
-- ++ [ ToEndpoint (PeerToken (cPath c) t False) | Just t <- [I.tokenInUse (cPeerIds c)] ] )
+- ++ [ ToEndpoint (PeerToken (pInfo (cPath c)) t False) | Just t <- [I.tokenInUse (cPeerIds c)] ] )
 + )
 
 why: once draining no token is looked for
@@ -4987,3 +4979,133 @@ why: of Version Negotiation and Retry
 why: of the throttled ports
 - , esThrottled = BucketSettings 10 10
 + , esThrottled = BucketSettings 10 1000
+
+# Recovery contexts, one for a path (step 5, part 5d-ii)
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: a sent packet keeps the context it was sent in
+- (SentPacket pn now eliciting gen carried size eliciting False acking on)
++ (SentPacket pn now eliciting gen carried size eliciting False acking firstContext)
+
+why: its octets are in flight in that context
+- spInFlight = flown on size (spInFlight sp), spElicitingInFlight
++ spInFlight = flown firstContext size (spInFlight sp), spElicitingInFlight
+
+why: a padded packet's likewise
+- , spInFlight = flown (sentContext p) (size - before) (spInFlight sp) }
++ , spInFlight = flown firstContext (size - before) (spInFlight sp) }
+
+why: and they leave that one's
+- flown (sentContext p) (negate (sentSize p)) m
++ flown firstContext (negate (sentSize p)) m
+
+why: a context with nothing in flight has no count, or one would stay for each a connection ever had
+- { 0 -> Nothing; now -> Just now }
++ { now -> Just now }
+
+why: a window is held against its own context's octets
+- bytesInFlightIn (ContextId k) = IM.findWithDefault 0 k . spInFlight
++ bytesInFlightIn _ = sum . spInFlight
+
+why: a space's octets are those of every context
+- bytesInFlight = sum . spInFlight
++ bytesInFlight = bytesInFlightIn firstContext
+
+file: src/Hyperdrive/QUIC/Recovery.hs
+
+why: the window counts every space's bytes in flight (C3)
+- S.bytesInFlightIn on (S.spaceIn k sps) | k <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
++ S.bytesInFlightIn on (S.spaceIn k sps) | k <- [ApplicationSpace] ]
+
+why: an ACK of a packet sent on another path samples no RTT (RFC 9000 Section 9.4)
+- any sentAckEliciting newly, sentAt p <= now, sentHere r p
++ any sentAckEliciting newly, sentAt p <= now
+
+why: nor grows this one's window
+- (sortOn sentNumber (filter (sentHere r) newly))
++ (sortOn sentNumber newly)
+
+why: nor is its loss a congestion event here, or part of persistent congestion
+- lost = filter (sentHere r0) everyLost
++ lost = everyLost
+
+why: whether the window was the limit is judged by the context in use
+- before = inFlight (rInUse r) sps
++ before = inFlight firstContext sps
+
+why: a packet is lost by the RTT of the path it was sent on
+- = maybe here lossDelay (IM.lookup c (rAway r))
++ = if c < 0 then maybe here lossDelay (IM.lookup c (rAway r)) else here
+
+why: an ACK answers the context of what it newly acknowledges
+- r0 = answered (ackedLost acked) (answered newly r)
++ r0 = answered (ackedLost acked) r
+
+why: and of what was thought lost
+- r0 = answered (ackedLost acked) (answered newly r)
++ r0 = answered newly r
+
+why: also when it newly acknowledges nothing
+- S.withSpace k sp1 sps, r0) else do
++ S.withSpace k sp1 sps, r) else do
+
+why: an ACK of another path's packet does not answer this one
+- (if any (sentHere r) ps then overPath heard r else r)
++ (if not (null ps) then overPath heard r else r)
+
+why: a context put away is answered too, for when it is returned to
+- IM.adjust heard c m) (rAway r) ps }
++ IM.adjust id c m) (rAway r) ps }
+
+why: a new address has a new context once anything was acknowledged in this one
+- | unanswered r = moved ctx now sps r
++ | True = moved ctx now sps r
+
+why: and not before, or a client moving from address to address has a new window at each (ngtcp2's rule)
+- | unanswered r = moved ctx now sps r
++ | False = moved ctx now sps r
+
+why: the new one begins with the initial RTT and window (RFC 9000 Section 9.4)
+- rPath = newPathRecovery initial cc, rAway = away r
++ rPath = (rPath r) { rUnanswered = True }, rAway = away r
+
+why: the one left is put away as it was
+- rPath = newPathRecovery initial cc, rAway = away r
++ rPath = newPathRecovery initial cc, rAway = rAway r
+
+why: no number is used twice
+- rAway = away r, rNext = rNext r + 1 }
++ rAway = away r, rNext = IM.size (rAway r) + 2 }
+
+why: the PTO's count starts again at a move
+- moved ctx now sps r = setTimer ctx now sps r { rPtoCount = 0 }
++ moved ctx now sps r = setTimer ctx now sps r
+
+why: and the timer is set by the RTT now in use
+- moved ctx now sps r = setTimer ctx now sps r { rPtoCount = 0 }
++ moved _ _ _ r = r { rPtoCount = 0 }
+
+why: back on a path, what it learnt is used again
+- onReturn ctx now on sps r = moved ctx now sps <$> inContext on r
++ onReturn ctx now on sps r = moved ctx now sps r <$ inContext on r
+
+why: the one left for it is put away
+- rAway = IM.delete c (away r) }
++ rAway = IM.delete c (rAway r) }
+
+why: the one in use is not also among those put away
+- rAway = IM.delete c (away r) }
++ rAway = away r }
+
+why: a context a path names is kept
+- kept c = c `elem` named || inFlight c sps > 0
++ kept c = inFlight c sps > 0
+
+why: and one with packets in flight, until they are acknowledged or lost
+- kept c = c `elem` named || inFlight c sps > 0
++ kept c = c `elem` named
+
+why: no other is
+- kept c = c `elem` named || inFlight c sps > 0
++ kept c = c `elem` named || inFlight c sps >= 0

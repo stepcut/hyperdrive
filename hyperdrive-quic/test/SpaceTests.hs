@@ -174,9 +174,9 @@ prop_forgetReceived = forAllShrink (listOf exchange) (shrinkList (const [])) $ \
     apply (sp, k) e = case e of
       Arrives pn -> arrive (sp, k) pn
       ArriveApart n -> let from = maybe 0 (+ 2) (S.lookupMax (kGot k)) in foldl' arrive (sp, k) (take n [from, from + 2 ..])
-      SendAck | Just l <- S.lookupMax (kGot k) -> (packetSentAcking (Just l) t0 False Nothing 50 [] sp, k { kSent = kSent k ++ [Just l] })
+      SendAck | Just l <- S.lookupMax (kGot k) -> (packetSentAcking (Just l) firstContext t0 False Nothing 50 [] sp, k { kSent = kSent k ++ [Just l] })
       SendAck -> (sp, k)
-      SendOther -> (packetSent t0 True Nothing 50 sp, k { kSent = kSent k ++ [Nothing] })
+      SendOther -> (packetSent firstContext t0 True Nothing 50 sp, k { kSent = kSent k ++ [Nothing] })
       PeerHas i more | i < length (kSent k) ->
         let (before, rest) = splitAt i (kSent k)
             (named, after) = splitAt (more + 1) rest
@@ -208,13 +208,13 @@ forgetEdges = conjoin
   [ counterexample "packet 0 alone, acknowledged: still the largest" (receivedRanges (acked1 0 (acking 0 (got [0]))) === [(0, 0)])
   , counterexample "all of them: the largest left" (receivedRanges (acked1 0 (acking 5 (got [0 .. 5]))) === [(5, 5)])
   , counterexample "inside a range" (receivedRanges (acked1 0 (got' [4, 5] (acking 3 (got [0, 1, 3])))) === [(4, 5)])
-  , counterexample "a packet without an ACK" (receivedRanges (acked1 0 (packetSent t0 True Nothing 50 (got [0, 2, 4]))) === [(4, 4), (2, 2), (0, 0)])
+  , counterexample "a packet without an ACK" (receivedRanges (acked1 0 (packetSent firstContext t0 True Nothing 50 (got [0, 2, 4]))) === [(4, 4), (2, 2), (0, 0)])
   , counterexample "the older ACK acknowledged last" (receivedRanges (acked1 0 (acked1 1 two)) === [(8, 8)])
   , counterexample "both at once: the newer" (fmap (receivedRanges . snd) (ackReceived [(0, 1)] two) === Right [(8, 8)])
   , counterexample "at once, one with an ACK and a later one without"
-      (fmap (receivedRanges . snd) (ackReceived [(0, 1)] (packetSent t0 True Nothing 50 (acking 2 (got [0, 2, 4])))) === Right [(4, 4)])
+      (fmap (receivedRanges . snd) (ackReceived [(0, 1)] (packetSent firstContext t0 True Nothing 50 (acking 2 (got [0, 2, 4])))) === Right [(4, 4)])
   , counterexample "the same, both declared lost before"
-      (fmap (receivedRanges . snd) (ackReceived [(0, 1)] (declareLost (ms 1) [0, 1] (packetSentAcking Nothing t0 True Nothing 50 [CarriedMaxData 0] (packetSentAcking (Just 2) t0 True Nothing 50 [CarriedMaxData 0] (got [0, 2, 4])))))
+      (fmap (receivedRanges . snd) (ackReceived [(0, 1)] (declareLost (ms 1) [0, 1] (packetSentAcking Nothing firstContext t0 True Nothing 50 [CarriedMaxData 0] (packetSentAcking (Just 2) firstContext t0 True Nothing 50 [CarriedMaxData 0] (got [0, 2, 4])))))
         === Right [(4, 4)])
   , counterexample "a late packet below them: taken, acknowledged, and then a duplicate"
       (let late = got' [3] (acked1 0 (acking 5 (got [0, 1, 2, 4, 5]))) in conjoin
@@ -233,13 +233,13 @@ forgetEdges = conjoin
         , counterexample "1" (not (fresh (receivePacket t0 1 True (late 64))))
         , counterexample "3" (fresh (receivePacket t0 3 True (late 64))) ])
   , counterexample "declared lost, then acknowledged"
-      (receivedRanges (acked1 0 (declareLost (ms 1) [0] (got' [6] (packetSentAcking (Just 4) t0 True Nothing 50 [CarriedMaxData 0] (got [0, 2, 4])))))
+      (receivedRanges (acked1 0 (declareLost (ms 1) [0] (got' [6] (packetSentAcking (Just 4) firstContext t0 True Nothing 50 [CarriedMaxData 0] (got [0, 2, 4])))))
         === [(6, 6)])
   ]
   where
     got ns = got' ns (newSpace ApplicationSpace)
     got' ns sp = foldl' (\s pn -> recv pn True s) sp ns
-    acking l = packetSentAcking (Just l) t0 False Nothing 50 []
+    acking l = packetSentAcking (Just l) firstContext t0 False Nothing 50 []
     -- an ACK up to 2, one up to 6, then 8
     two = got' [8] (acking 6 (got' [4, 6] (acking 2 (got [0, 2]))))
 
@@ -310,7 +310,7 @@ ackFrameFields =
 -- Sent packets
 
 sendN :: Int -> Space
-sendN n = iterate (packetSent t0 True Nothing 50) (newSpace ApplicationSpace) !! n
+sendN n = iterate (packetSent firstContext t0 True Nothing 50) (newSpace ApplicationSpace) !! n
 
 prop_ackReceived :: Property
 prop_ackReceived = forAll (choose (1, 40)) $ \n ->
@@ -346,11 +346,11 @@ spaceNoThunks :: Property
 spaceNoThunks = ioProperty $ do
   -- 71 ranges, so the lowest are dropped under the floor
   received <- evaluate (foldl' (\s p -> recv p True s) (newSpace ApplicationSpace) [0, 2 .. 140])
-  let sent = iterate (packetSent t0 True Nothing 50) received !! 8
+  let sent = iterate (packetSent firstContext t0 True Nothing 50) received !! 8
   acked <- either (error . show) (evaluate . snd) (ackReceived [(3, 5)] sent)
   -- an ACK of ours up to 135, inside no range, acknowledged; and one inside
   -- the last range
-  let forgets l sp = evaluate (acked1 (nextPacketNumber sp) (packetSentAcking (Just l) t0 False Nothing 50 [] sp))
+  let forgets l sp = evaluate (acked1 (nextPacketNumber sp) (packetSentAcking (Just l) firstContext t0 False Nothing 50 [] sp))
   before <- mapM thunkPaths [received, acked]
   forgot <- forgets 135 received
   forgotPart <- forgets 141 (recv 142 True (recv 141 True received))
@@ -367,8 +367,8 @@ sentInOrder :: Property
 sentInOrder = conjoin
   [ nextPacketNumber (newSpace HandshakeSpace) === 0
   , nextPacketNumber (sendN 3) === 3
-  , fmap fst (ackReceived [(0, 2)] (packetSent (ms 7) False (Just 3) 40 (sendN 2)))
-      === Right [SentPacket 2 (ms 7) False (Just 3) [] 40 False False Nothing, SentPacket 1 t0 True Nothing [] 50 True False Nothing, SentPacket 0 t0 True Nothing [] 50 True False Nothing] ]
+  , fmap fst (ackReceived [(0, 2)] (packetSent firstContext (ms 7) False (Just 3) 40 (sendN 2)))
+      === Right [SentPacket 2 (ms 7) False (Just 3) [] 40 False False Nothing firstContext, SentPacket 1 t0 True Nothing [] 50 True False Nothing firstContext, SentPacket 0 t0 True Nothing [] 50 True False Nothing firstContext] ]
 
 -- | Step 4 (R E2, F1, F5): packets declared lost leave flight; those
 -- that carried something are kept, the newest 256, until their lifetime
@@ -384,10 +384,10 @@ sentInOrder = conjoin
 lostKept :: Property
 lostKept =
   let carrying n = [ CarriedMaxData 0 | even n ]
-      sent = foldl (\sp n -> packetSentCarrying t0 True Nothing 100 (carrying n) sp) (newSpace ApplicationSpace) [0 .. 9 :: Word64]
+      sent = foldl (\sp n -> packetSentCarrying firstContext t0 True Nothing 100 (carrying n) sp) (newSpace ApplicationSpace) [0 .. 9 :: Word64]
       lost = declareLost (ms 1) [0 .. 5] sent
       acked = acknowledge 9 [(0, 9)] lost
-      many = foldl (\sp _ -> packetSentCarrying t0 True Nothing 100 [CarriedMaxData 0] sp) (newSpace ApplicationSpace) [0 .. 299 :: Word64]
+      many = foldl (\sp _ -> packetSentCarrying firstContext t0 True Nothing 100 [CarriedMaxData 0] sp) (newSpace ApplicationSpace) [0 .. 299 :: Word64]
       bare = declareLost (ms 1) [2] (sendN 3)
   in conjoin
        [ map sentNumber (lostPackets lost) === [0, 2, 4]
@@ -462,7 +462,7 @@ forgettableKept :: Property
 forgettableKept =
   let inFlight n = n `mod` 3 == 0 || n == 7
       one sp n = (if n == 7 then packetPadded 7 1200 else id)
-                   (packetSentCarrying t0 (n `mod` 3 == 0) Nothing 100 [ CarriedMaxStreams Unidirectional n | n `mod` 3 == 0 ] sp)
+                   (packetSentCarrying firstContext t0 (n `mod` 3 == 0) Nothing 100 [ CarriedMaxStreams Unidirectional n | n `mod` 3 == 0 ] sp)
       sent = foldl one (newSpace ApplicationSpace) [0 .. 2499 :: Word64]
       acked = ackReceived [(0, 2499)] sent
       rest = [ n | n <- [0 .. 2499], not (inFlight n) ]
@@ -545,7 +545,7 @@ unwrap = either (error . show) id
 
 packetsCounted :: Property
 packetsCounted =
-  let sp1 = foldl (\sp el -> packetSent t0 el Nothing 100 sp) (newSpace ApplicationSpace) [True, False, True, False, False]
+  let sp1 = foldl (\sp el -> packetSent firstContext t0 el Nothing 100 sp) (newSpace ApplicationSpace) [True, False, True, False, False]
       sp2 = packetPadded 3 1200 sp1
   in conjoin
        [ counterexample "two ack-eliciting, three ACKs alone" (packetsInFlight sp1 === 2)
