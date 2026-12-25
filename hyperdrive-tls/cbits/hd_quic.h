@@ -23,6 +23,7 @@ int hd_quic_protect_header(const hd_quic_keys *k, uint8_t *buf, size_t len, size
 
 int hd_quic_initial_secrets(const uint8_t *dcid, size_t dcid_len, uint8_t *client32, uint8_t *server32);
 int hd_quic_retry_tag(const uint8_t *pseudo, size_t len, uint8_t *tag16);
+int hd_quic_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *data, size_t len, uint8_t *mac32);
 
 /* for the tests only */
 size_t hd_quic_keys_secret(const hd_quic_keys *k, uint8_t *out);

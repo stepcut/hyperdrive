@@ -8,8 +8,8 @@ user" sections.
 
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
-spec conformance. Branch `rfc9110-core`, pushed through bdbafbe
-(tests for what the weekly run showed); this file's update follows it.
+spec conformance. Branch `rfc9110-core`, pushed through part 5c
+of step 5, this file's update with it.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
 limit were haddock deadlocking on a dependency (StateVar, tasty-hunit;
@@ -37,7 +37,12 @@ connection IDs in the core, is built** (2026-12-24) and reviewed by Fable
 (`fable-step5a-build-review.md`; its "As built" says what 5c and 5d must
 heed). **Part 5b, the pure endpoint (`Endpoint.hs`), is built** (2026-12-24)
 and reviewed by Fable (`fable-step5b-build-review.md`; its "As built" has
-a list for 5c). Part 5c, the endpoint's shell, is next.
+a list for 5c). **Part 5c, the endpoint's shell
+(`Shell/Endpoint.hs`), is built** (2026-12-24): every two-shell and
+aioquic test now runs through it. Fable reviewed it
+(`fable-step5c-build-review.md`; its "As built" has notes for step 6).
+Part 5d-i, the received packet numbers,
+is next.
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and
@@ -170,7 +175,7 @@ L5 and L7 were left.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 5: the endpoint** (routing, Version Negotiation, Retry,
-   stateless reset, connection IDs, paths), in parts 5a to 5e; 5c next.
+   stateless reset, connection IDs, paths), in parts 5a to 5e; 5d-i next.
 2. Then step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s
    default become 1472), step 7
@@ -497,9 +502,9 @@ Open:
   occurs exactly once (no build).
 - `scripts/http2-core-repl [FILE.ghci]`: GHCi on the HTTP/2 core with
   StreamTests' harness in scope.
-- QUIC flow checks: `nix develop -c runghc -ispike/quic-flows
-  spike/quic-flows/Flows.hs`; the interface type-checks with `nix
-  develop -c ghc -fno-code docs/quic-interface.hs`.
+- The QUIC interface's checks are `InterfaceTests` in
+  hyperdrive-quic-shell; the sketch type-checks with
+  `nix develop -c ghc -fno-code docs/quic-interface.hs`.
 - `HYPERDRIVE_UPDATE_EXPECTED=1 cabal test --test-options='-p /reviewed/'`
   (in `hyperdrive-semantics/`) rewrites the WPT expected differences.
 - CI: `gh run list --branch rfc9110-core`, `gh run watch <id>`.

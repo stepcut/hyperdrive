@@ -10,7 +10,9 @@
  *   - AEAD open and seal, in place (Section 5.3), and header protection
  *     applied after sealing;
  *   - the Initial secrets (Section 5.2) and the Retry integrity tag
- *     (Section 5.8).
+ *     (Section 5.8);
+ *   - HMAC-SHA256, for the endpoint's reset tokens and Retry keys (step
+ *     5, part 5c).
  *
  * Only arithmetic is here: which key, the packet number, key phases and
  * the AEAD usage limits are decided by the pure core (the design's
@@ -27,6 +29,7 @@
 #include <openssl/chacha.h>
 #include <openssl/digest.h>
 #include <openssl/hkdf.h>
+#include <openssl/hmac.h>
 #include <openssl/mem.h>
 
 
@@ -225,4 +228,10 @@ int hd_quic_retry_tag(const uint8_t *pseudo, size_t len, uint8_t *tag16) {
     && out_len == 16 ? 0 : -1;
   EVP_AEAD_CTX_cleanup(&ctx);
   return ok;
+}
+
+/* HMAC-SHA256 (RFC 2104), all 32 octets of it. */
+int hd_quic_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *data, size_t len, uint8_t *mac32) {
+  unsigned out_len;
+  return HMAC(EVP_sha256(), key, key_len, data, len, mac32, &out_len) && out_len == 32 ? 0 : -1;
 }

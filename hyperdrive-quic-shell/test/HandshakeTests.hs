@@ -1,15 +1,17 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TupleSections #-}
 -- | Whole handshakes between two shells (docs/quic-design.md, step 2
 -- part 3.3c): each test checks the link's invariants ('linkOk') as
 -- well as its own claim.
 module HandshakeTests
   ( handshakeTests
-    -- * For LossCaseTests
+    -- * For LossCaseTests and InterfaceTests
   , completes
   , hasCryptoAt
   , levels
   , retriedWith
   , serverCounts
+  , untilFinished
   ) where
 
 import Control.Monad (forM, forM_)
@@ -28,6 +30,7 @@ import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
 import qualified Hyperdrive.QUIC.Stream as St
 import Hyperdrive.QUIC.Shell
+import Hyperdrive.QUIC.Shell.Endpoint (Answer(..), datagram)
 import Hyperdrive.QUIC.Time (milliseconds)
 import qualified Hyperdrive.QUIC.TransportParameters as TP
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, packetKeysSecret, retryIntegrityTag, unreleasedPacketKeys)
@@ -393,22 +396,32 @@ retryFor su newScid token = do
   pure (body <> tag)
 
 -- | A client that took a Retry, and the server for its new Initial (its
--- own ID not the Retry's), linked.
-retriedWith :: Setup -> ByteString -> IO (Link, Shell, ByteString)
-retriedWith su odcid = do
+-- own ID not the Retry's), linked, with the Retry's ID and token. The
+-- Retry is the endpoint's, and it opens the token again; by hand for a
+-- server's ID it does not make. The server is told another original ID,
+-- if one is given.
+retriedWith :: Setup -> Maybe ByteString -> IO (Link, Shell, (ByteString, ByteString))
+retriedWith su wrong = do
   (sc, sf) <- observed =<< serverConfigFor su
   (cc, cf) <- observed =<< clientConfigFor su
-  Right (client, (first : _, _)) <- newClient cc t0 (clientStartFor su)
-  let retryScid = B.replicate 8 0x44
-  retry <- retryFor su retryScid "a token"
+  Right (client, ((_, first) : _, _)) <- newClient cc t0 (clientStartFor su)
+  let retryScid = B.cons 0xe7 (B.replicate 7 0x44)
+      byHand = (,) "a token" $ \d -> serverByHand sc su t0 d (fromMaybe (suClientDcid su) wrong) (Just retryScid)
+  (retry, (token, server')) <- if not (routable (suServerId su)) then (, byHand) <$> retryFor su retryScid "a token" else do
+    es <- endpointFor su t0 [retryScid]
+    answers <- datagram es t0 path first
+    case answers of
+      [Reply _ r] | (_, Parsed p) : _ <- parseDatagram 8 r -> pure (r, (,) (packetToken p) $
+        begun sc es t0 (\nc -> maybe nc (\o -> nc { ncOriginalDcid = ConnectionId o }) wrong))
+      _ -> fail ("the endpoint did not send a Retry: " ++ show answers)
   sent@(next, _) <- receive client t0 clientPath retry
   case next of
     (_, d) : _ -> do
-      server <- serverFor sc su t0 d odcid (Just retryScid)
+      server <- server' d
       l <- newLink t0 retryScid server client sent
       watch l TheServer sf
       watch l TheClient cf
-      pure (l, client, snd first)
+      pure (l, client, (retryScid, token))
     [] -> fail "nothing after the Retry"
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-7.3
@@ -420,7 +433,7 @@ retriedWith su odcid = do
 retried :: Property
 retried = ioProperty $ do
   let su = defaultSetup
-  (l, client, _) <- retriedWith su (suClientDcid su)
+  (l, client, (retryScid, token)) <- retriedWith su Nothing
   -- a second Retry, and a server Initial sealed with the keys from
   -- before the first
   second <- retryFor su (B.replicate 8 0x45) "another"
@@ -446,9 +459,9 @@ retried = ioProperty $ do
     .&&. dropsOf o3 === [Undecryptable]
     .&&. counterexample "the whole ClientHello again, from offset 0" (take 1 firstCrypto === [0])
     .&&. counterexample "to the Retry's ID, with its token"
-           ([ (packetDcid pk, packetToken pk) | (_, Parsed pk) <- take 1 (parseDatagram 8 (rBytes first)) ] === [(B.replicate 8 0x44, "a token")])
+           ([ (packetDcid pk, packetToken pk) | (_, Parsed pk) <- take 1 (parseDatagram 8 (rBytes first)) ] === [(retryScid, token)])
     .&&. counterexample "then to the server's own ID" (connPeerId c === ConnectionId (suServerId su))
-    .&&. counterexample "the token in every later Initial" (length everyInitial > 1 .&&. all (== "a token") everyInitial)
+    .&&. counterexample "the token in every later Initial" (length everyInitial > 1 .&&. all (== token) everyInitial)
     .&&. p
 
 headMaybe :: [a] -> Maybe a
@@ -458,7 +471,7 @@ headMaybe xs = case xs of
 
 wrongOriginal :: Property
 wrongOriginal = ioProperty $ do
-  (l, _, _) <- retriedWith defaultSetup (B.replicate 8 0x99)
+  (l, _, _) <- retriedWith defaultSetup (Just (B.replicate 8 0x99))
   flush l
   co <- outputsOf l TheClient
   ps <- linkProblems l
@@ -547,7 +560,7 @@ freedByShell = ioProperty $ do
   (sc, sf) <- observed =<< serverConfigFor su
   (cc, cf) <- observed =<< clientConfigFor su
   Right (client, sent@((_, d) : _, _)) <- newClient cc t0 (clientStartFor su)
-  server <- serverFor sc su t0 d (suClientDcid su) Nothing
+  server <- serverFor sc su t0 d
   m0 <- unreleasedPacketKeys
   l <- newLink t0 (suClientDcid su) server client sent
   watch l TheServer sf
@@ -558,10 +571,10 @@ freedByShell = ioProperty $ do
   ps <- linkProblems l
   _ <- shutdown l
   ended <- (,) <$> openSessionsOf sc <*> openSessionsOf cc
-  after <- unreleasedPacketKeys
+  freed <- unreleasedPacketKeys
   pure $ counterexample "sessions open once confirmed (server, client)" (confirmed === (0, 1))
     .&&. counterexample "sessions open at the end" (ended === (0, 0))
-    .&&. counterexample "keys not freed" (after - before === m1 - m0)
+    .&&. counterexample "keys not freed" (freed - before === m1 - m0)
     .&&. counterexample (unlines ps) (null ps)
 
 -- | At the Handshake level, a message header declaring 16,000 octets,
@@ -675,7 +688,7 @@ genCase = do
   group <- elements ["X25519", "P-256", "X25519MLKEM768"]
   cap <- if group == "X25519MLKEM768" then pure Nothing
          else frequency [(2, pure Nothing), (1, Just <$> choose (1200, 4000))]
-  ids <- (,,) <$> choose (8, 20) <*> choose (8, 20) <*> choose (8, 20)
+  ids <- (,,) <$> oneof [pure 8, choose (8, 20)] <*> choose (8, 20) <*> choose (8, 20)
   retry <- arbitrary
   dups <- frequency [(3, pure []), (1, listOf (choose (0, 30)))]
   Case cert group cap ids retry dups <$> elements [1200, 1472]
@@ -687,9 +700,9 @@ prop_handshakes :: Property
 prop_handshakes = forAll genCase $ \ca -> ioProperty $ do
   let (sl, cl, dl) = caIds ca
       su = defaultSetup { suCert = caCert ca, suServerGroups = caGroup ca, suClientGroups = caGroup ca
-                        , suCap = caCap ca, suMaxDatagram = caMax ca, suServerId = B.replicate sl 0x11
+                        , suCap = caCap ca, suMaxDatagram = caMax ca, suServerId = B.cons 0xe7 (B.replicate (sl - 1) 0x11)
                         , suClientScid = B.replicate cl 0x33, suClientDcid = B.replicate dl 0x22 }
-  l <- if caRetry ca then (\(x, _, _) -> x) <$> retriedWith su (suClientDcid su) else start su
+  l <- if caRetry ca then (\(x, _, _) -> x) <$> retriedWith su Nothing else start su
   flushDuplicating (`elem` caDups ca) l
   states <- (,) <$> stateOf l TheServer <*> stateOf l TheClient
   ps <- linkProblems l
@@ -697,6 +710,7 @@ prop_handshakes = forAll genCase $ \ca -> ioProperty $ do
   drops <- (,) <$> (dropsOf <$> outputsOf l TheServer) <*> (dropsOf <$> outputsOf l TheClient)
   (_, live) <- shutdown l
   pure $ cover 30 (caRetry ca) "after a Retry"
+    $ cover 30 (routable (suServerId su)) "through the endpoint"
     $ cover 10 (isJust (caCap ca)) "a flight cap"
     $ cover 10 (not (null (caDups ca))) "duplicates"
     $ cover 20 (caGroup ca == "X25519MLKEM768") "a ClientHello across two Initials"

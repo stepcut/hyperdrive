@@ -42,6 +42,7 @@ shellTests rfc = testGroup "Shell (step 2, parts 3.3b and 3.3c)"
     , testProperty "A.3: the server Initial" (once (a3 rfc))
     , testProperty "A.5: ChaCha20-Poly1305, a short header" (once (a5 rfc))
     ]
+  , testProperty "a packet that fills its buffer is sealed, in an octet less it is not (step 5, part 5c)" (once fills)
   , testProperty "A.2's client Initial through receive: its ClientHello reaches TLS" (once (a2Received rfc))
   , testProperty "Retry: a bad tag and a wrong ID dropped, a good one acted on" (once retries)
   , testProperty "too short to sample: dropped, not a failed decryption" (once tooShort)
@@ -145,6 +146,16 @@ a3 rfc = monadicIO $ do
   opened <- run (openAs sk packet (B.length header - 2) 1)
   assert (sealed == Just packet)
   assert (opened == Just (header, payload, 1))
+
+-- | As the last packet of a datagram that fills the buffer.
+fills :: Property
+fills = ioProperty $ do
+  (_, sk) <- initialKeys
+  let op = OutPacket (K.KeyId 0) 0 "\x41-header-\x00\x00" 9 (B.replicate 30 1)
+      size = B.length (outHeader op) + 30 + 16
+  exact <- withCopy B.empty size $ \p -> sealPacket sk p size op
+  less <- withCopy B.empty size $ \p -> sealPacket sk p (size - 1) op
+  pure ((exact, less) === (Just size, Nothing))
 
 a5 :: String -> Property
 a5 rfc = monadicIO $ do

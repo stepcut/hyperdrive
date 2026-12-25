@@ -261,7 +261,7 @@ fate now addr shape sh m
       Reset _ size -> resetFor size (B.take 8 (B.drop 1 bs))
       OtherVersionTo d size
         | size < 1200 -> gone ShortUnknownVersion
-        | otherwise -> answered (ReplyVersions d clientScid)
+        | otherwise -> answered (ReplyVersions 0x0a0a0a0a d clientScid)
       LongTo _ _ -> gone NoConnection
       Init d k size
         | size < 1200 -> gone ShortInitial
@@ -663,10 +663,10 @@ notHashed = conjoin
 -- # packet as described in Section 6.1.
 versions :: Property
 versions = conjoin
-  [ outcome (Time 0) (from 50000) (OtherVersionTo big 1200) connected === [ESend (from 50000) (ReplyVersions big clientScid)]
+  [ outcome (Time 0) (from 50000) (OtherVersionTo big 1200) connected === [ESend (from 50000) (ReplyVersions 0x0a0a0a0a big clientScid)]
   , outcome (Time 0) (from 50000) (OtherVersionTo big 1199) connected === [EDropped ShortUnknownVersion]
   , counterexample "even to an ID of ours" $
-      outcome (Time 0) (from 50000) (OtherVersionTo (cidOf 1) 1200) connected === [ESend (from 50000) (ReplyVersions (cidOf 1) clientScid)]
+      outcome (Time 0) (from 50000) (OtherVersionTo (cidOf 1) 1200) connected === [ESend (from 50000) (ReplyVersions 0x0a0a0a0a (cidOf 1) clientScid)]
   , outcome (Time 0) (from 50000) Versions connected === [EDropped StrayVersionNegotiation] ]
   where big = B.pack [0 .. 254]
 
@@ -822,7 +822,7 @@ shutdown = conjoin
 apart :: Property
 apart = conjoin
   [ map length [ [ () | [ESend _ _] <- floods ], [ () | [EDropped BucketEmpty] <- floods ] ] === [100, 20]
-  , outcome (Time 0) (from 50000) (OtherVersionTo "client-1" 1200) flooded === [ESend (from 50000) (ReplyVersions "client-1" clientScid)]
+  , outcome (Time 0) (from 50000) (OtherVersionTo "client-1" 1200) flooded === [ESend (from 50000) (ReplyVersions 0x0a0a0a0a "client-1" clientScid)]
   , counterexample "refusals after resets" $ map kindOf (snd (crowd False [1] (tell EShutdown flooded))) === ["refused"]
   , counterexample "resets and Version Negotiation after refusals" $
       [ () | s <- [ShortTo "nobody's" 100, OtherVersionTo "client-1" 1200], [ESend _ _] <- [outcome (Time 0) (from 50000) s refused] ] === [(), ()]

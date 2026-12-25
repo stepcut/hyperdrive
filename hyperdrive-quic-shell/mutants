@@ -717,3 +717,221 @@ why: and one of another version
 why: and one that looks like a Version Negotiation
 - VersionNegotiationReceived -> notOpened (
 + VersionNegotiationReceived -> openedOrKept (
+
+# The endpoint's shell (step 5, part 5c)
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: a packet may fill its buffer to the last octet, as in a datagram larger than the buffer was made (step 5, part 5c)
+- Q.sealInPlace keys (outNumber op) p hl pl cap
++ Q.sealInPlace keys (outNumber op) p hl pl (cap - hl)
+
+file: src/Hyperdrive/QUIC/Shell/Endpoint.hs
+
+why: a restarted process, or another, cannot reset our connections or accept our Retries: each key is drawn (Q6)
+- EndpointShell <$> newIORef (newEndpoint settings now) <*> pure draw <*> draw 32 <*> draw 32 <*> draw 32 <*> newIORef []
++ EndpointShell <$> newIORef (newEndpoint settings now) <*> pure draw <*> draw 32 <*> draw 32 <*> pure (B.replicate 32 0) <*> newIORef []
+
+why: keys held in C are freed at the close
+- mapM_ (Q.freePacketKeys . snd) held
++ mapM_ (Q.freePacketKeys . snd) (take 0 held)
+
+why: a datagram for a connection is no slice of the receive buffer
+- ERoute h path bs -> give (Deliver h path (B.copy bs))
++ ERoute h path bs -> give (Deliver h path bs)
+
+why: nor is the one that starts it
+- EAccepted h nc bs -> give (Begin h nc (B.copy bs))
++ EAccepted h nc bs -> give (Begin h nc bs)
+
+why: and both are copied before the buffer is used again, not when looked at
+- where give a = a `seq` pure (e, [a])
++ where give a = pure (e, [a])
+
+why: a client's reset token is filed by the client's address
+- (EPeerToken h (pathRemote path) hashed inUse)
++ (EPeerToken h (pathLocal path) hashed inUse)
+
+why: a client's reset token is the datagram's last 16 octets (RFC 9000 Section 10.3)
+- hashToken es (B.takeEnd 16 bs)
++ hashToken es (B.take 16 bs)
+
+why: the spin bit is random (RFC 9000 Section 17.4)
+- spin <- odd . B.head <$> esDraw es 1
++ spin <- (\b -> B.null b) <$> esDraw es 1
+
+why: IDs in use time after time are a bug, not a loop
+- step (made + 1) (EPrepared admitted (Fresh cid spin B.empty)) e
++ if made > 9 then error "loops" else step made (EPrepared admitted (Fresh cid spin B.empty)) e
+
+why: our IDs are of 8 octets (Q5)
+- B.cons 0xe7 <$> esDraw es 7
++ B.cons 0xe7 <$> esDraw es 8
+
+why: their first octet is fixed (Q5)
+- B.cons 0xe7 <$> esDraw es 7
++ B.cons 0xe8 <$> esDraw es 7
+
+why: a reset token is from the ID under the reset key (RFC 9000 Section 10.3.2)
+- mac <- Q.hmacSha256 (esResetKey es) cid
++ mac <- Q.hmacSha256 (esHashKey es) cid
+
+why: the token is the HMAC's first 16 octets
+- B.copy (B.take 16 mac)
++ B.copy (B.takeEnd 16 mac)
+
+why: a Retry's token is good for 10 s
+- tokenLife = milliseconds 10000
++ tokenLife = milliseconds 10001
+
+why: the end of it included
+- since now made <= tokenLife
++ since now made < tokenLife
+
+why: one made later than now is not good: since would say it is 0 s old
+- made <= now, since now
++ since now
+
+why: a key of the period before last is freed
+- m + 1 >= periodOf now
++ m + 2 >= periodOf now
+
+why: the last period's is kept, as its tokens may still come
+- m + 1 >= periodOf now
++ m >= periodOf now
+
+why: a period's key is kept, not made for every token
+- writeIORef (esTokenKeys es) $! (n, k) : kept
++ writeIORef (esTokenKeys es) $! kept
+
+why: the key is its period's
+- Q.hmacSha256 (esTokenKey es) (octets64 n)
++ Q.hmacSha256 (esTokenKey es) (octets64 (n * 0))
+
+why: and from the token key, not the one whose HMACs a stateless reset shows
+- Q.hmacSha256 (esTokenKey es) (octets64 n)
++ Q.hmacSha256 (esResetKey es) (octets64 n)
+
+why: a period is of 120 s
+- t `quot` 120000000000
++ t `quot` 60000000000
+
+why: a token is opened with the key of the period it names
+- n <= this, fromIntegral n == B.index token (B.length tokenMark) ]
++ n <= this ]
+
+why: a token is bound to the address it was sent from
+- [ address (pathLocal path), address (pathRemote path),
++ [ address (pathRemote path),
+
+why: and to the client's address (RFC 9000 Section 8.1.4)
+- [ address (pathLocal path), address (pathRemote path),
++ [ address (pathLocal path),
+
+why: and to its port
+- B.pack [fromIntegral (port `shiftR` 8), fromIntegral port]
++ B.pack [fromIntegral (port `shiftR` 8)]
+
+why: and to the client's source ID
+- sized clientScid, sized retryScid,
++ sized retryScid,
+
+why: and to the Retry's source ID, which becomes initial and retry source ID of the connection (RFC 9000 Section 7.3)
+- sized clientScid, sized retryScid,
++ sized clientScid,
+
+why: an IPv4 address and the same one mapped into IPv6 are two
+- IPv4 a -> B.cons 4 (octets32 a)
++ IPv4 a -> B.concat [B.singleton 6, octets64 0, octets64 (0xffff00000000 .|. fromIntegral a)]
+
+why: each token has a nonce of its own
+- random <- esDraw es 8
++ random <- B.replicate 8 0 <$ esDraw es 8
+
+why: a token without our mark is as none (RFC 9000 Section 8.1.3)
+- | not (tokenMark `B.isPrefixOf` token) = pure NoToken
++ | not (tokenMark `B.isPrefixOf` token) = pure RetryTokenInvalid
+
+why: one with it that is cut short is invalid, not read past its end
+- | B.length token < tokenClear = pure RetryTokenInvalid
++ | B.length token < tokenClear = pure NoToken
+
+why: a token from the end of the last period is good in this one
+- n <- [this, this - 1], n <= this,
++ n <- [this], n <= this,
+
+why: the original ID is what follows the time
+- ConnectionId (B.copy (B.drop 8 body))
++ ConnectionId (B.copy (B.drop 7 body))
+
+why: Version Negotiation lists version 1
+- [reservedVersion asked (B.drop 1 random), version1]
++ [reservedVersion asked (B.drop 1 random)]
+
+why: never the version asked for (RFC 9000 Section 6.2)
+- | v == asked = v `xor` 0x10000000
++ | v == asked = v
+
+why: a reserved version is 0x?a?a?a?a (RFC 9000 Section 15)
+- .&. 0xf0f0f0f0 .|. 0x0a0a0a0a
++ .|. 0x0a0a0a0a
+
+why: a Retry's source ID is not the client's destination ID (RFC 9000 Section 17.2.5.1)
+- if retryScid == original then other (n - 1) else do
++ if n < 0 then other (n - 1) else do
+
+why: its integrity tag is over the client's original ID (RFC 9001 Section 5.8)
+- retryIntegrityTag (retryPseudoPacket odcid retry)
++ retryIntegrityTag (retryPseudoPacket ours retry)
+
+why: a reset has the size asked for
+- random <- esDraw es (size - 16)
++ random <- esDraw es (size - 15)
+
+why: its first two bits are a short header's (RFC 9000 Section 10.3)
+- B.singleton (0x40 .|. B.head random .&. 0x3f)
++ B.singleton (B.head random)
+
+why: only an authentic Initial is refused
+- if not authentic then pure Nothing else withKeys server
++ if False && not authentic then pure Nothing else withKeys server
+
+why: it is opened with its packet number as sent
+- Q.openInPlace keys (decodePacketNumber Nothing truncated (8 * pnLen)) buf
++ Q.openInPlace keys (truncated * 0) buf
+
+why: only the datagram's first packet is opened
+- withCopy 0 (B.take (packetEnd p) bs) $ \buf len ->
++ withCopy 0 bs $ \buf len ->
+
+why: a refusal goes to the ID the client chose, from the one it sent to
+- header = longHeader Initial (packetScid p) (packetDcid p)
++ header = longHeader Initial (packetDcid p) (packetScid p)
+
+why: it is sealed with the server's Initial keys
+- else withKeys server $ \keys -> do
++ else withKeys client $ \keys -> do
+
+why: it has the error it was given
+- encodeFrame (ConnectionClose code (Just 0) B.empty)
++ encodeFrame (ConnectionClose (code * 0) (Just 0) B.empty)
+
+why: a refusal's keys are freed
+- bracket (initialKeys secret) Q.freePacketKeys
++ bracket (initialKeys secret) (const (pure ()))
+
+file: test/Harness.hs
+
+why: the endpoint is told of a connection's end, or keeps what it had of it
+- | ToEndpoint ev <- outs ]
++ | ToEndpoint ev <- outs, ev /= ConnClosed ]
+
+why: and of the IDs retired and wanted
+- Just (es, h) | e == TheServer -> do
++ Just (es, h) | e == TheServer, null outs -> do
+
+file: test/InterfaceTests.hs
+
+why: an input that nothing gives is reported
+- mapM feedsOf [retried, early, updated, s, lost]
++ mapM feedsOf [early, updated, s, lost]

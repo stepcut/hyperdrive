@@ -199,6 +199,10 @@ why: header protection needs 20 octets from the packet number on (RFC 9001 Secti
 - if (len == 0 || pn_offset > len || len - pn_offset < 20) return -1;
 + if (len == 0 || pn_offset > len || len - pn_offset < 19) return -1;
 
+why: the endpoint's keys are HMAC-SHA256's, of the whole message (RFC 4231)
+- return HMAC(EVP_sha256(), key, key_len, data, len, mac32, &out_len) && out_len == 32 ? 0 : -1;
++ return HMAC(EVP_sha256(), key, key_len, data, len - 1, mac32, &out_len) && out_len == 32 ? 0 : -1;
+
 why: a traffic secret is as long as the suite's hash
 - if (secret_len != (suite == SUITE_AES256 ? 48 : 32)) return NULL;
 + if (secret_len > 48) return NULL;

@@ -1,3 +1,4 @@
+{-# OPTIONS_GHC -Werror=incomplete-patterns #-}
 -- | A test application above a connection (docs/quic-design.md, part
 -- 3d): pure, fed a side's outputs, ticks and the test's commands, and
 -- answering with the inputs an application would give. The two-shell
@@ -161,7 +162,25 @@ output o a = case o of
   StreamWritable (StreamId sid) room -> (withStr sid (\s -> s { sWaiting = False, sRoom = room }) a, [])
   StreamAcknowledged (StreamId sid) n -> (withStr sid (logged (\l -> l { slAcknowledged = slAcknowledged l + n })) a, [])
   ProtocolMisuse m -> (a { aMisuses = m : aMisuses a }, [])
-  _ -> (a, [])
+  ProbeAcked _ -> (a, [])
+  PeerStreamLimit _ _ -> (a, [])
+  -- the connection's and its driver's, each named, so that a new output
+  -- is not passed over here
+  Transmit _ _ -> (a, [])
+  Deadline _ -> (a, [])
+  InitialKeys _ -> (a, [])
+  TlsProvide _ _ -> (a, [])
+  DeriveNextKeys _ -> (a, [])
+  KeysDiscard _ -> (a, [])
+  HandshakeConfirmed -> (a, [])
+  Replay _ -> (a, [])
+  ToEndpoint _ -> (a, [])
+  Dropped _ -> (a, [])
+  SealClose _ -> (a, [])
+  SendClose _ -> (a, [])
+  ClosingUntil _ -> (a, [])
+  DrainingUntil _ -> (a, [])
+  Closed _ -> (a, [])
 
 -- | A peer's bidirectional stream released once our sending part has
 -- ended, and the peer's has (or we no longer read it): only from

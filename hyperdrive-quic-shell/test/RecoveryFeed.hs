@@ -76,6 +76,7 @@ module RecoveryFeed
   , feedProblems
   , feedCounts
   , feedLost
+  , feedInputsSeen
   , sealedThenDiscarded
   , Counts(..)
   , diffView
@@ -86,6 +87,7 @@ import qualified Data.ByteString as B
 import Data.IORef
 import Data.List ((\\))
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Maybe (isJust)
 import Data.Word (Word8)
 import Hyperdrive.QUIC.Connection
@@ -102,6 +104,7 @@ import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters (Role(..), TransportParameters(..))
+import Constructors (constructorOf)
 import qualified RecoveryModel as M
 import RecoveryView
 
@@ -128,13 +131,15 @@ data F = F
   , fMtuProbes :: ![(Integer, Int)]  -- ^ the path MTU probes sent, number and size
   , fSent     :: !Bool               -- ^ a 'Transmit' since the harness last asked ('sealedThenDiscarded')
   , fSealedThenDiscarded :: !Bool    -- ^ and a 'KeysDiscard' after it
+  , fInputs   :: !(Set.Set String)   -- ^ the constructors of the inputs the core was given ('InterfaceTests')
   }
 
 -- | A model for a connection with this initial RTT.
 newFeed :: Duration -> IO Feed
 newFeed rtt = Feed <$> newIORef F
   { fModel = M.initialize (dur rtt) windowDatagram, fPrev = Nothing, fInitial = dur rtt, fOwed = [], fDone = False
-  , fProblems = [], fCounts = Counts 0 0 0 0, fLost = [], fMtuProbes = [], fSent = False, fSealedThenDiscarded = False }
+  , fProblems = [], fCounts = Counts 0 0 0 0, fLost = [], fMtuProbes = [], fSent = False, fSealedThenDiscarded = False
+  , fInputs = Set.empty }
 
 -- | The datagram size the core reckons its window in at first.
 windowDatagram :: Integer
@@ -159,6 +164,10 @@ feedCounts (Feed ref) = fCounts <$> readIORef ref
 feedLost :: Feed -> IO [(M.Space, Integer)]
 feedLost (Feed ref) = fLost <$> readIORef ref
 
+-- | The constructors of the inputs the core was given.
+feedInputsSeen :: Feed -> IO (Set.Set String)
+feedInputsSeen (Feed ref) = fInputs <$> readIORef ref
+
 feedObserver :: Feed -> Observer
 feedObserver (Feed ref) now i c outs = do
   f0 <- readIORef ref
@@ -168,7 +177,8 @@ feedObserver (Feed ref) now i c outs = do
         _ -> False
       after = if fSent f0 then outs else dropWhile (not . isTransmit) outs
       f = f0 { fSent = fSent f0 || any isTransmit outs
-             , fSealedThenDiscarded = fSealedThenDiscarded f0 || or [ True | KeysDiscard _ <- after ] }
+             , fSealedThenDiscarded = fSealedThenDiscarded f0 || or [ True | KeysDiscard _ <- after ]
+             , fInputs = Set.insert (constructorOf i) (fInputs f0) }
   writeIORef ref $! if fDone f then f else observe f (time now) i c outs
 
 -- | Whether, since the last ask, a step sent something and a step at

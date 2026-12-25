@@ -193,7 +193,7 @@ serverAlone = ioProperty $ do
 -- (Its PTO is from the core's own initial RTT: 'retriedWith' sets none.)
 retriedInitialLost :: Property
 retriedInitialLost = ioProperty $ do
-  (l, _, _) <- retriedWith defaultSetup (suClientDcid defaultSetup)
+  (l, _, (retryScid, token)) <- retriedWith defaultSetup Nothing
   lost <- held l TheServer
   _ <- fireTimer l TheClient
   probes <- queued l TheServer
@@ -204,7 +204,7 @@ retriedInitialLost = ioProperty $ do
   pure $ conjoin
     [ counterexample "the Initial lost" (length lost === 1)
     , counterexample "again at the PTO: the ClientHello and a PING, both to the Retry's ID with its token"
-        (map (hasCryptoAt InitialSpace) recs === [True, False] .&&. concatMap initials probes === map (const (B.replicate 8 0x44, "a token")) probes)
+        (map (hasCryptoAt InitialSpace) recs === [True, False] .&&. concatMap initials probes === map (const (retryScid, token)) probes)
     , counterexample "the first the server had of it" (take 1 [ d | (TheServer, d) <- got ] === take 1 probes)
     , counterexample "the lost one never delivered" (all ((`notElem` lost) . snd) got)
     , p ]

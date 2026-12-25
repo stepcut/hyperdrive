@@ -43,7 +43,7 @@ over :: Word64 -> (Faults, Faults) -> Setup
 over seed (down, up) = defaultSetup
   { suSeed = 2 * seed + 1000, suInitialRtt = milliseconds 40, suFaults = Just (seed, down, up)
   , suParams = (Just wide, Just wide) }
-  where wide = (csParameters defaultConnSettings) { tpInitialMaxStreamDataUni = fromIntegral (kib 256) }
+  where wide = (csParameters defaultConnSettings) { tpInitialMaxStreamDataUni = 262144 }
 
 sizeOf :: Run -> End -> IO Int
 sizeOf r e = pmSize . connPathMtu <$> connOf (runLink r) e
@@ -102,7 +102,7 @@ cut paced sign = ioProperty $ do
     put d end
     upTo (\_ -> look >> ((||) <$> ((>= next) <$> linkNow l) <*> quiescent l))
     now <- linkNow l
-    if now < next then advance l ((\(Duration d) -> d `div` 1000000 + 1) (since next now)) else pure ()
+    if now < next then advance l ((\(Duration ns) -> ns `div` 1000000 + 1) (since next now)) else pure ()
   upTo (\_ -> look >> quiescent l)
   flushWith (runFlush r) l
   before <- readIORef narrowed

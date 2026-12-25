@@ -781,6 +781,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD,exception]:    necessary.
 
   SECTION: [Sending Version Negotiation Packets](#section-6.1)
+    TEXT[test]:    If the version selected by the client is not acceptable to the
+    TEXT[test]:    server, the server responds with a Version Negotiation packet; see
+    TEXT[test]:    Section 17.2.1.  This includes a list of versions that the server
+    TEXT[test]:    will accept.
     TEXT[!MUST,implementation,test]: An endpoint MUST NOT send a Version Negotiation packet
     TEXT[!MUST,implementation,test]:    in response to receiving a Version Negotiation packet.
     TEXT[!MAY,implementation,test]:    A server MAY limit the number of Version Negotiation packets it
@@ -801,6 +805,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    Endpoints MAY add reserved versions to any field where unknown or
     TEXT[!MAY]:    unsupported versions are ignored to test that a peer correctly
     TEXT[!MAY]:    ignores the value.
+    TEXT[implementation]: For instance, an endpoint could include a
+    TEXT[implementation]:    reserved version in a Version Negotiation packet; see Section 17.2.1.
     TEXT[!MAY]:    Endpoints MAY send packets with a reserved version to test that a
     TEXT[!MAY]:    peer correctly discards the packet.
 
@@ -941,11 +947,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]:    Handshake packet.
 
   SECTION: [Token Construction](#section-8.1.1)
-    TEXT[!MUST]:    A token sent in a NEW_TOKEN frame or a Retry packet MUST be
-    TEXT[!MUST]:    constructed in a way that allows the server to identify how it was
-    TEXT[!MUST]:    provided to a client.
+    TEXT[!MUST,implementation]:    A token sent in a NEW_TOKEN frame or a Retry packet MUST be
+    TEXT[!MUST,implementation]:    constructed in a way that allows the server to identify how it was
+    TEXT[!MUST,implementation]:    provided to a client.
+    TEXT[test]: These tokens are carried in the same field but
+    TEXT[test]:    require different handling from servers.
 
   SECTION: [Address Validation Using Retry Packets](#section-8.1.2)
+    TEXT[test]:    Upon receiving the client's Initial packet, the server can request
+    TEXT[test]:    address validation by sending a Retry packet (Section 17.2.5)
+    TEXT[test]:    containing a token.
     TEXT[!MUST,exception]: This token MUST be repeated by the client in all
     TEXT[!MUST,exception]:    Initial packets it sends for that connection after it receives the
     TEXT[!MUST,exception]:    Retry packet.
@@ -1008,13 +1019,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
 
   SECTION: [Address Validation Token Integrity](#section-8.1.4)
     TEXT[!MUST]:    An address validation token MUST be difficult to guess.
-    TEXT[!MUST]: For this design to work,
-    TEXT[!MUST]:    the token MUST be covered by integrity protection against
-    TEXT[!MUST]:    modification or falsification by clients.
-    TEXT[!SHOULD]: Tokens
-    TEXT[!SHOULD]:    sent in Retry packets SHOULD include information that allows the
-    TEXT[!SHOULD]:    server to verify that the source IP address and port in client
-    TEXT[!SHOULD]:    packets remain constant.
+    TEXT[!MUST,implementation]: For this design to work,
+    TEXT[!MUST,implementation]:    the token MUST be covered by integrity protection against
+    TEXT[!MUST,implementation]:    modification or falsification by clients.
+    TEXT[!SHOULD,implementation]: Tokens
+    TEXT[!SHOULD,implementation]:    sent in Retry packets SHOULD include information that allows the
+    TEXT[!SHOULD,implementation]:    server to verify that the source IP address and port in client
+    TEXT[!SHOULD,implementation]:    packets remain constant.
     TEXT[!MUST,exception]:    Tokens sent in NEW_TOKEN frames MUST include information that allows
     TEXT[!MUST,exception]:    the server to verify that the client IP address has not changed from
     TEXT[!MUST,exception]:    when the token was issued.
@@ -1022,9 +1033,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]:    server MUST adhere to the anti-amplification limit; see Section 8.
     TEXT[!MUST]: To protect against such attacks, servers MUST ensure that
     TEXT[!MUST]:    replay of tokens is prevented or limited.
-    TEXT[!SHOULD]: Servers SHOULD ensure that
-    TEXT[!SHOULD]:    tokens sent in Retry packets are only accepted for a short time, as
-    TEXT[!SHOULD]:    they are returned immediately by clients.
+    TEXT[!SHOULD,implementation]: Servers SHOULD ensure that
+    TEXT[!SHOULD,implementation]:    tokens sent in Retry packets are only accepted for a short time, as
+    TEXT[!SHOULD,implementation]:    they are returned immediately by clients.
     TEXT[!SHOULD,exception]: Tokens that are provided
     TEXT[!SHOULD,exception]:    in NEW_TOKEN frames (Section 19.7) need to be valid for longer but
     TEXT[!SHOULD,exception]:    SHOULD NOT be accepted multiple times.
@@ -1381,6 +1392,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[implementation]:   A
     TEXT[!SHOULD,implementation]:       server SHOULD also send a CONNECTION_CLOSE frame in an Initial
     TEXT[!SHOULD,implementation]:       packet.
+    TEXT[test]:    Sending a CONNECTION_CLOSE of type 0x1d in an Initial or Handshake
+    TEXT[test]:    packet could expose application state or be used to alter application
+    TEXT[test]:    state.
     TEXT[!MUST,implementation,test]: A CONNECTION_CLOSE of type 0x1d MUST be replaced by a
     TEXT[!MUST,implementation,test]:    CONNECTION_CLOSE of type 0x1c when sending the frame in Initial or
     TEXT[!MUST,implementation,test]:    Handshake packets.
@@ -1400,9 +1414,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    that it cannot associate with an active connection.
     TEXT[!MUST]: An endpoint that wishes to communicate a fatal
     TEXT[!MUST]:    connection error MUST use a CONNECTION_CLOSE frame if it is able.
-    TEXT[!SHOULD]: The remainder of the first byte
-    TEXT[!SHOULD]:    and an arbitrary number of bytes following it are set to values that
-    TEXT[!SHOULD]:    SHOULD be indistinguishable from random.
+    TEXT[!SHOULD,implementation]: The remainder of the first byte
+    TEXT[!SHOULD,implementation]:    and an arbitrary number of bytes following it are set to values that
+    TEXT[!SHOULD,implementation]:    SHOULD be indistinguishable from random.
     TEXT[!SHOULD,implementation,test]: To achieve that end,
     TEXT[!SHOULD,implementation,test]:    the endpoint SHOULD ensure that all packets it sends are at least 22
     TEXT[!SHOULD,implementation,test]:    bytes longer than the minimum connection ID length that it requests
@@ -1420,8 +1434,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[implementation]: To give an example, with the set of AEAD functions defined
     TEXT[implementation]:    in [QUIC-TLS], short header packets that are smaller than 21 bytes
     TEXT[implementation]:    are never valid.
-    TEXT[!MUST]:    Endpoints MUST send Stateless Resets formatted as a packet with a
-    TEXT[!MUST]:    short header.
+    TEXT[!MUST,implementation]:    Endpoints MUST send Stateless Resets formatted as a packet with a
+    TEXT[!MUST,implementation]:    short header.
     TEXT[!MUST,implementation,test]: However, endpoints MUST treat any packet ending in a
     TEXT[!MUST,implementation,test]:    valid stateless reset token as a Stateless Reset, as other QUIC
     TEXT[!MUST,implementation,test]:    versions might allow the use of a long header.
@@ -1448,6 +1462,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
 
   SECTION: [Calculating a Stateless Reset Token](#section-10.3.2)
     TEXT[!MUST]:    The stateless reset token MUST be difficult to guess.
+    TEXT[implementation]:    A single static key can be used across all connections to the same
+    TEXT[implementation]:    endpoint by generating the proof using a pseudorandom function that
+    TEXT[implementation]:    takes a static key and the connection ID chosen by the endpoint (see
+    TEXT[implementation]:    Section 5.1) as input.
+    TEXT[implementation]: The
+    TEXT[implementation]:    output of this function is truncated to 16 bytes to produce the
+    TEXT[implementation]:    stateless reset token for that connection.
     TEXT[!MUST]: An endpoint that uses this design MUST
     TEXT[!MUST]:    either use the same connection ID length for all connections or
     TEXT[!MUST]:    encode the length of the connection ID such that it can be recovered
@@ -1959,8 +1980,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]:    MUST ignore these bits.
 
   SECTION: [Sending a Retry Packet](#section-17.2.5.1)
-    TEXT[!MUST]: This value MUST NOT be equal to the Destination
-    TEXT[!MUST]:    Connection ID field of the packet sent by the client.
+    TEXT[!MUST,implementation]: This value MUST NOT be equal to the Destination
+    TEXT[!MUST,implementation]:    Connection ID field of the packet sent by the client.
     TEXT[!MUST,implementation,test]: A client MUST
     TEXT[!MUST,implementation,test]:    discard a Retry packet that contains a Source Connection ID field
     TEXT[!MUST,implementation,test]:    that is identical to the Destination Connection ID field of its

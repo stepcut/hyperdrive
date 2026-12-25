@@ -7,13 +7,15 @@
 -- records made up for it.
 module StreamShellTests
   ( streamShellTests
-    -- * For LossCaseTests
+    -- * For the tests in other modules
   , Run(..)
   , allEnded
   , appOf
   , cmd
   , running
+  , clientBidi
   , serverUni
+  , settle
   ) where
 
 import Control.Monad (forM_, replicateM_)

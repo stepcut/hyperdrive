@@ -1,8 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 -- | A test-only UDP driver for one connection against aioquic
 -- (docs/quic-design.md, "Part 3.4"): one socket on 127.0.0.1, the shell,
--- the clock, and @scripts/aioquic-peer@ as the other end. No endpoint
--- (part 3, D2).
+-- the clock, and @scripts/aioquic-peer@ as the other end. Our server is
+-- behind an endpoint (step 5, part 5c); our client has none.
 --
 -- Every datagram each way is read back, as the in-memory harness does,
 -- and the same invariants are checked on what we send: packet numbers
@@ -118,7 +118,9 @@ import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Discard(..), Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Space (SpaceKind(..))
+import Hyperdrive.QUIC.Endpoint (ConnHandle, defaultEndpointSettings)
 import Hyperdrive.QUIC.Shell
+import Hyperdrive.QUIC.Shell.Endpoint
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
 import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
@@ -301,6 +303,7 @@ data Run = Run
   , rLocal     :: Address
   , rPeerAddr  :: IORef (Maybe SockAddr)
   , rShell     :: IORef (Maybe Shell)
+  , rEndpoint  :: IORef (Maybe (EndpointShell, ConnHandle)) -- ^ our server's
   , rInitial   :: IORef (Maybe (PacketKeys, PacketKeys))   -- ^ the client's and the server's
   , rDgrams    :: IORef [Dgram]                            -- ^ newest first
   , rOuts      :: IORef [Output]
@@ -448,7 +451,7 @@ newRun opts role name = do
   bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
   SockAddrInet port _ <- getSocketName sock
   dir <- logDirFor name
-  Run role sock (Address (IPv4 0x7f000001) (fromIntegral port)) <$> newIORef Nothing <*> newIORef Nothing
+  Run role sock (Address (IPv4 0x7f000001) (fromIntegral port)) <$> newIORef Nothing <*> newIORef Nothing <*> newIORef Nothing
     <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
     <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef Nothing <*> newIORef [] <*> pure dir
     <*> newIORef (roApp opts) <*> pure (roLimitMs opts) <*> pure rcvbuf <*> newIORef 0
@@ -486,21 +489,20 @@ runServerWith opts name sc0 startIt stop = do
   let Address _ port = rLocal r
   peer <- startIt (rLogDir r) (fromIntegral port)
   (\r' -> (r', peer)) <$> loop r (stop peer) (\now from d -> do
-    -- the first datagram makes the connection, as the endpoint would
-    p0 <- case parseDatagram 8 d of
-      (_, Parsed p) : _ -> pure p
-      _ -> fail "aioquic's first datagram does not parse"
-    ours <- randomBytes 8
-    token <- randomBytes 16
-    spin <- randomBit
+    -- the first datagram makes the connection; 'received' then gives the
+    -- endpoint the same one again, to be routed like any other
     path <- pathFor r from
-    writeIORef (rInitial r) . Just =<< initialKeys (packetDcid p0)
-    (sh, sent) <- newServer sc now NewConn
-      { ncPath = path, ncOurId = (ConnectionId ours, ResetToken token)
-      , ncOriginalDcid = ConnectionId (packetDcid p0), ncRetryScid = Nothing
-      , ncClientScid = ConnectionId (packetScid p0), ncValidated = False, ncSpin = spin, ncEntropy = B.empty }
-    writeIORef (rShell r) (Just sh)
-    entryPoint r now sent)
+    es <- newEndpointShell defaultEndpointSettings now
+    answers <- datagram es now path d
+    case answers of
+      [Begin h nc _] -> do
+        let ConnectionId original = ncOriginalDcid nc
+        writeIORef (rInitial r) . Just =<< initialKeys original
+        (sh, sent) <- newServer sc now nc
+        writeIORef (rShell r) (Just sh)
+        writeIORef (rEndpoint r) (Just (es, h))
+        entryPoint r now sent
+      _ -> fail ("aioquic's first datagram, at the endpoint: " ++ take 200 (show answers)))
 
 -- | Our client: starts aioquic's server, then connects to its port.
 runClient :: String -> ShellConfig -> (FilePath -> IO Peer) -> (Peer -> Run -> IO Bool) -> IO (Run, Peer)
@@ -616,11 +618,26 @@ drops r way now c pkts size = do
       ConnectionClose {} -> True
       _ -> False
 
+-- | A datagram that the endpoint, if there is one, gives to our
+-- connection. Once that has ended, it answers for itself.
+routed :: Run -> Time -> SockAddr -> ByteString -> IO () -> IO ()
+routed r now from d act = readIORef (rEndpoint r) >>= \e -> case e of
+  Nothing -> act
+  Just (es, ours) -> do
+    path <- pathFor r from
+    answers <- datagram es now path d
+    ended <- isJust <$> readIORef (rEnded r)
+    case answers of
+      [Deliver h p d'] | h == ours, p == path, d' == d -> act
+      [Reply _ reply] | ended -> () <$ NB.sendTo (rSock r) reply from
+      [Ignored _] | ended -> pure ()
+      _ -> problem r ("the endpoint, with a datagram from aioquic: " ++ take 200 (show answers))
+
 -- | A datagram from the peer: read back with the keys before 'receive'
 -- and, for what that could not read, after it. One the driver drops is
 -- recorded and goes no further.
 received :: Run -> Time -> SockAddr -> ByteString -> IO ()
-received r now from d = withShell r $ \sh -> do
+received r now from d = routed r now from d $ withShell r $ \sh -> do
   c0 <- shellConn sh
   before <- readBack r True In sh c0 d
   gone <- drops r In now c0 (fst before) (B.length d)
@@ -704,10 +721,16 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
   -- plan review, M1)
   ended <- isJust <$> readIORef (rEnded r)
   unless ended $ feedApp r (Outputs outs)
-  -- the IDs asked for, as the endpoint will give them (step 5, part 5a)
-  forM_ [ k | ToEndpoint (WantIds k) <- outs ] $ \k -> do
-    ids <- replicateM k ((,) <$> (ConnectionId <$> randomBytes 8) <*> (ResetToken <$> randomBytes 16))
-    inputNow r (LocalIds ids)
+  -- what is for the endpoint; a client's IDs, which none gives, at random
+  endpoint <- readIORef (rEndpoint r)
+  forM_ [ ev | ToEndpoint ev <- outs ] $ \ev -> case (endpoint, ev) of
+    (Just (es, ours), _) -> connectionEvent es now ours ev >>= mapM_ (\a -> case a of
+      Tell h i | h == ours -> inputNow r i
+      _ -> problem r ("the endpoint, told " ++ show ev ++ ": " ++ take 200 (show a)))
+    (Nothing, WantIds k) -> do
+      ids <- replicateM k ((,) <$> (ConnectionId <$> randomBytes 8) <*> (ResetToken <$> randomBytes 16))
+      inputNow r (LocalIds ids)
+    _ -> pure ()
 
 -- | Our close, read from what the core built: its write keys went in the
 -- entry that sealed it. Its packet numbers are new the first time, and
@@ -848,6 +871,7 @@ finish r peer = do
   _ <- getProcessExitCode (pProc peer)
   terminateProcess (pProc peer)
   close (rSock r)
+  mapM_ (closeEndpointShell . fst) =<< readIORef (rEndpoint r)
   sh <- readIORef (rShell r)
   case sh of
     Nothing -> pure 0

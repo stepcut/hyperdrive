@@ -19,6 +19,7 @@ module Hyperdrive.TLS.QUIC
   , protectHeader
   , initialSecrets
   , retryIntegrityTag
+  , hmacSha256
   , randomBytes
   , adoptPacketKeys
   , freePacketKeys
@@ -155,6 +156,16 @@ retryIntegrityTag :: ByteString -> IO ByteString
 retryIntegrityTag pseudo = withBuf 16 $ \t -> BU.unsafeUseAsCStringLen pseudo $ \(p, n) -> do
   _ <- Shim.quicRetryTag (castPtr p) (fromIntegral n) t
   B.packCStringLen (castPtr t, 16)
+
+-- | HMAC-SHA256 of the second argument under the first, all 32 octets:
+-- for the endpoint's stateless reset tokens and Retry keys
+-- (docs/quic-design.md, step 5).
+hmacSha256 :: ByteString -> ByteString -> IO ByteString
+hmacSha256 key message = withBuf 32 $ \t ->
+  BU.unsafeUseAsCStringLen key $ \(k, kn) -> BU.unsafeUseAsCStringLen message $ \(p, n) -> do
+    r <- Shim.quicHmacSha256 (castPtr k) (fromIntegral kn) (castPtr p) (fromIntegral n) t
+    when (r /= 0) (ioError (userError "HMAC-SHA256 failed"))
+    B.packCStringLen (castPtr t, 32)
 
 -- | Random octets from AWS-LC's generator.
 randomBytes :: Int -> IO ByteString

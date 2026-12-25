@@ -4562,7 +4562,7 @@ why: the other ports are not held to it
 
 why: Version Negotiation is never answered
 - VersionNegotiationReceived -> dropped StrayVersionNegotiation
-+ VersionNegotiationReceived -> reply now path (ReplyVersions B.empty B.empty) e
++ VersionNegotiationReceived -> reply now path (ReplyVersions 0 B.empty B.empty) e
 
 why: Version Negotiation is not larger than what it answers
 - | size < smallestInitial -> dropped ShortUnknownVersion

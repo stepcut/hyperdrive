@@ -1,4 +1,5 @@
 {-# LANGUAGE LambdaCase #-}
+{-# OPTIONS_GHC -Werror=incomplete-patterns #-}
 -- | The connection's shell (docs/quic-design.md, step 2 part 3.3): the
 -- pure connection core of @hyperdrive-quic@ driven with real
 -- cryptography from @hyperdrive-tls@ (AWS-LC). It removes and applies
@@ -584,7 +585,7 @@ sealPacket keys p cap op = do
   if hl + pl + 16 > cap then pure Nothing else do
     BU.unsafeUseAsCStringLen hdr $ \(s, n) -> copyBytes p (castPtr s) n
     BU.unsafeUseAsCStringLen payload $ \(s, n) -> copyBytes (p `plusPtr` hl) (castPtr s) n
-    sealed <- Q.sealInPlace keys (outNumber op) p hl pl (cap - hl)
+    sealed <- Q.sealInPlace keys (outNumber op) p hl pl cap
     case sealed of
       Nothing -> pure Nothing
       Just n -> do

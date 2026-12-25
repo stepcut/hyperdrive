@@ -1376,6 +1376,11 @@ it.
   client's address, which `EOpenToken` didn't carry.
 - All 6 scenarios and their 27 checks pass, and every input constructor
   is delivered.
+- **Replaced in part 5c (2026-12-24)** by the real shells, and the spike
+  removed: see "As built: part 5c". The table below keeps the design's
+  names; `EndpointShell.makeIds`, `openToken` and `buildReply` are now
+  inside `Hyperdrive.QUIC.Shell.Endpoint`, and `ESend` comes out as
+  `Reply`. HTTP/3's rows have no code yet and no check until step 7.
 
 All three steps (`step`, `endpointStep`, `h3Step`) take the time
 first.
@@ -12543,3 +12548,89 @@ keeps. Recorded:
   buffer is used again (what the outputs carry are slices); the reset
   key, the token-hash key and the Retry key are drawn apart; and a Retry's
   new ID is compared with the client's.
+
+### As built: part 5c (2026-12-24)
+
+`Hyperdrive.QUIC.Shell.Endpoint` in `hyperdrive-quic-shell`: concrete IO,
+owned by one thread. `datagram`, `truncatedDatagram`, `refuseNew` and
+`connectionEvent` each run the pure endpoint until it has no question
+left and give back `Answer`s: `Deliver`, `Begin`, `Tell`, `Reply`,
+`Ignored` or `Unauthentic`. Nothing in an answer is a slice of the
+datagram given, so the driver may use its buffer again at once.
+
+- **Three keys, drawn apart at the start:** for our reset
+  tokens, for the hashes of the clients', and for the Retry tokens. HMAC
+  is AWS-LC's, through one new function of the shim, `hd_quic_hmac_sha256`.
+- **Connection IDs** are `0xe7` and seven random octets (Q5). One in use
+  already is drawn again; after four draws the shell throws `ShellBug`,
+  with the endpoint as it was, since that means a broken source of
+  random octets and not bad luck.
+- **A Retry's token** is, in the clear, a mark of 4 octets, the low octet
+  of its period's number and 8 random octets; then, sealed with
+  AES-128-GCM, the time and the client's original ID. Bound to it and not
+  in it: both addresses, the client's source ID, the Retry's source ID
+  and the version. A period is 120 s and has a key of its own, derived
+  from the token key; the last two are kept. A token is good for 10 s.
+  Without the mark a token is as none; with it, one that is not good is
+  INVALID_TOKEN. Within its 10 s a copy of a token goes to the connection
+  it made; if that one has closed, the copy starts another (Section 8.1.4
+  asks that replay be limited, and this limits it).
+- **A Retry's ID is compared with the client's** and drawn again if they
+  are the same (Section 17.2.5.1).
+- **Version Negotiation** lists version 1 and a random reserved version.
+  `ReplyVersions` now carries the version asked for, so that the reserved
+  one is never that: a client must ignore a list that has the version it
+  chose (Section 6.2).
+- **A refusal** opens the client's first packet before it answers, so
+  random octets draw nothing. Its source ID is the one the client sent
+  to, as there is no connection to have another.
+- **`Fresh` has no entropy:** the connection's shell gives its core that
+  before the first step, as it did.
+
+**A defect found in the connection's shell.** `sealPacket` gave the C
+function the buffer's size less the header where it wants the whole size,
+so a packet that filled its buffer to within its header's length would
+have thrown `ShellBug`. No test or
+aioquic run met it, as it took a long header of more than 28 octets on the
+last packet of a full datagram of 1472. The refusal's buffer is of the
+exact size, and did. Fixed, with a test and a mutant.
+
+**The tests run through a real endpoint.** The harness and the aioquic
+driver begin their server with `datagram`, give it what arrives the same
+way, and give the endpoint the server's events; after a connection's end
+the endpoint must hold nothing. Links whose server ID the endpoint would
+not make (other lengths, in the handshake property) are still made by
+hand, about half of that property's cases. The six recorded traces of
+`scripts/harness-trace` are the same as before, but for the lengths that
+the server's ECDSA signature varies from run to run.
+
+**The flow tests of `spike/quic-flows` are replaced** by checks on the
+real code (they had stopped compiling at 5b):
+- An output nobody handles does not compile: both shells and the test
+  application name every constructor, under
+  `-Werror=incomplete-patterns`.
+- `InterfaceTests` runs five links and fails if any constructor of
+  `Input` was never given to a connection. The list of constructors is
+  from the type itself.
+- The endpoint's inputs are all made inside its shell, where a mutant or
+  a test of its own covers each.
+- HTTP/3's inputs and outputs, stubs in the spike, have no code to check.
+  Step 7 extends `InterfaceTests` to them.
+
+52 mutants in the shell and one in the shim, all caught.
+
+Fable reviewed the build (`~/src/quic-survey/fable-step5c-build-review.md`):
+nothing high, one medium, eight low. Fixed: no test saw that the Retry
+tokens' key is not the reset key, whose HMACs a stateless reset shows to
+anyone (a token is now also compared with one sealed by hand); the harness
+passed over what the endpoint drops, now a problem until the server's
+connection has ended; five mutants more. Recorded:
+
+- **That the clients' tokens are hashed under a key of their own** cannot
+  be seen from outside, so no test holds it.
+- **For step 6:** a `ShellBug` from the endpoint must end the process, as
+  the IDs a connection asked for once are otherwise never given. A
+  datagram is copied twice, by the endpoint's shell and then by the
+  connection's; the driver's buffers could spare the first. Were there
+  more than one endpoint to a process, they would have to share the three
+  keys, or a client's token could reach one that does not know it.

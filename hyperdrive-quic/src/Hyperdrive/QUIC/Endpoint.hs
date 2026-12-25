@@ -166,8 +166,9 @@ data EOutput
   deriving (Eq, Show)
 
 data StatelessReply
-  = ReplyVersions !ByteString !ByteString           -- ^ Version Negotiation: the client's destination and source
-                                                    --   IDs, up to 255 octets each
+  = ReplyVersions !Word32 !ByteString !ByteString   -- ^ Version Negotiation: the version the client asked for,
+                                                    --   which it must not list, and the client's destination
+                                                    --   and source IDs, up to 255 octets each
   | ReplyRetry !ConnectionId !ConnectionId          -- ^ the same of its Initial; the shell draws our new ID
   | ReplyReset !ConnectionId !Int                   -- ^ a stateless reset: the ID it answers, and its size
   | ReplyRefuse !ByteString !TransportError         -- ^ a CONNECTION_CLOSE for the Initial that starts this
@@ -484,7 +485,7 @@ answer now path bs e
       -- # An endpoint MUST NOT send a Version Negotiation packet
       -- # in response to receiving a Version Negotiation packet.
       VersionNegotiationReceived -> dropped StrayVersionNegotiation
-      OtherVersion _ dcid scid
+      OtherVersion version dcid scid
         -- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
         -- # Servers MUST drop smaller packets that specify unsupported versions.
         | size < smallestInitial -> dropped ShortUnknownVersion
@@ -493,7 +494,7 @@ answer now path bs e
         -- # and if the packet is large enough to initiate a new connection for
         -- # any supported version, the server SHOULD send a Version Negotiation
         -- # packet as described in Section 6.1.
-        | otherwise -> reply now path (ReplyVersions dcid scid) e
+        | otherwise -> reply now path (ReplyVersions version dcid scid) e
       Discarded _ -> dropped NotQuic
       Parsed p
         -- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2

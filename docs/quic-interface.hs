@@ -4,14 +4,14 @@ to a constructor (the table in the note, "The interface, checked").
 
 Types only. Where step 2 built a piece (the connection core's
 handshake and the connection's shell), its shape here is the built one,
-brought up to date in part 3.3d (2026-12-05); the rest (paths, streams,
-the endpoint, HTTP/3) is still the design. Check with:
+brought up to date in part 3.3d (2026-12-05); the rest (paths, HTTP/3) is still the design. Check with:
 
   nix develop -c ghc -fno-code -Wall docs/quic-interface.hs
 
 Type-checking shows the pieces fit; it can't show that every input has a
-producer and every output a consumer. The flow tests of the spike (the
-note's order of work, step 0) check that.
+producer and every output a consumer. For what is built, the shells'
+compilation and InterfaceTests in hyperdrive-quic-shell check that (part
+5c); before, the flow tests of a spike did.
 
 Shape (Q2, decided 2026-12-02):
 
@@ -24,8 +24,8 @@ Shape (Q2, decided 2026-12-02):
   and AWS-LC, and nothing else. It is concrete IO, not a record of
   operations with a null version for tests (decided 2026-12-04, part
   3.3): the core's tests run without crypto, and the shell's with
-  AWS-LC on both sides. The endpoint's shell will live in the same
-  package; its shape below is still the design's.
+  AWS-LC on both sides. The endpoint's shell is in the same package
+  and of the same kind (part 5c).
 * Randomness comes from `RAND_bytes`, through the shells.
 * Time is monotonic nanoseconds, stamped by the dispatcher when
   `recvmsg` returns, and passed to every step.
@@ -498,21 +498,40 @@ data EOutput
   | EPrepare Admitted                              -- an ID, the spin bit's draw and entropy
   | EMakeIds IdsWanted
 
--- | The endpoint's crypto shell (third review, part of CONCERN 1): the
--- reset key and the token key live in C, and the pure endpoint asks.
--- Still the design's record; step 5 decides whether it is concrete IO,
--- as the connection's shell became.
-data EndpointShell m = EndpointShell
-  { makeIds      :: Int -> m [(ConnectionId, ResetToken)]
-      -- RAND_bytes for the seven random octets, HMAC-SHA256(key, ID)
-      -- for each token (Q5, Q6)
-  , resetTokenFor :: ConnectionId -> m ResetToken                    -- for a stateless reset we send
-  , openToken    :: PathInfo -> ByteString -> m TokenCheck           -- AES-GCM, type octet first (Q7)
-  , buildReply   :: PathInfo -> StatelessReply -> m ByteString
-      -- VN as is; Retry with its token sealed and its integrity tag
-      -- (RFC 9001 §5.8); reset with its token; refusals and
-      -- INVALID_TOKEN closes sealed with Initial keys
-  }
+-- | The endpoint's shell (part 5c): concrete IO over AWS-LC, as the
+-- connection's. It holds the endpoint and its three keys (reset tokens,
+-- hashes of the clients' tokens, Retry tokens), answers every question
+-- before it returns, and builds the replies. An endpoint is owned by one
+-- thread.
+data EndpointShell
+
+-- | What an entry point gives back; nothing in it is a slice of the
+-- datagram given.
+data Answer
+  = Deliver ConnHandle PathInfo ByteString         -- a datagram for this connection
+  | Begin ConnHandle NewConn ByteString            -- start it, then give it this datagram
+  | Tell ConnHandle Input                          -- `LocalIds` or `PeerReset`
+  | Reply PathInfo ByteString                      -- to send
+  | Ignored DropCause
+  | Unauthentic                                    -- an Initial to be refused that does not open: no answer
+
+newEndpointShell :: EndpointSettings -> Time -> IO EndpointShell
+newEndpointShell = undefined
+
+closeEndpointShell :: EndpointShell -> IO ()
+closeEndpointShell = undefined
+
+datagram :: EndpointShell -> Time -> PathInfo -> ByteString -> IO [Answer]
+datagram = undefined
+
+truncatedDatagram :: EndpointShell -> Time -> PathInfo -> IO [Answer]
+truncatedDatagram = undefined
+
+refuseNew :: EndpointShell -> Time -> IO [Answer]
+refuseNew = undefined
+
+connectionEvent :: EndpointShell -> Time -> ConnHandle -> EndpointEvent -> IO [Answer]
+connectionEvent = undefined
 
 -- | What a connection's core tells the endpoint; the owner adds its
 -- handle and hashes the token (R5).
@@ -585,7 +604,7 @@ data AdmissionState = AdmissionState
   } deriving (Show)
 
 data StatelessReply
-  = ReplyVersions ByteString ByteString            -- the client's IDs, up to 255 octets
+  = ReplyVersions Word32 ByteString ByteString     -- the version asked for, and the client's IDs, up to 255 octets
   | ReplyRetry ConnectionId ConnectionId           -- original DCID, client SCID; the new SCID is the shell's
   | ReplyReset ConnectionId Int                    -- the trigger's DCID; size
   | ReplyRefuse ByteString ErrorCode          -- the datagram, authenticated first; CONNECTION_REFUSED or INVALID_TOKEN

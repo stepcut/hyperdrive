@@ -1,3 +1,4 @@
+{-# LANGUAGE OverloadedStrings #-}
 -- | QUIC packet protection (RFC 9001, Section 5) against Appendix A,
 -- read from a copy of the RFC, and properties.
 module PacketProtectionTests (packetProtectionTests, seal, open) where
@@ -34,6 +35,7 @@ packetProtectionTests rfc = testGroup "QUIC packet protection (RFC 9001 Section 
   , testProperty "secrets not as long as the suite's hash are refused" (once secretLengths)
   , testProperty "sealing without room for the tag is refused" (once sealRoom)
   , testProperty "the next generation: new key and IV, the same header key, opening only its own" prop_nextGeneration
+  , testProperty "HMAC-SHA256: RFC 4231's cases 1, 2, 3 and 6" (once hmacCases)
   ]
 
 ------------------------------------------------------------------------
@@ -174,6 +176,18 @@ a4 rfc = monadicIO $ do
       pseudo = B.cons (fromIntegral (B.length odcid)) odcid <> B.take (B.length retry - 16) retry
   tag <- run (retryIntegrityTag pseudo)
   assert (tag == B.drop (B.length retry - 16) retry)
+
+-- | RFC 4231 Sections 4.2 to 4.4 and 4.7 (a key longer than the hash's
+-- block).
+hmacCases :: Property
+hmacCases = conjoin
+  [ counterexample (show n) . ioProperty $ (=== hex mac) <$> hmacSha256 key message
+  | (n, key, message, mac) <-
+      [ (1 :: Int, B.replicate 20 0x0b, "Hi There", "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+      , (2, "Jefe", "what do ya want for nothing?", "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+      , (3, B.replicate 20 0xaa, B.replicate 50 0xdd, "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+      , (6, B.replicate 131 0xaa, "Test Using Larger Than Block-Size Key - Hash Key First"
+          , "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54") ] ]
 
 a5 :: String -> Property
 a5 rfc = monadicIO $ do

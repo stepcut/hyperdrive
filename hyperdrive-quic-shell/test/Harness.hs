@@ -31,7 +31,13 @@ module Harness
   , serverConfigFor
   , clientConfigFor
   , clientStartFor
+  , Server
   , serverFor
+  , serverByHand
+  , endpointFor
+  , begun
+  , routable
+  , seeded
   , observed
   , observedFrom
   , dropsOf
@@ -119,7 +125,9 @@ import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), decodePacketNumber, parseDatagram, shortHeader)
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
+import Hyperdrive.QUIC.Endpoint (AdmissionSettings(..), ConnHandle, EndpointCounts(..), EndpointSettings(..), defaultEndpointSettings)
 import Hyperdrive.QUIC.Shell
+import Hyperdrive.QUIC.Shell.Endpoint
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
 import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
@@ -153,7 +161,7 @@ data Setup = Setup
   , suSuites       :: Maybe ByteString     -- ^ the server's TLS 1.3 suites
   , suCap          :: Maybe Int            -- ^ the server's 'csFlightCap'
   , suClientAlpn   :: Maybe [ByteString]
-  , suServerId     :: ByteString
+  , suServerId     :: ByteString           -- ^ its first; through the endpoint only if 'routable'
   , suClientScid   :: ByteString
   , suClientDcid   :: ByteString
   , suIdle         :: (Word64, Word64)     -- ^ the server's and the client's max_idle_timeout, ms; 0 is none
@@ -174,7 +182,7 @@ defaultSetup :: Setup
 defaultSetup = Setup
   { suCert = "ec", suServerGroups = "X25519", suClientGroups = "X25519", suSuites = Nothing
   , suCap = Nothing, suClientAlpn = Nothing
-  , suServerId = B.replicate 8 0x11, suClientScid = B.replicate 8 0x33, suClientDcid = B.replicate 8 0x22
+  , suServerId = B.cons 0xe7 (B.replicate 7 0x11), suClientScid = B.replicate 8 0x33, suClientDcid = B.replicate 8 0x22
   , suIdle = (0, 0), suHandshake = Nothing, suLimit = Nothing, suSeed = 1, suParams = (Nothing, Nothing)
   , suInitialRtt = csInitialRtt testSettings, suMaxDatagram = csMaxDatagram testSettings, suFaults = Nothing }
 
@@ -243,13 +251,52 @@ idleOf params ms = testSettings { csParameters = (fromMaybe (csParameters testSe
 clientStartFor :: Setup -> ClientStart
 clientStartFor su = ClientStart clientPath (ConnectionId (suClientDcid su)) (ConnectionId (suClientScid su)) "localhost" False B.empty
 
--- | A server for a client's Initial, as the endpoint would make it (step
--- 3's): the original Destination Connection ID, and after a Retry the
--- Retry's Source Connection ID (the address then validated by its
--- token).
-serverFor :: ShellConfig -> Setup -> Time -> ByteString -> ByteString -> Maybe ByteString -> IO Shell
-serverFor sc su now dgram odcid retryScid = case parseDatagram 8 dgram of
-  (_, Parsed p) : _ -> fst <$> newServer sc now NewConn
+-- | The server's side of a link: its shell, and the endpoint before it
+-- with the connection's handle there, unless it was made by hand.
+data Server = Server !Shell !(Maybe (EndpointShell, ConnHandle))
+
+-- | Whether the endpoint could have made this ID: its IDs are 8 octets,
+-- the first fixed, and it routes no others.
+routable :: ByteString -> Bool
+routable cid = B.length cid == 8 && B.head cid == 0xe7
+
+-- | A server for a client's Initial: one the endpoint made (step 5, part
+-- 5c), or by hand for an ID the endpoint does not make.
+serverFor :: ShellConfig -> Setup -> Time -> ByteString -> IO Server
+serverFor sc su now dgram
+  | routable (suServerId su) = endpointFor su now [] >>= \es -> begun sc es now id dgram
+  | otherwise = serverByHand sc su now dgram (suClientDcid su) Nothing
+
+-- | The endpoint's shell for a setup. Its octets are from the setup's
+-- seed, but for its connection IDs: first the Retry's, if one is given,
+-- and then every Initial without a token draws a Retry; then
+-- 'suServerId'. No connection spins.
+endpointFor :: Setup -> Time -> [ByteString] -> IO EndpointShell
+endpointFor su now retryScid = do
+  octets <- seeded (suSeed su + 1000)
+  ids <- newIORef (map (B.drop 1) (retryScid ++ [suServerId su]))
+  let draw n = case n of
+        1 -> pure (B.singleton 0)
+        7 -> atomicModifyIORef' ids (\is -> (drop 1 is, take 1 is)) >>= \is -> case is of
+          i : _ -> pure i
+          [] -> octets n
+        _ -> octets n
+      st = defaultEndpointSettings
+  newEndpointShellFrom draw st { esAdmission = (esAdmission st) { alwaysRetry = not (null retryScid) } } now
+
+-- | The connection the endpoint begins for a client's datagram, changed
+-- as a test asks.
+begun :: ShellConfig -> EndpointShell -> Time -> (NewConn -> NewConn) -> ByteString -> IO Server
+begun sc es now change dgram = datagram es now path dgram >>= \as -> case as of
+  [Begin h nc _] -> (\(sh, _) -> Server sh (Just (es, h))) <$> newServer sc now (change nc)
+  _ -> fail ("the client's datagram, at the endpoint: " ++ show as)
+
+-- | A server for a client's Initial without an endpoint: the original
+-- Destination Connection ID, and after a Retry the Retry's Source
+-- Connection ID (the address then validated by its token).
+serverByHand :: ShellConfig -> Setup -> Time -> ByteString -> ByteString -> Maybe ByteString -> IO Server
+serverByHand sc su now dgram odcid retryScid = case parseDatagram 8 dgram of
+  (_, Parsed p) : _ -> (\(sh, _) -> Server sh Nothing) <$> newServer sc now NewConn
     { ncPath = path, ncOurId = (ConnectionId (suServerId su), ResetToken (B.replicate 16 0x55))
     , ncOriginalDcid = ConnectionId odcid, ncRetryScid = ConnectionId <$> retryScid
     , ncClientScid = ConnectionId (packetScid p), ncValidated = retryScid /= Nothing, ncSpin = False, ncEntropy = B.empty }
@@ -312,6 +359,7 @@ data Rec = Rec
 
 data Link = Link
   { lServer    :: Shell
+  , lEndpoint  :: Maybe (EndpointShell, ConnHandle)   -- ^ what is before the server (step 5, part 5c)
   , lClient    :: Shell
   , lNow       :: IORef Time
   , lQueue     :: IORef (M.Map (Time, Word64) (End, ByteString))
@@ -356,17 +404,17 @@ connOf l = shellConn . shellOf l
 -- | A link between a server and a client, with what the client sent
 -- first; the Initial keys from the given ID (the client's first
 -- Destination Connection ID, or a Retry's Source Connection ID).
-newLink :: Time -> ByteString -> Shell -> Shell -> Sent -> IO Link
+newLink :: Time -> ByteString -> Server -> Shell -> Sent -> IO Link
 newLink = newLinkOver Nothing
 
 -- | 'newLink', with 'suFaults': they meet the client's first datagrams
 -- too.
-newLinkOver :: Maybe (Word64, Faults, Faults) -> Time -> ByteString -> Shell -> Shell -> Sent -> IO Link
-newLinkOver faults now initialId server client firstSent = do
+newLinkOver :: Maybe (Word64, Faults, Faults) -> Time -> ByteString -> Server -> Shell -> Sent -> IO Link
+newLinkOver faults now initialId (Server server endpoint) client firstSent = do
   (cs, ss) <- initialSecrets initialId
   ck <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM cs
   sk <- maybe (fail "Initial keys") pure =<< newPacketKeys AES128GCM ss
-  l <- Link server client <$> newIORef now <*> newIORef M.empty <*> newIORef M.empty <*> newIORef []
+  l <- Link server endpoint client <$> newIORef now <*> newIORef M.empty <*> newIORef M.empty <*> newIORef []
          <*> newIORef [] <*> newIORef 0 <*> newIORef M.empty <*> newIORef [] <*> newIORef []
          <*> pure (ck, sk) <*> newIORef M.empty <*> newIORef M.empty <*> newIORef [] <*> newIORef [] <*> newIORef Set.empty
          <*> newIORef 0
@@ -396,7 +444,7 @@ start su = do
   r <- newClient cc t0 (clientStartFor su)
   case r of
     Right (client, sent@((_, d) : _, _)) -> do
-      server <- serverFor sc su t0 d (suClientDcid su) Nothing
+      server <- serverFor sc su t0 d
       l <- newLinkOver (suFaults su) t0 (suClientDcid su) server client sent
       watch l TheServer sf
       watch l TheClient cf
@@ -625,14 +673,42 @@ reorderQueue l f = modifyIORef' (lQueue l) (\q -> M.fromDistinctAscList (zip (M.
 deliver :: Link -> End -> ByteString -> IO ()
 deliver l e d = () <$ deliverOuts l e d
 
--- | 'deliver', with the side's outputs.
+-- | 'deliver', with the side's outputs: to the server through its
+-- endpoint, if it has one.
 deliverOuts :: Link -> End -> ByteString -> IO [Output]
 deliverOuts l e d = do
   now <- readIORef (lNow l)
   modifyIORef (lDelivered l) ((now, e, d) :)
+  case lEndpoint l of
+    Just (es, _) | e == TheServer -> datagram es now path d >>= answered l
+    _ -> receiveOuts l e d
+
+-- | What the server's endpoint answered, done, and the server's outputs.
+-- A second connection is a problem, as the link has one; and so is a
+-- datagram dropped before the connection's end, which the server's shell
+-- does not see.
+answered :: Link -> [Answer] -> IO [Output]
+answered l as = concat <$> mapM one as
+  where
+    ours h = Just h == (snd <$> lEndpoint l)
+    one a = case a of
+      Deliver h _ d | ours h -> receiveOuts l TheServer d
+      Tell h i | ours h -> inputOuts l TheServer i
+      Reply _ d -> do
+        now <- readIORef (lNow l)
+        [] <$ transmit l now TheServer d
+      Ignored _ -> do
+        ended <- connState <$> connOf l TheServer
+        [] <$ when (ended /= Ended) (problem l ("the server's endpoint: " ++ show a))
+      _ -> [] <$ problem l ("the server's endpoint: " ++ take 200 (show a))
+
+-- | A datagram given to a side's shell, and its outputs.
+receiveOuts :: Link -> End -> ByteString -> IO [Output]
+receiveOuts l e d = do
+  now <- readIORef (lNow l)
   sent <- receive (shellOf l e) now (if e == TheServer then path else clientPath) d
   record l e sent
-  (snd sent ++) <$> giveIds l e (snd sent)
+  (snd sent ++) <$> toEndpoint l e (snd sent)
 
 -- | What was queued for a side, delivered in order (what that sends is
 -- queued, not delivered).
@@ -661,7 +737,16 @@ inputOuts l e i = do
   now <- readIORef (lNow l)
   sent <- input (shellOf l e) now i
   record l e sent
-  (snd sent ++) <$> giveIds l e (snd sent)
+  (snd sent ++) <$> toEndpoint l e (snd sent)
+
+-- | What a side had for its endpoint, given to it, and what that gave
+-- back. The client has none: only its requests for IDs are answered.
+toEndpoint :: Link -> End -> [Output] -> IO [Output]
+toEndpoint l e outs = case lEndpoint l of
+  Just (es, h) | e == TheServer -> do
+    now <- readIORef (lNow l)
+    concat <$> sequence [ connectionEvent es now h ev >>= answered l | ToEndpoint ev <- outs ]
+  _ -> giveIds l e outs
 
 -- | The IDs a side asked for, given at once, as its endpoint would, and
 -- what that gave back (step 5, part 5a): 8 octets, each of its own.
@@ -999,6 +1084,12 @@ shutdown l = do
   live <- (,) <$> liveKeys (lServer l) <*> liveKeys (lClient l)
   tlsLeft <- (,) <$> tlsHeld (lServer l) <*> tlsHeld (lClient l)
   when (tlsLeft /= (False, False)) $ problem l ("TLS held after the end (server, client): " ++ show tlsLeft)
+  forM_ (lEndpoint l) $ \(es, _) -> do
+    -- its connection gone, the endpoint keeps nothing of it
+    counts <- shellCounts es
+    ended <- connState <$> connOf l TheServer
+    when (ended == Ended && counts /= EndpointCounts 0 0 0 0 0 0 0) $ problem l ("the endpoint, after the end: " ++ show counts)
+    closeEndpointShell es
   closeShell (lServer l)
   closeShell (lClient l)
   pure (wiped, live)
