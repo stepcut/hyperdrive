@@ -547,7 +547,8 @@ data EndpointSettings = EndpointSettings
   { esAdmission :: AdmissionSettings
   , esPortRule  :: Word16 -> PortVerdict           -- Q8
   , esReplies   :: BucketSettings                  -- Version Negotiation and Retry
-  , esRefusals  :: BucketSettings                  -- resets and refusals
+  , esResets    :: BucketSettings                  -- stateless resets
+  , esRefusals  :: BucketSettings                  -- CONNECTION_REFUSED and INVALID_TOKEN
   , esThrottled :: BucketSettings                  -- datagrams for no connection from throttled ports
   }
 data PortVerdict = PortAllow | PortThrottle | PortDrop

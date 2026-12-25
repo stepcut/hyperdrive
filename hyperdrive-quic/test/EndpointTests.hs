@@ -50,7 +50,7 @@ endpointTests = testGroup "Endpoint (step 5, part 5b)"
     , testProperty "shutdown refuses, and connections go on" (once shutdown)
     ]
   , testGroup "buckets"
-    [ testProperty "a flood of resets leaves Retry its own" (once apart)
+    [ testProperty "a flood that draws one kind of reply leaves the others theirs" (once apart)
     , testProperty "the default rates" (once defaultRates)
     , testProperty "after n tokens, the next comes when the rate gives it, not a nanosecond before" refill
     , testProperty "the greatest gap, a clock that goes back, and a rate of 0" (once bucketEdges)
@@ -199,7 +199,7 @@ data Model = Model
   { mNext   :: Int
   , mConns  :: [MConn]
   , mTokens :: [((Address, ByteString), Int)]
-  , mReplies, mRefusals, mThrottled :: (Rational, Rational)   -- ^ what is in it, and since when, in seconds
+  , mReplies, mResets, mRefusals, mThrottled :: (Rational, Rational)   -- ^ what is in it, and since when, in seconds
   , mShut   :: Bool }
 
 testSettings :: EndpointSettings
@@ -208,11 +208,12 @@ testSettings = defaultEndpointSettings
       { maxConnections = 7, retryAbove = 4, retryAbovePerPrefix = 2
       , validatedAbovePerPrefix = 2, dropAbove = 6, alwaysRetry = False }
   , esReplies = BucketSettings 4 5
+  , esResets = BucketSettings 3 3
   , esRefusals = BucketSettings 3 2
   , esThrottled = BucketSettings 2 1 }
 
 newModel :: Model
-newModel = Model 0 [] [] (4, 0) (3, 0) (2, 0) False
+newModel = Model 0 [] [] (4, 0) (3, 0) (3, 0) (2, 0) False
 
 seconds :: Time -> Rational
 seconds (Time t) = fromIntegral t / 1000000000
@@ -285,7 +286,9 @@ fate now addr shape sh m
           Just b -> (m1 { mRefusals = b }, (asked, [ESend path r]))
         resetFor size d
           | size < 22 = gone NoConnection
-          | otherwise = refused [] (ReplyReset (ConnectionId d) (if size <= 43 then size - 1 else 42))
+          | otherwise = case draw 3 3 now (mResets m1) of
+              Nothing -> gone BucketEmpty
+              Just b -> (m1 { mResets = b }, (asked, [ESend path (ReplyReset (ConnectionId d) (if size <= 43 then size - 1 else 42))]))
         inProgress = length [ () | c <- mConns m1, isJust (mHandshake c) ]
         ofPrefix v = length [ () | c <- mConns m1, mHandshake c == Just v, samePrefix (mAddr c) addr ]
         start qs d o =
@@ -820,29 +823,35 @@ apart :: Property
 apart = conjoin
   [ map length [ [ () | [ESend _ _] <- floods ], [ () | [EDropped BucketEmpty] <- floods ] ] === [100, 20]
   , outcome (Time 0) (from 50000) (OtherVersionTo "client-1" 1200) flooded === [ESend (from 50000) (ReplyVersions "client-1" clientScid)]
+  , counterexample "refusals after resets" $ map kindOf (snd (crowd False [1] (tell EShutdown flooded))) === ["refused"]
+  , counterexample "resets and Version Negotiation after refusals" $
+      [ () | s <- [ShortTo "nobody's" 100, OtherVersionTo "client-1" 1200], [ESend _ _] <- [outcome (Time 0) (from 50000) s refused] ] === [(), ()]
   , map length [ [ () | [ESend _ _] <- replies ], [ () | [EDropped BucketEmpty] <- replies ] ] === [1000, 10] ]
   where
     (flooded, floods) = mapAccumL (\w _ -> sendTo (Time 0) (from 50000) (ShortTo "nobody's" 100) w) connected [1 :: Int .. 120]
+    refused = fst (crowd False [1 .. 101] (tell EShutdown connected))
     (_, replies) = mapAccumL (\w _ -> sendTo (Time 0) (from 50000) (OtherVersionTo "client-1" 1200) w) connected [1 :: Int .. 1010]
 
 defaultRates :: Property
 defaultRates = conjoin
-  [ counterexample name (sentAfter shape port === (size, more))
+  [ counterexample name (sentAfter shape port (if name == "refusals" then tell EShutdown w0 else w0) === (size, more))
   | (name, shape, port, size, more) <-
       [ ("resets", ShortTo "nobody's" 100, 50000, 100, 1)
+      , ("refusals", hello "client-1", 50000, 100, 10)
       , ("replies", OtherVersionTo "client-1" 1200, 50000, 1000, 100)
       , ("throttled", OtherVersionTo "client-1" 1200, 5353, 10, 1) ] ]
   where
     -- how many are answered at once, and how many more a tenth of a second later:
     -- in a second the smallest bucket is full again at any rate
-    sentAfter shape port =
+    w0 = world defaultEndpointSettings
+    sentAfter shape port start =
       let burst now w = length . filter isSent <$> mapAccumL (\v _ -> sendTo now (from port) shape v) w [1 :: Int .. 1100]
-          (w1, n1) = burst (Time 0) (world defaultEndpointSettings)
+          (w1, n1) = burst (Time 0) start
       in (n1, snd (burst (Time 100000000) w1))
     isSent outs = case outs of { [ESend _ _] -> True; _ -> False }
 
 bucketWorld :: BucketSettings -> World
-bucketWorld b = world defaultEndpointSettings { esRefusals = b }
+bucketWorld b = world defaultEndpointSettings { esResets = b }
 
 drawn :: Time -> World -> (World, Bool)
 drawn now w = (== 1) . length . filter sent <$> sendTo now (from 50000) (ShortTo "nobody's" 100) w

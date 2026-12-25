@@ -66,8 +66,10 @@ data EndpointSettings = EndpointSettings
   { esAdmission :: !AdmissionSettings
   , esPortRule  :: !(Word16 -> PortVerdict)  -- ^ by the source port (Q8)
   , esReplies   :: !BucketSettings   -- ^ Version Negotiation and Retry: they answer 1200 octets with fewer
-  , esRefusals  :: !BucketSettings   -- ^ stateless resets and refusals, apart so that a flood that draws
-                                     --   resets cannot starve Retry
+  , esResets    :: !BucketSettings   -- ^ stateless resets, apart: 22 octets draw one, so a flood of them is
+                                     --   cheap, and must not starve the others
+  , esRefusals  :: !BucketSettings   -- ^ CONNECTION_REFUSED and INVALID_TOKEN: they answer 1200 octets too,
+                                     --   but cost the shell more than a Retry
   , esThrottled :: !BucketSettings   -- ^ datagrams for no connection from the throttled ports, together
   }
 
@@ -76,7 +78,8 @@ defaultEndpointSettings = EndpointSettings
   { esAdmission = defaultAdmissionSettings
   , esPortRule = defaultPortRule
   , esReplies = BucketSettings 1000 1000
-  , esRefusals = BucketSettings 100 10
+  , esResets = BucketSettings 100 10
+  , esRefusals = BucketSettings 100 100
   , esThrottled = BucketSettings 10 10 }
 
 -- | How many of each there may be. "Above" counts the connection being
@@ -343,6 +346,7 @@ data Endpoint = Endpoint
   , eHandshakes :: !Int
   , ePrefixes   :: !(M.Map Prefix InProgress)        -- ^ no prefix without any
   , eReplies    :: !Bucket
+  , eResets     :: !Bucket
   , eRefusals   :: !Bucket
   , eThrottled  :: !Bucket
   , eShutdown   :: !Bool }
@@ -369,6 +373,7 @@ newEndpoint s now = Endpoint
   , eHandshakes = 0
   , ePrefixes = M.empty
   , eReplies = fullBucket (esReplies s) now
+  , eResets = fullBucket (esResets s) now
   , eRefusals = fullBucket (esRefusals s) now
   , eThrottled = fullBucket (esThrottled s) now
   , eShutdown = False }
@@ -537,7 +542,7 @@ answer now path bs e
     short
       | not (testBit (BU.unsafeIndex bs 0) 6) = dropped NotQuic
       | size <= smallestReset = dropped NoConnection
-      | otherwise = refuse now path (ReplyReset (ConnectionId (shortDcid bs)) (min 42 (size - 1))) e
+      | otherwise = reset now path (ReplyReset (ConnectionId (shortDcid bs)) (min 42 (size - 1))) e
 
 -- | The least a stateless reset has: 5 octets that pass for a short
 -- header and its packet, then the token.
@@ -642,7 +647,13 @@ reply now path r e = case takeToken (esReplies (eSettings e)) now (eReplies e) o
   Nothing -> (e, [EDropped BucketEmpty])
   Just b -> (e { eReplies = b }, [ESend path r])
 
--- | Stateless resets and refusals, within theirs.
+-- | Stateless resets, within theirs.
+reset :: Time -> PathInfo -> StatelessReply -> Endpoint -> (Endpoint, [EOutput])
+reset now path r e = case takeToken (esResets (eSettings e)) now (eResets e) of
+  Nothing -> (e, [EDropped BucketEmpty])
+  Just b -> (e { eResets = b }, [ESend path r])
+
+-- | Refusals, within theirs.
 refuse :: Time -> PathInfo -> StatelessReply -> Endpoint -> (Endpoint, [EOutput])
 refuse now path r e = case takeToken (esRefusals (eSettings e)) now (eRefusals e) of
   Nothing -> (e, [EDropped BucketEmpty])

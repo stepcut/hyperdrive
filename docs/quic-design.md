@@ -542,7 +542,8 @@ and randomness given to it.**
     tokens (`PacketUndecryptable` carries them).
 - **The rate:** resets and refusals share one token bucket per
   endpoint: 100 at most, refilled at 10 a second (Q8). ngtcp2 uses 100
-  with 1 more a second; quinn allows 1 every 20 ms.
+  with 1 more a second; quinn allows 1 every 20 ms. (Since 2026-12-24
+  refusals have a bucket of their own; see "As built: part 5b".)
 - **Recommended.**
 
 **Q7. Address validation and Retry.**
@@ -600,7 +601,8 @@ and randomness given to it.**
   (second review CONCERN 7).
   - **Stateless resets and refusals at the cap:** 100 at most, refilled
     at 10 a second. A reset is triggered by any 22-octet datagram with an
-    unknown ID, the cheapest thing an attacker can send.
+    unknown ID, the cheapest thing an attacker can send. (Parted on
+    2026-12-24: refusals have their own, 100 at most, 100 a second.)
   - **Version Negotiation and Retry:** their own bucket, 1000 at most,
     refilled at 1000 a second. They answer only datagrams of at least
     1200 octets, with something smaller, so they can't amplify.
@@ -12488,9 +12490,9 @@ and the sketch did not say, or said otherwise:
 - **Throttled ports limit only datagrams for no connection,** one bucket
   for all of them (10, 10 a second): a client behind such a port keeps
   its connection.
-- **Two reply buckets:** Version Negotiation and Retry (1000, 1000 a
-  second), and resets and refusals (100, 10 a second). There is no tick;
-  a bucket is worked out from the step's time.
+- **Three reply buckets:** Version Negotiation and Retry (1000, 1000 a
+  second), resets (100, 10 a second) and refusals (100, 100 a second).
+  There is no tick; a bucket is worked out from the step's time.
 - **`Drop`, shutdown and the most connections are decided before a token
   is opened,** so a full server spends nothing on tokens.
 - **The limits count the connection being let in:** with the defaults the
@@ -12528,9 +12530,10 @@ keeps. Recorded:
   of the moment, so once they have relaxed it starts a second connection,
   which the client ignores and the handshake deadline ends. Routing the
   original ID as well would mend only one order of arrival.
-- **Resets and refusals share a bucket (Q8),** so ten spoofed 22-octet
-  datagrams a second keep every refusal from being sent; those clients
-  wait for their own timers. A third bucket would part them.
+- **Resets and refusals shared a bucket (Q8),** so ten spoofed 22-octet
+  datagrams a second kept every refusal from being sent. The user decided
+  to part them (2026-12-24): refusals have their own. Starving that one
+  takes 100 datagrams of 1200 octets a second.
 - **An IPv6 /64 is little to an attacker:** ten of them with tokens can
   hold the 1000 handshakes that `dropAbove` allows. The prefix length
   could become a setting, with step 6's configuration.

@@ -4729,8 +4729,8 @@ why: refusals have one
 + Just _ -> (e, [ESend path r])
 
 why: a flood of resets leaves Retry its own
-- Just b -> (e { eRefusals = b }, [ESend path r])
-+ Just b -> (e { eRefusals = b, eReplies = b }, [ESend path r])
+- Just b -> (e { eResets = b }, [ESend path r])
++ Just b -> (e { eResets = b, eReplies = b }, [ESend path r])
 
 why: a refusal is taken from the refusals' bucket
 - Reject -> refuse now (inPath inc) (ReplyRefuse (inDatagram inc) connectionRefused) e
@@ -4928,9 +4928,25 @@ why: a token out of use is not kept with its connection
 - { eConns = IM.insert c en { enTokens = S.delete (addr, t) (enTokens en) } (eConns e)
 + { eConns = eConns e
 
-why: the default rate of resets and refusals
-- , esRefusals = BucketSettings 100 10
-+ , esRefusals = BucketSettings 100 100
+why: the default rate of resets
+- , esResets = BucketSettings 100 10
++ , esResets = BucketSettings 100 100
+
+why: of refusals
+- , esRefusals = BucketSettings 100 100
++ , esRefusals = BucketSettings 100 10
+
+why: resets have a bucket
+- Just b -> (e { eResets = b }, [ESend path r])
++ Just _ -> (e, [ESend path r])
+
+why: which begins full
+- , eResets = fullBucket (esResets s) now
++ , eResets = Bucket 0 now
+
+why: and is not the refusals'
+- | otherwise = reset now path (ReplyReset (ConnectionId (shortDcid bs)) (min 42 (size - 1))) e
++ | otherwise = refuse now path (ReplyReset (ConnectionId (shortDcid bs)) (min 42 (size - 1))) e
 
 why: of Version Negotiation and Retry
 - , esReplies = BucketSettings 1000 1000
