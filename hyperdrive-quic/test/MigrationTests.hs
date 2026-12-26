@@ -49,6 +49,7 @@ migrationTests = testGroup "validation and migration (step 5, part 5d-iii)"
   , testGroup "moving"
     [ testProperty "a probing packet from a new address is answered there, 1200 octets, and moves nothing; forgotten after three PTOs, its ID retired" (once probed)
     , testProperty "any other with the largest number moves the connection at once, and both addresses are challenged" (once moves)
+    , testProperty "the challenge there overtaken by the other, and lost: no window halved; a packet of data lost with it halves one" (once challengeLost)
     , testProperty "one that is not the largest moves nothing" (once reordered)
     , testProperty "a new port and our same ID: the peer's ID and the window kept; a new IP: the ID kept, the window anew" (once rebound)
     , testProperty "without a spare ID nothing is sent there; the move is made when one comes, unless undone since" (once waitsForId)
@@ -508,6 +509,29 @@ moves =
        , events r4 === [PathValidated a]
        , counterexample "the old one forgotten" (events r5 === [PathAbandoned a] .&&. nub (retired r5) === [0])
        , counterexample "and its context" (R.contexts (connRecovery (rConn r5)) === [ContextId 1]) ]
+
+-- | Of a move's challenges the second, to the old address, and what is
+-- sent after it are acknowledged, and the first is not: it is lost by
+-- the packet threshold. It leaves flight, and the window grows by what
+-- was acknowledged and nothing more.
+challengeLost :: Property
+challengeLost =
+  let r1 = hearNew 10 b [Ping] server
+      first = head' [ sNumber s | s <- sent r1, sTo s == b ]
+      r2 = foldl' (\r t -> inputs t [data' 100] r) r1 [11 .. 14]
+      only = ackFrom (first + 1) 40 b r2
+      firstData = head' [ sNumber s | s <- sent (inputs 11 [data' 100] r1), Stream {} <- sFrames s ]
+      withData = ackFrom (firstData + 1) 40 b r2
+      state r = (windowOf r, CC.ccSsthresh (R.congestion (connRecovery (rConn r))))
+      lostIn r = [ sentNumber p | p <- S.lostPackets (S.spaceIn ApplicationSpace (connSpaces (rConn r))) ]
+  in conjoin
+       [ counterexample "the first is to the new address" ([ (sTo s, sNumber s) | s <- sent r1, PathChallenge _ <- sFrames s ] === [(b, first), (a, first + 1)])
+       , counterexample "the challenge lost" (lostIn only === [first] .&&. flying (contextNow only) only === 0)
+       , counterexample "no congestion event" (snd (state only) === Nothing .&&. fst (state only) >= 12000)
+       , counterexample "data lost with it" (property (all (`elem` lostIn withData) [first, firstData]) .&&. state withData === (6000, Just 6000)) ]
+  where head' xs = case xs of
+          x : _ -> x
+          [] -> error "not sent"
 
 flying :: ContextId -> Run -> Int
 flying k r = R.inFlight k (connSpaces (rConn r))

@@ -38,7 +38,8 @@ congestionTests = testGroup "congestion control (step 4, part 4c-i)"
     , testProperty "only packets sent after confirmation count; none before it" (once afterConfirmation)
     , testProperty "the application space only" (once appSpaceOnly)
     , testProperty "only ack-eliciting packets are its ends" (once elicitingEnds)
-    , testProperty "a path MTU probe is neither of its ends, and does not break the run (part 4e)" (once mtuProbeInRun)
+    , testProperty "a path MTU probe is neither of its ends, and does not break the run (part 4e)" (once (probeInRun (S.CarriedMtuProbe mds)))
+    , testProperty "nor is a challenge (step 5, part 5e)" (once (probeInRun S.CarriedChallenge))
     , testProperty "after it, the next sample is a first: min_rtt, smoothed_rtt and rttvar from it (s2n-quic's restart)" (once restartSample)
     ]
   , testGroup "the pacer (step 4, part 4c-ii)"
@@ -161,7 +162,7 @@ data Case = Case
   , cSends     :: [(Word64, Bool)]   -- ^ ns after t0, ack-eliciting
   , cLast      :: Word64             -- ^ ns after t0
   , cAlso      :: [Word64]           -- ^ acknowledged with the last
-  , cMtuProbes :: [Word64]           -- ^ the path MTU probes among them, by number
+  , cProbes    :: [(Word64, S.Carried)] -- ^ the probes among them, by number
   }
 
 t0 :: Word64
@@ -182,7 +183,7 @@ run c =
       life = Duration 3600000000000
       send (sps, r) (t, el) =
         let sp = S.spaceIn k sps
-            carried = [ S.CarriedMtuProbe mds | S.nextPacketNumber sp `elem` cMtuProbes c ]
+            carried = [ k | (n, k) <- cProbes c, n == S.nextPacketNumber sp ]
             sp' = S.packetSentCarrying S.firstContext (Time (t0 + t)) el Nothing mds carried sp
             sps' = S.withSpace k sp' sps
         in (sps', R.onPacketSent ctx (Time (t0 + t)) k el el sps' r)
@@ -261,9 +262,9 @@ elicitingEnds =
 
 -- | Packets 1 to 7 are lost at 300 to 1800 and 2400 ms, over the
 -- duration from the first to the last only.
-mtuProbeInRun :: Property
-mtuProbeInRun =
-  let with ns = established (fst (run table { cMtuProbes = ns }))
+probeInRun :: S.Carried -> Property
+probeInRun kind =
+  let with ns = established (fst (run table { cProbes = [ (n, kind) | n <- ns ] }))
   in conjoin
        [ counterexample "one between: established" (with [4])
        , counterexample "the first: not" (not (with [1]))

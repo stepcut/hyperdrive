@@ -56,6 +56,7 @@ module Hyperdrive.QUIC.Space
   , sentPackets
   , takeOldest
   , isMtuProbe
+  , isProbe
     -- * Skipped packet numbers
   , skipDue
   , skipNumber
@@ -380,6 +381,7 @@ data Carried
   | CarriedCrypto !Word64 !Word64                 -- ^ CRYPTO at the space's level, its offset and length (step 4, part 4b)
   | CarriedPing !Word64                           -- ^ the application's PING, its number ('Probe', part 4b-ii)
   | CarriedMtuProbe !Int                          -- ^ a path MTU probe, its datagram's size (4e): owed again never
+  | CarriedChallenge                              -- ^ a PATH_CHALLENGE alone, in a context (step 5, part 5e): owed again never
   | CarriedNewId !Word64                          -- ^ NEW_CONNECTION_ID, its sequence number (step 5, part 5a)
   | CarriedRetireId !Word64                       -- ^ RETIRE_CONNECTION_ID, its sequence number (step 5, part 5a)
   deriving (Eq, Show)
@@ -622,16 +624,22 @@ sentPackets :: Space -> [SentPacket]
 sentPackets = M.elems . spSent
 
 -- | Whether a packet's records may be taken: in flight, ack-eliciting,
--- carrying something, and not taken already; not a path MTU probe,
--- which has nothing to send again.
+-- carrying something, and not taken already; not a probe of the path
+-- ('isProbe'), which has nothing to send again.
 takeable :: SentPacket -> Bool
-takeable p = sentInFlight p && sentAckEliciting p && not (sentTaken p) && not (null (sentCarried p)) && not (isMtuProbe p)
+takeable p = sentInFlight p && sentAckEliciting p && not (sentTaken p) && not (null (sentCarried p)) && not (isProbe p)
 
 -- | Whether a packet is a path MTU probe.
 isMtuProbe :: SentPacket -> Bool
 isMtuProbe p = case sentCarried p of
   [CarriedMtuProbe _] -> True
   _ -> False
+
+-- | Whether a packet asks something of the path and carries nothing else:
+-- a path MTU probe, or a challenge alone. Its loss is no congestion event
+-- ('Hyperdrive.QUIC.Recovery.onLost').
+isProbe :: SentPacket -> Bool
+isProbe p = isMtuProbe p || sentCarried p == [CarriedChallenge]
 
 -- | The oldest packet in flight below a number whose records may be
 -- taken, marked taken: its records are owed again by the caller, for a

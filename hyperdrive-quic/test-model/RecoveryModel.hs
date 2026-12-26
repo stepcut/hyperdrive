@@ -43,6 +43,8 @@
 --   run of numbers. 'onMtuChanged' is ours: Appendix B leaves open how
 --   max_datagram_size changes. So is 'onPacketUnsent', a packet the
 --   socket refused after OnPacketSent: the pseudocode has no such event.
+--   A challenge alone in its packet (step 5, part 5e) is the same: in
+--   flight, and its loss no congestion event (RFC 9000 Section 9.4).
 --
 -- * Contexts are ours (step 5, part 5d-ii; RFC 9002 has one path): each
 --   packet names the one it was sent in, A.3's and B.3's variables are
@@ -101,7 +103,7 @@ data SentP = SentP
   , in_flight     :: Bool
   , sent_bytes    :: Integer
   , time_sent     :: Integer
-  , is_mtu_probe  :: Bool
+  , is_probe      :: Bool
   , sent_context  :: Int
   } deriving (Eq, Show)
 
@@ -221,16 +223,16 @@ kMinimumWindow mds = 2 * mds
 kPersistentCongestionThreshold :: Integer
 kPersistentCongestionThreshold = 3
 
--- | A.5; first, whether the packet is a path MTU probe.
+-- | A.5; first, whether the packet is a path MTU probe or a challenge alone.
 onPacketSent :: Bool -> Env -> Integer -> Integer -> Space -> Bool -> Bool -> Integer -> Model -> Model
-onPacketSent is_mtu_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0 =
-  onPacketSentIn (current m0) is_mtu_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0
+onPacketSent is_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0 =
+  onPacketSentIn (current m0) is_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0
 
 -- | A.5 for a packet of another path (step 5, part 5d-iii): in flight in
 -- its own context, or in none ('outside').
 onPacketSentIn :: Int -> Bool -> Env -> Integer -> Integer -> Space -> Bool -> Bool -> Integer -> Model -> Model
-onPacketSentIn context is_mtu_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0 =
-  let p = SentP packet_number' ack_eliciting' in_flight' sent_bytes' now is_mtu_probe' context
+onPacketSentIn context is_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0 =
+  let p = SentP packet_number' ack_eliciting' in_flight' sent_bytes' now is_probe' context
       m = m0 { sent_packets = M.adjust (M.insert packet_number' p) pn_space (sent_packets m0)
              , sent_limited = if limited_until m0 > 0 then S.insert packet_number' (sent_limited m0) else sent_limited m0 }
   in if in_flight'
@@ -341,7 +343,7 @@ onPacketsLost env now pn_space every_lost m0 =
   let lost_packets = filter ((== current m0) . sent_context) every_lost
       inFlight = [ p | p <- lost_packets, in_flight p ]
       m1 = m0 { bytes_in_flight = bytes_in_flight m0 - sum (map sent_bytes inFlight) }
-      m2 = case filter (not . is_mtu_probe) inFlight of
+      m2 = case filter (not . is_probe) inFlight of
         [] -> m1
         congested -> onCongestionEvent now (maximum (map time_sent congested)) m1
   in case (first_rtt_sample m2, handshakeConfirmed env) of
@@ -366,7 +368,7 @@ inPersistentCongestion env first conf lost_packets m = not (null lost_packets) &
     run = if departs m D6 then map fst (M.elems (lost_records m)) else lost_packets
     numbers = map packet_number run
     newest = maximum (map packet_number lost_packets)
-    candidates = [ p | p <- run, ack_eliciting p, not (is_mtu_probe p), time_sent p `after` first, time_sent p `after` conf ]
+    candidates = [ p | p <- run, ack_eliciting p, not (is_probe p), time_sent p `after` first, time_sent p `after` conf ]
     longEnough span' = if departs m D5 then span' >= duration else span' > duration
     after = if departs m D5 then (>=) else (>)
     duration = (smoothed_rtt m + max (4 * rttvar m) kGranularity + max_ack_delay env) * kPersistentCongestionThreshold

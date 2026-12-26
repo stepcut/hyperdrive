@@ -454,14 +454,21 @@ inFlight on sps = sum [ S.bytesInFlightIn on (S.spaceIn k sps) | k <- [InitialSp
 -- congestion event at the newest lost packet in flight; then, in the
 -- application space, persistent congestion, which collapses the window
 -- and restarts the RTT estimate. A path MTU probe's loss is no
--- congestion event (part 4e). Nor is that of a packet sent in a context
--- not in use.
+-- congestion event (part 4e), nor is that of a challenge alone (step 5,
+-- part 5e): a move sends two at once by two ways, and the later one's
+-- acknowledgement can come first. Nor is that of a packet sent in a
+-- context not in use.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-14.4
 -- # Loss of
 -- # a QUIC packet that is carried in a PMTU probe is therefore not a
 -- # reliable indication of congestion and SHOULD NOT trigger a congestion
 -- # control reaction; see Item 7 in Section 3 of [DPLPMTUD].
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.4
+-- # A sender can make exceptions for probe packets so that their loss
+-- # detection is independent and does not unduly cause the congestion
+-- # controller to reduce its sending rate.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-7.3.2
 -- # A sender that is already in a recovery period stays in it and does
@@ -471,7 +478,7 @@ onLost ctx now k everyLost r0 = overPath lose r0
  where
   lost = filter (sentHere r0) everyLost
   lose r =
-   let cc1 = case [ sentAt p | p <- lost, sentInFlight p, not (S.isMtuProbe p) ] of
+   let cc1 = case [ sentAt p | p <- lost, sentInFlight p, not (S.isProbe p) ] of
         [] -> rCongestion r
         ts -> CC.onCongestionEvent now (maximum ts) (rCongestion r)
    in if k == ApplicationSpace && persistent ctx lost r
@@ -485,7 +492,7 @@ onLost ctx now k everyLost r0 = overPath lose r0
 -- confirmation; the first and last of them sent more than the
 -- persistent congestion duration apart. A path MTU probe is neither the
 -- first nor the last, but does not break the run: it was not
--- acknowledged either (part 4e, quinn's rule).
+-- acknowledged either (part 4e, quinn's rule); and so a challenge alone.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9002#section-7.6.2
 -- # A sender establishes persistent congestion after the receipt of an
@@ -521,7 +528,7 @@ persistent ctx lost r = case (rFirst r, ctxConfirmed ctx) of
   _ -> False
   where
     Duration period = times persistentThreshold (pathPeriod (ctxMaxAckDelay ctx) r)
-    spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
+    spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isProbe p), sentAt p > first, sentAt p > conf ] of
       ts@(_ : _ : _) -> let Time a = minimum ts; Time b = maximum ts in toInteger b - toInteger a > toInteger period
       _ -> False
     runs [] = []

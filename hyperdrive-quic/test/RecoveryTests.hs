@@ -92,7 +92,7 @@ data Event
   | Arrive Int                          -- ^ a datagram of this size: three times as much allowance
   | Skip                                -- ^ the next 1-RTT packet number skipped (4a-ii)
   | RetryIn                             -- ^ a client's Retry: A.4 again, with its round trip (4a-ii)
-  | SendProbe Int                       -- ^ a path MTU probe of this size (4e)
+  | SendProbe Int                       -- ^ a path MTU probe of this size (4e); of 1200, a challenge alone (step 5, part 5e)
   | MtuTo Int                           -- ^ the path's datagram size changes (4e)
   | Unsent SpaceKind Word64             -- ^ a packet recorded as sent never left (4e-ii)
   | NewAddress Word64                   -- ^ packets go to another IP address, whose initial RTT is this (5d-ii)
@@ -169,7 +169,7 @@ apply w ev = case ev of
                 , wModel = M.onPacketSent False (env w1) (toInteger (wNow w1)) (toInteger pn) (toSpace k) el inFlight (toInteger size) (wModel w1) }
   SendProbe size ->
     let sp = S.spaceIn ApplicationSpace (wSpaces w)
-        w1 = w { wSpaces = S.withSpace ApplicationSpace (S.packetSentCarrying (R.contextInUse (wRec w)) (now' w) True Nothing size [CarriedMtuProbe size] sp) (wSpaces w) }
+        w1 = w { wSpaces = S.withSpace ApplicationSpace (S.packetSentCarrying (R.contextInUse (wRec w)) (now' w) True Nothing size [if size == 1200 then CarriedChallenge else CarriedMtuProbe size] sp) (wSpaces w) }
     in Right w1 { wRec = R.onPacketSent (ctx w1) (now' w1) ApplicationSpace True True (wSpaces w1) (wRec w1)
                 , wModel = M.onPacketSent True (env w1) (toInteger (wNow w1)) (toInteger (S.nextPacketNumber sp)) M.ApplicationData True True (toInteger size) (wModel w1) }
   Unsent k pn -> case S.unrecord (now' w) pn (S.spaceIn k (wSpaces w)) of
@@ -260,8 +260,8 @@ eventLabels w w' ev =
   ++ [ "a congestion event" | M.congestion_recovery_start_time (wModel w') /= M.congestion_recovery_start_time (wModel w)
                             , isJust (M.congestion_recovery_start_time (wModel w')) ]
   ++ [ "persistent congestion" | M.persistents (wModel w') > M.persistents (wModel w) ]
-  ++ [ "a lost path MTU probe" | not (null lostProbes) ]
-  ++ [ "a path MTU probe lost alone" | not (null lostProbes), length lostNow == length lostProbes ]
+  ++ [ "a lost path MTU probe or challenge" | not (null lostProbes) ]
+  ++ [ "a path MTU probe or challenge lost alone" | not (null lostProbes), length lostNow == length lostProbes ]
   ++ [ "a new datagram size raised the window" | MtuTo _ <- [ev], grew ]
   ++ [ "a packet in flight that never left" | Unsent {} <- [ev], M.bytes_in_flight (wModel w') < M.bytes_in_flight (wModel w) ]
   ++ [ "the timer changed by a packet that never left" | Unsent {} <- [ev], M.loss_detection_timer (wModel w') /= M.loss_detection_timer (wModel w) ]
@@ -297,7 +297,7 @@ eventLabels w w' ev =
     ackedNow s pn = case ev of
       AckOf k pns _ -> s == toSpace k && pn `elem` map toInteger pns
       _ -> False
-    lostProbes = filter M.is_mtu_probe lostNow
+    lostProbes = filter M.is_probe lostNow
     grew = M.congestion_window (wModel w') > M.congestion_window (wModel w)
     isFire = case ev of
       Fire -> True
@@ -340,7 +340,7 @@ genEvent w = frequency $
   ++ [ (1, pure HandshakeKeys) | not (wHsKeys w) ]
   ++ [ (2, Arrive <$> elements [50, 400, 1200]) ]
   ++ [ (1, pure Skip) | ApplicationSpace `elem` open ]
-  ++ [ (1, SendProbe <$> elements [1252, 1472]) | ApplicationSpace `elem` open ]
+  ++ [ (1, SendProbe <$> elements [1200, 1252, 1472]) | ApplicationSpace `elem` open ]
   ++ [ (1, MtuTo <$> elements [1200, 1252, 1472]) ]
   ++ [ (1, NewAddress <$> elements [1000000, 10000000, 333000000]) | wMoving w ]
   ++ [ (1, ReturnTo <$> elements others) | not (null others) ]
@@ -417,7 +417,7 @@ prop_model moving = checkCoverage $ forAllBlind ((\w -> w { wMoving = moving }) 
       [ (20, "lost on an ACK"), (10, "lost on the timer"), (20, "a PTO probe"), (5, "an anti-deadlock probe")
       , (5, "a server held by the limit"), (20, "a second RTT sample"), (5, "a Retry"), (5, "a loss across a skip")
       , (20, "the window grew in slow start"), (2, "the window grew in congestion avoidance"), (10, "a congestion event")
-      , (1, "persistent congestion"), (5, "a lost path MTU probe"), (2, "a path MTU probe lost alone")
+      , (1, "persistent congestion"), (5, "a lost path MTU probe or challenge"), (2, "a path MTU probe or challenge lost alone")
       , (1, "a new datagram size raised the window")
       , (10, "a packet in flight that never left"), (5, "the timer changed by a packet that never left"), (10, "an application-limited ACK") ]
     moves =

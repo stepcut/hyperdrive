@@ -2796,7 +2796,7 @@ pathPackets now = do
               context = if info == pInfo (cPath c) then Just (R.contextInUse (cRecovery c)) else Nothing
           when (lost || size <= room) $ do
             modify (\c' -> c' { cEntropy = rest })
-            went <- transmitted info $ alone now p context False [] size frames $ \_ q ->
+            went <- transmitted info $ alone now p context False [S.CarriedChallenge] size frames $ \_ q ->
               q { pValidation = PV.sent bytes (size >= minDatagram) <$!> pValidation q, pSent = if lost then pSent q else pSent q + size }
             when went (challenges info)
         _ -> pure ()

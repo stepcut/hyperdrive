@@ -12898,8 +12898,13 @@ nothing during a move. 5d-iii's own tests have all of these.
 
 Fable's review (`fable-step5e1-build-review.md`) found no fault in the
 server and led to stricter checks of what validates an address. One
-finding is about the core, and is open: the challenge to the address moved
-to is in flight like any packet, so when it is declared lost, even
-wrongly, as in the first runs above, the congestion window is halved.
-Section 9.4 of RFC 9000 lets a sender make an exception of such packets;
-quinn and ngtcp2 make none.
+finding was about the core: the challenge to the address moved to is in
+flight like any packet, so when it was declared lost, even wrongly, as in
+the first runs above, the congestion window was halved. Section 9.4 of
+RFC 9000 lets a sender make an exception of such packets, and ours now
+does, though quinn and ngtcp2 do not: the packet is still in flight, but
+its loss is no congestion event and no end of a persistent congestion
+period, as with a path MTU probe. There are three at most in a validation,
+and whatever else was lost with them counts as before. A PATH_RESPONSE on
+the path in use has a PING with it and is no probing packet; its loss
+counts.

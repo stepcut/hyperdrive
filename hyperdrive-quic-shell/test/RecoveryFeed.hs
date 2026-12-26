@@ -277,7 +277,7 @@ observe f0 now i post outs
           owed = if not (null moved) || lostNow && not (wasLost activePre) then [] else fOwed f0 ++ concatMap snd (sFired seen)
           f1 = f0 { fModel = m5, fPrev = Just post, fCounts = counts, fLost = [ (s, pn) | (s, pns) <- sLost seen', pn <- pns ] ++ fLost f0, fOwed = if null onActive then owed else []
                   , fContexts = Map.filterWithKey (\p _ -> isJust (viewOf p)) contexts2
-                  , fMtuProbes = [ (oNumber o, oSize o) | [o] <- packets, isProbe o ] ++ fMtuProbes f0 }
+                  , fMtuProbes = [ (oNumber o, oSize o) | [o] <- packets, isMtuProbe o ] ++ fMtuProbes f0 }
       in if connState post >= Closing then f1 { fDone = True }
          else check f1 (promises owed ++ unproven (map fst (sFired seen)) (sLost seen'))
   where
@@ -403,7 +403,7 @@ observe f0 now i post outs
       _ -> m
 
     -- whether any of these packets, tracked before the step, was above 1200
-    anyLarge s pns = or [ M.sent_bytes p > windowDatagram && not (M.is_mtu_probe p)
+    anyLarge s pns = or [ M.sent_bytes p > windowDatagram && not (M.is_probe p)
                         | pn <- pns, Just p <- [Map.lookup pn =<< Map.lookup s (M.sent_packets (fModel f0))] ]
 
     opened at op payload m seen = case decodeFrames (typeOf (opLevel op)) payload of
@@ -442,13 +442,22 @@ observe f0 now i post outs
                    , not (any isChallenge (concatMap oFrames ps)) -> k
             _ -> M.outside
           context = if to == activePost then M.current m else its
-          m' = foldl (\mm o -> M.onPacketSentIn context (isProbe o) env now (oNumber o) (toSpace (oLevel o)) (oEliciting o)
+          m' = foldl (\mm o -> M.onPacketSentIn context (isMtuProbe o || asksOnly o) env now (oNumber o) (toSpace (oLevel o)) (oEliciting o)
                                  (oInFlight o && context /= M.outside) (toInteger (oSize o)) mm) m ps
           firstHandshake = hasHandshake ps && not (any hasHandshake (take n packets))
       in (if lateInitial && firstHandshake then M.onPacketNumberSpaceDiscarded env now M.Initial m' else m', remaining')
 
     hasHandshake = any ((== HandshakeSpace) . oLevel)
-    isProbe o = oLevel o == ApplicationSpace && fmap (toInteger . fst) (pmOut (connPathMtu post)) == Just (oNumber o)
+    isMtuProbe o = oLevel o == ApplicationSpace && fmap (toInteger . fst) (pmOut (connPathMtu post)) == Just (oNumber o)
+
+    -- a challenge and nothing else but padding: read from the frames, not
+    -- from the core's record of it
+    asksOnly o = case filter (not . isPadding) (oFrames o) of
+      [fr] -> isChallenge fr
+      _ -> False
+    isPadding fr = case fr of
+      Padding _ -> True
+      _ -> False
 
     -- what the step promised, beside what A computes
     promises owed =
@@ -463,7 +472,7 @@ observe f0 now i post outs
          | connRole post == Client, any hasHandshake packets, InitialSpace `notElem` connDiscarded post ]
       ++ [ "sent " ++ show n ++ " octets on a path of " ++ show sizeAfter ++ ", and no probe"
          | ps <- packets, let n = sum (map oSize ps), toInteger n > sizeAfter
-         , not (case ps of { [o] -> isProbe o && fmap snd (pmOut (connPathMtu post)) == Just n; _ -> False }) ]
+         , not (case ps of { [o] -> isMtuProbe o && fmap snd (pmOut (connPathMtu post)) == Just n; _ -> False }) ]
       ++ [ "our " ++ show (oLevel o) ++ " packet " ++ show (oNumber o) ++ " does not decode" | o <- concat packets, not (oDecoded o) ]
     openedAt k = case i of
       PacketOpened _ op _ -> opLevel op == k

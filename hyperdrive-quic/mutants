@@ -3360,8 +3360,8 @@ why: the verdict on the window the ACK's losses left (B.5 after B.8; Fable's rev
 + limited = applicationLimited (ctxSendStop ctx) before (congestion r)
 
 why: the congestion event is at the newest lost packet in flight (B.8; C10)
-- let cc1 = case [ sentAt p | p <- lost, sentInFlight p, not (S.isMtuProbe p) ] of
-+ let cc1 = case [ sentAt p | p <- lost, not (S.isMtuProbe p) ] of
+- let cc1 = case [ sentAt p | p <- lost, sentInFlight p, not (S.isProbe p) ] of
++ let cc1 = case [ sentAt p | p <- lost, not (S.isProbe p) ] of
 
 why: the newest lost packet, not the oldest
 - ts -> CC.onCongestionEvent now (maximum ts) (rCongestion r)
@@ -3376,16 +3376,16 @@ why: persistent congestion restarts the RTT estimate (s2n-quic's; Section 5.2's 
 + then r { rCongestion = CC.onPersistentCongestion cc1 }
 
 why: its ends are ack-eliciting packets sent after the first sample and after confirmation
-- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
-+ spans first conf run = case [ sentAt p | p <- run, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
+- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isProbe p), sentAt p > first, sentAt p > conf ] of
++ spans first conf run = case [ sentAt p | p <- run, not (S.isProbe p), sentAt p > first, sentAt p > conf ] of
 
 why: only packets sent after the first RTT sample count (Section 7.6.2)
-- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
-+ spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > conf ] of
+- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isProbe p), sentAt p > first, sentAt p > conf ] of
++ spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isProbe p), sentAt p > conf ] of
 
 why: only packets sent after confirmation count (C3)
-- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first, sentAt p > conf ] of
-+ spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first ] of
+- spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isProbe p), sentAt p > first, sentAt p > conf ] of
++ spans first conf run = case [ sentAt p | p <- run, sentAckEliciting p, not (S.isProbe p), sentAt p > first ] of
 
 why: the span exceeds the duration (C4)
 - ts@(_ : _ : _) -> let Time a = minimum ts; Time b = maximum ts in toInteger b - toInteger a > toInteger period
@@ -3739,12 +3739,12 @@ why: the window grows and stops by the new size
 
 file: src/Hyperdrive/QUIC/Recovery.hs
 
-why: a path MTU probe's loss is no congestion event (RFC 9000 Section 14.4)
-- p <- lost, sentInFlight p, not (S.isMtuProbe p) ] of
+why: the loss of a path MTU probe or of a challenge is no congestion event (RFC 9000 Sections 14.4 and 9.4)
+- p <- lost, sentInFlight p, not (S.isProbe p) ] of
 + p <- lost, sentInFlight p ] of
 
-why: a path MTU probe is no end of a persistent congestion period (4e)
-- sentAckEliciting p, not (S.isMtuProbe p), sentAt p > first
+why: neither of them is an end of a persistent congestion period (4e, 5e)
+- sentAckEliciting p, not (S.isProbe p), sentAt p > first
 + sentAckEliciting p, sentAt p > first
 
 file: src/Hyperdrive/QUIC/Connection.hs
@@ -3822,12 +3822,16 @@ why: a path MTU probe is ack-eliciting and in flight in its space's records
 file: src/Hyperdrive/QUIC/Space.hs
 
 why: a PTO's probe takes nothing from a path MTU probe (4e)
-- && not (null (sentCarried p)) && not (isMtuProbe p)
+- && not (null (sentCarried p)) && not (isProbe p)
 + && not (null (sentCarried p))
 
 why: a path MTU probe is known by what it carries
 - [CarriedMtuProbe _] -> True
 + [CarriedMtuProbe _] -> False
+
+why: and so is a challenge (5e)
+- isProbe p = isMtuProbe p || sentCarried p == [CarriedChallenge]
++ isProbe p = isMtuProbe p
 
 # A path that shrinks, and refused datagrams (step 4, part 4e-ii)
 
@@ -5645,6 +5649,10 @@ why: it has the peer's ID of its path
 why: a packet of no context is not in flight
 - Nothing -> S.packetSentOutside now generation size sp
 + Nothing -> S.packetSentCarrying (R.contextInUse (cRecovery c)) now True generation size carried sp
+
+why: a challenge is recorded as one, so that its loss halves no window (5e)
+- alone now p context False [S.CarriedChallenge] size frames
++ alone now p context False [] size frames
 
 why: short, a packet is still long enough for its header protection
 - in max minShort (B.length (packetHeader c { cPath = path }
