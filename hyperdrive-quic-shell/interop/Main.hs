@@ -20,7 +20,7 @@ import qualified Data.ByteString.Char8 as BC
 import Data.Char (intToDigit)
 import Data.IORef
 import qualified Data.Map.Strict as M
-import Data.List (sort, (\\))
+import Data.List (nub, sort, (\\))
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM_, unless, when)
@@ -51,7 +51,7 @@ suites :: [String]
 suites = ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]
 
 main :: IO ()
-main = defaultMain $ testGroup "Interop with aioquic (step 2, parts 3.4 and 4c; step 3, part 3d-iii)"
+main = defaultMain $ testGroup "Interop with aioquic (docs/quic-design.md, parts 3.4, 4c, 6, 3d-iii, 4d-iv, 4e-iii and 5e-i)"
   [ testGroup "aioquic's client to our server"
       ([ testProperty s (once (ioProperty (toOurServer s))) | s <- suites ]
        ++ [ testProperty "a 5-certificate chain past 3 x 1200 (run 2)" (once (ioProperty chain)) ])
@@ -83,6 +83,13 @@ main = defaultMain $ testGroup "Interop with aioquic (step 2, parts 3.4 and 4c; 
       , testProperty "our client resets one stream and stops another: the codes all the same (run 22)" (once (ioProperty ourResetsDropped)) ]
   , testGroup "Path MTU probes (step 4, part 4e-iii)"
       [ testProperty "our client, 4 x 128 KiB, to aioquic's echo: 1472 found, and received (run 23)" (once (ioProperty ourStreamsProbed)) ]
+  , testGroup "Retry, connection IDs and addresses (step 5, part 5e-i)"
+      [ testProperty "our server's Retry, taken by aioquic's client; then the chain at once (run 24)" (once (ioProperty ourRetry))
+      , testProperty "aioquic's client changes the ID it sends to, three times (run 25)" (once (ioProperty theirIdChanges))
+      , testProperty "aioquic's client from another port, as behind a NAT: challenged, followed (run 26)" (once (ioProperty theirRebinding))
+      , testProperty "aioquic's client moves to another host, and back, each time to another ID (run 27)" (once (ioProperty theirMigration))
+      , testProperty "our client behind a NAT that forgets it: aioquic's challenge answered (run 28)" (once (ioProperty ourRebinding))
+      , testProperty "aioquic's server changes the ID it sends to, three times (run 29)" (once (ioProperty theirServerIdChanges)) ]
   ]
 
 hex :: B.ByteString -> String
@@ -662,7 +669,7 @@ theirWindows = ["--max-data", show (kib 64 :: Int), "--max-stream-data", show (k
 
 -- | The stream runs' time limit (Fable's plan review, M7).
 streamOpts :: App -> RunOpts
-streamOpts a = RunOpts { roApp = Just a, roLimitMs = 20000, roDrops = Nothing }
+streamOpts a = RunOpts { roApp = Just a, roLimitMs = 20000, roDrops = Nothing, roRetry = False }
 
 -- | Our connection and application when a stream run was done.
 data Snap = Snap Conn App
@@ -858,22 +865,26 @@ witnessesBite ds =
       theirTop = maximum (0 : numbers In)
       ourTop = maximum (0 : numbers Out)
       Time end = maybe (Time 0) dTime (listToMaybe (reverse ds))
-      made w t n = Dgram w (Time t) 0 B.empty [Pkt ApplicationSpace (Just n) (Just [Ping])] 0 [] False
+      made w t n = Dgram w (Time t) 0 B.empty [Pkt ApplicationSpace (Just n) (Just [Ping])] 0 [] False nowhere
       -- an ACK read as this many microseconds, and aioquic's account of
       -- it, 10 s after what it acknowledges went
       delayed v us = snd (theirAckDelays 3 (M.singleton 0 us)
-        [made Out 0 0, Dgram In (Time 10000000000) 0 B.empty [Pkt ApplicationSpace (Just 0) (Just [Ack 0 (v `div` 8) [(0, 0)] Nothing])] 0 [] False])
+        [made Out 0 0, Dgram In (Time 10000000000) 0 B.empty [Pkt ApplicationSpace (Just 0) (Just [Ack 0 (v `div` 8) [(0, 0)] Nothing])] 0 [] False nowhere])
   in conjoin
     [ counterexample "a gap in aioquic's numbers, counted" (theirMissing (ds ++ [made In end (theirTop + 2)]) === 1)
     , counterexample "a packet of ours unacknowledged, named"
         ((ourTop + 1) `elem` map fst (unacknowledged (ds ++ [made Out end (ourTop + 1)])))
     , counterexample "a MAX_STREAM_DATA of ours after a stream's fin reached us, named"
-        (not (null (raisesAfterFinal (ds ++ [ Dgram Out (Time end) 0 B.empty [Pkt ApplicationSpace (Just (ourTop + 1)) (Just [MaxStreamData sid 1])] 0 [] False
+        (not (null (raisesAfterFinal (ds ++ [ Dgram Out (Time end) 0 B.empty [Pkt ApplicationSpace (Just (ourTop + 1)) (Just [MaxStreamData sid 1])] 0 [] False nowhere
                                              | sid <- take 1 [ s' | d <- ds, dWay d == In, p <- dPkts d, Just fs <- [pkFrames p], Stream s' _ _ True <- fs ] ]))))
     , counterexample "ACK delays right, over, under and too long: named but the first"
         (map (length . uncurry delayed) [(1000000, 1000007), (1000000, 0), (0, 1000000), (20000000, 20000000)] === [0, 1, 1, 1])
     , counterexample "a packet of aioquic's we never acknowledged, named"
         ((theirTop + 1000) `elem` unacknowledgedTheirs (ackAllowance 0) (Time (end + 1000000000)) (made In 0 (theirTop + 1000) : ds)) ]
+
+-- | A made-up record's address.
+nowhere :: Address
+nowhere = Address (IPv4 0) 0
 
 -- | aioquic's client to our echo server.
 theirStreamsRun :: String -> [Word64] -> [String] -> IO (Run, Peer, IORef (Maybe Snap))
@@ -899,7 +910,11 @@ ourStreamsRunWith = ourStreamsRunOf (interopSettings streamWindows)
 
 -- | And our settings.
 ourStreamsRunOf :: ConnSettings -> Maybe Word64 -> String -> (Run -> IO ()) -> (Run -> IO ()) -> (App -> Bool) -> IO (Run, Peer, IORef (Maybe Snap))
-ourStreamsRunOf settings seed name start' drive appDone = do
+ourStreamsRunOf = ourStreamsRunMore []
+
+-- | And further options for aioquic.
+ourStreamsRunMore :: [String] -> ConnSettings -> Maybe Word64 -> String -> (Run -> IO ()) -> (Run -> IO ()) -> (App -> Bool) -> IO (Run, Peer, IORef (Maybe Snap))
+ourStreamsRunMore more settings seed name start' drive appDone = do
   cc <- clientConfigOf settings ["hq-interop"]
   snap <- newIORef Nothing
   started <- newIORef False
@@ -912,7 +927,7 @@ ourStreamsRunOf settings seed name start' drive appDone = do
         drive r
   (r, peer) <- runClientWith (streamOpts (newApp Client Echo 16384)) { roDrops = dropping appDone <$> seed } name cc
     (\dir -> startPeer dir (PeerServer "test/data/ec.pem" "test/data/ec.key" (Just "TLS_AES_128_GCM_SHA256") False
-                                       (["--echo", "--wait-close", "15"] ++ theirWindows)))
+                                       (["--echo", "--wait-close", "15"] ++ theirWindows ++ more)))
     (streamsDone Ours go appDone snap)
   pure (r, peer, snap)
 
@@ -966,7 +981,7 @@ ourStreams = do
   mc <- connNow r
   streamRun r peer streamWindows fourStreams snap $ \ds outs rep ->
     let theirs = framesOf In ds
-        madeUp = Dgram Out (Time 0) 0 B.empty [Pkt ApplicationSpace (Just 0) (Just [Stream 0 (kib (kib 1024)) "x" False])] 0 [] False
+        madeUp = Dgram Out (Time 0) 0 B.empty [Pkt ApplicationSpace (Just 0) (Just [Stream 0 (kib (kib 1024)) "x" False])] 0 [] False nowhere
     in conjoin
       [ counterexample "echoes wrong (stream, octets back)" (maybe [] (`wrongEchoes` sent) a === [])
       , ourBlocked ds
@@ -1161,7 +1176,7 @@ theirStreamsDropped = do
     let never = [ Stream 0 (kib 1024) "x" False, Stream 0 (kib 128 - 4) "12345678" False, Stream 5 0 B.empty True, MaxData maxBound, MaxStreamData 1 1, MaxStreams Bidirectional maxBound
                 , ResetStream 1 0 0, F.StopSending 1 0 ]
         before = [Stream 0 0 "x" False]
-        madeUp fs = Dgram Out (Time 0) 0 B.empty [Pkt ApplicationSpace (Just maxBound) (Just fs)] 0 [] True
+        madeUp fs = Dgram Out (Time 0) 0 B.empty [Pkt ApplicationSpace (Just maxBound) (Just fs)] 0 [] True nowhere
     in conjoin
       [ says rep "streams-ok" "4", says rep "streams-bad" "", says rep "terminated" "0x100,none,bye"
       , counterexample "what a made-up dropped packet carried, named" (map snd (notResent (madeUp never : ds)) === never)
@@ -1234,3 +1249,245 @@ ourStreamsProbed = do
       , counterexample "our probes, and the first large datagram" (map (B.length . dBytes) (filter isProbe large) === [1472] .&&. map isProbe (take 1 large) === [True])
       , counterexample ("full datagrams of data: " ++ show full) (full > 100)
       , says rep "largest-received" "1472" ]
+
+------------------------------------------------------------------------
+-- Run 24: our server's Retry
+
+-- | Run 2's chain, after a Retry of ours. aioquic checks the Retry's tag
+-- and that our retry_source_connection_id is the ID the Retry gave; its
+-- next Initial goes to that ID with the token. The token validates its
+-- address, so the whole flight goes at once: more than three times both
+-- its datagrams, where run 2 is held at 3600 octets.
+ourRetry :: IO Property
+ourRetry = do
+  sc <- serverConfig "interop-rsa5-4096" Nothing
+  (r, peer) <- runServerWith defaultRunOpts { roRetry = True } "server-retry" sc
+    (\dir port -> startPeer dir (PeerClient port "test/data/interop-rsa5-4096.root.pem" (Just "TLS_AES_128_GCM_SHA256") []))
+    (\_ r -> closed r)
+  ds <- runDgrams r
+  base <- ourServer r peer "TLS_AES_128_GCM_SHA256"
+  rep <- peerReport peer
+  let packets w ty = [ p | d <- ds, dWay d == w, (_, Parsed p) <- parseDatagram 8 (dBytes d), packetType p == ty ]
+      initials = [ (packetDcid p, packetToken p) | p <- packets In Initial ]
+      flight = sum [ B.length (dBytes d) | d <- takeWhile ((== Out) . dWay) (drop 3 ds) ]
+  pure $ conjoin
+    [ base
+    , counterexample "aioquic's Initial, our Retry, its next" (map dWay (take 3 ds) === [In, Out, In])
+    , counterexample "the first Initial without a token" (map snd (take 1 initials) === [B.empty])
+    , case packets Out Retry of
+        [p] -> counterexample "the next to the Retry's ID" (map fst (take 1 (drop 1 initials)) === [packetScid p])
+               .&&. counterexample "all after the first with its token" (nub (map snd (drop 1 initials)) === [packetToken p])
+               .&&. says rep "param.retry_source_connection_id" (hex (packetScid p))
+        ps -> counterexample ("our Retries: " ++ show (length ps)) False
+    , counterexample ("our flight, at once: " ++ show flight) (flight > 3 * 2 * 1200) ]
+
+------------------------------------------------------------------------
+-- Runs 25-27: aioquic's client changes its IDs and addresses
+
+-- | Run 13 with aioquic's client taking these steps on the way. All of
+-- 'streamRun' holds, so nothing is lost, and every stream is whole.
+steppedRun :: String -> [String] -> ([Dgram] -> [Output] -> M.Map String String -> Property) -> IO Property
+steppedRun name steps check = do
+  (r, peer, snap) <- theirStreamsRun name fourStreams (["--streams", "4", "--size", show (kib 128 :: Int)] ++ stepArgs steps)
+  streamRun r peer streamWindows fourStreams snap $ \ds outs rep -> conjoin
+    [ says rep "streams-ok" "4", says rep "streams-bad" "", says rep "terminated" "0x100,none,bye"
+    , stepsTaken steps rep
+    , check ds outs rep ]
+
+stepArgs :: [String] -> [String]
+stepArgs steps = concat [ ["--step", s] | s <- steps ]
+
+stepsTaken :: [String] -> M.Map String String -> Property
+stepsTaken steps rep = counterexample "aioquic's steps" (map actions (listed "steps" rep) === map actions steps)
+  where actions = drop 1 . dropWhile (/= ':')
+
+-- | A list in aioquic's report.
+listed :: String -> M.Map String String -> [String]
+listed k rep = filter (not . null) (splitOn ',' (M.findWithDefault "" k rep))
+
+-- | aioquic changes the ID it sends to at these many octets received.
+idSteps :: [String]
+idSteps = ["65536:cid", "196608:cid", "327680:cid"]
+
+-- | The IDs one side's 1-RTT datagrams went to, one for every stretch
+-- with the same.
+idsUsed :: Way -> [Dgram] -> [B.ByteString]
+idsUsed w ds = stretches [ i | d <- ds, dWay d == w, Just i <- [datagramId d] ]
+
+-- | Neighbours that are equal, once.
+stretches :: Eq a => [a] -> [a]
+stretches (a : as) = a : stretches (dropWhile (== a) as)
+stretches [] = []
+
+-- | aioquic went through this many of the IDs we gave it, in their
+-- order, and none again once left. It retired each it left, and got
+-- another from us for each.
+idsChanged :: Int -> [Dgram] -> Property
+idsChanged n ds =
+  let -- each once: a probe may send them again
+      given = nub [ (sq, i) | NewConnectionId sq _ i _ <- framesOf Out ds ]
+  in conjoin
+    [ counterexample "the IDs aioquic went on to" (drop 1 (idsUsed In ds) === map snd (take n given))
+    , counterexample "the IDs it retired" (nub [ s | RetireConnectionId s <- framesOf In ds ] === take n [0 ..])
+    , counterexample "the IDs we gave" (map fst given === take (3 + n) [1 ..]) ]
+
+-- | Another ID from the same address is no move: no address is
+-- challenged, and we keep to the one ID of aioquic's.
+stayed :: [Dgram] -> [Output] -> M.Map String String -> Property
+stayed ds outs rep = conjoin
+  [ counterexample "our packets to one ID" (length (idsUsed Out ds) === 1)
+  , says rep "cids-retired" "0"
+  , counterexample "no challenge of ours" ([ x | PathChallenge x <- framesOf Out ds ] === [])
+  , counterexample "no path but the first" (pathOutputs outs === []) ]
+
+-- | Run 25.
+theirIdChanges :: IO Property
+theirIdChanges = steppedRun "ids-server" idSteps $ \ds outs rep -> idsChanged 3 ds .&&. stayed ds outs rep
+
+pathOutputs :: [Output] -> [Output]
+pathOutputs = filter $ \o -> case o of
+  PathNew _ -> True
+  PathValidated _ -> True
+  PathActive _ -> True
+  PathAbandoned _ -> True
+  _ -> False
+
+-- | Our server follows aioquic from address to address. At each move it
+-- asks for both the address gone to and the one left, aioquic answers
+-- every challenge, and 1200 octets are shown to reach each. That nothing
+-- but this goes to an address left, that no address gets more than it
+-- may, and that no two share an ID that should not, 'runProblems' says
+-- of every run of our server's.
+--
+-- An address left is forgotten three PTOs after its last packet, so
+-- whether that is before the run's end is the run's timing.
+followed :: [Dgram] -> [Output] -> M.Map String String -> Property
+followed ds outs rep =
+  let route = stretches [ dPeer d | d <- ds, dWay d == In ]
+      challenges = [ (x, (dPeer d, B.length (dBytes d))) | d <- ds, dWay d == Out, p <- dPkts d, Just fs <- [pkFrames p], PathChallenge x <- fs ]
+      paths = pathOutputs outs
+      moves = [ pathRemote p | PathActive p <- paths ]
+      -- each move's outputs, to the next
+      ended ps = case dropWhile (not . isActive) ps of
+        _ : rest -> let (these, more) = break isActive rest in [ pathRemote p | PathValidated p <- these ] : ended more
+        [] -> []
+      isActive o = case o of
+        PathActive _ -> True
+        _ -> False
+  in counterexample (unlines (map show paths)) $ conjoin
+    [ counterexample "aioquic's addresses, by its own account" (map shown (nub route) === listed "addresses" rep)
+    , counterexample "where we followed it" (moves === drop 1 route)
+    , counterexample "validated at each move" (map (sort . nub) (ended paths) === [ sort [a, b] | (a, b) <- zip route (drop 1 route) ])
+    , counterexample "each address new, then forgotten if at all" (accounted (take 1 route) paths === [])
+    , counterexample "each challenge answered, once" (sort [ x | PathResponse x <- framesOf In ds ] === sort (map fst challenges))
+    , counterexample "1200 octets to each address" (sort (nub [ a | (_, (a, n)) <- challenges, n >= 1200 ]) === sort (nub route)) ]
+  where
+    -- the outputs that do not fit the addresses held when they came
+    accounted held ps = case ps of
+      [] -> []
+      o : rest -> case o of
+        PathNew p | pathRemote p `notElem` held -> accounted (held ++ [pathRemote p]) rest
+        PathAbandoned p | pathRemote p `elem` held -> accounted (held \\ [pathRemote p]) rest
+        PathActive p | pathRemote p `elem` held -> accounted held rest
+        PathValidated p | pathRemote p `elem` held -> accounted held rest
+        _ -> o : accounted held rest
+
+-- | As aioquic's report has it.
+shown :: Address -> String
+shown (Address ip port) = case ip of
+  IPv4 w -> concatMap (\k -> show ((w `Bits.shiftR` k) Bits..&. 255) ++ (if k == 0 then ":" else ".")) [24, 16, 8, 0] ++ show port
+  IPv6 _ _ -> show ip
+
+-- | Run 26: aioquic goes on from another port with the same ID, as when
+-- its NAT gives it one. The IDs stay as they are both ways, as Section
+-- 9.5 allows. And the checks of our server's addresses bite
+-- ('addressesBite').
+theirRebinding :: IO Property
+theirRebinding = steppedRun "rebinding-server" ["131072:127.0.0.1"] $ \ds outs rep -> conjoin
+  [ followed ds outs rep
+  , counterexample "one ID each way" ((length (idsUsed In ds), length (idsUsed Out ds)) === (1, 1))
+  , addressesBite ds ]
+
+-- | Run 27: aioquic moves to another IP address with another ID, and
+-- back to the first with a third.
+theirMigration :: IO Property
+theirMigration = steppedRun "migration-server" ["131072:cid+127.0.0.2", "327680:cid+back"] $ \ds outs rep -> conjoin
+  [ followed ds outs rep
+  , counterexample "there and back" (length [ () | PathActive _ <- outs ] === 2)
+  , idsChanged 2 ds ]
+
+-- | On made-up records: more than three times what an address sent;
+-- stream data to an address aioquic has left; and one ID at two
+-- addresses, with and without one of ours from both. Each is named, and
+-- what may be sent is not.
+addressesBite :: [Dgram] -> Property
+addressesBite ds =
+  let a = Address (IPv4 1) 1
+      b = Address (IPv4 2) 2
+      made w at bytes n fs = Dgram w (Time 0) 0 bytes [Pkt ApplicationSpace (Just n) (Just fs)] 0 [] False at
+      octets n = B.replicate n 0
+      to i = B.cons 0x40 (B.replicate 30 i)
+      -- an Initial with the token "made"
+      tokened = B.concat ["\xc0\0\0\0\1\8", octets 8, "\0\4made\x40\x14", octets 20]
+      moved = [made In a (to 1) 0 [Ping], made In b (to 1) 1 [Ping]]
+      ids i = [made In a (to 1) 0 [Ping], made Out a (to 9) 0 [Ping], made In b (to i) 1 [Ping], made Out b (to 9) 1 [Ping]]
+  in conjoin
+    [ counterexample "three times, and one octet more"
+        ([ length (addressProblems [made In a (octets 100) 0 [Ping], made Out a (octets n) 0 [Ping]]) | n <- [300, 301] ] === [0, 1])
+    , counterexample "an address validated by a Handshake packet that can be read only"
+        ([ length (addressProblems [(made In a (octets 100) 0 []) { dPkts = [Pkt HandshakeSpace (Just 0) fs] }, made Out a (octets 1200) 0 [Ping]]) | fs <- [Just [Ping], Nothing] ] === [0, 1])
+    , counterexample "and not by a token no Retry of ours gave"
+        (length (addressProblems [made In a tokened 0 [], made Out a (octets 1200) 0 [Ping]]) === 1)
+    , counterexample "an address validated by the answer to its own challenge only"
+        ([ length (addressProblems [ made In a (octets 100) 0 [Ping], made Out a (octets 100) 0 [PathChallenge "12345678"]
+                                   , made In b (octets 100) 1 [PathResponse x], made Out a (octets 1200) 1 [Ping] ]) | x <- ["12345678", "87654321"] ] === [0, 1])
+    , counterexample "a stream to the address left"
+        ([ length (misdirected (moved ++ [made Out at (to 9) 0 fs])) | (at, fs) <- [(b, [Stream 0 0 "x" False]), (a, [PathChallenge "12345678", Padding 9]), (a, [Stream 0 0 "x" False])] ] === [0, 0, 1])
+    , counterexample "an older packet from the address left moves nothing"
+        (length (misdirected (reverse moved ++ [made Out a (to 9) 0 [Ping]])) === 1)
+    , counterexample "an ID at two addresses" ([ length (sharedIds (ids i)) | i <- [1, 2] ] === [0, 1])
+    , counterexample "the run has 1-RTT IDs to judge" (not (null (idsUsed Out ds))) ]
+
+------------------------------------------------------------------------
+-- Runs 28 and 29: our client's address, and aioquic's server's IDs
+
+-- | Run 14 with something to do each turn, and steps for aioquic's
+-- server. The checks are asked for once the run is over.
+ourSteps :: String -> [String] -> (Run -> IO ()) -> IO ([Dgram] -> [Output] -> M.Map String String -> Property) -> IO Property
+ourSteps name steps drive checks = do
+  let sent = [ (sid, kib 128) | sid <- fourStreams ]
+  (r, peer, snap) <- ourStreamsRunMore (stepArgs steps) (interopSettings streamWindows) Nothing name
+    (\r -> forM_ sent $ \(sid, n) -> appCommand r (Put (StreamId sid) (payload sid n) True))
+    drive (echoedWhole sent)
+  a <- runApp r
+  check <- checks
+  streamRun r peer streamWindows fourStreams snap $ \ds outs rep -> conjoin
+    [ counterexample "echoes wrong (stream, octets back)" (maybe [] (`wrongEchoes` sent) a === [])
+    , says rep "terminated" "0x100,none,bye"
+    , stepsTaken steps rep
+    , check ds outs rep ]
+
+-- | Our client goes on from another port, once 32 KiB of a stream are
+-- back, and is not told. aioquic challenges the new address and we
+-- answer, with the same octets and in 1200, from the port we now have;
+-- by its account that validates it, and is the address it sends to.
+ourRebinding :: IO Property
+ourRebinding = do
+  ports <- newIORef []
+  ourSteps "rebinding-client" [] (\r -> do
+      before <- readIORef ports
+      ma <- runApp r
+      when (null before && maybe False ((> kib 32) . maybe 0 (B.length . slReceived) . streamLog (StreamId 0)) ma) $
+        rebind r >> runPorts r >>= writeIORef ports) $ do
+    ours <- readIORef ports
+    pure $ \ds outs rep ->
+      let asked = [ x | PathChallenge x <- framesOf In ds ]
+          answers = [ (x, B.length (dBytes d)) | d <- ds, dWay d == Out, p <- dPkts d, Just fs <- [pkFrames p], PathResponse x <- fs ]
+      in conjoin
+        [ counterexample "aioquic's challenge, and our answer" (length asked === 1 .&&. answers === [ (x, 1200) | x <- asked ])
+        , counterexample "our two addresses, by aioquic's account" (length ours === 2 .&&. listed "paths" rep === [ "127.0.0.1:" ++ show p ++ ":True" | p <- ours ])
+        , counterexample "our core has one path" (pathOutputs outs === []) ]
+
+-- | Run 29: run 25 the other way about.
+theirServerIdChanges :: IO Property
+theirServerIdChanges = ourSteps "ids-client" idSteps (\_ -> pure ()) $ pure $ \ds outs rep -> idsChanged 3 ds .&&. stayed ds outs rep

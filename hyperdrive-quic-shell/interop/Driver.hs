@@ -2,13 +2,15 @@
 -- | A test-only UDP driver for one connection against aioquic
 -- (docs/quic-design.md, "Part 3.4"): one socket on 127.0.0.1, the shell,
 -- the clock, and @scripts/aioquic-peer@ as the other end. Our server is
--- behind an endpoint (step 5, part 5c); our client has none.
+-- behind an endpoint (step 5, part 5c); our client has none, and may be
+-- given another port, as a NAT would ('rebind', part 5e-i).
 --
 -- Every datagram each way is read back, as the in-memory harness does,
 -- and the same invariants are checked on what we send: packet numbers
 -- rising per level, every packet read, Initial datagrams padded, at
--- most three times what was received before validation, nothing at a
--- level after its keys are gone. What aioquic sends is read with our
+-- most three times what was received from each address before its
+-- validation ('addressProblems'), nothing at a level after its keys are
+-- gone. What aioquic sends is read with our
 -- own read keys: before 'receive', since the datagram with its Finished
 -- takes both the Initial and the Handshake keys out of the table, and
 -- after, for a 1-RTT packet whose key that same datagram installs
@@ -61,6 +63,8 @@ module Driver
   , runEnded
   , shutdownNow
   , inputNow
+  , rebind
+  , runPorts
   , finish
     -- * What a run's records show
   , unacknowledged
@@ -79,6 +83,10 @@ module Driver
   , theirAckDelays
   , theirProbes
   , wireProblems
+  , addressProblems
+  , misdirected
+  , sharedIds
+  , datagramId
   , raisesAfterFinal
     -- * Settings
   , q13
@@ -97,7 +105,7 @@ module Driver
 import Control.Concurrent (forkIO, threadDelay, threadWaitRead)
 import App (App, Command, Event(..), step)
 import Control.Monad (forM, forM_, replicateM, unless, when)
-import Data.Bits (shiftL, (.|.))
+import Data.Bits (shiftL, shiftR, testBit, (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.IORef
@@ -110,7 +118,7 @@ import GHC.Clock (getMonotonicTimeNSec)
 import LinkFaults (Fate(..), Faults(..), LinkWay, Loss(..), cross, newLinkWay, noFaults)
 import Harness (End(..), Pkt(..), levelOfHeader, load, openCopy, streamLimitProblems)
 import RecoveryFeed (Counts(..), Feed, feedCounts, feedLost, feedObserver, feedProblems, newFeed)
-import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connReceived, connSpace, connState, connValidated)
+import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connSpace, connState)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
 import qualified Hyperdrive.QUIC.Frame as F
@@ -118,7 +126,7 @@ import qualified Hyperdrive.QUIC.Keys as K
 import Hyperdrive.QUIC.Packet (Discard(..), Packet(..), PacketType(..), Parsed(..), parseDatagram)
 import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Space (SpaceKind(..))
-import Hyperdrive.QUIC.Endpoint (ConnHandle, defaultEndpointSettings)
+import Hyperdrive.QUIC.Endpoint (AdmissionSettings(..), ConnHandle, EndpointSettings(..), defaultEndpointSettings)
 import Hyperdrive.QUIC.Shell
 import Hyperdrive.QUIC.Shell.Endpoint
 import Hyperdrive.QUIC.Time
@@ -126,13 +134,15 @@ import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
 import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
 import qualified Hyperdrive.TLS as T
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), freePacketKeys, initialSecrets, newPacketKeys, nextPacketKeys, packetKeysSecret)
+import Foreign.C.Types (CInt(..), CSize(..))
+import Foreign.Ptr (Ptr, nullPtr)
 import Network.Socket hiding (Stream)
 import qualified Network.Socket.ByteString as NB
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.Environment (lookupEnv)
 import System.Info (os)
 import System.IO
-import System.Posix.Types (Fd(..))
+import System.Posix.Types (CSsize(..), Fd(..))
 import System.Process
 import System.Timeout (timeout)
 
@@ -282,7 +292,7 @@ data Way = Out | In
 -- received) the 1-RTT packet numbers the core had received once
 -- 'receive' returned; and whether the driver dropped it (part 4d-iv):
 -- one of ours sealed and never sent, one of aioquic's never given to
--- our shell.
+-- our shell; and aioquic's address, from or to.
 data Dgram = Dgram
   { dWay     :: !Way
   , dTime    :: !Time
@@ -292,6 +302,7 @@ data Dgram = Dgram
   , dPadding :: !Int
   , dOneRtt  :: ![(Word64, Word64)]
   , dDropped :: !Bool
+  , dPeer    :: !Address
   } deriving (Show)
 
 data Role' = OurServer | OurClient
@@ -299,9 +310,8 @@ data Role' = OurServer | OurClient
 
 data Run = Run
   { rRole      :: Role'
-  , rSock      :: Socket
+  , rSocks     :: IORef [Socket]                           -- ^ ours now, then those a 'rebind' left
   , rLocal     :: Address
-  , rPeerAddr  :: IORef (Maybe SockAddr)
   , rShell     :: IORef (Maybe Shell)
   , rEndpoint  :: IORef (Maybe (EndpointShell, ConnHandle)) -- ^ our server's
   , rInitial   :: IORef (Maybe (PacketKeys, PacketKeys))   -- ^ the client's and the server's
@@ -332,6 +342,7 @@ data RunOpts = RunOpts
   { roApp     :: Maybe App
   , roLimitMs :: Word64
   , roDrops   :: Maybe Drops
+  , roRetry   :: Bool          -- ^ our server's endpoint answers the first Initial with a Retry (part 5e-i)
   }
 
 -- | Datagrams dropped each way (step 4, part 4d-iv): a fraction, in
@@ -348,7 +359,7 @@ data Drops = Drops
   }
 
 defaultRunOpts :: RunOpts
-defaultRunOpts = RunOpts Nothing 10000 Nothing
+defaultRunOpts = RunOpts Nothing 10000 Nothing False
 
 runIsServer :: Run -> Bool
 runIsServer r = rRole r == OurServer
@@ -442,6 +453,18 @@ logDirFor name = do
 -- don't-fragment bit, which path MTU probes need (step 4, part 4e-iii).
 newRun :: RunOpts -> Role' -> String -> IO Run
 newRun opts role name = do
+  (sock, port, rcvbuf) <- newSocket
+  dir <- logDirFor name
+  Run role <$> newIORef [sock] <*> pure (Address (IPv4 0x7f000001) (fromIntegral port)) <*> newIORef Nothing <*> newIORef Nothing
+    <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
+    <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef Nothing <*> newIORef [] <*> pure dir
+    <*> newIORef (roApp opts) <*> pure (roLimitMs opts) <*> pure rcvbuf <*> newIORef 0
+    <*> pure (roDrops opts) <*> newIORef (let s = maybe 0 drSeed (roDrops opts) in (newLinkWay noFaults (2 * s), newLinkWay noFaults (2 * s + 1)))
+    <*> newFeed (csInitialRtt (interopSettings q13))
+
+-- | A socket on 127.0.0.1, its port, and its receive buffer as granted.
+newSocket :: IO (Socket, PortNumber, Int)
+newSocket = do
   sock <- socket AF_INET Datagram defaultProtocol
   setSocketOption sock RecvBuffer (4 * 1024 * 1024)
   rcvbuf <- getSocketOption sock RecvBuffer
@@ -450,13 +473,27 @@ newRun opts role name = do
   when (os == "linux") $ setSocketOption sock (SockOpt 0 10) 3
   bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
   SockAddrInet port _ <- getSocketName sock
-  dir <- logDirFor name
-  Run role sock (Address (IPv4 0x7f000001) (fromIntegral port)) <$> newIORef Nothing <*> newIORef Nothing <*> newIORef Nothing
-    <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef M.empty
-    <*> newIORef M.empty <*> newIORef 0 <*> newIORef [] <*> newIORef [] <*> newIORef Nothing <*> newIORef Nothing <*> newIORef [] <*> pure dir
-    <*> newIORef (roApp opts) <*> pure (roLimitMs opts) <*> pure rcvbuf <*> newIORef 0
-    <*> pure (roDrops opts) <*> newIORef (let s = maybe 0 drSeed (roDrops opts) in (newLinkWay noFaults (2 * s), newLinkWay noFaults (2 * s + 1)))
-    <*> newFeed (csInitialRtt (interopSettings q13))
+  pure (sock, port, rcvbuf)
+
+-- | From now on our datagrams go from another port, as after a NAT
+-- forgets us: our core is not told, and keeps the address it had. The
+-- old socket is still read, so that nothing on its way there is lost and
+-- the loss witnesses hold.
+rebind :: Run -> IO ()
+rebind r = do
+  (sock, _, _) <- newSocket
+  modifyIORef (rSocks r) (sock :)
+
+-- | The ports our datagrams have gone from, the one in use first; while
+-- the sockets are open.
+runPorts :: Run -> IO [Int]
+runPorts r = readIORef (rSocks r) >>= mapM (fmap fromIntegral . socketPort)
+
+-- | From our socket of the moment.
+sendTo' :: Run -> Address -> ByteString -> IO ()
+sendTo' r to d = readIORef (rSocks r) >>= \ss -> case ss of
+  sock : _ -> () <$ NB.sendTo sock d (sockAddrOf to)
+  [] -> problem r "no socket"
 
 addressOf :: SockAddr -> IO Address
 addressOf a = case a of
@@ -465,6 +502,11 @@ addressOf a = case a of
   _ -> fail ("not IPv4: " ++ show a)
   where
     ip b1 b2 b3 b4 = foldl (\acc b -> acc `shiftL` 8 .|. fromIntegral b) 0 [b1, b2, b3, b4]
+
+sockAddrOf :: Address -> SockAddr
+sockAddrOf (Address ip port) = SockAddrInet (fromIntegral port) $ case ip of
+  IPv4 w -> let b k = fromIntegral (w `shiftR` k) in tupleToHostAddress (b 24, b 16, b 8, b 0)
+  IPv6 _ _ -> error "not IPv4"
 
 pathFor :: Run -> SockAddr -> IO PathInfo
 pathFor r a = PathInfo (rLocal r) <$> addressOf a
@@ -488,20 +530,28 @@ runServerWith opts name sc0 startIt stop = do
   let sc = withStepObserver (feedObserver (rFeed r)) sc0
   let Address _ port = rLocal r
   peer <- startIt (rLogDir r) (fromIntegral port)
+  let settings = defaultEndpointSettings { esAdmission = (esAdmission defaultEndpointSettings) { alwaysRetry = roRetry opts } }
+  es <- newEndpointShell settings =<< now'
   (\r' -> (r', peer)) <$> loop r (stop peer) (\now from d -> do
     -- the first datagram makes the connection; 'received' then gives the
-    -- endpoint the same one again, to be routed like any other
+    -- endpoint the same one again, to be routed like any other. With
+    -- 'roRetry' the first draws a Retry, and the next, with its token,
+    -- makes the connection, whose Initial keys come from the ID the
+    -- Retry gave (RFC 9001 Section 5.2)
     path <- pathFor r from
-    es <- newEndpointShell defaultEndpointSettings now
     answers <- datagram es now path d
     case answers of
       [Begin h nc _] -> do
-        let ConnectionId original = ncOriginalDcid nc
-        writeIORef (rInitial r) . Just =<< initialKeys original
+        let ConnectionId dcid = fromMaybe (ncOriginalDcid nc) (ncRetryScid nc)
+        writeIORef (rInitial r) . Just =<< initialKeys dcid
         (sh, sent) <- newServer sc now nc
         writeIORef (rShell r) (Just sh)
         writeIORef (rEndpoint r) (Just (es, h))
         entryPoint r now sent
+      [Reply to reply] | roRetry opts, to == path -> do
+        n <- readIORef (rEntry r)
+        modifyIORef (rDgrams r) ([ Dgram w now n x [] 0 [] False (pathRemote path) | (w, x) <- [(Out, reply), (In, d)] ] ++)
+        sendTo' r (pathRemote to) reply
       _ -> fail ("aioquic's first datagram, at the endpoint: " ++ take 200 (show answers)))
 
 -- | Our client: starts aioquic's server, then connects to its port.
@@ -516,7 +566,6 @@ runClientWith opts name cc0 startIt stop = do
   peer <- startIt (rLogDir r)
   port <- peerPort peer
   let server = SockAddrInet (fromIntegral port) (tupleToHostAddress (127, 0, 0, 1))
-  writeIORef (rPeerAddr r) (Just server)
   path <- pathFor r server
   dcid <- randomBytes 8
   scid <- randomBytes 8
@@ -555,11 +604,10 @@ loop r stop first = do
                               | otherwise -> 0
                 Nothing -> 20000
           -- at most 20 ms at a time, so that stop and the limit are seen
-          got <- recvWithin (rSock r) (min 20000 waitUs)
+          got <- recvAny r (min 20000 waitUs)
           now2 <- now'
           case got of
             Just (d, from) -> do
-              writeIORef (rPeerAddr r) (Just from)
               sh <- readIORef (rShell r)
               when (isNothing sh) (first now2 from d)
               received r now2 from d
@@ -595,6 +643,36 @@ recvWithin sock us = do
     Nothing -> pure Nothing
     Just () -> Just <$> NB.recvFrom sock 65536
 
+-- | The same on whichever of our sockets has one. aioquic sends to the
+-- address its last packet with anything but probing frames came from, so
+-- whatever waits at an older port was sent before anything at a newer,
+-- and is read first. Never more than 1 ms at the newest, as something may
+-- come to the others meanwhile.
+recvAny :: Run -> Int -> IO (Maybe (ByteString, SockAddr))
+recvAny r us = readIORef (rSocks r) >>= \ss -> case ss of
+  [] -> pure Nothing
+  [sock] -> recvWithin sock us
+  sock : old -> do
+    left <- firstOf (reverse old)
+    if isJust left then pure left else do
+      ready <- withFdSocket sock $ \fd -> timeout (min 1000 us) (threadWaitRead (Fd fd))
+      case ready of
+        Nothing -> pure Nothing
+        Just () -> firstOf (reverse old) >>= maybe (Just <$> NB.recvFrom sock 65536) (pure . Just)
+  where
+    firstOf socks = case socks of
+      [] -> pure Nothing
+      s : more -> do
+        there <- withFdSocket s $ \fd -> recvNow fd nullPtr 0 (if os == "linux" then 0x42 else 2)
+        if there < 0 then firstOf more else Just <$> NB.recvFrom s 65536
+
+-- | recv(2). With MSG_PEEK, 2, and no octets asked for it says whether a
+-- datagram is there now: -1 if none. network's sockets do not block;
+-- Linux's MSG_DONTWAIT, 0x40, says so again, as one that did would hang
+-- the runtime here. A short wait under 'timeout' instead can end before the runtime has looked, and
+-- on a loaded machine run 28 then took the new port's datagrams first.
+foreign import ccall unsafe "recv" recvNow :: CInt -> Ptr () -> CSize -> CInt -> IO CSsize
+
 withShell :: Run -> (Shell -> IO ()) -> IO ()
 withShell r act = readIORef (rShell r) >>= maybe (pure ()) act
 
@@ -629,7 +707,7 @@ routed r now from d act = readIORef (rEndpoint r) >>= \e -> case e of
     ended <- isJust <$> readIORef (rEnded r)
     case answers of
       [Deliver h p d'] | h == ours, p == path, d' == d -> act
-      [Reply _ reply] | ended -> () <$ NB.sendTo (rSock r) reply from
+      [Reply to reply] | ended -> sendTo' r (pathRemote to) reply
       [Ignored _] | ended -> pure ()
       _ -> problem r ("the endpoint, with a datagram from aioquic: " ++ take 200 (show answers))
 
@@ -642,7 +720,8 @@ received r now from d = routed r now from d $ withShell r $ \sh -> do
   before <- readBack r True In sh c0 d
   gone <- drops r In now c0 (fst before) (B.length d)
   n <- readIORef (rEntry r)
-  if gone then modifyIORef (rDgrams r) (Dgram In now n d (fst before) (snd before) [] True :)
+  peer <- addressOf from
+  if gone then modifyIORef (rDgrams r) (Dgram In now n d (fst before) (snd before) [] True peer :)
           else taken r now from d sh n c0 before
 
 -- | One the driver lets through.
@@ -659,7 +738,7 @@ taken r now from d sh n c0 before = do
   unless (connState c0 >= Closing) $
     forM_ pkts $ \p -> when (isNothing (pkFrames p) && not (pkLevel p `M.member` discarded)) $
       problem r ("a packet from aioquic not read: " ++ show (pkLevel p))
-  modifyIORef (rDgrams r) (Dgram In now n d pkts pad (S.receivedRanges (connSpace ApplicationSpace c1)) False :)
+  modifyIORef (rDgrams r) (Dgram In now n d pkts pad (S.receivedRanges (connSpace ApplicationSpace c1)) False (pathRemote path) :)
   entryPoint r now sent
   where
     merge (ps, pad) (qs, _) = (zipWith (\p q -> if isNothing (pkFrames p) then q else p) ps qs, pad)
@@ -688,8 +767,7 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
   closedBefore <- isJust <$> readIORef (rClose r)
   forM_ [ d | SealClose d <- outs ] $ \d -> writeIORef (rClose r) (Just (d, False))
   sealedBytes <- sealedClose sh
-  dest <- readIORef (rPeerAddr r)
-  forM_ dgrams $ \(_, d) -> do
+  forM_ dgrams $ \(path, d) -> do
     (pkts, pad) <- if Just d == sealedBytes then (\ps -> (ps, 0)) <$> closeBack r
                    else do
                      when closedBefore $ problem r "we sent something other than our close after closing"
@@ -707,14 +785,9 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
     when (not (null initials) && B.length d < 1200 && (rRole r == OurClient || eliciting)) $
       problem r ("an Initial in " ++ show (B.length d) ++ " octets")
     gone <- drops r Out now c pkts (B.length d)
-    modifyIORef (rDgrams r) (Dgram Out now n d pkts 0 [] gone :)
-    maybe (problem r "nowhere to send") (\a -> unless gone (() <$ NB.sendTo (rSock r) d a)) dest
+    modifyIORef (rDgrams r) (Dgram Out now n d pkts 0 [] gone (pathRemote path) :)
+    unless gone $ sendTo' r (pathRemote path) d
   forM_ (connDiscarded c) $ \lvl -> modifyIORef (rDiscarded r) (M.insertWith (\_ old -> old) lvl n)
-  when (rRole r == OurServer && not (connValidated c)) $ do
-    ds <- readIORef (rDgrams r)
-    let sent = sum [ B.length (dBytes x) | x <- ds, dWay x == Out ]
-    when (sent > 3 * connReceived c) $
-      problem r ("before validation, " ++ show sent ++ " sent for " ++ show (connReceived c) ++ " received")
   -- the application last, so that what it answers, each its own entry
   -- point, is recorded and sent after this entry's datagrams, and its
   -- last deadline is the timer; nothing once we have ended (Fable's
@@ -855,7 +928,8 @@ runProblems r = do
   model <- feedProblems (rFeed r)
   counts <- feedCounts (rFeed r)
   states <- runStates r
-  pure (ps ++ model ++ [ "RFC 9002 Appendix A compared no step of ours" | cSteps counts == 0 ]
+  ds <- runDgrams r
+  pure (ps ++ [ p | rRole r == OurServer, p <- addressProblems ds ++ misdirected ds ++ sharedIds ds ] ++ model ++ [ "RFC 9002 Appendix A compared no step of ours" | cSteps counts == 0 ]
            ++ [ "RFC 9002 Appendix A met no RTT sample in a confirmed connection" | Confirmed `elem` states, cSamples counts == 0 ])
 
 -- | Ends a run: the peer waited for (up to 5 s), the socket closed; if
@@ -870,7 +944,7 @@ finish r peer = do
   wait 500
   _ <- getProcessExitCode (pProc peer)
   terminateProcess (pProc peer)
-  close (rSock r)
+  mapM_ close =<< readIORef (rSocks r)
   mapM_ (closeEndpointShell . fst) =<< readIORef (rEndpoint r)
   sh <- readIORef (rShell r)
   case sh of
@@ -1103,6 +1177,87 @@ wireProblems ourServer ours theirs ds =
       sent = [ (if dWay d == Out then us else them, dPkts d) | d <- ds ]
       (sp, cp) = if ourServer then (ours, theirs) else (theirs, ours)
   in streamLimitProblems sp cp sent
+
+-- | Our server, at each of aioquic's addresses: never more than three
+-- times what came from there until the address is validated. The first
+-- one is by a Handshake packet from it that can be read or an Initial
+-- with the token of a Retry of ours to it; any other by a PATH_RESPONSE, from wherever, to a
+-- PATH_CHALLENGE sent there. Worked out from the datagrams alone (part
+-- 5e-i).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8
+-- # Therefore, after receiving packets from an address that is
+-- # not yet validated, an endpoint MUST limit the amount of data it sends
+-- # to the unvalidated address to three times the amount of data received
+-- # from that address.
+addressProblems :: [Dgram] -> [String]
+addressProblems = go [] M.empty Set.empty M.empty . delivered'
+  where
+    -- one of aioquic's the driver dropped never reached our core
+    delivered' = filter (\d -> dWay d == Out || not (dDropped d))
+    go _ _ _ _ [] = []
+    go retries sums valid asked (d : ds) =
+      let at = dPeer d
+          size = B.length (dBytes d)
+          fs = concat [ x | p <- dPkts d, Just x <- [pkFrames p] ]
+          tokens ty = [ (at, packetToken p) | (_, Parsed p) <- parseDatagram 8 (dBytes d), packetType p == ty, not (B.null (packetToken p)) ]
+          (got, sent) = M.findWithDefault (0, 0) at sums
+      in case dWay d of
+           In -> let valid' = foldr Set.insert valid ([ at | any (`elem` retries) (tokens Initial) || or [ True | Pkt HandshakeSpace _ (Just _) <- dPkts d ] ]
+                                                     ++ [ a | PathResponse x <- fs, Just a <- [M.lookup x asked] ])
+                 in go retries (M.insert at (got + size, sent) sums) valid' asked ds
+           Out -> [ show (sent + size) ++ " octets sent to " ++ show at ++ ", not validated, for " ++ show got ++ " received"
+                  | not (Set.member at valid), sent + size > 3 * got ]
+                  ++ go (tokens Retry ++ retries) (M.insert at (got, sent + size) sums) valid (foldr (\x -> M.insert x at) asked [ x | PathChallenge x <- fs ]) ds
+
+-- | Our server's 1-RTT packets that went elsewhere than to the address
+-- aioquic's highest-numbered non-probing packet had come from, with
+-- anything but what validates an address (part 5e-i).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3
+-- # If the recipient permits the migration, it MUST send subsequent
+-- # packets to the new peer address
+misdirected :: [Dgram] -> [String]
+misdirected = go Nothing Nothing
+  where
+    go _ _ [] = []
+    go at top (d : ds) =
+      let pkts = [ (pn, fs) | Pkt ApplicationSpace (Just pn) (Just fs) <- dPkts d, not (all probing fs) ]
+          newest = maximum (map fst pkts)
+      in case dWay d of
+           In | dDropped d || null pkts || Just newest <= top -> go at top ds
+              | otherwise -> go (Just (dPeer d)) (Just newest) ds
+           Out -> [ "packet " ++ show pn ++ " sent to " ++ show (dPeer d) ++ ", with aioquic at " ++ show a
+                  | Just a <- [at], a /= dPeer d, (pn, _) <- pkts ] ++ go at top ds
+    probing f = case f of
+      PathChallenge _ -> True
+      PathResponse _ -> True
+      NewConnectionId {} -> True
+      Padding _ -> True
+      _ -> False
+
+-- | Connection IDs of aioquic's that our server sent to at two of its
+-- addresses, though no ID of ours came from both: one that did says that
+-- aioquic did not move, its NAT did (part 5e-i).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.5
+-- # Similarly, an endpoint MUST NOT reuse a connection ID when sending to
+-- # more than one destination address.
+sharedIds :: [Dgram] -> [String]
+sharedIds ds =
+  [ "one ID of aioquic's at " ++ show a ++ " and " ++ show b
+  | (a, ours) <- M.toList (used Out), (b, others) <- M.toList (used Out), a < b
+  , not (Set.disjoint ours others), Set.disjoint (from a) (from b) ]
+  where
+    used w = M.fromListWith Set.union [ (dPeer d, Set.singleton i) | d <- ds, dWay d == w, Just i <- [datagramId d] ]
+    from a = M.findWithDefault Set.empty a (used In)
+
+-- | The Destination Connection ID of a datagram that is one 1-RTT
+-- packet: 8 octets, ours and aioquic's alike.
+datagramId :: Dgram -> Maybe ByteString
+datagramId d = case B.uncons (dBytes d) of
+  Just (b, rest) | not (testBit b 7), testBit b 6 -> Just (B.take 8 rest)
+  _ -> Nothing
 
 randomBytes :: Int -> IO ByteString
 randomBytes n = withBinaryFile "/dev/urandom" ReadMode (`B.hGet` n)

@@ -4,9 +4,9 @@
 interop suite, which reads its report from standard output:
 
   aioquic-peer client PORT CAFILE [--suite NAME] [--alpn A] [--idle S] [--wait-close S] [--key-update N]
-               [--streams N --size S [--reset K:C] [--stop K:C] [--reset-after-fin K:C]]
+               [--streams N --size S [--reset K:C] [--stop K:C] [--reset-after-fin K:C]] [--step B:ACTIONS ...]
                [--max-data B] [--max-stream-data B] [--log-dir DIR]
-  aioquic-peer server CERT KEY [--suite NAME] [--retry] [--alpn A] [--idle S] [--wait-close S] [--echo]
+  aioquic-peer server CERT KEY [--suite NAME] [--retry] [--alpn A] [--idle S] [--wait-close S] [--echo] [--step B:cid ...]
                [--max-data B] [--max-stream-data B] [--log-dir DIR]
 
 --idle sets aioquic's idle_timeout, in seconds. With --wait-close,
@@ -36,6 +36,17 @@ its fin, then, in a later datagram, resets it with C at its final size
 last ACKs go first (aioquic acknowledges after 1 ms, and its close
 carries none). Stream data is collected from the events, not read
 through StreamReader, which never ends on a reset.
+
+--step B:ACTIONS (docs/quic-design.md, "As built: part 5e-i"), once B
+octets of stream data have been received, does each of the actions,
+joined by +: cid changes the connection ID aioquic sends to; the rest
+are a client's: an IPv4 address sends from there, from a new port, and
+back from the address and port it began with. To go to another host
+without cid would break RFC 9000 Section 9.5, and is for the caller not
+to ask. The sockets left are still
+read, and all in the order the datagrams came, so that nothing on its
+way is lost or put out of order: our server sends to an old address only what validates
+it, once it has heard from the new.
 
 A server prints `port=N` first. Then, at the end, `key=value` lines and
 `end`:
@@ -68,6 +79,10 @@ A server prints `port=N` first. Then, at the end, `key=value` lines and
                ACK that aioquic sent: the delay it put in, from its qlog
   ack-delays-read  the same for each it received: the delay it decoded
   largest-received  octets of the largest datagram it received
+  steps        the steps taken, with the octets received by then
+  addresses    with --step, a client's: address:port in order of use
+  paths        a server's: address:port:validated, the one in use first
+  cids-retired ConnectionIdRetired events
   rcvbuf       its socket's receive buffer, asked to be 4 MiB, as
                granted
 With --log-dir: transcript.txt (every datagram each way, its size and
@@ -82,6 +97,7 @@ import asyncio
 import dataclasses
 import os
 import socket
+import struct
 import sys
 import time
 
@@ -226,10 +242,82 @@ def report(q, handshake, cids, extra=(), proto=None):
     print("\n".join(lines), flush=True)
 
 
+# Linux's, which Python's socket module does not name
+SO_TIMESTAMPNS = 35
+
+class Sockets:
+    """A client's sockets, for --step, in place of the one aioquic's
+    connect made, which has sent nothing."""
+    def __init__(self, proto):
+        self.proto = proto
+        self.loop = asyncio.get_running_loop()
+        self.all = []
+        self.open("127.0.0.1")
+
+    def open(self, host):
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        sock.bind(("::ffff:" + host, 0))
+        sock.setblocking(False)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        sock.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
+        self.loop.add_reader(sock.fileno(), self.readable)
+        self.all.append(sock)
+        self.current = sock
+
+    def back(self):
+        self.current = self.all[0]
+
+    def addresses(self):
+        return ",".join(address(s.getsockname()) for s in self.all)
+
+    def readable(self):
+        # in the order they came, whichever socket they came to. Read until
+        # no socket has any: one that came to a socket already read, before
+        # one found in the next, is then found too
+        if len(self.all) == 1:
+            got = self.read(self.current)
+            waiting = [] if got is None else [got]
+        else:
+            waiting = []
+            while found := [got for s in self.all if (got := self.read(s)) is not None]:
+                waiting += found
+            waiting.sort(key=lambda got: got[0])
+        for _, data, addr in waiting:
+            self.proto.datagram_received(data, addr)
+
+    @staticmethod
+    def read(sock):
+        """When the kernel had it, a datagram, and whom from."""
+        try:
+            data, notes, _, addr = sock.recvmsg(65536, socket.CMSG_SPACE(16))
+        except BlockingIOError:
+            return None
+        (_, _, at), = notes
+        return struct.unpack("@qq", at), data, addr
+
+    # what aioquic asks of its transport
+    def sendto(self, data, addr):
+        self.current.sendto(data, addr)
+
+    def get_extra_info(self, name):
+        return self.current if name == "socket" else None
+
+    def close(self):
+        for s in self.all:
+            self.loop.remove_reader(s.fileno())
+            s.close()
+
+
+def address(addr):
+    return f"{addr[0].removeprefix('::ffff:')}:{addr[1]}"
+
+
 class Counting(QuicConnectionProtocol):
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
         self.cids = 0
+        self.cids_retired = 0
         self.completed = False
         # kept: the connection lets go of its trace when it ends
         self.trace = self._quic._quic_logger
@@ -239,6 +327,8 @@ class Counting(QuicConnectionProtocol):
     def quic_event_received(self, event):
         if isinstance(event, events.ConnectionIdIssued):
             self.cids += 1
+        elif isinstance(event, events.ConnectionIdRetired):
+            self.cids_retired += 1
         elif isinstance(event, events.HandshakeCompleted):
             self.completed = True
         elif isinstance(event, events.ConnectionTerminated):
@@ -264,9 +354,12 @@ def receive_buffer(transport):
 class Streams(Counting):
     """Each stream's data, fin, reset and STOP_SENDING, from the
     events; with echo, each stream's data sent back as it arrives."""
-    def __init__(self, *a, echo=False, **kw):
+    def __init__(self, *a, echo=False, steps=(), **kw):
         super().__init__(*a, **kw)
         self.echo = echo
+        self.steps = sorted(steps)
+        self.stepped = []
+        self.octets = 0
         self.data = {}          # stream -> bytearray
         self.fin = set()
         self.resets = {}        # stream -> code, the peer's RESET_STREAM
@@ -278,6 +371,9 @@ class Streams(Counting):
         if isinstance(event, events.StreamDataReceived):
             sid = event.stream_id
             self.data.setdefault(sid, bytearray()).extend(event.data)
+            self.octets += len(event.data)
+            while self.steps and self.octets >= self.steps[0][0]:
+                self.step(self.steps.pop(0)[1])
             if event.end_stream:
                 self.fin.add(sid)
             if self.echo and sid not in self.send_closed:
@@ -292,6 +388,17 @@ class Streams(Counting):
         elif isinstance(event, events.StopSendingReceived):
             self.stops[event.stream_id] = event.error_code
             self.send_closed.add(event.stream_id)
+
+    def step(self, actions):
+        # what aioquic has to send goes once its events are all taken
+        for a in actions.split("+"):
+            if a == "cid":
+                self._quic.change_connection_id()
+            elif a == "back":
+                self._transport.back()
+            else:
+                self._transport.open(a)
+        self.stepped.append(f"{self.octets}:{actions}")
 
 
 def pairs(m):
@@ -325,6 +432,11 @@ def stream_report(proto, rcvbuf, sent=None, reset_or_stopped=()):
     lines.append(f"ack-delays-sent={ack_delays(proto, 'packet_sent')}")
     lines.append(f"ack-delays-read={ack_delays(proto, 'packet_received')}")
     lines.append(f"largest-received={largest_received[0]}")
+    lines.append(f"steps={','.join(proto.stepped)}")
+    if isinstance(proto._transport, Sockets):
+        lines.append(f"addresses={proto._transport.addresses()}")
+    lines.append("paths=" + ",".join(f"{address(p.addr)}:{p.is_validated}" for p in proto._quic._network_paths))
+    lines.append(f"cids-retired={proto.cids_retired}")
     lines.append(f"rcvbuf={rcvbuf}")
     return lines
 
@@ -332,6 +444,11 @@ def stream_report(proto, rcvbuf, sent=None, reset_or_stopped=()):
 def stream_and_code(v):
     k, c = v.split(":")
     return int(k), int(c)
+
+
+def octets_and_actions(v):
+    n, actions = v.split(":")
+    return int(n), actions
 
 
 async def stream_run(proto, args):
@@ -430,9 +547,15 @@ async def as_client(args):
     conf.load_verify_locations(cafile=args.cafile)
     configure(conf, args)
     proto = None
+
+    def make(*a, **kw):
+        return Streams(*a, steps=args.step, **kw)
+
     try:
-        async with connect("127.0.0.1", args.port, configuration=conf, create_protocol=Streams,
+        async with connect("127.0.0.1", args.port, configuration=conf, create_protocol=make,
                            wait_connected=False) as proto:
+            if args.step:
+                proto._transport = Sockets(proto)
             rcvbuf = receive_buffer(proto._transport)
             proto.transmit()   # without wait_connected, connect sends nothing
             try:
@@ -469,7 +592,7 @@ async def as_server(args):
     protos = []
 
     def make(*a, **kw):
-        p = Streams(*a, echo=args.echo, **kw)
+        p = Streams(*a, echo=args.echo, steps=args.step, **kw)
         protos.append(p)
         return p
 
@@ -522,6 +645,7 @@ def main():
         p.add_argument("--wait-close", type=float)
         p.add_argument("--max-data", type=int)
         p.add_argument("--max-stream-data", type=int)
+        p.add_argument("--step", type=octets_and_actions, action="append", default=[])
     args = ap.parse_args()
     try:
         asyncio.run(as_client(args) if args.mode == "client" else as_server(args))

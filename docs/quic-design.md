@@ -12841,3 +12841,65 @@ of the shell's list went, as the core's tests are where they show, or
 nothing there could: whose window a packet's octets count in, the probes
 owed at a move, the PING in an answer elsewhere, and a small challenge's
 place in the model's sums. A fifth, in the test's own link, never ended.
+
+### As built: part 5e-i (2026-12-26)
+
+Six more runs against aioquic, 24 to 29. No change to the core or the
+shell was needed.
+
+- **24, our Retry:** aioquic's client takes it, its next Initial has the
+  token and goes to the Retry's ID, and it checks our
+  `retry_source_connection_id`. The five-certificate flight then goes at
+  once, 7.7 KB, where without the token it waits at 3600 octets (run 2).
+- **25 and 29, a changed connection ID:** aioquic's client, then its
+  server, goes on to another of our IDs three times while 4 x 128 KiB are
+  echoed. It retires each it leaves, and we replace each. Nothing is taken
+  for a move.
+- **26, a NAT gives aioquic's client another port:** the same ID from
+  another address. Our server follows, challenges the new address and the
+  one left, asks the new one again in 1200 octets, and keeps to the one ID
+  of aioquic's.
+- **27, aioquic's client moves** to 127.0.0.2 with another ID, and back
+  with a third. Each address has an ID of aioquic's of its own.
+- **28, a NAT gives our client another port:** aioquic's server challenges
+  the new address, our client answers in 1200 octets, and by aioquic's
+  account both addresses are validated and the new one is in use.
+
+In 25 to 29 every octet comes back, and in all six neither side declares
+a packet lost.
+
+`scripts/aioquic-peer` has `--step B:ACTIONS`: once so many octets have
+come, change the ID, send from another address, or go back. aioquic has
+no call for moving its client, so the script gives it a socket of its own
+that can. Both it and our driver go on reading the sockets they left, so
+that a move by itself loses nothing and the runs can still demand that no
+packet is lost. The script takes datagrams in the order the kernel had
+them, by its timestamps. At first it read the sockets left first, and half
+of runs 26 and 27 failed on a busy machine: of the two challenges a move
+sends, the second was taken and acknowledged before the first, late enough
+for our server to declare the first lost, as RFC 9002 Section 6.1.2 has
+it. Our driver had a fault of the same kind, seen with every core kept
+busy: it asked for the old socket's datagrams with a short wait, which
+could end before the runtime had looked. It now asks the kernel. With
+both corrected the six runs pass 25 times in 25 on such a machine.
+
+**Every run of our server's is now judged by address,** from the
+datagrams alone: at most three times what came from each until it is
+validated; after a move, only probing packets (RFC 9000 Section 9.1) to
+the address left; and
+no ID of aioquic's at two of its addresses unless aioquic used one of
+ours at both. Made-up records show that each of these is noticed.
+
+What these runs do not reach: aioquic answers every challenge from the
+address it is at, not where it was asked, so its answers never show that
+the old address still works; it never probes an address before moving
+there; and its server challenges only our new address. The link here loses
+nothing during a move. 5d-iii's own tests have all of these.
+
+Fable's review (`fable-step5e1-build-review.md`) found no fault in the
+server and led to stricter checks of what validates an address. One
+finding is about the core, and is open: the challenge to the address moved
+to is in flight like any packet, so when it is declared lost, even
+wrongly, as in the first runs above, the congestion window is halved.
+Section 9.4 of RFC 9000 lets a sender make an exception of such packets;
+quinn and ngtcp2 make none.

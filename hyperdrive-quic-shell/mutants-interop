@@ -72,12 +72,12 @@ why: no MAX_STREAM_DATA of ours once a stream's final size reached us: run 13's 
 # ACK delays (every stream run)
 
 why: a datagram of ours the driver drops is not sent: sent, aioquic acknowledges it
-- (\a -> unless gone (() <$ NB.sendTo (rSock r) d a)) dest
-+ (\a -> () <$ NB.sendTo (rSock r) d a) dest
+- unless gone $ sendTo' r (pathRemote path) d
++ sendTo' r (pathRemote path) d
 
 why: a datagram of aioquic's the driver drops does not reach our shell: given to it, aioquic does not find it lost
-- if gone then modifyIORef (rDgrams r) (Dgram In now n d (fst before) (snd before) [] True :)
-+ if gone then modifyIORef (rDgrams r) (Dgram In now n d (fst before) (snd before) [] True :) >> taken r now from d sh n c0 before
+- if gone then modifyIORef (rDgrams r) (Dgram In now n d (fst before) (snd before) [] True peer :)
++ if gone then modifyIORef (rDgrams r) (Dgram In now n d (fst before) (snd before) [] True peer :) >> taken r now from d sh n c0 before
 
 why: what our dropped packets carried is looked for in packets acknowledged later: run 19's made-up packet is named
 - f <- fs, not (again f) ]
@@ -134,3 +134,85 @@ why: a path MTU probe is of the size it tries: run 23
 why: the datagrams after the probe are of the size found: run 23
 - maxDatagram c = pmSize (pMtu (cPath c))
 + maxDatagram c = min 1200 (pmSize (pMtu (cPath c)))
+
+# Step 5, part 5e-i: Retry, connection IDs and addresses (runs 24-29)
+
+why: our retry_source_connection_id is sent: aioquic ends run 24's handshake without it
+- , tpRetrySourceConnectionId = fmap (\(ConnectionId r) -> r) (cRetryScid c) }
++ , tpRetrySourceConnectionId = Nothing }
+
+why: a Retry's token validates the address: run 24's flight is held as run 2's is
+- c = (onPath (\p -> p { pValidated = ncValidated nc })
++ c = (onPath (\p -> p { pValidated = False })
+
+why: a client heard from another address is followed: runs 26 and 27
+- newest = cRole c == Server && maybe True
++ newest = cRole c == Client && maybe True
+
+why: the address left is challenged (RFC 9000 Section 9.3.3): runs 26 and 27
+- , cOthers = challenge from { pMtu
++ , cOthers = from { pMtu
+
+why: an address whose small challenge was answered is asked again in 1200 octets: runs 26 and 27, as aioquic's first datagram from there is a small one
+- let more = if full then Nothing else Just
++ let more = if True then Nothing else Just
+
+why: a client whose port alone changed keeps its ID: run 26
+- number = shared <|> I.spare
++ number = (shared >> Nothing) <|> I.spare
+
+why: one that moved is sent to at another of its IDs: run 27
+- I.spare (mapMaybe pNumber (paths c)) (cPeerIds c)
++ I.spare [] (cPeerIds c)
+
+why: a challenge is answered with its own octets: run 28
+- frames = encodeFrame (F.PathResponse bytes) <>
++ frames = encodeFrame (F.PathResponse (B.reverse bytes)) <>
+
+why: and in 1200 octets
+- size = if room >= minDatagram then minDatagram else aloneSize c p frames
++ size = aloneSize c p frames
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/ConnectionIds.hs
+
+why: an ID retired is replaced: runs 25, 27 and 29
+- where short = oursTarget o - M.size (oursLive o) - oursAsked o
++ where short = if oursNext o > 3 then 0 else oursTarget o - M.size (oursLive o) - oursAsked o
+
+file: interop/Driver.hs
+
+why: an address is sent three times what came from it at most: run 26's made-up records
+- not (Set.member at valid), sent + size > 3 * got ]
++ not (Set.member at valid), sent + size > 4 * got ]
+
+why: a token of a Retry of ours validates: run 24's flight
+- [ at | any (`elem` retries) (tokens Initial) ||
++ [ at | False ||
+
+why: and no other token does: run 26's made-up records
+- [ at | any (`elem` retries) (tokens Initial) ||
++ [ at | not (null (tokens Initial)) ||
+
+why: nor a Handshake packet that cannot be read
+- or [ True | Pkt HandshakeSpace _ (Just _) <- dPkts d ] ]
++ or [ True | Pkt HandshakeSpace _ _ <- dPkts d ] ]
+
+why: and is validated by the answer to its own challenge, not any
+- Just a <- [M.lookup x asked] ])
++ a <- M.elems asked ])
+
+why: an address left gets only what validates it: run 26's made-up records
+- | Just a <- [at], a /= dPeer d, (pn, _) <- pkts ]
++ | Just a <- [at], a /= dPeer d, (pn, _) <- take 0 pkts ]
+
+why: the highest-numbered packet says where aioquic is: run 26's made-up records
+- In | dDropped d || null pkts || Just newest <= top -> go at top ds
++ In | dDropped d || null pkts -> go at top ds
+
+why: an ID of aioquic's at two of its addresses is named: run 26's made-up records
+- , not (Set.disjoint ours others), Set.disjoint (from a) (from b) ]
++ , False, not (Set.disjoint ours others), Set.disjoint (from a) (from b) ]
+
+why: but not where aioquic itself used one of ours at both: run 26
+- , not (Set.disjoint ours others), Set.disjoint (from a) (from b) ]
++ , not (Set.disjoint ours others) ]

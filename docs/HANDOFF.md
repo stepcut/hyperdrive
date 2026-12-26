@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-25, step 4 done, step 5 built through part 5d)
+# Handoff (updated 2026-12-26, step 4 done, step 5 built through part 5e-i)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -49,8 +49,10 @@ and recovery contexts with one path, is built** (2026-12-25) and
 reviewed by Fable (`fable-step5d2-build-review.md`). **Part 5d-iii,
 validation and migration, is built** (2026-12-25; `PathValidation.hs`,
 and "Paths" in `Connection.hs`) and reviewed by Fable
-(`fable-step5d3-build-review.md`). Part 5e-i, the aioquic runs, is next,
-then 5e-ii, ngtcp2's comparison, which needs a short plan of its own.
+(`fable-step5d3-build-review.md`). **Part 5e-i, the runs against aioquic
+of Retry, connection IDs and addresses, is built** (2026-12-26), and
+reviewed by Fable (`fable-step5e1-build-review.md`). Part
+5e-ii, ngtcp2's comparison, is next, and needs a short plan of its own.
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and
