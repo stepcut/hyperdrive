@@ -46,7 +46,7 @@ why: the peer's reset is reported with its code: aioquic's NO_ERROR answer to ou
 file: interop/Driver.hs
 
 why: the driver holds both directions to the limits each side sent: run 14's made-up frame past every limit is flagged (3d-i's asymmetric catches the harness's own)
-- in streamLimitProblems sp cp recs
+- in streamLimitProblems sp cp sent
 + in streamLimitProblems sp cp []
 
 # After Fable's review of the build (M1): the loss witnesses, each

@@ -727,7 +727,7 @@ fallLateProbe =
 
 -- | A refused datagram, by its first packet's number.
 refuse :: Word64 -> Int -> Input
-refuse pn = SendFailed [(ApplicationSpace, pn)]
+refuse pn = SendFailed path [(ApplicationSpace, pn)]
 
 fallRests :: Property
 fallRests =

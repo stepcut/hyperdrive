@@ -159,25 +159,25 @@ rfc9000	section-8.1.4	7	SHOULD	COVERED Q7	10 s
 rfc9000	section-8.1.4	8	SHOULD	EXCLUDED-FEATURE	NEW_TOKEN issuing
 rfc9000	section-8.1.4	9	MAY	COVERED Q7	address, port and ODCID bound
 rfc9000	section-8.2	1	MAY	MECHANICAL	packing choice
-rfc9000	section-8.2.1	1	MAY	MECHANICAL	retransmission count falls under the timer gap at 8.2.4
+rfc9000	section-8.2.1	1	MAY	COVERED Q14	one challenge, then two at the first timer (step 5, part 5d-iii)
 rfc9000	section-8.2.1	2	SHOULD	MECHANICAL	one PATH_CHALLENGE per packet
-rfc9000	section-8.2.1	3	SHOULD	GAP	see below (likely): PATH_CHALLENGE retransmission interval undecided
+rfc9000	section-8.2.1	3	SHOULD	COVERED Q14	one, then two, for each PTO, as a server's Initials; the timer never shorter than three initial RTTs
 rfc9000	section-8.2.1	4	MUST	COVERED Q2	"PATH_CHALLENGE data come from a generator held in the connection", seeded from `RAND_bytes`
 rfc9000	section-8.2.1	5	MUST	MECHANICAL	pad to 1200 within the amplification limit (Q10)
 rfc9000	section-8.2.1	6	MUST	MECHANICAL	second validation at full size, fixed by the RFC
 rfc9000	section-8.2.1	7	MUST	MECHANICAL	small 1-RTT datagrams accepted
 rfc9000	section-8.2.2	1	MUST	DEVIATION	Q9: "We keep one response per path and a newer challenge replaces it"
-rfc9000	section-8.2.2	2	MUST	COVERED Q9	"is not delayed except by congestion control"
+rfc9000	section-8.2.2	2	MUST	DEVIATION	Q9: "is not delayed except by congestion control", nor, since part 5d-iii, by a want of the client's IDs (Section 9.5) or of the address's budget (Section 8.1)
 rfc9000	section-8.2.2	3	MUST	COVERED Q9	"the response goes on the path the challenge came on"
 rfc9000	section-8.2.2	4	MUST	COVERED Q10	"validated only by a PATH_RESPONSE that matches data we sent" (no path condition)
 rfc9000	section-8.2.2	5	MUST	COVERED Q9	"expanded to at least 1200 octets unless the amplification limit forbids"
 rfc9000	section-8.2.2	6	MUST	COVERED Q9	same
 rfc9000	section-8.2.2	7	MUST	COVERED Q9	one response per path; PATH_RESPONSE never retransmitted
 rfc9000	section-8.2.3	1	MUST	MECHANICAL	as 8.2.1#6
-rfc9000	section-8.2.4	1	SHOULD	GAP	see below (likely): no path-validation timeout
-rfc9000	section-8.2.4	2	SHOULD	GAP	same: 3 x max(PTO, new path's PTO) not adopted or listed among Q2's timers
+rfc9000	section-8.2.4	1	SHOULD	DEVIATION	a validation of the only address left is not given up: one small challenge a timer, doubling (step 5, question 5)
+rfc9000	section-8.2.4	2	SHOULD	COVERED Q14	given up after three times the larger of the PTO and the initial RTT's: one wait, then two
 rfc9000	section-8.2.4	3	MAY	MECHANICAL	optional error code
-rfc9000	section-9	1	MUST	CLIENT	"Clients are responsible for initiating all migrations"
+rfc9000	section-9	1	MUST	CLIENT	"Clients are responsible for initiating all migrations"; we drop every packet from another address before the handshake is confirmed, Handshake ones included, as ngtcp2 and quinn do (part 5d-iii, `EarlyMove`)
 rfc9000	section-9	2	MUST	COVERED Q16	if a client sends disable_active_migration: "replies leave from the address the client used"
 rfc9000	section-9	3	MUST	COVERED Q13	binds the side that received disable_active_migration from its peer; we never send it
 rfc9000	section-9	4	MUST	COVERED Q14	"We validate the new path at once"
@@ -185,24 +185,24 @@ rfc9000	section-9	5	MAY	MECHANICAL	optional
 rfc9000	section-9	6	MAY	MECHANICAL	optional
 rfc9000	section-9	7	MUST	CLIENT	
 rfc9000	section-9.1	1	MAY	CLIENT	server keeps its local address
-rfc9000	section-9.2	1	MAY	GAP	see below (unsure): what the server does on a probing-only packet from a new address
-rfc9000	section-9.3	1	MUST	COVERED Q14	"makes that address the path we send on at once ... We validate the new path at once"
-rfc9000	section-9.3	2	MUST	COVERED Q10, Q14	amplification limit per path; old path re-challenged
+rfc9000	section-9.2	1	MAY	COVERED Q14	a path is made for it, and only its response goes there
+rfc9000	section-9.3	1	MUST	COVERED Q14	"makes that address the path we send on at once ... We validate the new path at once", once an ID of the client's is free (Section 9.5) and the budget allows (Section 8.2.2#2)
+rfc9000	section-9.3	2	MUST	COVERED Q10, Q14	amplification limit per path; old path re-challenged; a response waits for the budget as well (Section 8.2.2#2)
 rfc9000	section-9.3	3	MAY	COVERED Q14	not taken: validates at once
 rfc9000	section-9.3	4	SHOULD	EXCLUDED-FEATURE	NEW_TOKEN issuing (Q7: "NEW_TOKEN belongs with resumption and 0-RTT (later)")
 rfc9000	section-9.3.2	1	MUST	COVERED Q14	"go back to the old one if that fails"
-rfc9000	section-9.3.2	2	MUST	MECHANICAL	silent close when nothing to revert to
+rfc9000	section-9.3.2	2	MUST	COVERED Q14	never met: the last address validated is always kept (Connection.hs, pathFailed)
 rfc9000	section-9.3.2	3	MAY	COVERED Q6	stateless reset for unknown connections
 rfc9000	section-9.3.3	1	MUST	COVERED Q14	"endpoints MUST validate the previously active path"
 rfc9000	section-9.3.3	2	SHOULD	MECHANICAL	answer with a non-probing packet
 rfc9000	section-9.4	1	MUST	DEVIATION F6	per-path accounting, but a context without an ACK yet is shared by the next address
 rfc9000	section-9.4	2	MUST	COVERED Q14	"reset when the IP address changed"
 rfc9000	section-9.4	3	MAY	COVERED Q14	"kept when only the port changed"
-rfc9000	section-9.4	4	MUST	GAP	see below (likely): the PATH_CHALLENGE timer is the one 8.2.4 lacks
-rfc9000	section-9.5	1	MAY	MECHANICAL	DCID choice on a new path
+rfc9000	section-9.4	4	MUST	COVERED Q14	the validation's timer is never shorter than the PTO
+rfc9000	section-9.5	1	MAY	COVERED Q14	DCID choice on a new path: `I.spare`
 rfc9000	section-9.5	2	MUST	MECHANICAL	server's local address is fixed per listener (Q16)
-rfc9000	section-9.5	3	MUST	MECHANICAL	use an unused client ID toward a new peer address, except as #4 allows
-rfc9000	section-9.5	4	MAY	MECHANICAL	NAT rebinding with the same DCID
+rfc9000	section-9.5	3	MUST	DEVIATION	Q14: an unused client ID toward a new peer address (`I.spare`), except as #4 allows, and but for one case (part 5d-iii, `pathFailed`)
+rfc9000	section-9.5	4	MAY	COVERED Q14	NAT rebinding with the same DCID: the client's ID is kept (`claims`)
 rfc9000	section-9.5	5	SHOULD	CLIENT	servers do not initiate migration
 rfc9000	section-9.5	6	SHOULD	CLIENT	
 rfc9000	section-9.5	7	SHOULD	COVERED Q5	"Issuing our IDs: once at the handshake's end"
@@ -226,7 +226,7 @@ rfc9000	section-9.6.3	6	SHOULD	CLIENT
 rfc9000	section-9.6.3	7	MAY	CLIENT	
 rfc9000	section-9.7	1	SHOULD	GAP	see below (unsure): IPv6 flow labels not mentioned
 rfc9000	section-9.7	2	MUST	GAP	same decision as 9.7#1
-rfc9000	section-10	1	MAY	GAP	no validated path left (Q14's revert also fails): discard state or not? See GAP-1
+rfc9000	section-10	1	MAY	COVERED Q14	not taken: the last address is asked until the idle timeout (step 5, question 5)
 rfc9000	section-10.1	1	MUST	COVERED Q13a	"at least three PTOs (§10.1)"
 rfc9000	section-10.1.2	1	SHOULD	REGISTRATION	binds application-protocol spec authors
 rfc9000	section-10.2	1	SHOULD	COVERED Q2	`Closing Time \| Draining Time -- RFC 9000 §10.2: keep the owner until then`; Q2 deadline includes "closing or draining"; duration (3 PTO) fixed by RFC

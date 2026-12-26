@@ -13,6 +13,8 @@ module Hyperdrive.QUIC.Connection.Types
   , Address(..)
   , IP(..)
   , PathInfo(..)
+  , PathRule(..)
+  , defaultPathRule
     -- * Starting
   , ConnSettings(..)
   , defaultConnSettings
@@ -40,6 +42,7 @@ module Hyperdrive.QUIC.Connection.Types
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
+import Data.Bits (shiftR, (.&.))
 import Data.Word (Word16, Word32, Word64, Word8)
 import Hyperdrive.Priority (Priority)
 import Hyperdrive.QUIC.Error (TransportError)
@@ -69,9 +72,49 @@ data Address = Address { addrIP :: !IP, addrPort :: !Word16 }
 data IP = IPv4 !Word32 | IPv6 !Word64 !Word64
   deriving (Eq, Ord, Show)
 
--- | Ours from IP_PKTINFO, theirs from recvmsg. Step 2 has one path.
+-- | Ours from IP_PKTINFO, theirs from recvmsg: the two addresses of a
+-- path, and what names it. A connection has up to four (step 5, part
+-- 5d-iii).
 data PathInfo = PathInfo { pathLocal :: !Address, pathRemote :: !Address }
   deriving (Eq, Ord, Show)
+
+-- | Whether a peer at one address may move to another (step 5, part
+-- 5d-iii): the address in use, the new one.
+newtype PathRule = PathRule (Address -> Address -> Bool)
+
+instance Show PathRule where
+  show _ = "PathRule"
+
+-- | No move to an address that names no other host: unspecified,
+-- multicast or broadcast, or loopback, unless the peer is at a loopback
+-- address already.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-21.5.6
+-- # Endpoints SHOULD NOT allow
+-- # connections or migration to a loopback address if the same service
+-- # was previously available at a different interface or if the address
+-- # was provided by a service at a non-loopback address.
+defaultPathRule :: PathRule
+defaultPathRule = PathRule $ \from to -> case kind (addrIP to) of
+  Ordinary -> True
+  Loopback -> kind (addrIP from) == Loopback
+  Nowhere -> False
+  where
+    kind ip = case ip of
+      IPv4 w -> v4 (w `shiftR` 24)
+      IPv6 0 0 -> Nowhere
+      IPv6 0 1 -> Loopback
+      IPv6 0 lo | lo `shiftR` 32 == 0xffff -> v4 ((lo .&. 0xffffffff) `shiftR` 24)
+      IPv6 hi _ | hi `shiftR` 56 == 0xff -> Nowhere
+      IPv6 _ _ -> Ordinary
+    v4 first
+      | first == 127 = Loopback
+      | first == 0 || first >= 224 = Nowhere
+      | otherwise = Ordinary
+
+-- | What an address is to 'defaultPathRule'.
+data AddressKind = Ordinary | Loopback | Nowhere
+  deriving (Eq)
 
 ------------------------------------------------------------------------
 -- Starting
@@ -106,7 +149,8 @@ data ConnSettings = ConnSettings
                                                 --   the don't-fragment bit: see 'defaultConnSettings'
   , csMtuProbeAfter :: !Word64                  -- ^ for tests only: the application packet number from which path MTU
                                                 --   probes go (4e: 30, so a short connection sends none)
-  } deriving (Eq, Show)
+  , csPathRule :: !PathRule                     -- ^ the addresses a client may move to (step 5, part 5d-iii)
+  } deriving (Show)
 
 -- | Q9's and Q13's values where the core has them, a server's. The
 -- transport parameters (Q13):
@@ -159,7 +203,8 @@ defaultConnSettings = ConnSettings
   , csIntegrityLimit = 2 ^ (36 :: Int)
   , csSkipPacketNumbers = True
   , csMaxDatagram = 1200
-  , csMtuProbeAfter = 30 }
+  , csMtuProbeAfter = 30
+  , csPathRule = defaultPathRule }
 
 -- | A server connection, from the endpoint's acceptance.
 data NewConn = NewConn
@@ -228,6 +273,9 @@ data DropReason
   | TooShortToSample      -- ^ no whole header-protection sample (RFC 9001 Section 5.4.2):
                           --   never reached the AEAD, so not counted toward the integrity limit
   | Unparseable !Discard  -- ^ the parser's other discards: truncated, Fixed Bit zero, an ID over 20 octets
+  | EarlyMove             -- ^ from another address than the peer's before the handshake is confirmed (Section 9)
+  | UnknownServer         -- ^ at a client, from an address that is not the server's (Section 9)
+  | RefusedAddress        -- ^ from an address the client may not move to ('csPathRule')
   | UnknownVersion        -- ^ not version 1, or Version Negotiation (RFC 9000 Section 5.2.1)
   deriving (Eq, Show)
 
@@ -283,10 +331,12 @@ data Input
   | Tls ![TlsEvent]
   | KeysDerived !KeyId !KeyId                         -- ^ the old, the next
   | Timeout
-  | SendFailed ![(Level, Word64)] !Int                -- ^ the socket refused a datagram for its size (EMSGSIZE): its
+  | SendFailed !PathInfo ![(Level, Word64)] !Int      -- ^ the socket refused a datagram for its size (EMSGSIZE): its
+                                                      --   path, its
                                                       --   packets' levels and numbers, and its size. They are sent
                                                       --   again in smaller datagrams, or, refused at 1200 or under,
-                                                      --   the connection closes (4e-ii)
+                                                      --   the path has failed: the connection closes if it has
+                                                      --   no other (4e-ii, 5d-iii)
   | Shutdown !Word64 !ByteString                      -- ^ an application close (0x1d): its code and reason
   | StreamSend !StreamId ![ByteString] !Bool          -- ^ octets to send on a stream, and whether they end it:
                                                       --   answered by one 'StreamWritable', unless they end it
@@ -340,6 +390,10 @@ data Output
                                                      --   reset with it, and a send waiting is answered (R4)
   | PeerStreamLimit !StreamKind !Word64              -- ^ how many streams of a kind the peer lets us open: at
                                                      --   the handshake's completion, and as it raises it (R3)
+  | PathNew !PathInfo                                -- ^ the peer was heard from another address (part 5d-iii)
+  | PathValidated !PathInfo                          -- ^ the peer is at that address, and the path carries 1200 octets
+  | PathActive !PathInfo                             -- ^ everything goes there from now on
+  | PathAbandoned !PathInfo                          -- ^ forgotten: failed, or no longer used
   | ProbeAcked !Word64                               -- ^ a 'Probe''s PING acknowledged: its number, once while
                                                      --   it is outstanding (for GOAWAY's round trip, Q17)
   deriving (Eq, Show)

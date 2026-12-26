@@ -322,6 +322,11 @@ handle now outs st0 = go outs st0
       StreamStopSending _ _ -> pure $! out o st
       PeerStreamLimit _ _ -> pure $! out o st
       ProbeAcked _ -> pure $! out o st
+      -- for the logs; the endpoint knows a path by its reset token
+      PathNew _ -> pure $! out o st
+      PathValidated _ -> pure $! out o st
+      PathActive _ -> pure $! out o st
+      PathAbandoned _ -> pure $! out o st
       ProtocolMisuse _ -> pure $! out o st
       -- the end: TLS freed now, not when the endpoint lets the shell go
       -- (space-leak review L-6); the core has discarded every key
@@ -443,7 +448,7 @@ walk now path buf bs dgram firstDcid packets st0 = case packets of
     (fate, st) <- packet first st0
     if fate == Unopened && isReset st then stepCore now PeerReset st else foldIO (\s p -> snd <$> packet p s) st rest
   where
-    isReset st = B.length dgram >= leastReset && resetMatches (B.takeEnd 16 dgram) (C.connResetTokens (stConn st))
+    isReset st = B.length dgram >= leastReset && resetMatches (B.takeEnd 16 dgram) (C.connResetTokens path (stConn st))
     packet (i, parsed) st = case parsed of
       Discarded P.TooShortToSample -> notOpened (stepCore now (PacketDropped TooShortToSample) st)
       Discarded d -> notOpened (stepCore now (PacketDropped (Unparseable d)) st)
@@ -476,7 +481,7 @@ openedOrKept = fmap ((,) OpenedOrKept)
 -- one replayed with its arrival time (step 4, part 4a-ii).
 admitted :: Time -> Maybe Time -> PathInfo -> Ptr Word8 -> Int -> Int -> ByteString -> Packet -> St -> IO (Fate, St)
 admitted now arrival path buf size i firstDcid p st =
-  case C.admitPacket (stConn st) size firstDcid p of
+  case C.admitPacket (stConn st) path size firstDcid p of
     Refuse r -> notOpened (stepCore now (PacketDropped r) st)
     -- a copy, still protected, taken before anything is unmasked
     Buffer -> do

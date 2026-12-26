@@ -8,7 +8,7 @@ module ConnectionIdsTests (connectionIdsTests) where
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Data.List (sort)
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
@@ -185,7 +185,7 @@ arriving :: PacketType -> ConnectionId -> Packet
 arriving ty d = Packet ty (bytesOf d) (if ty == OneRtt then B.empty else bytesOf clientScid) B.empty 0 0
 
 admits :: Conn -> PacketType -> ConnectionId -> Bool
-admits c ty d = admitPacket c 1200 (bytesOf d) (arriving ty d) /= Refuse WrongConnectionId
+admits c ty d = admitPacket c path 1200 (bytesOf d) (arriving ty d) /= Refuse WrongConnectionId
 
 ------------------------------------------------------------------------
 -- Ours
@@ -397,7 +397,7 @@ retirePriorTo =
 handshakeSource :: Property
 handshakeSource =
   let (c1, _) = feed [to 0 0 [new 1 1]] client
-      from c i = admitPacket c 1200 (bytesOf clientScid) (Packet Handshake (bytesOf clientScid) (bytesOf i) B.empty 0 0)
+      from c i = admitPacket c path 1200 (bytesOf clientScid) (Packet Handshake (bytesOf clientScid) (bytesOf i) B.empty 0 0)
   in conjoin
        [ connPeerId c1 === peerId' 1
        , from client ours === Unmask (KeyId 3), from c1 ours === Unmask (KeyId 3)
@@ -492,7 +492,7 @@ honest = forAll plan $ \frames ->
        Left why -> counterexample why False
        Right (p, retired) -> conjoin
          [ sort retired === [ n | n <- dedup (sort seen), n < final ]
-         , counterexample (show (I.inUse p)) (fmap fst (I.inUse p) `elem` map Just (filter (>= final) seen)) ]
+         , counterexample (show (I.spare [] p)) (I.spare [] p === listToMaybe (sort (filter (>= final) seen))) ]
   where
     dedup (a : b : r) | a == b = dedup (b : r)
     dedup (a : r) = a : dedup r
@@ -522,7 +522,7 @@ bounded = forAll (resize 60 (listOf ((,,) <$> choose (0, 40) <*> choose (0, 40) 
         Left _ -> []   -- closed
         Right p' -> states (foldr (if ack then I.retireAcked else I.retireSent) p' (I.retiring p')) rest
   in conjoin
-       [ counterexample (show p) (live <= 4 && owed <= 8 && ranges <= I.maxRetiredRanges && fmap (const ()) (I.inUse p) == Just ())
+       [ counterexample (show p) (live <= 4 && owed <= 8 && ranges <= I.maxRetiredRanges && isJust (I.spare [] p))
        | p <- states (I.newPeers 4 ours Nothing Nothing) ops, let (live, owed, ranges) = I.peerCounts p ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.4
@@ -555,15 +555,15 @@ tokens =
       (s0, os0) = serverWith clientScid id
       (s1, os1) = feed [to 0 0 [new 1 1]] s0
   in conjoin
-       [ connResetTokens c0 === [tok 0x55], [ e | e@PeerToken {} <- toEndpoint o0 ] === [PeerToken path (tok 0x55) True]
-       , connResetTokens c1 === [tok 0x55], toEndpoint o1 === []
-       , connResetTokens c2 === [peerToken 1]
+       [ connResetTokens path c0 === [tok 0x55], [ e | e@PeerToken {} <- toEndpoint o0 ] === [PeerToken path (tok 0x55) True]
+       , connResetTokens path c1 === [tok 0x55], toEndpoint o1 === []
+       , connResetTokens path c2 === [peerToken 1]
        , toEndpoint o2 === [PeerToken path (peerToken 1) True, PeerToken path (tok 0x55) False]
          -- a client's first ID has none
-       , connResetTokens s0 === [], [ e | e@PeerToken {} <- toEndpoint os0 ] === []
-       , connResetTokens s1 === [peerToken 1], toEndpoint os1 === [PeerToken path (peerToken 1) True]
+       , connResetTokens path s0 === [], [ e | e@PeerToken {} <- toEndpoint os0 ] === []
+       , connResetTokens path s1 === [peerToken 1], toEndpoint os1 === [PeerToken path (peerToken 1) True]
          -- before the handshake is complete
-       , connResetTokens (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost" False B.empty))) === [] ]
+       , connResetTokens path (either error fst (newClient defaultConnSettings t0 (ClientStart path original clientScid "localhost" False B.empty))) === [] ]
 
 resetDrains :: Property
 resetDrains =
@@ -576,7 +576,7 @@ resetDrains =
       (k2, ok2) = feed [PeerReset] k1
       (_, ok3) = feedAt (after 100000) [Timeout] k2
   in conjoin
-       [ connState c1 === Draining, length end === 1, connResetTokens c1 === []
+       [ connState c1 === Draining, length end === 1, connResetTokens path c1 === []
        , [ () | Transmit {} <- o2 ] ++ [ () | SealClose _ <- o1 ++ o2 ] ++ [ () | SendClose _ <- o1 ++ o2 ] === []
        , connState c3 === Ended, [ r | Closed r <- o3 ] === [ResetByPeer]
        , connState k2 === Draining, [ () | SendClose _ <- ok2 ] === []

@@ -3,6 +3,15 @@ target = "https://www.rfc-editor.org/rfc/rfc9000#section-9.5"
 
 [[exception]]
 quote = '''
+Similarly, an endpoint MUST NOT reuse a connection ID when sending to
+more than one destination address.
+'''
+reason = '''
+Followed but for one case: when a new address fails its validation, and the one gone back to has none of the client's connection IDs and none is left unused, the ID of the failed address goes with it. Retiring that ID would leave nothing to send with, not even the RETIRE_CONNECTION_ID that has the client issue another; the failed address is sent nothing more (docs/quic-design.md, step 5, part 5d-iii; Connection.hs, pathFailed).
+'''
+
+[[exception]]
+quote = '''
 An endpoint SHOULD NOT initiate migration with a peer that has
 requested a zero-length connection ID, because traffic over the new
 path might be trivially linkable to traffic over the old one.

@@ -351,7 +351,7 @@ closeKeys =
        [ discarded outs === [KeyId 2, KeyId 4]
        , counterexample "sealed before its keys go" (sealAt < firstDiscard)
          -- the read keys still open the peer's packets
-       , admitPacket c 1200 (bytesOf ours) (Packet Handshake (bytesOf ours) (bytesOf clientScid) B.empty 0 0) === Unmask (KeyId 3) ]
+       , admitPacket c path 1200 (bytesOf ours) (Packet Handshake (bytesOf ours) (bytesOf clientScid) B.empty 0 0) === Unmask (KeyId 3) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-8
 -- # Therefore, after receiving packets from an address that is
@@ -442,7 +442,7 @@ ignored =
        , discarded outs === [KeyId 7]
        , transmits outs === 0
          -- no 1-RTT read key: refused, not buffered
-       , admitPacket c' 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Refuse NoKeysYet ]
+       , admitPacket c' path 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Refuse NoKeysYet ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
 -- # In this case, the draining state ends
@@ -454,7 +454,7 @@ closingToDraining =
       (_, end') = feedAt (at threePtoConfirmed) [Timeout] c'
   in conjoin
        [ counterexample "the 1-RTT read key kept while closing, to read it"
-           (admitPacket c 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Unmask (KeyId 5))
+           (admitPacket c path 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Unmask (KeyId 5))
        , connState c' === Draining
        , [ t | DrainingUntil t <- outs ] === [at threePtoConfirmed]
        , sends outs === 0
@@ -482,7 +482,7 @@ draining =
        , sealed outs' === []
        , [ r | Dropped r <- outs' ] === [AfterClose]
        , closed end' === [ClosedByPeer (ApplicationCode 0x100) "bye"]
-       , admitPacket c 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Refuse AfterClose ]
+       , admitPacket c path 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Refuse AfterClose ]
 
 -- | CRYPTO, then the peer's CONNECTION_CLOSE, in one Handshake packet:
 -- draining, and nothing given to TLS (part 4, G7).

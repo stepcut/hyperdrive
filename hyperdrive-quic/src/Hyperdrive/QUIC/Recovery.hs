@@ -46,6 +46,7 @@ module Hyperdrive.QUIC.Recovery
   , onNewAddress
   , onReturn
   , forgetContexts
+  , anyAway
   , contextInUse
   , contexts
   , inContext
@@ -348,7 +349,8 @@ detectLost now k sp r = case S.largestAcked sp of
   Just largest ->
     let here = lossDelay (rPath r)
         -- a context is forgotten with nothing in flight, so one that is
-        -- gone is a packet's of ACKs alone: any delay does for it
+        -- gone is a packet's of ACKs alone, or there never was one
+        -- ('S.noContext'): any delay does for it
         delay p | sentHere r p = here
                 | ContextId c <- sentContext p = maybe here lossDelay (IM.lookup c (rAway r))
         lostBy p = addDuration (sentAt p) (delay p) <= now || largest >= sentNumber p + packetThreshold
@@ -601,6 +603,10 @@ answered ps r
 forgetContexts :: [ContextId] -> Spaces -> Recovery -> Recovery
 forgetContexts named sps r = r { rAway = IM.filterWithKey (\c _ -> kept (ContextId c)) (rAway r) }
   where kept c = c `elem` named || inFlight c sps > 0
+
+-- | Whether there is any context but the one in use.
+anyAway :: Recovery -> Bool
+anyAway = not . IM.null . rAway
 
 ------------------------------------------------------------------------
 -- The pacer (part 4c-ii)

@@ -28,8 +28,9 @@ module Hyperdrive.QUIC.ConnectionIds
   , handshakeId
   , preferredId
   , peerIssued
-  , inUse
-  , tokenInUse
+  , peerId
+  , spare
+  , retireOurselves
   , retiring
   , retireSent
   , retireLost
@@ -47,7 +48,7 @@ import Control.Monad (foldM)
 import Data.Bits (xor, (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
-import Data.List (foldl')
+import Data.List (find)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
 import Data.Word (Word64)
@@ -232,7 +233,6 @@ ourCounts o = (M.size (oursLive o), M.size (oursWaiting o), oursAsked o)
 data Peers = Peers
   { peersFirst   :: !(Maybe ConnectionId)    -- ^ the handshake's, once that is complete, retired or not
   , peersLive    :: !(M.Map Word64 PeerId)   -- ^ issued and not retired
-  , peersUsed    :: !Word64                  -- ^ the one we send to
   , peersPrior   :: !Word64                  -- ^ the largest Retire Prior To
   , peersRetired :: ![AckRange]              -- ^ every sequence number retired, highest first
   , peersOwed    :: !(Set.Set Word64)        -- ^ retired, the RETIRE_CONNECTION_ID owed
@@ -250,7 +250,7 @@ maxRetiredRanges = 16
 
 -- | Before the handshake is complete.
 noPeers :: Peers
-noPeers = Peers Nothing M.empty 0 0 [] Set.empty Set.empty 0
+noPeers = Peers Nothing M.empty 0 [] Set.empty Set.empty 0
 
 -- | The peer's IDs as the handshake completes: our limit, the
 -- handshake's ID, a server's token for it, and what a server's
@@ -281,8 +281,8 @@ preferredId bs =
   in (ConnectionId (B.copy i), ResetToken (B.copy (B.take 16 rest)))
 
 -- | The peer's NEW_CONNECTION_ID: its sequence number, Retire Prior To,
--- ID and token. The one in use may be retired by it, and another is used
--- then ('inUse').
+-- ID and token. One that a path uses may be retired by it: the path looks
+-- it up again ('peerId'), and takes a 'spare'.
 peerIssued :: Word64 -> Word64 -> ConnectionId -> ResetToken -> Peers -> Either Fault Peers
 peerIssued n prior i token p
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-19.15
@@ -343,12 +343,7 @@ peerIssued n prior i token p
       -- # active_connection_id_limit transport parameter, an endpoint MUST
       -- # close the connection with an error of type CONNECTION_ID_LIMIT_ERROR.
       if | M.size (peersLive p2) > peersLimit p2 -> Left (Fault connectionIdLimitError "more connection IDs than our limit")
-         | M.member (peersUsed p2) (peersLive p2) -> Right p2
-         -- the one in use was retired: the lowest there is. There is one
-         -- while we retire none of our own accord: the frame's own is not
-         -- below its Retire Prior To
-         | Just (m, _) <- M.lookupMin (peersLive p2) -> Right p2 { peersUsed = m }
-         | otherwise -> Left (Fault protocolViolation "every connection ID retired")
+         | otherwise -> Right p2
 
 -- | Every retirement of one of the peer's IDs: the frame owed, the number
 -- remembered.
@@ -372,15 +367,39 @@ retire n p
     owed = Set.insert n (peersOwed p)
     ranges = insertRange n (peersRetired p)
 
--- | The ID in use: its sequence number, and itself, once the handshake is
--- complete.
-inUse :: Peers -> Maybe (Word64, ConnectionId)
-inUse p = (\(PeerId i _) -> (peersUsed p, i)) <$> M.lookup (peersUsed p) (peersLive p)
+-- | The ID of a sequence number and its reset token, if it came with one
+-- (a client's handshake ID has none): nothing once it is retired. Which
+-- path uses which is the paths' to say (step 5, part 5d-iii).
+peerId :: Word64 -> Peers -> Maybe (ConnectionId, Maybe ResetToken)
+peerId n p = (\(PeerId i t) -> (i, t)) <$> M.lookup n (peersLive p)
 
--- | The reset token of the ID in use, if it came with one (a client's
--- handshake ID has none).
-tokenInUse :: Peers -> Maybe ResetToken
-tokenInUse p = M.lookup (peersUsed p) (peersLive p) >>= \(PeerId _ t) -> t
+-- | The lowest ID not among those the paths use. A peer with an empty ID
+-- has only that one, and every path uses it.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.5
+-- # An endpoint MUST NOT reuse a connection ID when sending from more than
+-- # one local address -- for example, when initiating connection migration
+-- # as described in Section 9.2 or when probing a new network path as
+-- # described in Section 9.1.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.5
+-- # Similarly, an endpoint MUST NOT reuse a connection ID when sending to
+-- # more than one destination address.
+spare :: [Word64] -> Peers -> Maybe Word64
+spare used p = case M.toList (peersLive p) of
+  [(n, PeerId (ConnectionId i) _)] | B.null i -> Just n
+  live -> fst <$> find ((`notElem` used) . fst) live
+
+-- | An ID no path uses any more, retired unasked; not an empty one, nor
+-- one retired already.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-5.1.2
+-- # An endpoint can change the connection ID it uses for a peer to
+-- # another available one at any time during the connection.
+retireOurselves :: Word64 -> Peers -> Either Fault Peers
+retireOurselves n p = case M.lookup n (peersLive p) of
+  Just (PeerId (ConnectionId i) _) | not (B.null i) -> retire n p
+  _ -> Right p
 
 -- | The sequence numbers whose RETIRE_CONNECTION_ID is owed.
 retiring :: Peers -> [Word64]

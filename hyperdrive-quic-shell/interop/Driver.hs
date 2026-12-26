@@ -108,7 +108,7 @@ import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import LinkFaults (Fate(..), Faults(..), LinkWay, Loss(..), cross, newLinkWay, noFaults)
-import Harness (End(..), Pkt(..), Rec(Rec), levelOfHeader, load, openCopy, streamLimitProblems)
+import Harness (End(..), Pkt(..), levelOfHeader, load, openCopy, streamLimitProblems)
 import RecoveryFeed (Counts(..), Feed, feedCounts, feedLost, feedObserver, feedProblems, newFeed)
 import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connKeys, connReceived, connSpace, connState, connValidated)
 import Hyperdrive.QUIC.Connection.Types
@@ -1100,9 +1100,9 @@ raisesAfterFinal = go Set.empty
 wireProblems :: Bool -> TransportParameters -> TransportParameters -> [Dgram] -> [String]
 wireProblems ourServer ours theirs ds =
   let (us, them) = if ourServer then (TheServer, TheClient) else (TheClient, TheServer)
-      recs = [ Rec (if dWay d == Out then us else them) (dTime d) (dEntry d) (dBytes d) (dPkts d) | d <- ds ]
+      sent = [ (if dWay d == Out then us else them, dPkts d) | d <- ds ]
       (sp, cp) = if ourServer then (ours, theirs) else (theirs, ours)
-  in streamLimitProblems sp cp recs
+  in streamLimitProblems sp cp sent
 
 randomBytes :: Int -> IO ByteString
 randomBytes n = withBinaryFile "/dev/urandom" ReadMode (`B.hGet` n)

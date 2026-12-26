@@ -10,7 +10,8 @@
 -- packet numbers increase in sending order per side and level (part
 -- 3.3 review C1); every packet read back (part 3.3c review C7); a
 -- client's datagrams with an Initial, and a server's with an
--- ack-eliciting Initial, at least 1200 octets; before validation the
+-- ack-eliciting Initial, at least 1200 octets; none below 30; before
+-- validation the
 -- server's octets at most three times what it received; nothing sent
 -- at a level after the entry point that discarded its keys; and once a
 -- side has sealed its CONNECTION_CLOSE, nothing but that close, whose
@@ -19,6 +20,14 @@
 -- frame past the receiver's limits as last sent ('streamLimitProblems',
 -- part 3d); and each side's loss recovery as RFC 9002 Appendix A has
 -- it, step by step ('watch', step 4, part 4a-iii).
+--
+-- The client is behind a NAT (step 5, part 5d-iii): the server sees the
+-- address the NAT gives it, which a test changes at any moment
+-- ('rebind'), and can have a copy of a datagram come from any other
+-- ('spoof'). So the server's three times what it received is judged for
+-- each address, and an address is taken as the client's only once the
+-- answer to a challenge sent there has arrived; and whatever is not for
+-- a path's validation goes to the address in use.
 module Harness
   ( -- * Fixtures
     t0
@@ -65,6 +74,11 @@ module Harness
   , watch
   , feedsOf
   , start
+  , rebind
+  , alsoReaches
+  , spoof
+  , outside
+  , throughNat
   , shellOf
   , deliver
   , deliverAll
@@ -117,11 +131,12 @@ import Foreign.ForeignPtr (mallocForeignPtrBytes, withForeignPtr)
 import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (castPtr, plusPtr)
 import Hyperdrive.QUIC.Congestion (SendStop(..))
-import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connHeld, connKeys, connPeerId, connPeerParameters, connReceived, connSendStop, connSpace, connState, connValidated)
+import Hyperdrive.QUIC.Connection (Conn, connDiscarded, connHeld, connKeys, connPeerId, connPeerParameters, connPaths, connSendStop, connSpace, connState, PathView(..))
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error (TransportError)
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
 import qualified Hyperdrive.QUIC.Keys as K
+import qualified Hyperdrive.QUIC.PathValidation as PV
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), Parsed(..), decodePacketNumber, parseDatagram, shortHeader)
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import qualified Hyperdrive.QUIC.Space as S
@@ -348,13 +363,15 @@ data Pkt = Pkt
   , pkFrames :: !(Maybe [Frame])
   } deriving (Eq, Show)
 
--- | A datagram sent: by whom, when, from which entry point.
+-- | A datagram sent: by whom, when, from which entry point, and by which
+-- path as the sender knows it.
 data Rec = Rec
   { rFrom  :: !End
   , rTime  :: !Time
   , rEntry :: !Int
   , rBytes :: !ByteString
   , rPkts  :: ![Pkt]
+  , rPath  :: !PathInfo
   } deriving (Show)
 
 data Link = Link
@@ -362,7 +379,7 @@ data Link = Link
   , lEndpoint  :: Maybe (EndpointShell, ConnHandle)   -- ^ what is before the server (step 5, part 5c)
   , lClient    :: Shell
   , lNow       :: IORef Time
-  , lQueue     :: IORef (M.Map (Time, Word64) (End, ByteString))
+  , lQueue     :: IORef (M.Map (Time, Word64) (End, Flying))
                                                     -- ^ in flight, by destination, at the time each is delivered;
                                                     --   the sequence number keeps the order queued among equal
                                                     --   times (step 4, part 4d-i)
@@ -383,9 +400,55 @@ data Link = Link
   , lSeq       :: IORef Word64                          -- ^ the next datagram's sequence number in the queue (4d-i)
   , lFaults    :: IORef (M.Map End (Faults, LinkWay)) -- ^ what the link does to what each side sends; none, nothing (4d-ii)
   , lSocket    :: IORef (M.Map End Int)               -- ^ the largest datagram each side's socket takes; none, any (4e-ii)
-  , lRefused   :: IORef [(End, [(Level, Word64)], Int)] -- ^ those it refused, not yet told: newest first ('tellRefused')
+  , lRefused   :: IORef [(End, PathInfo, [(Level, Word64)], Int)] -- ^ those it refused, not yet told: newest first ('tellRefused')
   , lIds       :: IORef Word64                          -- ^ the connection IDs given to either side (step 5, part 5a)
+  , lNat       :: IORef Nat                             -- ^ what is between the client and the server (5d-iii)
   }
+
+-- | A datagram in flight, with the client's address as the server sees
+-- it: where it came from, or where it is going.
+type Flying = (Address, ByteString)
+
+-- | The client's NAT, and what the harness knows of each address.
+data Nat = Nat
+  { natNow    :: !Address                       -- ^ where the client's datagrams come from
+  , natAlso   :: ![Address]                     -- ^ others from which the client is still reached
+  , natBudget :: !(M.Map Address (Int, Int))    -- ^ octets delivered from each to the server, and sent to it
+  , natFree   :: !(Set.Set Address)             -- ^ those the server had validated after its last entry
+  , natLost   :: !(Set.Set Address)             -- ^ those it asked without end
+  , natActive :: !(Maybe Address)               -- ^ the one in use after its last entry
+  , natAsked  :: !(M.Map ByteString Address)    -- ^ the server's challenges, by their data
+  , natAnswer :: !(M.Map ByteString [ByteString]) -- ^ the answers in a datagram of the client's
+  , natProven :: !(Set.Set Address)             -- ^ those a challenge to which was answered; the first, by the handshake
+  , natMissed :: !Int                           -- ^ datagrams for an address the client is not at
+  }
+
+-- | The client's address changed: what it sent before still arrives from
+-- the old one, and what is on its way there is lost.
+rebind :: Link -> Address -> IO ()
+rebind l a = modifyIORef' (lNat l) (\n -> n { natNow = a })
+
+-- | An address at which the client is reached as well: one it had, or an
+-- attacker's who passes everything on.
+alsoReaches :: Link -> Address -> IO ()
+alsoReaches l a = modifyIORef' (lNat l) (\n -> n { natAlso = a : natAlso n })
+
+-- | A datagram given to the server now, as if from this address, its
+-- application answering.
+spoof :: Flush -> Link -> Address -> ByteString -> IO ()
+spoof f l a d = deliverOuts l TheServer (a, d) >>= fApp f TheServer >>= feedInputs f l TheServer
+
+-- | The client's address as the server sees it.
+outside :: Link -> IO Address
+outside l = natNow <$> readIORef (lNat l)
+
+-- | How many datagrams went to an address the client was not at.
+throughNat :: Link -> IO Int
+throughNat l = natMissed <$> readIORef (lNat l)
+
+-- | The server's path to an address.
+pathTo :: Address -> PathInfo
+pathTo a = path { pathRemote = a }
 
 shellOf :: Link -> End -> Shell
 shellOf l e = if e == TheServer then lServer l else lClient l
@@ -421,8 +484,10 @@ newLinkOver faults now initialId (Server server endpoint) client firstSent = do
          <*> newIORef (M.fromList [ x | Just (seed, s, c) <- [faults], x <- [ (TheServer, (s, newLinkWay s (2 * seed)))
                                                                          , (TheClient, (c, newLinkWay c (2 * seed + 1))) ] ])
          <*> newIORef M.empty <*> newIORef [] <*> newIORef 0
+         <*> newIORef (Nat home [] M.empty Set.empty Set.empty Nothing M.empty M.empty (Set.singleton home) 0)
   record l TheClient firstSent
   pure l
+  where home = pathRemote path
 
 -- | A side's model, whose differences 'linkProblems' reports.
 -- What the feed saw of sealing and discarding before it watched (the
@@ -481,7 +546,8 @@ record l e (dgrams, outs) = do
   -- 4b-ii, C4); with none watching, no packet is excused
   feeds <- readIORef (lFeeds l)
   discardAfterSend <- or <$> mapM sealedThenDiscarded [ fd | (e', fd) <- feeds, e' == e ]
-  forM_ dgrams $ \(_, d) -> do
+  when (e == TheServer) $ validations l c
+  forM_ dgrams $ \(to, d) -> do
     pkts <- if Just d == sealedBytes then closeBack l e
             else do
               when closedBefore $ problem l (show e ++ " sent something other than its close after closing")
@@ -490,21 +556,73 @@ record l e (dgrams, outs) = do
     -- judged at each step, by the model watching the side
     when (maybe False ((< fromIntegral (B.length d)) . tpMaxUdpPayloadSize) (connPeerParameters c)) $
       problem l (show e ++ " sent " ++ show (B.length d) ++ " octets, past its peer's max_udp_payload_size")
-    modifyIORef (lRecs l) (Rec e now n d pkts :)
+    -- a shorter one could get no Stateless Reset for its answer, one
+    -- octet shorter still (RFC 9000 Section 10.3.3)
+    when (B.length d < 30) $ problem l (show e ++ " sent " ++ show (B.length d) ++ " octets")
+    modifyIORef (lRecs l) (Rec e now n d pkts to :)
+    if e == TheServer then serverSent l c to d pkts
+      else forM_ [ rs | rs@(_ : _) <- [[ b | p <- pkts, PathResponse b <- fromMaybe [] (pkFrames p) ]] ] $ \rs ->
+             modifyIORef' (lNat l) (\nat -> nat { natAnswer = M.insert d rs (natAnswer nat) })
     refusing <- maybe False (B.length d >) . M.lookup e <$> readIORef (lSocket l)
     if refusing
-      then modifyIORef (lRefused l) ((e, [ (pkLevel p, pn) | p <- pkts, Just pn <- [pkNumber p] ], B.length d) :)
-      else transmit l now e d
+      then modifyIORef (lRefused l) ((e, to, [ (pkLevel p, pn) | p <- pkts, Just pn <- [pkNumber p] ], B.length d) :)
+      else transmit l now e to d
   -- only a change is kept, forced, so no entry holds its 'Conn' (Fable's
   -- review of the 3d-i fixes, M3 and L1)
   let ds = connDiscarded c
   modifyIORef' (lDiscards l) $ \xs -> case [ ls | (_, e', ls) <- xs, e' == e ] of
     prev : _ | prev == ds -> xs
     _ -> foldr seq () ds `seq` ((n, e, ds) : xs)
-  when (e == TheServer && not (connValidated c)) $ do
-    sent <- sum . map (B.length . rBytes) . filter ((== TheServer) . rFrom) <$> readIORef (lRecs l)
-    when (sent > 3 * connReceived c) $
-      problem l ("before validation, " ++ show sent ++ " sent for " ++ show (connReceived c) ++ " received")
+  when (e == TheServer) $ do
+    nat <- readIORef (lNat l)
+    forM_ [ (a, r, s) | (a, (r, s)) <- M.toList (natBudget nat), not (Set.member a (natFree nat)), s > 3 * r ] $ \(a, r, s) ->
+      problem l ("before validation, " ++ show s ++ " sent for " ++ show r ++ " received, " ++ show a)
+    writeIORef (lNat l) $! nat { natLost = lostNow c, natActive = Just (activeNow c) }
+
+-- | The addresses the server holds for validated, after an entry: each
+-- must have been proven to the harness; and what was sent to one that is
+-- held no longer counts from now.
+validations :: Link -> Conn -> IO ()
+validations l c = do
+  nat <- readIORef (lNat l)
+  let views = M.fromList [ (pathRemote (viewInfo v), v) | v <- connPaths c ]
+      free = M.keysSet (M.filter viewValidated views)
+      over = [ (a, (maybe 0 viewReceived (M.lookup a views), 0)) | a <- Set.toList (natFree nat), not (Set.member a free) ]
+  forM_ (Set.toList (free `Set.difference` natProven nat)) $ \a ->
+    problem l ("the server took " ++ show a ++ " for validated, and no challenge sent there was answered")
+  writeIORef (lNat l) $! nat { natFree = free, natBudget = M.fromList over `M.union` natBudget nat }
+
+lostNow :: Conn -> Set.Set Address
+lostNow c = Set.fromList [ pathRemote (viewInfo v) | v <- connPaths c, maybe False PV.isLost (viewValidation v) ]
+
+activeNow :: Conn -> Address
+activeNow c = case connPaths c of
+  v : _ -> pathRemote (viewInfo v)
+  [] -> error "a connection with no path"
+
+-- | A datagram the server sent, counted for its address, but for the
+-- small challenges to one that no longer answers (question 5 of step 5);
+-- and to one not in use, before or after the entry, only what validates
+-- it.
+serverSent :: Link -> Conn -> PathInfo -> ByteString -> [Pkt] -> IO ()
+serverSent l c to d pkts = do
+  nat <- readIORef (lNat l)
+  let a = pathRemote to
+      frames = concatMap (fromMaybe [] . pkFrames) pkts
+      asks = [ b | PathChallenge b <- frames ]
+      alone = not (null asks) && all (\f -> case f of { PathChallenge _ -> True; Padding _ -> True; _ -> False }) frames
+      unasked = alone && B.length d <= 64 && (Set.member a (natLost nat) || Set.member a (lostNow c))
+  unless (a == activeNow c || Just a == natActive nat || all validating frames) $
+    problem l ("the server sent " ++ show (filter (not . validating) frames) ++ " to " ++ show a ++ ", not in use")
+  writeIORef (lNat l) $! nat
+    { natBudget = if unasked then natBudget nat else M.insertWith (\_ (r, s) -> (r, s + B.length d)) a (0, B.length d) (natBudget nat)
+    , natAsked = foldr (`M.insert` a) (natAsked nat) asks }
+  where
+    validating f = case f of
+      PathChallenge _ -> True
+      PathResponse _ -> True
+      Padding _ -> True
+      _ -> False
 
 -- | A datagram's packets read with the sender's write keys: Initial's
 -- from the ID, the others from its table. In an entry that updated the
@@ -614,13 +732,16 @@ openCopy keys largest d i p = do
 
 -- | A datagram sent by a side, over the link's faults if it has any
 -- (step 4, part 4d-ii).
-transmit :: Link -> Time -> End -> ByteString -> IO ()
-transmit l now e d = do
+transmit :: Link -> Time -> End -> PathInfo -> ByteString -> IO ()
+transmit l now e to bytes = do
+  from <- outside l
+  -- the client's address, as the server sees it, on either way
+  let d = (if e == TheServer then pathRemote to else from, bytes)
   faults <- readIORef (lFaults l)
   case M.lookup e faults of
     Nothing -> enqueue l now (other e) d
     Just (f, dir) -> do
-      let (fate, dir') = cross f now (B.length d) dir
+      let (fate, dir') = cross f now (B.length bytes) dir
       writeIORef (lFaults l) $! M.insert e (f, dir') faults
       case fate of
         Arrives ts -> forM_ ts $ \t -> enqueue l t (other e) d
@@ -650,38 +771,47 @@ tallies l = M.toList . M.map (tally . snd) <$> readIORef (lFaults l)
 
 -- | A datagram queued for a side, to be delivered at the time given;
 -- among equal times, in the order queued (step 4, part 4d-i).
-enqueue :: Link -> Time -> End -> ByteString -> IO ()
+enqueue :: Link -> Time -> End -> Flying -> IO ()
 enqueue l at e d = do
   n <- atomicModifyIORef' (lSeq l) (\k -> (k + 1, k))
   modifyIORef' (lQueue l) (M.insert (at, n) (e, d))
 
 -- | Everything queued for a side, taken out of the link.
 held :: Link -> End -> IO [ByteString]
-held l e = atomicModifyIORef' (lQueue l) $ \q -> (M.filter ((/= e) . fst) q, [ d | (to, d) <- M.elems q, to == e ])
+held l e = atomicModifyIORef' (lQueue l) $ \q -> (M.filter ((/= e) . fst) q, [ d | (to, (_, d)) <- M.elems q, to == e ])
 
 -- | Everything queued for a side, left in the link.
 queued :: Link -> End -> IO [ByteString]
-queued l e = (\q -> [ d | (to, d) <- M.elems q, to == e ]) <$> readIORef (lQueue l)
+queued l e = (\q -> [ d | (to, (_, d)) <- M.elems q, to == e ]) <$> readIORef (lQueue l)
 
 -- | What is in flight, for both sides, put in another order: the times
 -- of delivery stay, and who and what arrives at each changes. Only for
 -- an order that keeps every datagram.
-reorderQueue :: Link -> ([(End, ByteString)] -> [(End, ByteString)]) -> IO ()
+reorderQueue :: Link -> ([(End, Flying)] -> [(End, Flying)]) -> IO ()
 reorderQueue l f = modifyIORef' (lQueue l) (\q -> M.fromDistinctAscList (zip (M.keys q) (f (M.elems q))))
 
--- | A datagram delivered to a side now.
+-- | A datagram delivered to a side now, the client where it is.
 deliver :: Link -> End -> ByteString -> IO ()
-deliver l e d = () <$ deliverOuts l e d
+deliver l e d = outside l >>= \a -> () <$ deliverOuts l e (a, d)
 
 -- | 'deliver', with the side's outputs: to the server through its
--- endpoint, if it has one.
-deliverOuts :: Link -> End -> ByteString -> IO [Output]
-deliverOuts l e d = do
+-- endpoint, if it has one. One for an address the client is not at is
+-- lost.
+deliverOuts :: Link -> End -> Flying -> IO [Output]
+deliverOuts l e (a, d) = do
   now <- readIORef (lNow l)
-  modifyIORef (lDelivered l) ((now, e, d) :)
-  case lEndpoint l of
-    Just (es, _) | e == TheServer -> datagram es now path d >>= answered l
-    _ -> receiveOuts l e d
+  nat <- readIORef (lNat l)
+  let there = a : [ x | bs <- maybe [] pure (M.lookup d (natAnswer nat)), b <- bs, x <- maybe [] pure (M.lookup b (natAsked nat)) ]
+  if e == TheClient && a `notElem` (natNow nat : natAlso nat)
+    then [] <$ (writeIORef (lNat l) $! nat { natMissed = natMissed nat + 1 })
+    else do
+      modifyIORef (lDelivered l) ((now, e, d) :)
+      when (e == TheServer) $ writeIORef (lNat l) $! nat
+        { natBudget = M.insertWith (\_ (r, s) -> (r + B.length d, s)) a (B.length d, 0) (natBudget nat)
+        , natProven = foldr Set.insert (natProven nat) (drop 1 there) }
+      case lEndpoint l of
+        Just (es, _) | e == TheServer -> datagram es now (pathTo a) d >>= answered l
+        _ -> receiveOuts l e (if e == TheServer then pathTo a else clientPath) d
 
 -- | What the server's endpoint answered, done, and the server's outputs.
 -- A second connection is a problem, as the link has one; and so is a
@@ -692,21 +822,21 @@ answered l as = concat <$> mapM one as
   where
     ours h = Just h == (snd <$> lEndpoint l)
     one a = case a of
-      Deliver h _ d | ours h -> receiveOuts l TheServer d
+      Deliver h p d | ours h -> receiveOuts l TheServer p d
       Tell h i | ours h -> inputOuts l TheServer i
-      Reply _ d -> do
+      Reply p d -> do
         now <- readIORef (lNow l)
-        [] <$ transmit l now TheServer d
+        [] <$ transmit l now TheServer p d
       Ignored _ -> do
         ended <- connState <$> connOf l TheServer
         [] <$ when (ended /= Ended) (problem l ("the server's endpoint: " ++ show a))
       _ -> [] <$ problem l ("the server's endpoint: " ++ take 200 (show a))
 
 -- | A datagram given to a side's shell, and its outputs.
-receiveOuts :: Link -> End -> ByteString -> IO [Output]
-receiveOuts l e d = do
+receiveOuts :: Link -> End -> PathInfo -> ByteString -> IO [Output]
+receiveOuts l e p d = do
   now <- readIORef (lNow l)
-  sent <- receive (shellOf l e) now (if e == TheServer then path else clientPath) d
+  sent <- receive (shellOf l e) now p d
   record l e sent
   (snd sent ++) <$> toEndpoint l e (snd sent)
 
@@ -772,18 +902,20 @@ flushDuplicating dup = flushWith defaultFlush { fDup = dup }
 data Flush = Flush
   { fApp   :: End -> [Output] -> IO [Input]   -- ^ each side's application: an entry's outputs, answered
   , fBound :: Int                             -- ^ the most deliveries and timers before "never quiet"
-  , fOrder :: [(End, ByteString)] -> [(End, ByteString)]  -- ^ what is in flight, in the order delivered
+  , fOrder :: [(End, Flying)] -> [(End, Flying)]  -- ^ what is in flight, in the order delivered
   , fDup   :: Int -> Bool                     -- ^ the nth delivery made twice
   , fLate  :: Int                             -- ^ how many deliveries later the copy comes
   , fDrop  :: Int -> Bool                     -- ^ the nth delivery lost: never delivered (step 4, part 4b)
   , fStop  :: Maybe (Link -> IO Bool)         -- ^ when the run is over; going quiet before it, or meeting 'fUntil',
                                               --   is a problem (part 4d-ii)
   , fUntil :: Maybe Time                      -- ^ no event past this time
+  , fMeanwhile :: Int -> Link -> IO ()        -- ^ done before each batch and each timer, given how many deliveries
+                                              --   and timers there have been (step 5, part 5d-iii)
   }
 
 -- | No application, 300 deliveries, in order, none twice, none lost.
 defaultFlush :: Flush
-defaultFlush = Flush (\_ _ -> pure []) 300 id (const False) 0 (const False) Nothing Nothing
+defaultFlush = Flush (\_ _ -> pure []) 300 id (const False) 0 (const False) Nothing Nothing (\_ _ -> pure ())
 
 -- | Delivers what is in flight, in the order asked, each side's
 -- application answering every entry's outputs; when nothing is due,
@@ -807,9 +939,10 @@ defaultFlush = Flush (\_ _ -> pure []) 300 id (const False) 0 (const False) Noth
 flushWith :: Flush -> Link -> IO ()
 flushWith f l = go 0 []
   where
-    go :: Int -> [(Int, End, ByteString)] -> IO ()
+    go :: Int -> [(Int, End, Flying)] -> IO ()
     go n _ | n > fBound f = problem l "the link never went quiet"
     go n late = do
+      fMeanwhile f n l
       over <- maybe (pure False) ($ l) (fStop f)
       unless over (turn n late)
     turn n late = do
@@ -872,7 +1005,7 @@ feedInputs :: Flush -> Link -> End -> [Input] -> IO ()
 feedInputs f l e is = do
   mapM_ (\i -> inputOuts l e i >>= fApp f e >>= feedInputs f l e) is
   refused <- atomicModifyIORef' (lRefused l) (\rs -> ([], reverse rs))
-  mapM_ (\(e', pkts, size) -> inputOuts l e' (SendFailed pkts size) >>= fApp f e' >>= feedInputs f l e') refused
+  mapM_ (\(e', to, pkts, size) -> inputOuts l e' (SendFailed to pkts size) >>= fApp f e' >>= feedInputs f l e') refused
 
 records :: Link -> IO [Rec]
 records l = reverse <$> readIORef (lRecs l)
@@ -918,7 +1051,7 @@ linkProblems l = do
   sp <- connPeerParameters <$> connOf l TheClient
   cp <- connPeerParameters <$> connOf l TheServer
   let limits = case (sp, cp) of
-        (Just s, Just c) -> streamLimitProblems s c recs
+        (Just s, Just c) -> streamLimitProblems s c [ (rFrom r, rPkts r) | r <- recs ]
         _ -> []
   feeds <- readIORef (lFeeds l)
   models <- concat <$> mapM (\(e, feed) -> map ((show e ++ ": ") ++) <$> feedProblems feed) (reverse feeds)
@@ -950,7 +1083,8 @@ linkProblems l = do
 -- delivery, so a sender using credit still in flight to it is not
 -- flagged; the receiver judges by what it has sent as well (R20), so
 -- the check is lenient only where the receiver is (Fable's review of
--- 3d-i, L11). Given the server's parameters and the client's.
+-- 3d-i, L11). Given the server's parameters and the client's, and each
+-- datagram's sender and packets, oldest first.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-4.1
 -- # Senders MUST NOT send data in excess of either limit.
@@ -978,9 +1112,9 @@ linkProblems l = do
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-19.13
 -- # Maximum Stream Data:  A variable-length integer indicating the offset
 -- # of the stream at which the blocking occurred.
-streamLimitProblems :: TransportParameters -> TransportParameters -> [Rec] -> [String]
-streamLimitProblems serverParams clientParams recs =
-  reverse (wProblems (foldl' frame start' [ (rFrom r, f) | r <- recs, p <- rPkts r, f <- fromMaybe [] (pkFrames p) ]))
+streamLimitProblems :: TransportParameters -> TransportParameters -> [(End, [Pkt])] -> [String]
+streamLimitProblems serverParams clientParams datagrams =
+  reverse (wProblems (foldl' frame start' [ (e, f) | (e, ps) <- datagrams, p <- ps, f <- fromMaybe [] (pkFrames p) ]))
   where
     start' = W M.empty Set.empty M.empty Set.empty M.empty Set.empty M.empty M.empty Set.empty []
     params e = if e == TheServer then serverParams else clientParams

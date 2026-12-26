@@ -42,7 +42,7 @@ recoveryTests = testGroup "loss recovery (step 4, part 4a)"
     ]
   , testGroup "part 4a-ii"
     [ testProperty "a skip drawn from the first entropy, in [0, 64), the next in [64, 128); the entropy asked for again" (once skipDrawn)
-    , testProperty "no entropy, no skip; entropy late: the skip drawn from the next number on; skipping off: none, and one octet asked for" (once skipEntropy)
+    , testProperty "no entropy, no skip; entropy late: the skip drawn from the next number on; skipping off: none" (once skipEntropy)
     , testProperty "an ACK of a skipped number is a PROTOCOL_VIOLATION (RFC 9000 Section 21.4)" (once ackOfSkipped)
     , testProperty "a skipped number an ACK passes is forgotten; one ACKed later then acknowledges nothing" (once skipPassed)
     , testProperty "skips count in the packet threshold (A.10)" (once skipThreshold)
@@ -920,15 +920,16 @@ skipDrawn =
   let (c, outs) = feedAt (at 1) (replicate 15 (Probe 0)) skipping
   in conjoin
        [ counterexample "the first skip drawn at once" (S.nextSkip (appSpace skipping) === Just 10)
-       , counterexample "8 octets left of 16: 8 asked for" (entropyWanted skipping === 8)
+       , counterexample "8 octets left of 40: 32 asked for" (entropyWanted skipping === 32)
        , oneRttNumbers outs === [1 .. 9] ++ [11 .. 16]
        , S.skippedNumbers (appSpace c) === [10]
        , counterexample "the next in [64, 128)" (S.nextSkip (appSpace c) === Just 69)
-       , counterexample "both draws used: 16 octets asked for" (entropyWanted c === 16) ]
+       , counterexample "both draws used: 40 octets asked for" (entropyWanted c === 40) ]
 
 -- | Without entropy nothing is skipped in 70 packets; 8 octets given at
 -- packet 20 draw from 20 on (the range [0, 64) from there); with
--- skipping off none is used here, and one octet kept for the spin bit.
+-- skipping off none is used here (a confirmed server keeps 40 octets for
+-- its challenges; 'MigrationTests' has the client's amounts).
 skipEntropy :: Property
 skipEntropy =
   let bare = serverConfirmed plainParams
@@ -938,11 +939,11 @@ skipEntropy =
       offBare = serverConfirmedWith settings { csSkipPacketNumbers = False } B.empty plainParams
       (c3, o3) = feedAt (at 1) (replicate 15 (Probe 0)) off
   in conjoin
-       [ counterexample "none drawn" (S.nextSkip (appSpace bare) === Nothing .&&. entropyWanted bare === 16)
+       [ counterexample "none drawn" (S.nextSkip (appSpace bare) === Nothing .&&. entropyWanted bare === 40)
        , oneRttNumbers o1 === [1 .. 19]
        , counterexample "drawn from 20 on: 20 + 91 mod 44" (S.skippedNumbers (appSpace c2) === [23])
        , oneRttNumbers o2 === [20 .. 22] ++ [24 .. 70]
-       , counterexample "skipping off: an octet for the spin bit" (entropyWanted offBare === 1 .&&. oneRttNumbers o3 === [1 .. 15] .&&. S.skippedNumbers (appSpace c3) === [] .&&. entropyWanted c3 === 0)
+       , counterexample "skipping off: the challenges' octets alone, none used here" (entropyWanted offBare === 40 .&&. oneRttNumbers o3 === [1 .. 15] .&&. S.skippedNumbers (appSpace c3) === [] .&&. entropyWanted c3 === 32)
        , counterexample "c1 untouched" (S.skippedNumbers (appSpace c1) === []) ]
 
 -- | Every CONNECTION_CLOSE frame we sealed: its code and frame type.

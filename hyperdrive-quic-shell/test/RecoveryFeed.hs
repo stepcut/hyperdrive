@@ -36,6 +36,17 @@
 --   itself; a loss of a packet above 1200, on the timer or an ACK; a
 --   refused datagram.
 --
+-- * a move to another address (step 5, part 5d-iii), from 'PathActive':
+--   by a timer before the input, by a packet after its frames. Which of
+--   the contexts goes with it is judged here, from the addresses: the
+--   same IPs, the one in use; a path used before and still known, its
+--   own; else a new one. Those of no path are forgotten as anything is
+--   sent. A datagram on a path not in use is in none of them, but for an
+--   answer on one validated, in its own;
+-- * what may be sent on the path in use changed: it was validated or
+--   given up, had an answer after it was given up, or got an ID: the
+--   timer is set again.
+--
 -- What A asks of the endpoint is the connection's, never its loss
 -- recovery's: 'connState' (confirmation, and half of
 -- PeerCompletedAddressValidation; the other half, a Handshake ACK, the
@@ -85,10 +96,10 @@ module RecoveryFeed
 import Data.Bits (shiftR, testBit)
 import qualified Data.ByteString as B
 import Data.IORef
-import Data.List ((\\))
+import Data.List (find, (\\))
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Word (Word8)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
@@ -98,6 +109,7 @@ import Hyperdrive.QUIC.Packet (PacketType(..))
 import Hyperdrive.QUIC.PathMtu (PathMtu(..), minDatagram)
 import Hyperdrive.QUIC.Congestion (SendStop)
 import qualified Hyperdrive.QUIC.Congestion as CC
+import qualified Hyperdrive.QUIC.PathValidation as PV
 import qualified Hyperdrive.QUIC.Recovery as R
 import Hyperdrive.QUIC.Shell (Observer)
 import Hyperdrive.QUIC.Space (SpaceKind(..))
@@ -131,6 +143,7 @@ data F = F
   , fMtuProbes :: ![(Integer, Int)]  -- ^ the path MTU probes sent, number and size
   , fSent     :: !Bool               -- ^ a 'Transmit' since the harness last asked ('sealedThenDiscarded')
   , fSealedThenDiscarded :: !Bool    -- ^ and a 'KeysDiscard' after it
+  , fContexts :: !(Map.Map PathInfo Int)   -- ^ the paths that have been in use, each with the model's context for it
   , fInputs   :: !(Set.Set String)   -- ^ the constructors of the inputs the core was given ('InterfaceTests')
   }
 
@@ -139,7 +152,7 @@ newFeed :: Duration -> IO Feed
 newFeed rtt = Feed <$> newIORef F
   { fModel = M.initialize (dur rtt) windowDatagram, fPrev = Nothing, fInitial = dur rtt, fOwed = [], fDone = False
   , fProblems = [], fCounts = Counts 0 0 0 0, fLost = [], fMtuProbes = [], fSent = False, fSealedThenDiscarded = False
-  , fInputs = Set.empty }
+  , fContexts = Map.empty, fInputs = Set.empty }
 
 -- | The datagram size the core reckons its window in at first.
 windowDatagram :: Integer
@@ -226,6 +239,7 @@ data Out = Out
   , oEliciting :: Bool
   , oInFlight  :: Bool
   , oDecoded   :: Bool
+  , oFrames    :: [Frame]
   }
 
 -- | What a step's events did to the model, besides its state.
@@ -243,19 +257,27 @@ observe f0 now i post outs
   | bState b >= Closing = f0 { fDone = True }
   | otherwise =
       let (fired, m0) = expire (fModel f0)
-          m1 = fallAtTimer fired m0
+          m1t = fallAtTimer fired m0
+          (m1, contexts1) = if byPacket then (m1t, contexts0) else moves (m1t, contexts0)
           (m2, seen) = input' m1 noneSeen { sFired = [(fired, probeLevels (bEnv b 0) fired (fModel f0))] }
-          m3 = foldl discard m2 early
-          (m4, _) = foldl send (m3, sentTotal) (zip [0 :: Int ..] datagrams)
-          m5 = if lateInitial && not (any hasHandshake datagrams) then discard m4 InitialSpace else m4
+          m3d = foldl discard m2 early
+          (m3m, contexts2) = if byPacket then moves (m3d, contexts1) else (m3d, contexts1)
+          m3r = if limitChanged then M.onLimitChanged (postEnv (allowanceAfter spentTotal)) now m3m else m3m
+          -- the contexts of no path, as anything is to be sent
+          named = [ k | (p, k) <- Map.toList contexts2, isJust (viewOf p) ]
+          m3 = if sending then M.onContextsForgotten named m3r else m3r
+          (m4, _) = foldl send (m3, spentTotal) (zip [0 :: Int ..] datagrams)
+          m5 = if lateInitial && not (any hasHandshake packets) then discard m4 InitialSpace else m4
           seen' = seen { sLost = [ (s, pns) | (M.LostOnTimer s pns, _) <- sFired seen ] ++ sLost seen }
           counts = (fCounts f0)
             { cFired = cFired (fCounts f0) + length [ () | (fr, _) <- sFired seen, fr /= M.NoFire ]
             , cLost = cLost (fCounts f0) + sum (map (length . snd) (sLost seen'))
             , cSamples = cSamples (fCounts f0) + sSamples seen }
-          owed = fOwed f0 ++ concatMap snd (sFired seen)
-          f1 = f0 { fModel = m5, fPrev = Just post, fCounts = counts, fLost = [ (s, pn) | (s, pns) <- sLost seen', pn <- pns ] ++ fLost f0, fOwed = if null datagrams then owed else []
-                  , fMtuProbes = [ (oNumber o, oSize o) | [o] <- datagrams, isProbe o ] ++ fMtuProbes f0 }
+          -- at a move, or with no path left, no probe is owed
+          owed = if not (null moved) || lostNow && not (wasLost activePre) then [] else fOwed f0 ++ concatMap snd (sFired seen)
+          f1 = f0 { fModel = m5, fPrev = Just post, fCounts = counts, fLost = [ (s, pn) | (s, pns) <- sLost seen', pn <- pns ] ++ fLost f0, fOwed = if null onActive then owed else []
+                  , fContexts = Map.filterWithKey (\p _ -> isJust (viewOf p)) contexts2
+                  , fMtuProbes = [ (oNumber o, oSize o) | [o] <- packets, isProbe o ] ++ fMtuProbes f0 }
       in if connState post >= Closing then f1 { fDone = True }
          else check f1 (promises owed ++ unproven (map fst (sFired seen)) (sLost seen'))
   where
@@ -265,9 +287,62 @@ observe f0 now i post outs
     allowanceAfter sentLater
       | connAllowance post == maxBound = maxBound
       | otherwise = connAllowance post + sentLater
-    datagrams = [ map outOf ps | Transmit _ ds <- outs, OutDatagram ps <- ds ]
-    sentTotal = sum (map (sum . map oSize) datagrams)
+    datagrams = [ (to, map outOf ps) | Transmit to ds <- outs, OutDatagram ps <- ds ]
+    packets = map snd datagrams
+    onActive = [ ps | (to, ps) <- datagrams, to == activePost ]
+    -- what a datagram took from the allowance of the path in use: its
+    -- octets, less the 64 kept for it if it was a challenge there. (A
+    -- lost path's challenges are outside its budget, which is none
+    -- before and after them.)
+    spent (to, ps)
+      | to /= activePost = 0
+      | otherwise = sum (map oSize ps) - (if any isChallenge (concatMap oFrames ps) then 64 else 0)
+    spentTotal = sum (map spent datagrams)
     postEnv = envOf post
+    isChallenge fr = case fr of
+      PathChallenge _ -> True
+      _ -> False
+
+    -- the paths before and after, the one in use first
+    viewsPre = connPaths (fromMaybe post (fPrev f0))
+    viewsPost = connPaths post
+    activePre = viewInfo (head' viewsPre)
+    activePost = viewInfo (head' viewsPost)
+    head' vs = case vs of { v : _ -> v; [] -> error "a connection with no path" }
+    viewOf p = find ((== p) . viewInfo) viewsPost
+    lostIn vs p = or [ PV.isLost v | w <- vs, viewInfo w == p, Just v <- [viewValidation w] ]
+    wasLost = lostIn viewsPre
+    lostNow = lostIn viewsPost activePost
+    contexts0 = if Map.null (fContexts f0) then Map.singleton activePre 0 else fContexts f0
+
+    -- where the connection went in this step: by a packet after its
+    -- frames, by anything else before the input, as a timer has it
+    moved = [ p | PathActive p <- outs ]
+    byPacket = case i of
+      PacketOpened {} -> True
+      PacketOpenedAt {} -> True
+      _ -> False
+    moves (m, cs) = foldl move (m, cs) (zip (activePre : moved) moved)
+    move (m, cs) (from, to) =
+      let env = postEnv (allowanceAfter spentTotal)
+          its = Map.lookup to cs
+          m' | hosts from == hosts to = M.onContextReturned env now (M.current m) m
+             | Just k <- its, k == M.current m || Map.member k (M.others m) = M.onContextReturned env now k m
+             | otherwise = M.onNewContext env now (fInitial f0) windowDatagram m
+      in (M.onMtuChanged (sizeOf to windowDatagram) m', Map.insert to (M.current m') cs)
+    hosts p = (addrIP (pathLocal p), addrIP (pathRemote p))
+    sizeOf p absent = maybe absent (toInteger . pmSize . viewMtu) (viewOf p)
+    -- the path whose datagram size the input's ACKs change
+    activeThen = if byPacket then activePre else activePost
+
+    -- what may be sent on the path in use changed, but for octets received
+    limitChanged = lostNow /= wasLost activePost || gotId || answers
+    gotId = or [ isNothing (viewNumber v) | v <- viewsPre, viewInfo v == activePost ]
+      && or [ isJust (viewNumber v) | Just v <- [viewOf activePost] ]
+    answers = byPacket && not (null [ () | v <- viewsPre, viewInfo v == activePost, isJust (viewValidation v)
+                                         , Just w <- [viewOf activePost], viewValidation w /= viewValidation v, viewValidated w ])
+    -- the core sends in every step but these ('step')
+    sending = not (receiving i && connProbesOwed post > 0) && null [ () | TlsProvide {} <- outs ]
 
     -- the timer, before the input
     expire m
@@ -281,8 +356,8 @@ observe f0 now i post outs
     refused = or [ r `elem` [ForgeableInitial, KeysDiscarded] | Dropped r <- outs ]
 
     input' m seen = case i of
-      DatagramArrived _ _ ->
-        let (fired6, m') = M.onDatagramReceived (bEnv b (allowanceAfter sentTotal)) now m
+      DatagramArrived from _ | from == activePost ->
+        let (fired6, m') = M.onDatagramReceived (bEnv b (allowanceAfter spentTotal)) now m
         in (m', seen { sFired = (fired6, probeLevels (bEnv b 0) fired6 m) : sFired seen })
       PacketOpened _ op payload | not refused -> resized (opened now op payload m seen)
       PacketOpenedAt arrival _ op payload | not refused -> resized (opened (time arrival) op payload m seen)
@@ -292,21 +367,21 @@ observe f0 now i post outs
               [] -> fInitial f0
               ts -> max (dur R.retryRttFloor) (now - minimum ts)
         in (M.initialize rtt windowDatagram, seen)
-      SendFailed pkts _ -> resized (foldl (\mm (lvl, pn) -> M.onPacketUnsent (bEnv b (allowanceAfter sentTotal)) now (toInteger pn) (toSpace lvl) mm) m pkts, seen)
+      SendFailed _ pkts _ -> resized (foldl (\mm (lvl, pn) -> M.onPacketUnsent (bEnv b (allowanceAfter spentTotal)) now (toInteger pn) (toSpace lvl) mm) m pkts, seen)
       _ -> (m, seen)
 
     -- the size goes up only on an ACK of a probe of the new one (Fable's
     -- review of 4e-i, 2), and down only to 1200, on a sign
-    unproven fires lost =
+    unproven fires lost = if not (null moved || byPacket) then [] else
       [ "the datagram size went from " ++ show old ++ " to " ++ show new ++ ", and no probe of it was acknowledged"
       | new > old, null [ () | (pn, size) <- fMtuProbes f0, toInteger size == new, any (covers pn) ackedNow ] ]
       ++ [ "the datagram size went from " ++ show old ++ " to " ++ show new ++ " with no sign of a smaller path"
          | new < old, new /= windowDatagram || not (thirdPto || any (uncurry anyLarge) lost || refusedNow) ]
       where
         old = M.max_datagram_size (fModel f0)
-        new = sizeAfter
+        new = sizeOf activeThen old
         thirdPto = or [ M.pto_count (fModel f0) >= 2 | M.Probed _ <- fires ]
-        refusedNow = or [ toInteger size <= old | SendFailed _ size <- [i] ]
+        refusedNow = or [ toInteger size <= old | SendFailed _ _ size <- [i] ]
         covers pn (lo, hi) = toInteger lo <= pn && pn <= toInteger hi
         ackedNow = case i of
           PacketOpened _ op payload -> rangesOf op payload
@@ -315,15 +390,16 @@ observe f0 now i post outs
         rangesOf op payload = [ r | opLevel op == ApplicationSpace, Right fs <- [decodeFrames OneRtt payload], Ack _ _ rs _ <- fs, r <- rs ]
 
     resized (m, seen)
-      | sizeAfter /= M.max_datagram_size m = (M.onMtuChanged sizeAfter m, seen)
+      | size /= M.max_datagram_size m = (M.onMtuChanged size m, seen)
       | otherwise = (m, seen)
+      where size = sizeOf activeThen (M.max_datagram_size m)
     sizeAfter = toInteger (pmSize (connPathMtu post))
 
     -- 1200 again before the input: at the third PTO in a row, whatever
     -- the core did; at a loss of a large packet, if the core did
     fallAtTimer fired m = case fired of
       M.Probed _ | M.pto_count m >= 3, M.max_datagram_size m > windowDatagram -> M.onMtuChanged windowDatagram m
-      M.LostOnTimer s pns | sizeAfter < M.max_datagram_size m, anyLarge s pns -> M.onMtuChanged windowDatagram m
+      M.LostOnTimer s pns | sizeOf activePre (M.max_datagram_size m) < M.max_datagram_size m, anyLarge s pns -> M.onMtuChanged windowDatagram m
       _ -> m
 
     -- whether any of these packets, tracked before the step, was above 1200
@@ -340,22 +416,35 @@ observe f0 now i post outs
             ackDelay = dur (R.decodeAckDelay (fromIntegral (bExponent b)) delay)
             (lost, m') = M.onAckReceived env at (toSpace lvl) (toInteger largest)
                            [ (toInteger lo, toInteger hi) | (lo, hi) <- ranges ] ackDelay (limitedFor (M.max_datagram_size m) (bStop b)) m
-        in (m', seen { sLost = sLost seen ++ [ (toSpace lvl, lost) | not (null lost) ]
+            -- packets declared lost before, acknowledged now: their
+            -- context is answered
+            late = [ pn | not (Map.null (M.others m)) || M.current m `Set.notMember` M.answered m
+                        , ((s, pn), _) <- Map.toList (M.lost_contexts m), s == toSpace lvl
+                        , any (\(lo, hi) -> toInteger lo <= pn && pn <= toInteger hi) ranges ]
+        in (M.onLateAcked (toSpace lvl) late m', seen { sLost = sLost seen ++ [ (toSpace lvl, lost) | not (null lost) ]
                      , sSamples = sSamples seen + M.samples m' - M.samples m })
       _ -> (m, seen)
 
     newlyDiscarded = connDiscarded post \\ bDiscarded b
     lateInitial = connRole post == Client && InitialSpace `elem` newlyDiscarded
     early = [ k | k <- newlyDiscarded, not (lateInitial && k == InitialSpace) ]
-    discard m k = M.onPacketNumberSpaceDiscarded (postEnv (allowanceAfter sentTotal)) now (toSpace k) m
+    discard m k = M.onPacketNumberSpaceDiscarded (postEnv (allowanceAfter spentTotal)) now (toSpace k) m
 
     -- each datagram's packets, with the allowance after the datagram;
     -- a client's Initial discarded after its first with a Handshake packet
-    send (m, remaining) (n, ps) =
-      let remaining' = remaining - sum (map oSize ps)
+    send (m, remaining) (n, (to, ps)) =
+      let remaining' = remaining - spent (to, ps)
           env = postEnv (allowanceAfter remaining')
-          m' = foldl (\mm o -> M.onPacketSent (isProbe o) env now (oNumber o) (toSpace (oLevel o)) (oEliciting o) (oInFlight o) (toInteger (oSize o)) mm) m ps
-          firstHandshake = hasHandshake ps && not (any hasHandshake (take n datagrams))
+          -- on another path, an answer is in the path's context, if it
+          -- is validated and has one; anything else in none
+          its = case Map.lookup to (fContexts f0) of
+            Just k | k == M.current m || Map.member k (M.others m), maybe False viewValidated (viewOf to)
+                   , not (any isChallenge (concatMap oFrames ps)) -> k
+            _ -> M.outside
+          context = if to == activePost then M.current m else its
+          m' = foldl (\mm o -> M.onPacketSentIn context (isProbe o) env now (oNumber o) (toSpace (oLevel o)) (oEliciting o)
+                                 (oInFlight o && context /= M.outside) (toInteger (oSize o)) mm) m ps
+          firstHandshake = hasHandshake ps && not (any hasHandshake (take n packets))
       in (if lateInitial && firstHandshake then M.onPacketNumberSpaceDiscarded env now M.Initial m' else m', remaining')
 
     hasHandshake = any ((== HandshakeSpace) . oLevel)
@@ -365,17 +454,17 @@ observe f0 now i post outs
     promises owed =
       [ "a probe still owed after " ++ describe i | not (receiving i), connProbesOwed post > 0 ]
       ++ [ "the PTO's probe at " ++ show (toKind s) ++ " did not go in the step that sent next (" ++ describe i ++ ")"
-         | not (null datagrams), s <- owed, toKind s `notElem` connDiscarded post
-         , not (any (\o -> oLevel o == toKind s && oEliciting o) (concat datagrams)) ]
+         | not (null onActive), s <- owed, toKind s `notElem` connDiscarded post
+         , not (any (\o -> oLevel o == toKind s && oEliciting o) (concat onActive)) ]
       ++ [ "confirmed, its Handshake keys kept" | connState post == Confirmed, HandshakeSpace `notElem` connDiscarded post ]
       ++ [ "a server that opened a Handshake packet kept its Initial keys"
          | connRole post == Server, openedAt HandshakeSpace, not refused, InitialSpace `notElem` connDiscarded post ]
       ++ [ "a client that sent a Handshake packet kept its Initial keys"
-         | connRole post == Client, any hasHandshake datagrams, InitialSpace `notElem` connDiscarded post ]
+         | connRole post == Client, any hasHandshake packets, InitialSpace `notElem` connDiscarded post ]
       ++ [ "sent " ++ show n ++ " octets on a path of " ++ show sizeAfter ++ ", and no probe"
-         | ps <- datagrams, let n = sum (map oSize ps), toInteger n > sizeAfter
+         | ps <- packets, let n = sum (map oSize ps), toInteger n > sizeAfter
          , not (case ps of { [o] -> isProbe o && fmap snd (pmOut (connPathMtu post)) == Just n; _ -> False }) ]
-      ++ [ "our " ++ show (oLevel o) ++ " packet " ++ show (oNumber o) ++ " does not decode" | o <- concat datagrams, not (oDecoded o) ]
+      ++ [ "our " ++ show (oLevel o) ++ " packet " ++ show (oNumber o) ++ " does not decode" | o <- concat packets, not (oDecoded o) ]
     openedAt k = case i of
       PacketOpened _ op _ -> opLevel op == k
       PacketOpenedAt _ _ op _ -> opLevel op == k
@@ -462,7 +551,7 @@ outOf p =
       fs = either (const []) id decoded
       eliciting = any S.isAckEliciting fs
   in Out lvl (toInteger (outNumber p)) (B.length (outHeader p) + B.length (outPayload p) + 16)
-         eliciting (eliciting || any isPadding fs) (either (const False) (const True) decoded)
+         eliciting (eliciting || any isPadding fs) (either (const False) (const True) decoded) fs
   where
     isPadding fr = case fr of
       Padding _ -> True

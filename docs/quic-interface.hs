@@ -60,10 +60,6 @@ data IP = IPv4 Word32 | IPv6 Word64 Word64 deriving (Eq, Ord, Show)
 data PathInfo = PathInfo { pathLocal :: Address, pathRemote :: Address }
   deriving (Eq, Ord, Show)
 
--- | Stable for the connection's life, never an index into a shifting
--- array (Q14). Assigned by the core, announced with `PathNew`.
-newtype PathId = PathId Word32 deriving (Eq, Ord, Show)
-
 newtype ConnectionId = ConnectionId ByteString deriving (Eq, Ord, Show)
 newtype ResetToken = ResetToken ByteString deriving (Eq, Ord, Show)   -- 16 octets
 newtype StreamId = StreamId Word64 deriving (Eq, Ord, Show)
@@ -198,12 +194,13 @@ ourTransportParameters = undefined
 step :: Time -> Input -> Conn -> (Conn, [Output])
 step = undefined
 
--- | Before header protection is removed: the datagram's size, the
+-- | Before header protection is removed: the path it came by (step 5,
+-- part 5d-iii: whether a peer may be there), the datagram's size, the
 -- Destination Connection ID of its first packet, and the packet as
 -- parsed. Which key unmasks it, whether it waits for keys, or why it is
 -- dropped (no keys, keys discarded, not our ID, a short Initial
 -- datagram, a duplicate Retry's, and so on).
-admitPacket :: Conn -> Int -> ByteString -> Packet -> Admit
+admitPacket :: Conn -> PathInfo -> Int -> ByteString -> Packet -> Admit
 admitPacket = undefined
 
 -- | After header protection is removed: the packet, its first octet,
@@ -326,12 +323,11 @@ data Input
       -- round trip (Q17); its PING sent again while its packets are lost
       -- (step 4, part 4b-ii)
   -- From the driver
-  | Sent PathId Int                              -- datagrams of the last Transmit written; the rest count as lost
-  | SendFailed PathId SendError
+  | Sent PathInfo Int                              -- datagrams of the last Transmit written; the rest count as lost
+  | SendFailed PathInfo [(Level, Word64)] Int    -- too large for the socket: the packets' numbers, and its octets
   | Shutdown ErrorCode ByteString                -- an application close (0x1d): its code and reason (part 4)
   deriving (Show)
 
-data SendError = MessageTooLarge | OtherSendError deriving (Eq, Show)
 
 -- | A stream used against R12 (part 3b-i) or the stream rules (part
 -- 3b-ii): closed with INTERNAL_ERROR. Inputs once closing are ignored
@@ -353,9 +349,9 @@ data Misuse
 data StreamKind = Bidirectional | Unidirectional deriving (Eq, Ord, Show)
 
 data Output
-  = Transmit PathId [OutDatagram]
-      -- all but the last of one size: GSO's rule (Q16). Step 2 has one
-      -- path and names it by its `PathInfo`; `PathId` comes with paths.
+  = Transmit PathInfo [OutDatagram]
+      -- all but the last of one size: GSO's rule (Q16).
+      -- A path is named by its two addresses throughout (step 5)
       -- A step's key discards come after its `Transmit`, so the
       -- coalesced Initial that a client's first Handshake packet
       -- follows is sealed before its keys go (part 3.3c)
@@ -373,10 +369,10 @@ data Output
       -- handshake complete: the shell admits each again after the
       -- datagram being read is done
   -- Paths
-  | PathNew PathId PathInfo
-  | PathValidated PathId
-  | PathActive PathId                            -- every switch and revert (contextPeer, Missing 16)
-  | PathAbandoned PathId
+  | PathNew PathInfo                             -- heard from
+  | PathValidated PathInfo                       -- and it carries 1200 octets
+  | PathActive PathInfo                          -- every switch and revert (contextPeer, Missing 16)
+  | PathAbandoned PathInfo
   -- Streams
   | StreamOpened StreamId
   | StreamData StreamId ByteString Bool          -- a copy, never a pooled buffer (Q3)
@@ -399,7 +395,7 @@ data Output
   -- octets, then every write key is discarded; each answer in the
   -- closing state is those octets again (part 4 review S1)
   | SealClose OutDatagram
-  | SendClose PathId
+  | SendClose PathInfo
   | ClosingUntil Time                            -- we closed; the connection ends then
   | DrainingUntil Time                           -- the peer closed; the connection ends then
   | Closed CloseReason                           -- the end: every key gone
@@ -437,8 +433,9 @@ data DropReason
   | TooShortToSample      -- no whole header-protection sample (RFC 9001 §5.4.2): not counted toward the integrity limit
   | Unparseable Discard   -- the parser's other discards
   | UnknownVersion        -- not version 1, or Version Negotiation (RFC 9000 §5.2.1)
-  | WrongPath             -- with paths (Q14); not built yet
-  | BeforeConfirmation    -- with paths (Q14); not built yet
+  | EarlyMove             -- from another address before the handshake is confirmed (§9)
+  | UnknownServer         -- at a client, from an address not the server's (§9)
+  | RefusedAddress        -- from an address the client may not move to: `csPathRule` (§21.5.6)
   deriving (Eq, Show)
 
 -- | The parser's discards (Hyperdrive.QUIC.Packet) other than its

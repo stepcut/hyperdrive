@@ -45,6 +45,8 @@ module Hyperdrive.QUIC.Connection
   , connConfirmedAt
   , connSendStop
   , connPathMtu
+  , PathView(..)
+  , connPaths
   , connCrypto
   , connAllowance
   , connProbeSize
@@ -54,12 +56,14 @@ module Hyperdrive.QUIC.Connection
   , takeFitting
   ) where
 
-import Control.Monad (forM_, unless, when)
+import Control.Applicative ((<|>))
+import Control.Monad (forM_, unless, when, (<$!>))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.Bits (shiftL, (.&.))
-import Data.List (nub, sortOn)
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
+import Data.List (find, minimumBy, nub, sortOn)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
+import Data.Ord (comparing)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
 import Data.Word (Word64, Word8)
@@ -77,6 +81,7 @@ import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..), decodePacketNumber, k
 import Hyperdrive.QUIC.Congestion (SendStop(..))
 import Hyperdrive.QUIC.PathMtu (PathMtu(..), minDatagram)
 import qualified Hyperdrive.QUIC.PathMtu as PM
+import qualified Hyperdrive.QUIC.PathValidation as PV
 import qualified Hyperdrive.QUIC.Congestion as CC
 import qualified Hyperdrive.QUIC.Recovery as R
 import Hyperdrive.QUIC.Space (Received(..), Space, SpaceKind(..), Spaces)
@@ -88,16 +93,25 @@ import Hyperdrive.Priority (Priority)
 import Hyperdrive.Schedule (Schedule)
 import qualified Hyperdrive.Schedule as Sch
 
--- | What belongs to one path, with its recovery context
--- ('R.contextInUse') beside it in 'cRecovery'.
+-- | What belongs to one path (docs/quic-design.md, "Step 5: the
+-- endpoint", "Paths in the core"). Its recovery context is in
+-- 'cRecovery', by 'pContext'.
 data Path = Path
   { pInfo          :: !PathInfo
-  , pPeerId        :: !ConnectionId          -- ^ the Destination Connection ID we send to: of 'cPeerIds', the one in use
+  , pPeerId        :: !ConnectionId          -- ^ the Destination Connection ID we send to: of 'cPeerIds', the one of 'pNumber'
+  , pNumber        :: !(Maybe Word64)        -- ^ its sequence number; without one nothing is sent here (part 5d-iii)
+  , pContext       :: !S.ContextId           -- ^ the recovery context; none until the path is first in use
+  , pOurSeq        :: !Word64                -- ^ the ID of ours that the last packet from here came to
+  , pUsedAt        :: !Time                  -- ^ when that was
   , pReceived      :: !Int                   -- ^ octets received, for the amplification limit
   , pSent          :: !Int                   -- ^ octets sent, likewise
   , pValidated     :: !Bool                  -- ^ the peer's address (RFC 9000 Section 8.1)
   , pSpin          :: !Bool                  -- ^ the spin bit we send, random for the connection ID
   , pMtu           :: !PathMtu               -- ^ the datagrams the path carries, and the search for larger (4e)
+  , pValidation    :: !(Maybe PV.Validation) -- ^ the validation running
+  , pOwes          :: !(Maybe ByteString)    -- ^ the last PATH_CHALLENGE's data, its response owed
+  , pActiveFrom    :: !Word64                -- ^ the 1-RTT packets that say something of 'pMtu': from this number on
+  , pHome          :: !Bool                  -- ^ the last path fully validated while in use, which a failed move goes back to
   }
 
 data Conn = Conn
@@ -105,6 +119,10 @@ data Conn = Conn
   , cSettings      :: !ConnSettings
   , cState         :: !State
   , cPath          :: !Path                  -- ^ the path in use (step 5, part 5d-ii)
+  , cOthers        :: ![Path]                -- ^ a server's others, at most 'maxPaths' less one (part 5d-iii)
+  , cAside         :: !(Maybe (PathInfo, Int)) -- ^ the last datagram from an address that is no path yet: its octets
+  , cMoving        :: !(Maybe PathInfo)      -- ^ the peer moved there, and we have no ID of its to follow with
+  , cNonProbing    :: !(Maybe Word64)        -- ^ the largest number of a 1-RTT packet that was not probing
   , cSpaces        :: !Spaces
   , cRecovery      :: !R.Recovery            -- ^ the RTT, loss detection and the PTO (step 4, part 4a)
   , cHandshakeAcked :: !Bool                 -- ^ a Handshake ACK received: at a client, the server has validated us
@@ -218,7 +236,8 @@ held (S g) = S $ \c -> let (a, c', o) = g c in ((a, o []), c', id)
 blank :: Role -> ConnSettings -> Time -> PathInfo -> ConnectionId -> ConnectionId -> ConnectionId -> Bool -> ByteString -> Conn
 blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   { cRole = role, cSettings = settings, cState = Handshaking
-  , cPath = Path { pInfo = path, pPeerId = peer, pReceived = 0, pSent = 0, pValidated = False, pSpin = spin, pMtu = PM.newPathMtu }
+  , cPath = (newPath path peer 0 now) { pNumber = Just 0, pContext = S.firstContext, pSpin = spin, pHome = True }
+  , cOthers = [], cAside = Nothing, cMoving = Nothing, cNonProbing = Nothing
   , cSpaces = S.newSpaces, cRecovery = R.newRecovery (csInitialRtt settings) (congestionFor settings), cHandshakeAcked = False
   , cProbes = 0, cProbeSpaces = [], cEntropy = B.copy entropy, cAckOnlyRun = 0, cKeys = K.noKeys, cDiscarded = []
   , cOurId = ours, cOurIds = I.newOurs ours, cPeerIds = I.noPeers, cOriginalDcid = original, cRetryScid = Nothing
@@ -240,6 +259,14 @@ blank role settings now path ours peer original spin entropy = drawSkip $ Conn
   , cDataBlockedAt = Nothing, cStreamsBlockedAt = (Nothing, Nothing)
   , cPeerLimit = (tpInitialMaxStreamsBidi (csParameters settings), tpInitialMaxStreamsUni (csParameters settings))
   , cPeerFreed = (0, 0), cStreamsAgain = (False, False) }
+
+-- | An address heard from: the peer's ID we send to for now, the ID of
+-- ours it sent to, and when.
+newPath :: PathInfo -> ConnectionId -> Word64 -> Time -> Path
+newPath info peer cameTo now = Path
+  { pInfo = info, pPeerId = peer, pNumber = Nothing, pContext = S.noContext, pOurSeq = cameTo, pUsedAt = now
+  , pReceived = 0, pSent = 0, pValidated = False, pSpin = False, pMtu = PM.newPathMtu
+  , pValidation = Nothing, pOwes = Nothing, pActiveFrom = 0, pHome = False }
 
 -- | The path in use changed.
 onPath :: (Path -> Path) -> Conn -> Conn
@@ -305,11 +332,28 @@ packetTypeOf l = case l of
   ApplicationSpace -> OneRtt
 
 -- | Whether a packet goes on to have its header protection removed, and
--- with which key. The datagram's size, the Destination Connection ID of
--- its first packet, and the packet as parsed (review G5, S3).
-admitPacket :: Conn -> Int -> ByteString -> Packet -> Admit
-admitPacket c size firstDcid p
+-- with which key. The addresses its datagram came by and its size, the
+-- Destination Connection ID of its first packet, and the packet as parsed
+-- (review G5, S3).
+admitPacket :: Conn -> PathInfo -> Int -> ByteString -> Packet -> Admit
+admitPacket c info size firstDcid p
   | cState c >= Draining = Refuse AfterClose
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+  -- # An endpoint in the closing state MUST either
+  -- # discard packets received from an unvalidated address or limit the
+  -- # cumulative size of packets it sends to an unvalidated address to
+  -- # three times the size of packets it receives from that address.
+  | elsewhere, cState c == Closing = Refuse AfterClose
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-9
+  -- # If a client receives packets from an unknown server address, the
+  -- # client MUST discard these packets.
+  | elsewhere, cRole c == Client = Refuse UnknownServer
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-9
+  -- # An endpoint MUST
+  -- # NOT initiate connection migration before the handshake is confirmed,
+  -- # as defined in Section 4.1.2 of [QUIC-TLS].
+  | elsewhere, cState c /= Confirmed = Refuse EarlyMove
+  | isNothing (pathAt info c), not (allowed (pathRemote (pInfo (cPath c))) (pathRemote info)) = Refuse RefusedAddress
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-12.2
   -- # Receivers
   -- # SHOULD ignore any subsequent packets with a different Destination
@@ -336,6 +380,8 @@ admitPacket c size firstDcid p
             if length (cBuffered c) >= csBufferedMax (cSettings c) then Refuse BufferedKeysFull else Buffer
         | otherwise -> maybe (Refuse NoKeysYet) Unmask (K.maskKey lvl (cKeys c))
   where
+    elsewhere = info /= pInfo (cPath c)
+    PathRule allowed = csPathRule (cSettings c)
     ConnectionId our = cOurId c
     ConnectionId original = cOriginalDcid c
     dcid = packetDcid p
@@ -435,12 +481,14 @@ step now input c
 
 input' :: Time -> Input -> S ()
 input' now input = case input of
-  DatagramArrived _ n -> do
-    modify (\c -> (onPath (\p -> p { pReceived = pReceived p + n }) c) { cEntryDatagram = False })
+  DatagramArrived path n -> do
+    -- of an address that is no path, kept until a packet makes it one
+    modify (\c -> (if isJust (pathAt path c) then overPath path (\p -> p { pReceived = pReceived p + n }) c
+                                             else c { cAside = Just (path, n) }) { cEntryDatagram = False })
     -- a server the amplification limit held: its timer again, and fired
     -- now if it has passed (RFC 9002 A.6, step 4 F8b)
-    st <- cState <$> get
-    when (st < Closing) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
+    c0 <- get
+    when (cState c0 < Closing && path == pInfo (cPath c0)) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
   PacketOpened path op payload -> packetIn now path op payload
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.5
   -- # However, endpoints SHOULD include buffering
@@ -500,7 +548,7 @@ input' now input = case input of
   -- first acknowledgement of a PING carrying it (the number is echoed,
   -- not checked; R G7)
   Probe n -> modify (\c -> c { cPing = if n `elem` cPing c then cPing c else cPing c ++ [n], cPingsOut = Set.insert n (cPingsOut c) })
-  SendFailed pkts size -> unlessClosing (sendFailed now pkts size)
+  SendFailed path pkts size -> unlessClosing (sendFailed now path pkts size)
   StreamConsumed (StreamId sid) n -> do
     c <- get
     case M.lookup sid (cStreams c) of
@@ -1073,6 +1121,7 @@ expire now = do
        -- would fire again for the same probes.
        | st < Closing, cProbes c == 0 -> recover (\ctx sps r -> R.onTimeout ctx now sps r)
        | otherwise -> pure ()
+  unlessClosing pathTimers
 
 -- | One of loss recovery's events that can fire its timer: losses are
 -- declared (and, from part 4b, their frames owed again), probes owed.
@@ -1117,7 +1166,7 @@ end reason = do
   -- ended connection does not hold its sent packets and CRYPTO
   -- (space-leak review L-6)
   modify (\c' -> foldr (\lvl -> setSpace lvl (S.newSpace lvl))
-                       c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
+                       (onePath c') { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
                        [InitialSpace, HandshakeSpace, ApplicationSpace])
   mapM_ keyAction actions   -- every key freed
   emit (Closed reason)
@@ -1144,7 +1193,7 @@ enterClosing code phrase0 = do
           until' = addDuration (cNow c') (threePto c)
           (keys', actions) = K.discardForClosing (cKeys c')
       emit (SealClose dg)
-      modify (\c'' -> c'' { cState = Closing, cKeys = keys', cBuffered = [], cEnd = Just until'
+      modify (\c'' -> (onePath c'') { cState = Closing, cKeys = keys', cBuffered = [], cEnd = Just until'
                           , cEndReason = Just (ClosedByUs code phrase), cCloseSize = datagramSize dg
                           , cEntryDatagram = True, cAnswerCount = 0 })
       mapM_ keyAction actions   -- the write keys, after the close is sealed
@@ -1228,7 +1277,7 @@ closePacket code phrase lvl = do
 sendClose :: S ()
 sendClose = do
   c <- get
-  when (cCloseSize c > 0 && cCloseSize c <= allowance c) $ do
+  when (cCloseSize c > 0 && cCloseSize c <= pathAllowance c (cPath c)) $ do
     modify (\c' -> (sentOctets (cCloseSize c') c') { cCloseSent = True })
     emit (SendClose (pInfo (cPath c)))
 
@@ -1285,14 +1334,14 @@ enterDraining reason = do
     let fromClosing = cState c == Closing
         until' = if fromClosing then fromMaybe (cNow c) (cEnd c) else addDuration (cNow c) (threePto c)
         (keys', actions) = K.discardAll (cKeys c)
-    modify (\c' -> c' { cState = Draining, cKeys = keys', cBuffered = [], cEnd = Just until'
+    modify (\c' -> (onePath c') { cState = Draining, cKeys = keys', cBuffered = [], cEnd = Just until'
                       , cEndReason = if fromClosing then cEndReason c' else Just reason })
     mapM_ keyAction actions   -- every key, at once
     emit (DrainingUntil until')
 
 -- | The earliest timer: closing's or draining's end; otherwise the ACK
 -- timer, the idle timeout, the handshake's deadline, old keys' end, a
--- retired ID's and loss detection's timer.
+-- retired ID's, loss detection's timer and the paths'.
 deadline :: Time -> S ()
 deadline now = do
   c <- get
@@ -1302,6 +1351,7 @@ deadline now = do
       timers
         | cState c >= Closing = [cEnd c]
         | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, I.nextExpiry (cOurIds c), fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
+                        ++ concat [ [PV.wakeAt <$> pValidation p, unusedAt c p] | p <- paths c ]
       -- probes owed go at the next Timeout, at once
       probesAt = if cProbes c > 0 then Just now else Nothing
   case [ t | Just t <- timers ] of
@@ -1343,12 +1393,15 @@ discardLevel lvl = do
 -- without them it skips no packet number. Each skip draws 8 octets, and
 -- skips grow exponentially rarer, so after the first few this is
 -- almost always 0. A new ID of the peer's draws one, for its spin bit
--- ('peerIdsNow'), with skipping off too.
+-- ('claims'), with skipping off too; and at a server a PATH_CHALLENGE
+-- draws 8 ('pathPackets'), once the peer may move.
 entropyWanted :: Conn -> Int
 entropyWanted c
   | cState c < Closing = max 0 (kept - B.length (cEntropy c))
   | otherwise = 0
-  where kept = if csSkipPacketNumbers (cSettings c) then entropyKept else 1
+  where kept | cRole c == Server, cState c == Confirmed = pathEntropy
+             | csSkipPacketNumbers (cSettings c) = entropyKept
+             | otherwise = 1
 
 -- | Random octets for the core, given before a step, not as a step's
 -- input: a step of its own would run the timers and send, before the
@@ -1360,6 +1413,11 @@ addEntropy bs c = drawSkip c { cEntropy = cEntropy c <> B.copy bs }
 -- | The octets of entropy kept at hand: two draws.
 entropyKept :: Int
 entropyKept = 16
+
+-- | And with paths to validate: what one step may draw, two challenges
+-- on each of two paths, with a skip.
+pathEntropy :: Int
+pathEntropy = 40
 
 -- | The next packet number to skip, drawn if none is and there is
 -- entropy; with none, nothing is skipped until it comes (F11). In the
@@ -1388,7 +1446,7 @@ data Stop
   | PeerClosed !CloseReason
 
 opened :: Time -> PathInfo -> Opening -> ByteString -> S ()
-opened arrival _ op payload = do
+opened arrival path op payload = do
   c <- get
   let lvl = opLevel op
       now = cNow c
@@ -1401,7 +1459,7 @@ opened arrival _ op payload = do
         | lvl == InitialSpace -> emit (Dropped ForgeableInitial)
         | otherwise -> closeUs code ft why
       Right Nothing -> emit (Dropped DuplicatePacket)
-      Right (Just (c', outs)) -> do
+      Right (Just (c', outs, frames)) -> do
         -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
         -- # An endpoint restarts its idle timer when a packet from its peer is
         -- # received and processed successfully.
@@ -1415,10 +1473,12 @@ opened arrival _ op payload = do
           modify (onPath (\p -> p { pValidated = True }))
           discardLevel InitialSpace
         confirmIfDone
+        when (lvl == ApplicationSpace) $ unlessClosing (packetOn path op frames)
 
 -- | The packet's whole effect, or why it stops; Nothing for a duplicate.
--- Pure, so a dropped Initial leaves nothing behind.
-received :: Time -> Time -> Opening -> ByteString -> Conn -> Either Stop (Maybe (Conn, [Output]))
+-- Pure, so a dropped Initial leaves nothing behind. With the frames, for
+-- what they mean to the packet's path ('packetOn').
+received :: Time -> Time -> Opening -> ByteString -> Conn -> Either Stop (Maybe (Conn, [Output], [Frame]))
 received now arrival op payload c = do
   let lvl = opLevel op
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2
@@ -1441,7 +1501,7 @@ received now arrival op payload c = do
       let (c2, outs0) = c1
           c3 = setSpace lvl sp (firstServerInitial lvl c2)
       (c4, outs) <- foldFrames arrival lvl carrying (opOurSequence op) frames c3
-      Right (Just (c4, outs0 ++ outs))
+      Right (Just (c4, outs0 ++ outs, frames))
   where
     toOutput a = case a of
       DeriveNext k -> DeriveNextKeys k
@@ -1576,16 +1636,16 @@ frame arrival lvl carrying cameTo f c = case f of
   F.MaxStreams k n -> Right (maxStreams k n c)
   -- copied: the frame's are slices of the packet
   F.NewConnectionId n prior i t ->
-    either (faulty 0x18) (\peers -> Right (peerIdsNow peers c))
+    either (faulty 0x18) (\peers -> Right (run (peerIdsNow peers) c))
       (I.peerIssued n prior (ConnectionId (B.copy i)) (ResetToken (B.copy t)) (cPeerIds c))
   -- accepted for a PTO more, which packets sent before the retirement
   -- take to come
   F.RetireConnectionId n ->
     either (faulty 0x19) (\ours -> Right (askingForIds c { cOurIds = ours }))
       (I.peerRetired (addDuration (cNow c) (pto c)) cameTo n (cOurIds c))
-  -- DATA_BLOCKED and STREAMS_BLOCKED ask nothing of us (R5); paths are
-  -- part 5d's (docs/quic-design.md, "Step 5: the endpoint"): checked by
-  -- the decoder, acknowledged, otherwise ignored until then.
+  -- DATA_BLOCKED and STREAMS_BLOCKED ask nothing of us (R5);
+  -- PATH_CHALLENGE and PATH_RESPONSE are 'packetOn''s, which knows
+  -- where the packet came from
   _ -> Right (c, [])
   where faulty ty (I.Fault code why) = Left (Fail code (Just ty) why)
 
@@ -1885,21 +1945,31 @@ lostRecords lvl lost = recordsAgain lvl [ p | p <- lost, not (S.sentTaken p) ] .
 -- say that the path has not shrunk: before the losses the same ACK
 -- declares ('mtuLost').
 mtuAcked :: [S.SentPacket] -> Conn -> Conn
-mtuAcked acked c
+mtuAcked every c
   | pmSize pm == pmSize (pMtu (cPath c)) = withMtu pm c
   | otherwise = (withMtu pm c) { cRecovery = R.onMtu (pmSize pm) (cRecovery c) }
-  where pm = foldl' (\m (pn, size) -> PM.probeAcked pn size m) large
+  where acked = sinceInUse c every
+        pm = foldl' (\m (pn, size) -> PM.probeAcked pn size m) large
                [ (S.sentNumber p, size) | p <- acked, S.CarriedMtuProbe size <- S.sentCarried p ]
         large = foldl' (flip PM.largeAcked) (pMtu (cPath c)) [ S.sentNumber p | p <- acked, S.sentSize p > PM.minDatagram ]
 
 -- | The path MTU probe among packets that one event declared lost; and
 -- the others in flight, whose sizes may say that the path has shrunk.
 mtuLost :: [S.SentPacket] -> Conn -> Conn
-mtuLost lost c
+mtuLost every c
   | PM.pmBursts pm >= PM.maxBursts = fallBack (withMtu pm c)
   | otherwise = withMtu pm c
-  where pm = PM.lossEvent [ (S.sentNumber p, S.sentSize p) | p <- lost, S.sentInFlight p, not (S.isMtuProbe p) ]
+  where lost = sinceInUse c every
+        pm = PM.lossEvent [ (S.sentNumber p, S.sentSize p) | p <- lost, S.sentInFlight p, not (S.isMtuProbe p) ]
                (foldl' (flip PM.probeLost) (pMtu (cPath c)) [ S.sentNumber p | p <- lost, S.isMtuProbe p ])
+
+-- | The packets sent since the path in use became it: those before went
+-- another way, and say nothing of its size (part 5d-iii). Before a
+-- first move, all of them.
+sinceInUse :: Conn -> [S.SentPacket] -> [S.SentPacket]
+sinceInUse c
+  | pActiveFrom (cPath c) == 0 = id
+  | otherwise = filter ((>= pActiveFrom (cPath c)) . S.sentNumber)
 
 -- | The path has shrunk: datagrams of 1200 again, if they were larger,
 -- and a new search later (docs/quic-design.md, "Plan: part 4e", P2). The
@@ -1915,7 +1985,10 @@ withMtu pm = onPath (\p -> p { pMtu = pm })
 
 -- | The sizes a search of the connection's path tries.
 mtuSizes :: Conn -> [Int]
-mtuSizes c = PM.probeSizes (addrIP (pathRemote (pInfo (cPath c))))
+mtuSizes c = mtuSizesOf c (cPath c)
+
+mtuSizesOf :: Conn -> Path -> [Int]
+mtuSizesOf c p = PM.probeSizes (addrIP (pathRemote (pInfo p)))
                (maybe 0 tpMaxUdpPayloadSize (cPeerParams c)) (csMaxDatagram (cSettings c))
 
 -- | The socket refused a datagram for its size. Its packets were never
@@ -1924,7 +1997,10 @@ mtuSizes c = PM.probeSizes (addrIP (pathRemote (pInfo (cPath c))))
 -- tokens, the burst's room, the amplification count and the idle timer
 -- keep what was spent. Then the size: one above the path's own, a
 -- probe's, is given up; one within it is a path that has shrunk; and one
--- of 1200 or less is a path that cannot carry QUIC.
+-- of 1200 or less is a path that cannot carry QUIC: it has failed, as
+-- one that does not answer a validation has, and with no other to go
+-- back to the connection closes. Of a path forgotten meanwhile, only the
+-- packets matter.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-14.2
 -- # If a QUIC endpoint determines that the PMTU between any pair of local
@@ -1933,10 +2009,14 @@ mtuSizes c = PM.probeSizes (addrIP (pathRemote (pInfo (cPath c))))
 -- # packets, except for those in PMTU probes or those containing
 -- # CONNECTION_CLOSE frames, on the affected path.  An endpoint MAY
 -- # terminate the connection if an alternative path cannot be found.
-sendFailed :: Time -> [(Level, Word64)] -> Int -> S ()
-sendFailed now pkts size
-  | size <= PM.minDatagram = closeUs noViablePath Nothing "a datagram of 1200 octets or less refused"
-  | otherwise = modify (cut . shrunk . \c -> foldl' unsent c pkts)
+sendFailed :: Time -> PathInfo -> [(Level, Word64)] -> Int -> S ()
+sendFailed now info pkts size = do
+  modify (\c -> foldl' unsent c pkts)
+  c <- get
+  let active = info == pInfo (cPath c)
+  if | size > PM.minDatagram -> modify (overPath info cut . if active then shrunk else overPath info (fallen c))
+     | active, not (any pHome (cOthers c)) -> closeUs noViablePath Nothing "a datagram of 1200 octets or less refused"
+     | otherwise -> pathFailed info
   where
     unsent c (lvl, pn)
       | Just (p, sp) <- S.unrecord now pn (spaceOf lvl c) =
@@ -1944,7 +2024,10 @@ sendFailed now pkts size
         in recordsAgain lvl [ p | not (S.sentTaken p) ] c' { cRecovery = R.onPacketUnsent (recoveryContext c') now (cSpaces c') (cRecovery c') }
       | otherwise = c
     shrunk c = if size <= pmSize (pMtu (cPath c)) then fallBack c else c
-    cut = onPath (\p -> p { pMtu = PM.refused size (pMtu p) })
+    fallen c p
+      | size > pmSize (pMtu p) = p
+      | otherwise = p { pMtu = PM.fall now (mtuSizesOf c p) (S.nextPacketNumber (spaceOf ApplicationSpace c)) (pMtu p) }
+    cut p = p { pMtu = PM.refused size (pMtu p) }
 
 -- | The handshake is confirmed, and the search for the path's datagram
 -- size starts (Q12).
@@ -2205,7 +2288,7 @@ handshakeDone alpn raw = do
           let peers = I.newPeers (tpActiveConnectionIdLimit (csParameters (cSettings c))) (pPeerId (cPath c))
                         (ResetToken <$> tpStatelessResetToken tp) (I.preferredId <$> tpPreferredAddress tp)
           modify (\c' -> c' { cPeerIds = peers, cOurIds = I.wantUpTo (tpActiveConnectionIdLimit tp) (cOurIds c') })
-          forM_ (I.tokenInUse peers) $ \t -> emit (ToEndpoint (PeerToken (pInfo (cPath c)) t True))
+          forM_ (snd =<< I.peerId 0 peers) $ \t -> emit (ToEndpoint (PeerToken (pInfo (cPath c)) t True))
           askForIds
           when (cRole c == Server) $ do
             modify (\c' -> (confirm c') { cTlsFreed = True, cSendDone = True })
@@ -2225,23 +2308,23 @@ askingForIds c = case I.ask (cOurIds c) of
   (0, _) -> (c, [])
   (n, ours) -> (c { cOurIds = ours }, [ToEndpoint (WantIds n)])
 
--- | The peer's IDs after a frame. If the one in use was retired, the
--- packets go to another from now on, with a spin bit of its own (Section
--- 17.4: "chosen independently for each connection ID"; the old one's
--- without entropy), and the endpoint is told which token to look for.
+-- | The peer's IDs after a frame. A path whose ID was retired takes
+-- another, if there is one and it has something to send ('claims'), and
+-- the endpoint is told which tokens to look for.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1
 -- # An endpoint MUST NOT check for any stateless reset tokens associated
 -- # with connection IDs it has not used or for connection IDs that have
 -- # been retired.
-peerIdsNow :: Peers -> Conn -> (Conn, [Output])
-peerIdsNow peers c
-  | Just (_, i) <- I.inUse peers, i /= pPeerId (cPath c) =
-      let spun = maybe c (\(w, rest) -> (onPath (\p -> p { pSpin = odd w }) c) { cEntropy = rest }) (B.uncons (cEntropy c))
-      in ( (onPath (\p -> p { pPeerId = i }) spun) { cPeerIds = peers }
-         , [ ToEndpoint (PeerToken (pInfo (cPath c)) t True) | Just t <- [I.tokenInUse peers] ]
-           ++ [ ToEndpoint (PeerToken (pInfo (cPath c)) t False) | Just t <- [I.tokenInUse (cPeerIds c)] ] )
-  | otherwise = (c { cPeerIds = peers }, [])
+peerIdsNow :: Peers -> S ()
+peerIdsNow peers = do
+  c <- get
+  let gone p = maybe False (\n -> isNothing (I.peerId n peers)) (pNumber p)
+      bare p = if gone p then p { pNumber = Nothing } else p
+  modify (\c' -> c' { cPeerIds = peers, cPath = bare (cPath c'), cOthers = map bare (cOthers c') })
+  claims
+  forM_ (paths c) $ \p -> when (gone p) $ untold (cPeerIds c) p
+  when (gone (cPath c)) rearmed
 
 -- | Buffered 1-RTT packets go back through the shell once they can be
 -- opened.
@@ -2323,6 +2406,441 @@ retry scid token = do
         emit (InitialKeys scid)
 
 ------------------------------------------------------------------------
+-- Paths: validation and migration (step 5, part 5d-iii)
+
+-- | The paths a connection has at most, as quic-go and quiche have a
+-- few: the one in use, the one to go back to, and two.
+maxPaths :: Int
+maxPaths = 4
+
+-- | Every path, the one in use first, then the one a failed move goes
+-- back to, then the one the peer has moved to: the order in which they
+-- take the peer's IDs.
+paths :: Conn -> [Path]
+paths c = case cOthers c of
+  [] -> [cPath c]
+  others -> cPath c : sortOn rank others
+  where rank p | pHome p = 0 :: Int
+               | Just (pInfo p) == cMoving c = 1
+               | otherwise = 2
+
+pathAt :: PathInfo -> Conn -> Maybe Path
+pathAt info c
+  | info == pInfo (cPath c) = Just (cPath c)
+  | otherwise = find ((== info) . pInfo) (cOthers c)
+
+-- | One path changed, if there is one there.
+overPath :: PathInfo -> (Path -> Path) -> Conn -> Conn
+overPath info f c = let (active, others) = pathsOver info f c in c { cPath = active, cOthers = others }
+
+pathsOver :: PathInfo -> (Path -> Path) -> Conn -> (Path, [Path])
+pathsOver info f c
+  | info == pInfo (cPath c) = (f (cPath c), cOthers c)
+  | otherwise = (cPath c, foldr (\p ps -> let p' = if pInfo p == info then f p else p in p' `seq` (p' : ps)) [] (cOthers c))
+
+-- | Nothing of the paths but the one in use, as the connection closes:
+-- the close goes there alone. The endpoint is not told of the others'
+-- tokens: it drops them all at the connection's end, three PTOs later,
+-- and until then a reset for one finds no path.
+onePath :: Conn -> Conn
+onePath c = (onPath (\p -> p { pValidation = Nothing, pOwes = Nothing }) c) { cOthers = [], cAside = Nothing, cMoving = Nothing }
+
+-- | The reset token of the peer's ID a path uses.
+tokenOf :: Peers -> Path -> Maybe ResetToken
+tokenOf peers p = pNumber p >>= \n -> I.peerId n peers >>= snd
+
+-- | The endpoint told to look for a path's token no more.
+untold :: Peers -> Path -> S ()
+untold peers p = forM_ (tokenOf peers p) $ \t -> emit (ToEndpoint (PeerToken (pInfo p) t False))
+
+-- | The timer of a validation: the larger of the PTO and that of a path
+-- of which nothing is known, both with the peer's max_ack_delay.
+validationWait :: Conn -> Duration
+validationWait c =
+  let Duration initial = csInitialRtt (cSettings c)
+      Duration delay = peerMaxAckDelay c
+  in max (R.ptoPeriod (peerMaxAckDelay c) (cRecovery c)) (Duration (3 * initial + delay))
+
+-- | What a 1-RTT packet, processed and no duplicate, means to the path it
+-- came by. A client has one path, and owes a response there; a server
+-- makes a path of a new address, probed or moved to, and follows a peer
+-- that has moved.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.1
+-- # PATH_CHALLENGE, PATH_RESPONSE, NEW_CONNECTION_ID, and PADDING frames
+-- # are "probing frames", and all other frames are "non-probing frames".
+-- # A packet containing only probing frames is a "probing packet", and a
+-- # packet containing any other frame is a "non-probing packet".
+packetOn :: PathInfo -> Opening -> [Frame] -> S ()
+packetOn info op frames = do
+  c0 <- get
+  when (cRole c0 == Server && isNothing (pathAt info c0)) $ makePath info op
+  -- all in one change: nearly every 1-RTT packet comes this way
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3
+  -- # An endpoint only changes the address to which it sends packets in
+  -- # response to the highest-numbered non-probing packet.
+  modify $ \c ->
+    let (active, others) = pathsOver info (\p -> p { pOurSeq = opOurSequence op, pUsedAt = cNow c, pOwes = owes p }) c
+        newest = cRole c == Server && maybe True (< opNumber op) (cNonProbing c) && not (all probing frames)
+    in c { cPath = active, cOthers = others
+         , cNonProbing = if newest then Just (opNumber op) else cNonProbing c
+         , cMoving = if | not newest -> cMoving c
+                        | info == pInfo active -> Nothing
+                        | otherwise -> Just info }
+  forM_ [ d | F.PathResponse d <- frames ] answered
+  -- an address that had stopped answering is heard from: its challenges
+  -- come out of its budget again
+  heard <- get
+  forM_ (pValidation =<< pathAt info heard) $ \v -> when (PV.isLost v) $ do
+    modify (overPath info (\p -> p { pValidation = Just $! PV.again (cNow heard) (validationWait heard) v }))
+    when (info == pInfo (cPath heard)) rearmed
+  claims
+  c2 <- get
+  forM_ (cMoving c2) $ \to -> when (isJust (pNumber =<< pathAt to c2)) $ switchTo to
+  where
+    -- the newest challenge alone: a peer that sends more has given up the
+    -- others, or will ask again. Copied now: it may wait long, and is a
+    -- slice of the packet.
+    owes p = case [ d | F.PathChallenge d <- frames ] of
+      [] -> pOwes p
+      asked -> Just $! B.copy (last asked)
+    probing f = case f of
+      F.PathChallenge _ -> True
+      F.PathResponse _ -> True
+      F.NewConnectionId {} -> True
+      F.Padding _ -> True
+      _ -> False
+
+-- | A path made of an address, the octets of the datagram that came from
+-- it counted. With no room, the one longest unused goes, but not the one
+-- to go back to nor the one the peer has moved to; and one being
+-- validated, or owed a response, only if every other is too. One always
+-- goes: a peer that has moved is followed, whoever holds the places.
+makePath :: PathInfo -> Opening -> S ()
+makePath info op = do
+  c <- get
+  when (length (cOthers c) >= maxPaths - 1) $
+    case [ p | p <- cOthers c, not (pHome p), Just (pInfo p) /= cMoving c ] of
+      [] -> pure ()
+      ps -> dropPath (pInfo (minimumBy (comparing (\p -> (isJust (pValidation p) || isJust (pOwes p), pUsedAt p))) ps))
+  modify $ \c' -> c'
+    { cOthers = (newPath info (pPeerId (cPath c')) (opOurSequence op) (cNow c'))
+                  { pReceived = maybe 0 (\(from, n) -> if from == info then n else 0) (cAside c') } : cOthers c'
+    , cAside = Nothing }
+  emit (PathNew info)
+
+-- | The paths with something to send and none of the peer's IDs each take
+-- one, while there are any. A path at which our same ID is used as at
+-- another shares the other's: the peer did not move, its NAT did. Any
+-- other needs an ID not used yet, and without one waits for the peer to
+-- issue it.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.5
+-- # Due to network changes outside
+-- # the control of its peer, an endpoint might receive packets from a new
+-- # source address with the same Destination Connection ID field value,
+-- # in which case it MAY continue to use the current connection ID with
+-- # the new remote address while still sending from the same local
+-- # address.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3
+-- # If the recipient has no unused
+-- # connection IDs from the peer, it will not be able to send anything on
+-- # the new path until the peer provides one; see Section 9.5.
+claims :: S ()
+claims = do
+  c0 <- get
+  when (isNothing (pNumber (cPath c0)) || any (isNothing . pNumber) (cOthers c0)) $ forM_ (paths c0) $ \p ->
+    when (isNothing (pNumber p) && (pInfo p == pInfo (cPath c0) || isJust (pOwes p) || isJust (pValidation p) || cMoving c0 == Just (pInfo p))) $ do
+      c <- get
+      let shared = listToMaybe [ n | q <- paths c, pOurSeq q == pOurSeq p, pathLocal (pInfo q) == pathLocal (pInfo p), Just n <- [pNumber q] ]
+          number = shared <|> I.spare (mapMaybe pNumber (paths c)) (cPeerIds c)
+      forM_ number (takes (pInfo p))
+
+-- | A path sends to the peer's ID of a number from now on.
+takes :: PathInfo -> Word64 -> S ()
+takes info n = do
+  c <- get
+  forM_ (I.peerId n (cPeerIds c)) $ \(i, token) -> do
+    -- a spin bit of the ID's own (Section 17.4: "chosen independently
+    -- for each connection ID"); the old one's without entropy
+    let (spin, rest) = maybe (pSpin (cPath c), cEntropy c) (\(w, bs) -> (odd w, bs)) (B.uncons (cEntropy c))
+    modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pPeerId = i, pSpin = spin }) c') { cEntropy = rest })
+    forM_ token $ \t -> emit (ToEndpoint (PeerToken info t True))
+    when (info == pInfo (cPath c)) rearmed
+
+-- | Loss recovery's timer set again: what the path in use may send has
+-- changed, and a PTO may have waited for that, or must now.
+rearmed :: S ()
+rearmed = modify (\c -> c { cRecovery = R.onPacketUnsent (recoveryContext c) (cNow c) (cSpaces c) (cRecovery c) })
+
+-- | Everything goes to another path from now on. It and the one left are
+-- both challenged, whether validated before or not; to one that is,
+-- data goes at once.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3
+-- # If the recipient permits the migration, it MUST send subsequent
+-- # packets to the new peer address and MUST initiate path validation
+-- # (Section 8.2) to verify the peer's ownership of the address if
+-- # validation is not already underway.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3.3
+-- # In response to an apparent migration, endpoints MUST validate the
+-- # previously active path using a PATH_CHALLENGE frame.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3
+-- # In particular, if an endpoint
+-- # returns to a previously validated path after detecting some form of
+-- # spurious migration, skipping address validation and restoring loss
+-- # detection and congestion state can reduce the performance impact of
+-- # the attack.
+switchTo :: PathInfo -> S ()
+switchTo info = do
+  c <- get
+  forM_ (find ((== info) . pInfo) (cOthers c)) $ \to -> do
+    let now = cNow c
+        from = cPath c
+        challenge p = case pValidation p of
+          Just v | not (PV.isLost v) -> p
+          _ -> p { pValidation = Just $! PV.start now (validationWait c) }
+        moved = c { cPath = challenge to { pActiveFrom = S.nextPacketNumber (spaceOf ApplicationSpace c) }
+                  -- its probe out will be judged by nobody
+                  , cOthers = challenge from { pMtu = (pMtu from) { pmOut = Nothing } } : filter ((/= info) . pInfo) (cOthers c)
+                  , cMoving = Nothing
+                  -- the PTO's count starts again there, and its timer
+                  , cProbes = 0, cProbeSpaces = [] }
+        recovery = moving (recoveryContext moved) from to (cSettings c) now (cSpaces c) (cRecovery c)
+    modify (const (keepContexts (onPath (\p -> p { pContext = R.contextInUse recovery }) moved { cRecovery = recovery })))
+    emit (PathActive info)
+
+-- | Loss recovery as the path in use changes: the window and the RTT go
+-- with a peer whose port alone changed; those of a path used before are
+-- restored; any other address starts anew.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.4
+-- # On confirming a peer's ownership of its new address, an endpoint MUST
+-- # immediately reset the congestion controller and round-trip time
+-- # estimator for the new path to initial values (see Appendices A.3 and
+-- # B.3 of [QUIC-RECOVERY]) unless the only change in the peer's address
+-- # is its port number.
+--
+-- Reset on moving, before the address is confirmed: what an unconfirmed
+-- one is sent must not count for the old path either.
+moving :: R.Context -> Path -> Path -> ConnSettings -> Time -> Spaces -> R.Recovery -> R.Recovery
+moving ctx from to settings now sps r =
+  R.onMtu (pmSize (pMtu to)) (fromMaybe anew (if sameHosts then back (R.contextInUse r) else back (pContext to)))
+  where
+    sameHosts = hosts from == hosts to
+    hosts p = (addrIP (pathLocal (pInfo p)), addrIP (pathRemote (pInfo p)))
+    back context = R.onReturn ctx now context sps r
+    anew = R.onNewAddress ctx now (csInitialRtt settings) (congestionFor settings) sps r
+
+-- | The recovery contexts of no path forgotten.
+keepContexts :: Conn -> Conn
+keepContexts c = c { cRecovery = R.forgetContexts (map pContext (paths c)) (cSpaces c) (cRecovery c) }
+
+-- | A PATH_RESPONSE: the path whose challenge it answers, whichever it
+-- came by, is the peer's. If the challenge had not the 1200 octets, it is
+-- asked again with them, which the budget now allows.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8.2.3
+-- # A PATH_RESPONSE frame received on any network path validates the path
+-- # on which the PATH_CHALLENGE was sent.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8.2.3
+-- # However, the endpoint MUST initiate
+-- # another path validation with an expanded datagram to verify that the
+-- # path supports the required MTU.
+answered :: ByteString -> S ()
+answered bytes = do
+  c <- get
+  let asked = listToMaybe [ (pInfo p, full) | p <- paths c, Just full <- [PV.answer bytes =<< pValidation p] ]
+  forM_ asked $ \(info, full) -> do
+    let more = if full then Nothing else Just $! PV.start (cNow c) (validationWait c)
+    modify (overPath info (\p -> p { pValidated = True, pValidation = more }))
+    when full $ emit (PathValidated info)
+    when (info == pInfo (cPath c)) $ do
+      when full $ modify settled
+      rearmed
+
+-- | The path in use is validated: a failed move goes back to it from now
+-- on, and the search for its datagram size starts, if it has had none.
+settled :: Conn -> Conn
+settled c
+  | pHome (cPath c) = c
+  | otherwise = (onPath (\p -> p { pHome = True, pMtu = searched (pMtu p) }) c) { cOthers = [ p { pHome = False } | p <- cOthers c ] }
+  where searched pm | pmSize pm > minDatagram || not (null (pmList pm)) = pm
+                    | otherwise = PM.search (mtuSizes c) (S.nextPacketNumber (spaceOf ApplicationSpace c)) pm
+
+-- | A path failed its validation, or cannot carry 1200 octets. The one in
+-- use: back to the last that was validated, or with none, this one is
+-- asked for as long as the connection lasts, and sent nothing else
+-- (docs/quic-design.md, "Step 5: the endpoint", question 5). Another is
+-- forgotten, but for the one to go back to.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3.2
+-- # To protect the connection from failing due to such a spurious
+-- # migration, an endpoint MUST revert to using the last validated peer
+-- # address when validation of a new peer address fails.
+--
+-- If the address gone back to has none of the peer's IDs, and no other is
+-- left, it takes over the failed path's: retired, that would leave none to
+-- send anything to, not even the RETIRE_CONNECTION_ID that gets us
+-- another. Section 9.5's one ID for one address gives way, as the failed
+-- one is sent nothing more.
+pathFailed :: PathInfo -> S ()
+pathFailed info = do
+  c <- get
+  let lost = Just $! PV.startLost (cNow c) (validationWait c)
+      unproven v p = p { pValidated = False, pReceived = 0, pSent = 0, pValidation = v }
+  forM_ (pathAt info c) $ \p ->
+    if | info /= pInfo (cPath c) -> if pHome p then modify (overPath info (unproven Nothing)) else dropPath info
+       | Just home <- find pHome (cOthers c) -> do
+           switchTo (pInfo home)
+           -- a move still waiting for an ID waits on
+           modify (\c' -> c' { cMoving = if cMoving c == Just (pInfo home) then Nothing else cMoving c })
+           unless (pValidated home) $ do
+             modify (onPath (\h -> h { pValidation = lost }))
+             rearmed
+           claims
+           back <- get
+           when (isNothing (pNumber (cPath back))) $ forM_ (pNumber p) (takes (pInfo home))
+           dropPath info
+       | otherwise -> do
+           modify (onPath (unproven lost))
+           rearmed
+
+-- | A path that is not in use forgotten, and the peer's ID it used retired
+-- if no other path shares it. The endpoint knows a token by the peer's
+-- address alone, so it is told nothing if the one sharing it differs only
+-- in ours.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-5.1.2
+-- # Endpoints SHOULD retire connection IDs when they are no longer
+-- # actively using either the local or destination address for which the
+-- # connection ID was used.
+dropPath :: PathInfo -> S ()
+dropPath info = do
+  c <- get
+  forM_ (find ((== info) . pInfo) (cOthers c)) $ \p -> do
+    modify (\c' -> keepContexts c' { cOthers = filter ((/= info) . pInfo) (cOthers c')
+                                   , cMoving = if cMoving c' == Just info then Nothing else cMoving c' })
+    left <- get
+    unless (any (\q -> pNumber q == pNumber p && pathRemote (pInfo q) == pathRemote info) (paths left)) $ untold (cPeerIds c) p
+    emit (PathAbandoned info)
+    forM_ (pNumber p) $ \n -> unless (Just n `elem` map pNumber (paths left)) $
+      case I.retireOurselves n (cPeerIds left) of
+        Left (I.Fault code why) -> closeUs code Nothing why
+        Right peers -> modify (\c' -> c' { cPeerIds = peers })
+
+-- | When a path not in use is forgotten: three PTOs after its last packet,
+-- unless it is being validated, waits to be moved to, or is the one to go
+-- back to.
+unusedAt :: Conn -> Path -> Maybe Time
+unusedAt c p
+  | pInfo p == pInfo (cPath c) || pHome p || isJust (pValidation p) || cMoving c == Just (pInfo p) = Nothing
+  | otherwise = Just (addDuration (pUsedAt p) (threePto c))
+
+-- | The paths' timers that have passed.
+pathTimers :: S ()
+pathTimers = do
+  c <- get
+  let now = cNow c
+  forM_ [ (pInfo p, PV.fire now v) | p <- paths c, Just v <- [pValidation p], now >= PV.wakeAt v ] $ \(info, next) ->
+    unlessClosing $ case next of
+      Just v -> modify (overPath info (\p -> p { pValidation = Just v }))
+      Nothing -> pathFailed info
+  c1 <- get
+  forM_ [ pInfo p | p <- cOthers c1, Just t <- [unusedAt c1 p], now >= t ] $ unlessClosing . dropPath
+
+-- | What the paths themselves owe: challenges, then a response, each in a
+-- datagram of its own, on its path. 1200 octets if the path's budget has
+-- them, else as few as it takes.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8.2.1
+-- # An endpoint MUST expand datagrams that contain a PATH_CHALLENGE frame
+-- # to at least the smallest allowed maximum datagram size of 1200 bytes,
+-- # unless the anti-amplification limit for the path does not permit
+-- # sending a datagram of this size.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-8.2.2
+-- # However, an endpoint MUST NOT expand the
+-- # datagram containing the PATH_RESPONSE if the resulting data exceeds
+-- # the anti-amplification limit.
+pathPackets :: Time -> S ()
+pathPackets now = do
+  -- a forgotten path's context goes with the last of its packets
+  modify (\c -> if R.anyAway (cRecovery c) then keepContexts c else c)
+  c0 <- get
+  forM_ (map pInfo (paths c0)) $ \info -> challenges info >> respond info
+  where
+    -- a challenge is held by neither the window nor the pacer: there are
+    -- three at most in a validation. One without entropy waits for a step
+    -- that has some. To an address that has stopped answering they are
+    -- small, and outside the budget, which is spent.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9000#section-8.2.1
+    -- # The endpoint MUST use unpredictable data in every PATH_CHALLENGE
+    -- # frame so that it can associate the peer's response with the
+    -- # corresponding PATH_CHALLENGE.
+    challenges info = do
+      c <- get
+      case pathAt info c of
+        Just p | Just v <- pValidation p, PV.due v > 0, isJust (pNumber p), B.length (cEntropy c) >= 8 -> do
+          let (bytes, rest) = B.splitAt 8 (cEntropy c)
+              frames = encodeFrame (F.PathChallenge bytes)
+              lost = PV.isLost v
+              room = pathAllowance c p
+              size = if not lost && room >= minDatagram then minDatagram else aloneSize c p frames
+              context = if info == pInfo (cPath c) then Just (R.contextInUse (cRecovery c)) else Nothing
+          when (lost || size <= room) $ do
+            modify (\c' -> c' { cEntropy = rest })
+            went <- transmitted info $ alone now p context False [] size frames $ \_ q ->
+              q { pValidation = PV.sent bytes (size >= minDatagram) <$!> pValidation q, pSent = if lost then pSent q else pSent q + size }
+            when went (challenges info)
+        _ -> pure ()
+    -- on the path in use, with a PING, so that the packet is not a
+    -- probing one; it and one on a path validated before are held by
+    -- their windows
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3.3
+    -- # An endpoint that receives a PATH_CHALLENGE on an active path SHOULD
+    -- # send a non-probing packet in response.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9000#section-8.2.2
+    -- # An endpoint MUST NOT delay transmission of a
+    -- # packet containing a PATH_RESPONSE frame unless constrained by
+    -- # congestion control.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9000#section-8.2.2
+    -- # A PATH_RESPONSE frame MUST be sent on the network path where the
+    -- # PATH_CHALLENGE frame was received.
+    respond info = do
+      c <- get
+      case pathAt info c of
+        Just p | Just bytes <- pOwes p, isJust (pNumber p) -> do
+          let active = info == pInfo (cPath c)
+              frames = encodeFrame (F.PathResponse bytes) <> (if active then encodeFrame F.Ping else B.empty)
+              room = spared p (pathAllowance c p)
+              size = if room >= minDatagram then minDatagram else aloneSize c p frames
+              -- one validated has a context, having been in use; were
+              -- it gone, the window in use would hold the response
+              context | not active, not (pValidated p) = Nothing
+                      | not active, isJust (R.inContext (pContext p) (cRecovery c)) = Just (pContext p)
+                      | otherwise = Just (R.contextInUse (cRecovery c))
+              admitted k = recordRoom c && maybe False (\r -> R.inFlight k (cSpaces c) + size <= CC.ccWindow (R.congestion r)) (R.inContext k (cRecovery c))
+          when (size <= room && maybe True admitted context) $
+            () <$ transmitted info (alone now p context active [] size frames (\_ q -> q { pOwes = Nothing, pSent = pSent q + size }))
+        _ -> pure ()
+    -- the key actions of building come after the Transmit, as in 'send'
+    transmitted info build = do
+      (dg, actions) <- held build
+      forM_ dg $ \d -> emit (Transmit info [d])
+      mapM_ emit actions
+      pure (isJust dg)
+
+------------------------------------------------------------------------
 -- Sending (part 3.2)
 
 -- | The largest datagram we send on the path, its probes aside: 1200
@@ -2353,6 +2871,9 @@ send now = do
   modify (\c' -> c' { cRecovery = R.pacerRefill now (cRecovery c'), cBurstSent = 0 })
   c0 <- get
   let before = M.fromList [ (l, S.nextPacketNumber (spaceOf l c0)) | l <- [InitialSpace, HandshakeSpace, ApplicationSpace] ]
+  -- the paths' own packets, each a datagram by itself, out of the same
+  -- budgets
+  pathPackets now
   (sent, keyActions) <- held (datagrams before False [])
   modify (\c' -> let st = sendStop c' in c' { cSendStop = st, cPaceAt = paceAt now st c' })
   c <- get
@@ -2377,19 +2898,39 @@ send now = do
           Nothing -> pure (reverse acc)
           Just dg -> datagrams before looked (dg : acc)
 
--- | What a server may still send to an unvalidated address.
+-- | What may still be sent on the path in use, but for its own
+-- challenges, whose room is kept: 64 octets each for those due and those
+-- the validation's timer will add, or data would take the budget and the
+-- address could never be validated (part 5d-iii).
+allowance :: Conn -> Int
+allowance c = spared (cPath c) (pathAllowance c (cPath c))
+
+-- | A budget, less a path's challenges to come.
+spared :: Path -> Int -> Int
+spared p room
+  | pValidated p = room
+  | otherwise = room - maybe 0 ((challengeRoom *) . PV.toCome) (pValidation p)
+
+-- | A PATH_CHALLENGE in a packet of its own: a header of at most 25
+-- octets, the frame's 9 and the tag's 16, rounded up.
+challengeRoom :: Int
+challengeRoom = 64
+
+-- | What may still be sent on a path: without one of the peer's IDs to
+-- send to, nothing; and what a server may to an unvalidated address.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-8
 -- # Therefore, after receiving packets from an address that is
 -- # not yet validated, an endpoint MUST limit the amount of data it sends
 -- # to the unvalidated address to three times the amount of data received
 -- # from that address.
-allowance :: Conn -> Int
-allowance c
-  | cRole c == Client || pValidated (cPath c) = maxBound
+pathAllowance :: Conn -> Path -> Int
+pathAllowance c p
+  | isNothing (pNumber p) = 0
+  | cRole c == Client || pValidated p = maxBound
   | otherwise =
-      let limit = csAmplification (cSettings c) * pReceived (cPath c)
-      in maybe limit (min limit) (csFlightCap (cSettings c)) - pSent (cPath c)
+      let limit = csAmplification (cSettings c) * pReceived p
+      in maybe limit (min limit) (csFlightCap (cSettings c)) - pSent p
 
 -- | Octets sent on the path in use, which 'allowance' counts.
 sentOctets :: Int -> Conn -> Conn
@@ -2602,31 +3143,44 @@ mtuProbe now = do
   case PM.nextProbe now (pMtu (cPath c)) of
     Just size | S.nextPacketNumber (spaceOf ApplicationSpace c) >= csMtuProbeAfter (cSettings c)
               , R.ptoCount (cRecovery c) == 0
-              , windowRoom size c, paceRoom size c, recordRoom c -> do
-      -- refused by the confidentiality limit, nothing: what is owed
-      -- closes the connection ('packet')
-      (allowed, _) <- confidentiality now
-      if allowed then sized size else pure Nothing
+              , windowRoom size c, paceRoom size c, recordRoom c, allowance c >= size ->
+      alone now (cPath c) (Just (R.contextInUse (cRecovery c))) True [S.CarriedMtuProbe size] size (encodeFrame F.Ping)
+            (\pn p -> p { pMtu = PM.probeSent pn size (pMtu p), pSent = pSent p + size })
     _ -> pure Nothing
-  where
-    sized size = do
-      c <- get
-      let (skipping, sp) = dueSkipped now ApplicationSpace c
-          (pn, pnLen) = numbered sp
-      case K.writeKey ApplicationSpace (cKeys c) of
-        Nothing -> pure Nothing
-        Just (key, phase) -> do
-          let header = packetHeader c ApplicationSpace phase pnLen pn
-              ping = encodeFrame F.Ping
-              room = size - B.length (header 0) - tagLength
-              b = Built ApplicationSpace key pn pnLen header (ping <> B.replicate (room - B.length ping) 0) True
-              dg = OutDatagram [finish b]
-          modify $ \c' -> withMtu (PM.probeSent pn size (pMtu (cPath c'))) $ sentOctets size $ (setSpace ApplicationSpace
-            (S.packetSentCarrying (R.contextInUse (cRecovery c)) now True (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c')
-              { cKeys = K.sealed (cKeys c'), cAckOnlyRun = 0 }
-          when skipping $ modify drawSkip
-          accounted now True [(b, True)] dg
-          pure (Just dg)
+
+-- | A datagram of one 1-RTT packet on a path: the frames given, then
+-- PADDING to the size. In flight in the recovery context given, or in
+-- none; toward the pacer and the burst limit or not; what it carries for
+-- the records; and what its path is once it has gone, given its number.
+alone :: Time -> Path -> Maybe S.ContextId -> Bool -> [S.Carried] -> Int -> ByteString -> (Word64 -> Path -> Path) -> S (Maybe OutDatagram)
+alone now path flight paced carried size frames gone = do
+  -- refused by the confidentiality limit, nothing: what is owed closes
+  -- the connection ('packet')
+  (allowed, _) <- confidentiality now
+  c <- get
+  let (skipping, sp) = dueSkipped now ApplicationSpace c
+      (pn, pnLen) = numbered sp
+  case K.writeKey ApplicationSpace (cKeys c) of
+    Just (key, phase) | allowed -> do
+      let header = packetHeader c { cPath = path } ApplicationSpace phase pnLen pn
+          room = size - B.length (header 0) - tagLength
+          b = Built ApplicationSpace key pn pnLen header (frames <> B.replicate (room - B.length frames) 0) True
+          dg = OutDatagram [finish b]
+          generation = Just (K.writeGeneration (cKeys c))
+          sent = case flight of
+            Just context -> S.packetSentCarrying context now True generation size carried sp
+            Nothing -> S.packetSentOutside now generation size sp
+      modify $ \c' -> overPath (pInfo path) (gone pn) (setSpace ApplicationSpace sent c') { cKeys = K.sealed (cKeys c'), cAckOnlyRun = 0 }
+      when skipping $ modify drawSkip
+      accounted now paced [(b, isJust flight)] dg
+      pure (Just dg)
+    _ -> pure Nothing
+
+-- | The size of 'alone' with no padding but what a short packet needs.
+aloneSize :: Conn -> Path -> ByteString -> Int
+aloneSize c path frames =
+  let (pn, pnLen) = numbered (snd (dueSkipped (cNow c) ApplicationSpace c))
+  in max minShort (B.length (packetHeader c { cPath = path } ApplicationSpace False pnLen pn 0) + B.length frames + tagLength)
 
 -- | A probe's content (RFC 9002 Section 6.2.4): what is owed that is
 -- ack-eliciting, new data first; else the records of the oldest packet
@@ -3166,10 +3720,10 @@ connPeerIds :: Conn -> Peers
 connPeerIds = cPeerIds
 
 -- | The tokens a stateless reset may end with, for the shell to compare
--- with a datagram whose first packet did not open: those of the peer's
--- IDs in use, none once nothing would come of it.
-connResetTokens :: Conn -> [ResetToken]
-connResetTokens c = [ t | cState c < Draining, Just t <- [I.tokenInUse (cPeerIds c)] ]
+-- with a datagram whose first packet did not open: that of the peer's ID
+-- in use on the path it came by, none once nothing would come of it.
+connResetTokens :: PathInfo -> Conn -> [ResetToken]
+connResetTokens info c = [ t | cState c < Draining, Just p <- [pathAt info c], Just t <- [tokenOf (cPeerIds c) p] ]
 
 connPeerParameters :: Conn -> Maybe TransportParameters
 connPeerParameters = cPeerParams
@@ -3208,6 +3762,30 @@ connPathMtu = pMtu . cPath
 -- if none).
 connAllowance :: Conn -> Int
 connAllowance = allowance
+
+-- | A path, for the tests and the harness's model.
+data PathView = PathView
+  { viewInfo       :: !PathInfo
+  , viewReceived   :: !Int
+  , viewSent       :: !Int
+  , viewValidated  :: !Bool
+  , viewValidation :: !(Maybe PV.Validation)
+  , viewNumber     :: !(Maybe Word64)
+  , viewMtu        :: !PathMtu
+  , viewPeerId     :: !ConnectionId
+  , viewContext    :: !S.ContextId
+  , viewOwes       :: !Bool
+  , viewHome       :: !Bool
+  , viewAwaited    :: !Bool                  -- ^ the peer has moved there, and we have no ID to follow with
+  } deriving (Eq, Show)
+
+-- | The paths, the one in use first.
+connPaths :: Conn -> [PathView]
+connPaths c =
+  [ PathView { viewInfo = pInfo p, viewReceived = pReceived p, viewSent = pSent p, viewValidated = pValidated p
+             , viewValidation = pValidation p, viewNumber = pNumber p, viewMtu = pMtu p, viewPeerId = pPeerId p, viewContext = pContext p
+             , viewOwes = isJust (pOwes p), viewHome = pHome p, viewAwaited = cMoving c == Just (pInfo p) }
+  | p <- paths c ]
 
 -- | For the same: the room a probe at a level needs.
 connProbeSize :: Conn -> Level -> Int

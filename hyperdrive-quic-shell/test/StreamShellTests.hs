@@ -143,7 +143,7 @@ wireCheck :: Property
 wireCheck =
   let sp = params (kib 64) (kib 24) (kib 16) (kib 8)
       cp = params (kib 48) (kib 20) (kib 12) (kib 6)
-      rec' e fs = Rec e t0 0 B.empty [Pkt ApplicationSpace (Just 0) (Just fs)]
+      rec' e fs = (e, [Pkt ApplicationSpace (Just 0) (Just fs)])
       check = streamLimitProblems sp cp
       stream sid off n = Stream sid off (B.replicate n 0) False
       flagged rs = counterexample (show rs) (not (null (check rs)))
@@ -338,7 +338,7 @@ asymmetric = ioProperty $ do
   recsA <- records (runLink r)
   linkedA <- linkOk (runLink r)
   -- the wire check is part of linkOk: a frame past every limit, made up
-  modifyIORef (lRecs (runLink r)) (Rec TheClient t0 0 B.empty [Pkt ApplicationSpace (Just 0) (Just [Stream 0 (kib (kib 1024)) "x" False])] :)
+  modifyIORef (lRecs (runLink r)) (Rec TheClient t0 0 B.empty [Pkt ApplicationSpace (Just 0) (Just [Stream 0 (kib (kib 1024)) "x" False])] clientPath :)
   madeUp <- linkProblems (runLink r)
   -- (b)
   r' <- running su Echo Echo 8192
@@ -358,7 +358,7 @@ asymmetric = ioProperty $ do
       connRaises fs = [ v | MaxData v <- fs ]
       -- a limit one lower than sent, and the wire check flags a STREAM
       -- frame that reached it
-      edge s c rs = let ps = streamLimitProblems s c rs
+      edge s c rs = let ps = streamLimitProblems s c [ (rFrom d, rPkts d) | d <- rs ]
                     in counterexample (unlines ps) (property (any ("'s STREAM on stream" `isInfixOf`) ps))
       -- the largest end of a stream's STREAM frames before the sender's
       -- first STREAM_DATA_BLOCKED on it

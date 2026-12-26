@@ -209,8 +209,8 @@ why: MAX_DATA raises the connection limit (review L9)
 + w { wConns = Set.insert (e, v) (wConns w) }
 
 why: the records are read in the order sent: a raise counts only for the frames after it (review L9)
-- reverse (wProblems (foldl' frame start' [ (rFrom r, f) | r <- recs, p <- rPkts r, f <- fromMaybe [] (pkFrames p) ]))
-+ reverse (wProblems (foldl' frame start' (reverse [ (rFrom r, f) | r <- recs, p <- rPkts r, f <- fromMaybe [] (pkFrames p) ])))
+- reverse (wProblems (foldl' frame start' [ (e, f) | (e, ps) <- datagrams, p <- ps, f <- fromMaybe [] (pkFrames p) ]))
++ reverse (wProblems (foldl' frame start' (reverse [ (e, f) | (e, ps) <- datagrams, p <- ps, f <- fromMaybe [] (pkFrames p) ])))
 
 why: no frame on a stream of the sender's past the receiver's stream count (review M3)
 - ++ " " ++ show k ++ " streams" | opener sid == e, sid `div` 4 >= limit ]
@@ -353,7 +353,7 @@ why: a Retry the core took resets the model (A.4 again)
 +       RetryReceived _ _ | False, any isInitialKeys outs ->
 
 why: a datagram's arrival runs A.6
--         let (fired6, m') = M.onDatagramReceived (bEnv b (allowanceAfter sentTotal)) now m
+-         let (fired6, m') = M.onDatagramReceived (bEnv b (allowanceAfter spentTotal)) now m
 +         let (fired6, m') = (M.NoFire, m)
 
 file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
@@ -935,3 +935,93 @@ file: test/InterfaceTests.hs
 why: an input that nothing gives is reported
 - mapM feedsOf [retried, early, updated, s, lost]
 + mapM feedsOf [early, updated, s, lost]
+
+# Validation and migration (step 5, part 5d-iii)
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: a packet is admitted by the address it came from
+- case C.admitPacket (stConn st) path size firstDcid p of
++ case C.admitPacket (stConn st) path { pathRemote = pathLocal path } size firstDcid p of
+
+why: a reset is known by the token of the path it came by
+- isReset st = B.length dgram >= leastReset && resetMatches (B.takeEnd 16 dgram) (C.connResetTokens path (stConn st))
++ isReset st = B.length dgram >= leastReset && resetMatches (B.takeEnd 16 dgram) (C.connResetTokens path { pathRemote = pathLocal path } (stConn st))
+
+file: ../hyperdrive-quic/src/Hyperdrive/QUIC/Connection.hs
+
+why: and it is recorded in that context
+- (S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) (R.contextInUse (cRecovery c)) now
++ (S.packetSentAcking (if isJust ack then S.largestReceived sp else Nothing) (S.ContextId 0) now
+
+why: so is a challenge on the path in use
+- context = if info == pInfo (cPath c) then Just (R.contextInUse (cRecovery c)) else Nothing
++ context = Nothing
+
+why: no context of a path is forgotten
+- keepContexts c = c { cRecovery = R.forgetContexts (map pContext (paths c))
++ keepContexts c = c { cRecovery = R.forgetContexts (map pContext (take 1 (paths c)))
+
+why: a forgotten path's context goes with the last of its packets
+- modify (\c -> if R.anyAway (cRecovery c) then keepContexts c else c)
++ modify (\c -> c)
+
+why: a port changed is the same path (RFC 9000 Section 9.4)
+- sameHosts = hosts from == hosts to
++ sameHosts = False
+
+why: another host is another path
+- sameHosts = hosts from == hosts to
++ sameHosts = True
+
+why: a path used before has its own window and RTT
+- else back (pContext to)))
++ else Nothing))
+
+why: loss recovery's timer is set again as the budget goes
+-       when full $ modify settled
++       when full (modify settled); let { rearmed = pure () }
+
+why: data keeps to the budget of an address not validated
+- | cRole c == Client || pValidated p = maxBound
++ | cRole c == Client || pValidated p || pInfo p == pInfo (cPath c) = maxBound
+
+why: an address moved to is not validated before it answers
+- challenge p = case pValidation p of
++ challenge p = (\q -> q { pValidated = True }) $ case pValidation p of
+
+why: an answer validates the address asked, not the one it came from
+- modify (overPath info (\p -> p { pValidated = True, pValidation = more }))
++ modify (\c' -> foldl' (\k p' -> overPath (pInfo p') (\p -> p { pValidated = True, pValidation = more }) k) c' (paths c'))
+
+why: a lost path is asked with a small challenge, and nothing else
+- unproven v p = p { pValidated = False, pReceived = 0, pSent = 0, pValidation = v }
++ unproven v p = p { pValidated = True, pReceived = 0, pSent = 0, pValidation = v }
+
+file: test/Harness.hs
+
+why: the client's address changes
+- rebind l a = modifyIORef' (lNat l) (\n -> n { natNow = a })
++ rebind l _ = modifyIORef' (lNat l) (\n -> n { natNow = natNow n })
+
+why: what is on its way to an address the client has left is lost
+- if e == TheClient && a `notElem` (natNow nat : natAlso nat)
++ if False && e == TheClient && a `notElem` (natNow nat : natAlso nat)
+
+why: an answer proves the address asked, or the server is reported
+- , natProven = foldr Set.insert (natProven nat) (drop 1 there) }
++ , natProven = foldr Set.insert (natProven nat) [ x | x <- there, x == pathRemote path ] }
+
+file: test/RecoveryFeed.hs
+
+why: the model moves as the connection does
+- moved = [ p | PathActive p <- outs ]
++ moved = [ p | PathActive p <- outs, False ]
+
+why: a packet on another path is in no context, or its own
+- context = if to == activePost then M.current m else its
++ context = M.current m
+
+why: the timer is set again as the budget changes
+- limitChanged = lostNow /= wasLost activePost || gotId || answers
++ limitChanged = lostNow /= wasLost activePost || gotId

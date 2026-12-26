@@ -318,7 +318,7 @@ clientStart = conjoin
 -- | The core's defaults, each written out: a change to one is a change
 -- to a decision, made here too.
 settingsDefaults :: Property
-settingsDefaults = defaultConnSettings === ConnSettings
+settingsDefaults = show defaultConnSettings === show ConnSettings   -- its rule for paths is a function
   { csAlpn = ["hq-interop"]
   , csParameters = defaultTransportParameters                                -- Q13
       { tpMaxIdleTimeout = 30000, tpInitialMaxData = 1048576
@@ -338,7 +338,8 @@ settingsDefaults = defaultConnSettings === ConnSettings
   , csIntegrityLimit = 68719476736                                           -- 2^36: ChaCha20-Poly1305
   , csSkipPacketNumbers = True                                               -- step 4, part 4a-ii
   , csMaxDatagram = 1200                                                     -- 4e: until step 6 sets the don't-fragment bit
-  , csMtuProbeAfter = 30 }                                                   -- 4e, P3
+  , csMtuProbeAfter = 30                                                     -- 4e, P3
+  , csPathRule = defaultPathRule }                                           -- step 5, part 5d-iii: 'ruledPaths'
 
 ourParameters :: Property
 ourParameters =
@@ -371,14 +372,14 @@ ourParameters =
 -- # Connection ID than the first packet in the datagram.
 wrongIds :: Property
 wrongIds = conjoin
-  [ admitPacket server 1200 (bytesOf ours) (fromClient Initial) === Unmask (KeyId 1)
-  , admitPacket server 1200 (bytesOf original) (fromClient Initial) === Refuse WrongConnectionId
-  , admitPacket server 1200 (bytesOf (cid 9)) (packet Initial (cid 9) clientScid B.empty) === Refuse WrongConnectionId
-  , admitPacket server 1200 (bytesOf original) (packet Initial original clientScid B.empty) === Unmask (KeyId 1)
-  , admitPacket retried 1200 (bytesOf retryId) (packet Initial retryId clientScid B.empty) === Unmask (KeyId 1)
-  , admitPacket serverHs 1200 (bytesOf original) (packet Handshake original clientScid B.empty) === Refuse WrongConnectionId
-  , admitPacket client 50 (bytesOf clientScid) (packet Initial clientScid ours B.empty) === Unmask (KeyId 1)
-  , admitPacket client 50 (bytesOf original) (packet Initial original ours B.empty) === Refuse WrongConnectionId ]
+  [ admitPacket server path 1200 (bytesOf ours) (fromClient Initial) === Unmask (KeyId 1)
+  , admitPacket server path 1200 (bytesOf original) (fromClient Initial) === Refuse WrongConnectionId
+  , admitPacket server path 1200 (bytesOf (cid 9)) (packet Initial (cid 9) clientScid B.empty) === Refuse WrongConnectionId
+  , admitPacket server path 1200 (bytesOf original) (packet Initial original clientScid B.empty) === Unmask (KeyId 1)
+  , admitPacket retried path 1200 (bytesOf retryId) (packet Initial retryId clientScid B.empty) === Unmask (KeyId 1)
+  , admitPacket serverHs path 1200 (bytesOf original) (packet Handshake original clientScid B.empty) === Refuse WrongConnectionId
+  , admitPacket client path 50 (bytesOf clientScid) (packet Initial clientScid ours B.empty) === Unmask (KeyId 1)
+  , admitPacket client path 50 (bytesOf original) (packet Initial original ours B.empty) === Refuse WrongConnectionId ]
   where retried = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1)]] (fst (newConn defaultConnSettings t0 newConnInfo { ncRetryScid = Just retryId })))
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-14.1
@@ -387,11 +388,11 @@ wrongIds = conjoin
 -- # maximum datagram size of 1200 bytes.
 shortInitial :: Property
 shortInitial = conjoin
-  [ admitPacket server 1199 (bytesOf ours) (fromClient Initial) === Refuse ShortInitialDatagram
-  , admitPacket server 1200 (bytesOf ours) (fromClient Initial) === Unmask (KeyId 1)
-  , admitPacket serverHs 100 (bytesOf ours) (fromClient Handshake) === Unmask (KeyId 3)
+  [ admitPacket server path 1199 (bytesOf ours) (fromClient Initial) === Refuse ShortInitialDatagram
+  , admitPacket server path 1200 (bytesOf ours) (fromClient Initial) === Unmask (KeyId 1)
+  , admitPacket serverHs path 100 (bytesOf ours) (fromClient Handshake) === Unmask (KeyId 3)
     -- a client takes a server's short Initial datagram (review G6)
-  , admitPacket client 100 (bytesOf clientScid) (packet Initial clientScid ours B.empty) === Unmask (KeyId 1) ]
+  , admitPacket client path 100 (bytesOf clientScid) (packet Initial clientScid ours B.empty) === Unmask (KeyId 1) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-17.2.2
 -- # Initial packets sent by the server MUST set the Token Length field
@@ -400,8 +401,8 @@ shortInitial = conjoin
 -- # connection error of type PROTOCOL_VIOLATION.
 serverToken :: Property
 serverToken = conjoin
-  [ admitPacket client 1200 (bytesOf clientScid) (packet Initial clientScid ours (B.pack [1])) === Refuse TokenFromServer
-  , admitPacket server 1200 (bytesOf ours) (packet Initial ours clientScid (B.pack [1])) === Unmask (KeyId 1) ]
+  [ admitPacket client path 1200 (bytesOf clientScid) (packet Initial clientScid ours (B.pack [1])) === Refuse TokenFromServer
+  , admitPacket server path 1200 (bytesOf ours) (packet Initial ours clientScid (B.pack [1])) === Unmask (KeyId 1) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-7.2
 -- # Once a
@@ -420,19 +421,19 @@ sourceHeld =
       cHs = fst (feed [Tls [TlsKeys HandshakeSpace Read (KeyId 3)]] c)
   in conjoin
        [ connPeerId c === ours
-       , admitPacket c 1200 (bytesOf clientScid) (packet Initial clientScid ours B.empty) === Unmask (KeyId 1)
-       , admitPacket c 1200 (bytesOf clientScid) (packet Initial clientScid (cid 9) B.empty) === Refuse WrongConnectionId
-       , admitPacket cHs 1200 (bytesOf clientScid) (packet Handshake clientScid (cid 9) B.empty) === Refuse WrongConnectionId
-       , admitPacket client 1200 (bytesOf clientScid) (packet Initial clientScid (cid 9) B.empty) === Unmask (KeyId 1)
-       , admitPacket server 1200 (bytesOf ours) (packet Initial ours (cid 9) B.empty) === Refuse WrongConnectionId
+       , admitPacket c path 1200 (bytesOf clientScid) (packet Initial clientScid ours B.empty) === Unmask (KeyId 1)
+       , admitPacket c path 1200 (bytesOf clientScid) (packet Initial clientScid (cid 9) B.empty) === Refuse WrongConnectionId
+       , admitPacket cHs path 1200 (bytesOf clientScid) (packet Handshake clientScid (cid 9) B.empty) === Refuse WrongConnectionId
+       , admitPacket client path 1200 (bytesOf clientScid) (packet Initial clientScid (cid 9) B.empty) === Unmask (KeyId 1)
+       , admitPacket server path 1200 (bytesOf ours) (packet Initial ours (cid 9) B.empty) === Refuse WrongConnectionId
          -- the server's rule is for Initials
-       , admitPacket serverHs 1200 (bytesOf ours) (packet Handshake ours (cid 9) B.empty) === Unmask (KeyId 3) ]
+       , admitPacket serverHs path 1200 (bytesOf ours) (packet Handshake ours (cid 9) B.empty) === Unmask (KeyId 3) ]
 
 noKeys :: Property
 noKeys = conjoin
-  [ admitPacket server 1200 (bytesOf ours) (fromClient Handshake) === Refuse NoKeysYet
-  , admitPacket server 1200 (bytesOf ours) (fromClient ZeroRtt) === Refuse NoKeysYet
-  , admitPacket afterHs 1200 (bytesOf ours) (fromClient Initial) === Refuse KeysDiscarded ]
+  [ admitPacket server path 1200 (bytesOf ours) (fromClient Handshake) === Refuse NoKeysYet
+  , admitPacket server path 1200 (bytesOf ours) (fromClient ZeroRtt) === Refuse NoKeysYet
+  , admitPacket afterHs path 1200 (bytesOf ours) (fromClient Initial) === Refuse KeysDiscarded ]
   where afterHs = fst (feed [opened HandshakeSpace 0 [Ping]] serverHs)
 
 -- = https://www.rfc-editor.org/rfc/rfc9001#section-5.7
@@ -444,12 +445,12 @@ buffered =
   let full = fst (feed (replicate 10 (PacketBuffered path t0 (B.pack [1]))) serverHs)
       (over, outs) = feed [PacketBuffered path t0 (B.pack [2])] full
   in conjoin
-       [ admitPacket serverHs 1200 (bytesOf ours) (fromClient OneRtt) === Buffer
+       [ admitPacket serverHs path 1200 (bytesOf ours) (fromClient OneRtt) === Buffer
          -- the 1-RTT read key alone is not enough (RFC 9001 Section 5.7)
-       , admitPacket (fst (feed [Tls [TlsKeys ApplicationSpace Read (KeyId 5)]] serverHs)) 1200 (bytesOf ours) (fromClient OneRtt) === Buffer
-       , admitPacket serverDone 1200 (bytesOf ours) (fromClient OneRtt) === Unmask (KeyId 5)
+       , admitPacket (fst (feed [Tls [TlsKeys ApplicationSpace Read (KeyId 5)]] serverHs)) path 1200 (bytesOf ours) (fromClient OneRtt) === Buffer
+       , admitPacket serverDone path 1200 (bytesOf ours) (fromClient OneRtt) === Unmask (KeyId 5)
        , connBuffered full === 10
-       , admitPacket full 1200 (bytesOf ours) (fromClient OneRtt) === Refuse BufferedKeysFull
+       , admitPacket full path 1200 (bytesOf ours) (fromClient OneRtt) === Refuse BufferedKeysFull
        , dropped outs === [BufferedKeysFull]
        , connBuffered over === 10 ]
 
@@ -562,7 +563,7 @@ afterEnd =
       (ended, outs) = step (addDuration t0 (milliseconds 2997)) Timeout closing
   in conjoin
        [ dropped (snd (feed [opened HandshakeSpace 0 [Ping]] ended)) === [AfterClose]
-       , admitPacket ended 1200 (bytesOf ours) (fromClient Handshake) === Refuse AfterClose
+       , admitPacket ended path 1200 (bytesOf ours) (fromClient Handshake) === Refuse AfterClose
        , [ r | Closed r <- outs ] === [ClosedByUs (ApplicationCode 0) B.empty]
          -- the read keys the closing state kept go at the end
        , discarded outs === [KeyId 1, KeyId 3]

@@ -27,6 +27,7 @@ module Hyperdrive.QUIC.Space
     -- * Sent packets
   , ContextId(..)
   , firstContext
+  , noContext
   , SentPacket(..)
   , Carried(..)
   , nextPacketNumber
@@ -34,6 +35,7 @@ module Hyperdrive.QUIC.Space
   , packetSent
   , packetSentCarrying
   , packetSentAcking
+  , packetSentOutside
   , packetPadded
   , ackReceived
   , Acked(..)
@@ -331,6 +333,11 @@ newtype ContextId = ContextId Int
 firstContext :: ContextId
 firstContext = ContextId 0
 
+-- | Of a packet sent on a path not in use, that no context's window or
+-- RTT has a part in ('packetSentOutside').
+noContext :: ContextId
+noContext = ContextId (-1)
+
 data SentPacket = SentPacket
   { sentNumber      :: !Word64
   , sentAt          :: !Time
@@ -419,6 +426,23 @@ packetSentAcking acking on now eliciting gen size carried sp =
       sent = M.insert pn (SentPacket pn now eliciting gen carried size eliciting False acking on) (spSent sp)
       counted = if eliciting then sp { spInFlight = flown on size (spInFlight sp), spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
   in pn `seq` forgettable (if eliciting then Nothing else Just pn) counted { spNext = pn + 1, spSent = sent }
+
+-- | A packet of a PATH_CHALLENGE or PATH_RESPONSE alone, sent on a path
+-- that is not in use (step 5, part 5d-iii): ack-eliciting, and in no
+-- context's flight, so its loss is no congestion event anywhere and it
+-- arms no PTO. RFC 9002 has every ack-eliciting packet in flight; but in
+-- flight here it would take the room of the path in use, and its loss
+-- would halve that path's window.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-9.4
+-- # A sender can make exceptions for probe packets so that their loss
+-- # detection is independent and does not unduly cause the congestion
+-- # controller to reduce its sending rate.
+packetSentOutside :: Time -> Maybe Word64 -> Int -> Space -> Space
+packetSentOutside now gen size sp =
+  let pn = spNext sp
+      sent = M.insert pn (SentPacket pn now True gen [] size False False Nothing noContext) (spSent sp)
+  in pn `seq` forgettable (Just pn) sp { spNext = pn + 1, spSent = sent }
 
 -- | Octets more, or fewer, in flight in a context; one with none left is
 -- taken out, so that what is there is what has packets in flight.

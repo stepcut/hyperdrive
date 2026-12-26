@@ -96,7 +96,7 @@ bothMove = conjoin [ ioProperty (moves TheClient), ioProperty (moves TheServer) 
       deliver l e d
       out <- held l other
       moved <- connPeerId <$> connOf l e
-      token <- connResetTokens <$> connOf l e
+      token <- connResetTokens (if e == TheServer then path else clientPath) <$> connOf l e
       mapM_ (deliver l other) out
       inputAt l e (Probe 0)
       ping <- held l other
@@ -145,7 +145,7 @@ notResets = conjoin
       l <- movedTo inUseToken
       (sent, outs) <- toClient l datagram
       c <- connOf l TheClient
-      pure $ conjoin [ length (dropsOf outs) === 1, connState c === Confirmed, sent === [], connResetTokens c === [ResetToken inUseToken] ]
+      pure $ conjoin [ length (dropsOf outs) === 1, connState c === Confirmed, sent === [], connResetTokens clientPath c === [ResetToken inUseToken] ]
   | (name, datagram) <-
       [ ("20 octets", B.cons 0x41 (B.replicate 3 0x99) <> inUseToken)
       , ("an octet after the token", junk <> inUseToken <> "x")
@@ -167,5 +167,5 @@ openedIsNot = ioProperty $ do
   -- the same end after a packet that does not
   (_, outs2) <- toClient first (B.cons 0x41 (B.replicate 20 0x99) <> token)
   c2 <- connOf first TheClient
-  pure $ conjoin [ dropsOf outs === [], connState c === Confirmed, connResetTokens c === [ResetToken token]
+  pure $ conjoin [ dropsOf outs === [], connState c === Confirmed, connResetTokens clientPath c === [ResetToken token]
                  , length (dropsOf outs2) === 1, connState c2 === Draining ]

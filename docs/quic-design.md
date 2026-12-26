@@ -12747,3 +12747,97 @@ and the wording and notes above.
 
 87 mutants new or changed, one of the aioquic runs and four of the ngtcp2
 comparison, all caught.
+
+### As built: part 5d-iii (2026-12-25)
+
+A server follows its client from address to address. `PathValidation.hs`
+is one validation: the challenges out, what is due, the timer.
+"Paths: validation and migration" in `Connection.hs` is the rest, as
+"Paths in the core" above has it. A path is named by its two addresses;
+there is no `PathId`. The endpoint needed nothing new: it routes by our
+IDs, and knows a path only by its reset token.
+
+- **Challenges:** one, then two more after a wait, given up after twice
+  that wait again. The wait is the larger of the PTO and three initial
+  RTTs with the peer's max_ack_delay, so about 3 s in all with nothing
+  known of the new path. Section 8.2.4 recommends the same.
+- **`PathValidated` means 1200 octets went through.** An address whose
+  small challenge was answered is no longer held to three times what it
+  sent, but is asked again in 1200 octets, and is the one to go back to
+  only after that.
+- **The same Destination Connection ID at two addresses** means the
+  client did not move, its NAT did, and the two share the client's ID, as
+  Section 9.5 allows. Any other address takes an ID not used elsewhere.
+- **A path's context:** an answer on a validated path not in use is in
+  that path's context and held by its window, so a flood of challenges is
+  too. A challenge there, or an answer to an address not validated, is in
+  no context: a few octets, or three times what came. Neither arms the
+  PTO on its own path. But the answer is in flight, and may arm the
+  connection's, whose probe goes to the path in use.
+- **A context is shared by paths while nothing sent in it is
+  acknowledged,** so three moves in a row give no three windows.
+- **Neither address answers** (question 5): the last validated is the one
+  in use, no longer validated, and gets one small challenge at each firing
+  of a timer that doubles, outside the budget, which is empty. Anything
+  from there gives it a budget and an ordinary validation again. Recorded
+  as a departure from Section 8.2.4's SHOULD.
+- **A datagram of 1200 the socket refuses** fails its path as an unanswered
+  validation does. Before, it closed the connection, and it still does if
+  the path is the only one.
+- **Entropy:** a confirmed server keeps 40 octets, where it kept 16: four
+  challenges and a skipped number. With none, a challenge waits.
+- **Accepted:** a path that carries small datagrams but
+  not 1200 is moved to, fails, and is moved to again at the client's next
+  packet. The connection makes no progress until the client's path
+  carries 1200 octets, which QUIC requires of it anyway. If this turns
+  out to matter, the fix is to count failures and close.
+- **No ID to go back with:** a move that fails goes back to an address
+  whose ID may have been retired meanwhile. It takes an unused one, or
+  with none left the failed address's, a departure from Section 9.5
+  recorded as such: retiring that one as well would leave the server
+  unable to send anything, even the RETIRE_CONNECTION_ID that gets it
+  another. If the client itself retires every ID we have and gives no
+  other, nothing can be sent, and the idle timeout ends the connection.
+- **Four addresses at most:** for a fifth, the one longest unused goes,
+  one being validated or owed an answer only if all are. One always goes:
+  refusing the fifth would keep out, for the 3 s a validation takes, a
+  client that probed from three addresses and then moved to a fourth.
+- **IPv6 flow labels** (Section 9.7) are the driver's, step 6.
+
+**The tests' link has a NAT now.** The server sees the address the NAT
+gives, which a test changes at any moment, and a copy of any datagram can
+come from anywhere. For every datagram, in the older tests too, the
+harness judges three times what was received for each address, that an
+address is held for validated only once a challenge sent there was
+answered, and that one not in use gets only what validates it. The model
+of RFC 9002 beside each server moves with it, working out from the
+addresses alone which context is meant. In twelve scenarios the address
+changes at each moment of a transfer, twenty times, and on a lossy link;
+an attacker copies datagrams, passes them on, or goes silent; the client
+is gone for a minute. Each ends with one path, validated, nothing owed,
+and the transfer whole. `MigrationTests` has each rule by itself, and
+random events against the bounds.
+
+`scripts/harness-trace` shows no difference from before, and the ngtcp2
+comparison and the aioquic runs pass unchanged.
+
+Fable reviewed the build (`~/src/quic-survey/fable-step5d3-build-review.md`):
+nothing high, one medium, eleven low. The medium one: a move that failed
+could retire the last of the client's IDs, and leave the address gone back
+to with none. Taken as well: the evicted address chosen by rank, a move
+that waits for an ID outliving another's failure, fields that kept hold of
+a packet or a thunk, one change of the state for each packet instead of
+three, two invariants for the random events, and the requirement rows.
+Fable then reviewed the fixes (`fable-step5d3-fixes-review.md`, beside
+it): two low findings. An ID taken over by a path to the same address of
+the client's, from another of ours, had its reset token forgotten at the
+endpoint, which knows tokens by the client's address; a comment in the
+tests' model was wrong.
+
+194 mutants new or changed, all caught. 26 of the core's survived at
+first: most needed a sharper test, one was code that did nothing, now
+gone, and one changed nothing a server could show, and was replaced. Four
+of the shell's list went, as the core's tests are where they show, or
+nothing there could: whose window a packet's octets count in, the probes
+owed at a move, the PING in an answer elsewhere, and a small challenge's
+place in the model's sums. A fifth, in the test's own link, never ended.

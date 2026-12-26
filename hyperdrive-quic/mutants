@@ -867,8 +867,8 @@ why: closing frees every key (review G7)
 + pure ()
 
 why: datagram octets are counted for the amplification limit (RFC 9000 Section 8.1)
-- modify (\c -> (onPath (\p -> p { pReceived = pReceived p + n }) c) { cEntryDatagram = False })
-+ modify (\c -> c { cEntryDatagram = False })
+- modify (\c -> (if isJust (pathAt path c) then overPath path (\p -> p { pReceived = pReceived p + n }) c
++ modify (\c -> (if isJust (pathAt path c) then c
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -881,15 +881,15 @@ why: the 1-RTT ACK timer is announced
 + S.AckAt _ | False -> Nothing
 
 why: a client has no amplification limit; a validated address neither
-- | cRole c == Client || pValidated (cPath c) = maxBound
-+ | pValidated (cPath c) = maxBound
+- | cRole c == Client || pValidated p = maxBound
++ | pValidated p = maxBound
 
 why: before validation, at most three times what was received (RFC 9000 Section 8.1)
-- let limit = csAmplification (cSettings c) * pReceived (cPath c)
-+ let limit = (csAmplification (cSettings c) + 1) * pReceived (cPath c)
+- let limit = csAmplification (cSettings c) * pReceived p
++ let limit = (csAmplification (cSettings c) + 1) * pReceived p
 
 why: what was sent counts against the allowance
-- in maybe limit (min limit) (csFlightCap (cSettings c)) - pSent (cPath c)
+- in maybe limit (min limit) (csFlightCap (cSettings c)) - pSent p
 + in maybe limit (min limit) (csFlightCap (cSettings c))
 
 why: an ACK delayed in 1-RTT is due when its time comes
@@ -1027,7 +1027,7 @@ why: a client with Initial keys only closes in an Initial
 + | otherwise = filter has []
 
 why: the close goes only within the amplification limit (RFC 9000 Section 8.1; part 4 review C2)
-- when (cCloseSize c > 0 && cCloseSize c <= allowance c) $ do
+- when (cCloseSize c > 0 && cCloseSize c <= pathAllowance c (cPath c)) $ do
 + when (cCloseSize c > 0) $ do
 
 why: closing answers at a falling rate (RFC 9000 Section 10.2.1)
@@ -1071,8 +1071,8 @@ why: closing frees the write keys once the close is sealed (part 4 review S1)
 + pure ()
 
 why: buffered packets go when closing begins (part 4 review C7)
-- modify (\c'' -> c'' { cState = Closing, cKeys = keys', cBuffered = [], cEnd = Just until'
-+ modify (\c'' -> c'' { cState = Closing, cKeys = keys', cEnd = Just until'
+- modify (\c'' -> (onePath c'') { cState = Closing, cKeys = keys', cBuffered = [], cEnd = Just until'
++ modify (\c'' -> (onePath c'') { cState = Closing, cKeys = keys', cEnd = Just until'
 
 why: closing and draining last three PTOs (RFC 9000 Section 10.2)
 - threePto c = let Duration d = pto c in Duration (3 * d)
@@ -1087,8 +1087,8 @@ why: the end comes at, not after, its time
 + st | st == Closing || st == Draining, Just e <- cEnd c, now > e ->
 
 why: the end is once: the connection is then Ended
-- c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
-+ c' { cKeys = keys', cBuffered = [], cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
+- (onePath c') { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
++ (onePath c') { cKeys = keys', cBuffered = [], cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
 
 why: TLS is not acted on while closing
 - when (cState c < Closing) $ case ev of
@@ -2778,7 +2778,7 @@ why: one anti-deadlock probe (A.9)
 + R.AntiDeadlockFired lvl -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = [lvl] })
 
 why: a datagram can unblock a server (A.6)
-- when (st < Closing) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
+- when (cState c0 < Closing && path == pInfo (cPath c0)) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
 + when False $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
 
 why: loss detection's timer is among the deadlines
@@ -2882,8 +2882,8 @@ why: the entropy asked for is what is missing, not the whole
 + | cState c < Closing = kept
 
 why: one octet, for the spin bit, with skipping off
-- where kept = if csSkipPacketNumbers (cSettings c) then entropyKept else 1
-+ where kept = entropyKept
+- | otherwise = 1
++ | otherwise = entropyKept
 
 why: the number due is skipped when a 1-RTT packet is numbered
 - skipping = lvl == ApplicationSpace && S.skipDue sp
@@ -3158,8 +3158,8 @@ why: a stream's lost ranges go before its new data, without credit
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: an ended connection holds no CRYPTO (C2, as the spaces, space-leak review L-6)
-- c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
-+ c' { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cPing = [], cPingsOut = Set.empty }
+- (onePath c') { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
++ (onePath c') { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cPing = [], cPingsOut = Set.empty }
 
 why: a discarded level's CRYPTO is dropped (C3)
 - modify (\c' -> setSpace lvl (S.newSpace lvl) c' { cKeys = keys', cDiscarded = lvl : cDiscarded c', cCrypto = M.delete lvl (cCrypto c') })
@@ -3758,20 +3758,20 @@ why: no path MTU probe while a PTO has expired (4e, P3)
 + , True
 
 why: the window admits the path MTU probe's own size
-- , windowRoom size c, paceRoom size c, recordRoom c -> do
-+ , windowRoom (maxDatagram c) c, paceRoom size c, recordRoom c -> do
+- , windowRoom size c, paceRoom size c, recordRoom c, allowance c >= size ->
++ , windowRoom (maxDatagram c) c, paceRoom size c, recordRoom c, allowance c >= size ->
 
 why: the pacer admits the path MTU probe's own size
-- , windowRoom size c, paceRoom size c, recordRoom c -> do
-+ , windowRoom size c, paceRoom (maxDatagram c) c, recordRoom c -> do
+- , windowRoom size c, paceRoom size c, recordRoom c, allowance c >= size ->
++ , windowRoom size c, paceRoom (maxDatagram c) c, recordRoom c, allowance c >= size ->
 
 why: the count backstop holds a path MTU probe
-- , windowRoom size c, paceRoom size c, recordRoom c -> do
-+ , windowRoom size c, paceRoom size c -> do
+- , windowRoom size c, paceRoom size c, recordRoom c, allowance c >= size ->
++ , windowRoom size c, paceRoom size c, allowance c >= size ->
 
 why: a path MTU probe is held by the confidentiality limit (RFC 9001 Section 6.6)
-- if allowed then sized size else pure Nothing
-+ if allowed || size > 0 then sized size else pure Nothing
+- Just (key, phase) | allowed -> do
++ Just (key, phase) | allowed || size > 0 -> do
 
 why: a path MTU probe counts toward the confidentiality limit
 - { cKeys = K.sealed (cKeys c'), cAckOnlyRun = 0
@@ -3782,8 +3782,8 @@ why: a path MTU probe's skipped number is followed by a new draw
 + when False $ modify drawSkip
 
 why: a path MTU probe spends the pacer's tokens and the burst
-- accounted now True [(b, True)] dg
-+ accounted now False [(b, True)] dg
+- alone now (cPath c) (Just (R.contextInUse (cRecovery c))) True [S.CarriedMtuProbe size]
++ alone now (cPath c) (Just (R.contextInUse (cRecovery c))) False [S.CarriedMtuProbe size]
 
 why: a path MTU probe acknowledged is the path's size
 - foldl' (\m (pn, size) -> PM.probeAcked pn size m) large
@@ -3812,12 +3812,12 @@ why: a path MTU probe ends a run of packets of ACKs alone (4e)
 + { cKeys = K.sealed (cKeys c')
 
 why: loss recovery is told a path MTU probe is in flight
-- accounted now True [(b, True)] dg
-+ accounted now True [(b, False)] dg
+- accounted now paced [(b, isJust flight)] dg
++ accounted now paced [(b, False)] dg
 
 why: a path MTU probe is ack-eliciting and in flight in its space's records
-- (S.packetSentCarrying (R.contextInUse (cRecovery c)) now True (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c')
-+ (S.packetSentCarrying (R.contextInUse (cRecovery c)) now False (Just (K.writeGeneration (cKeys c))) size [S.CarriedMtuProbe size] sp) c')
+- Just context -> S.packetSentCarrying context now True generation size carried sp
++ Just context -> S.packetSentCarrying context now False generation size carried sp
 
 file: src/Hyperdrive/QUIC/Space.hs
 
@@ -3980,8 +3980,8 @@ why: the window counts in the datagram fallen to
 + { cRecovery = cRecovery c }
 
 why: a datagram of 1200 refused is a path that cannot carry QUIC (RFC 9000 Section 14.2)
-- | size <= PM.minDatagram = closeUs noViablePath
-+ | size < PM.minDatagram = closeUs noViablePath
+- if | size > PM.minDatagram -> modify (overPath info cut
++ if | size >= PM.minDatagram -> modify (overPath info cut
 
 why: a refused probe is no fall
 - shrunk c = if size <= pmSize (pMtu (cPath c)) then fallBack c else c
@@ -3992,12 +3992,12 @@ why: a refused datagram within the path's size is a fall
 + shrunk c = c
 
 why: the size refused is given up
-- (cut . shrunk .
-+ (shrunk .
+- if | size > PM.minDatagram -> modify (overPath info cut . if active
++ if | size > PM.minDatagram -> modify (if active
 
 why: a refusal once closing changes nothing
-- SendFailed pkts size -> unlessClosing (sendFailed now pkts size)
-+ SendFailed pkts size -> sendFailed now pkts size
+- SendFailed path pkts size -> unlessClosing (sendFailed now path pkts size)
++ SendFailed path pkts size -> sendFailed now path pkts size
 
 why: what a refused packet carried is owed again
 - in recordsAgain lvl [ p | not (S.sentTaken p) ] c' {
@@ -4304,10 +4304,6 @@ why: the limit's own error
 - Left (Fault connectionIdLimitError "more connection IDs than our limit")
 + Left (Fault protocolViolation "more connection IDs than our limit")
 
-why: the ID in use, retired, is left
-- -> Right p2 { peersUsed = m }
-+ -> m `seq` Right p2
-
 why: retirements not acknowledged are bounded, or a peer that acknowledges nothing fills our memory
 - > 2 * peersLimit p =
 + > 200 * peersLimit p =
@@ -4391,8 +4387,8 @@ why: a long header's Source Connection ID is compared with the handshake's ID, n
 + ConnectionId peer = pPeerId (cPath c)
 
 why: a NEW_CONNECTION_ID's error names its frame type
-- either (faulty 0x18) (\peers -> Right (peerIdsNow peers c))
-+ either (faulty 0x19) (\peers -> Right (peerIdsNow peers c))
+- either (faulty 0x18) (\peers -> Right (run (peerIdsNow peers) c))
++ either (faulty 0x19) (\peers -> Right (run (peerIdsNow peers) c))
 
 why: a RETIRE_CONNECTION_ID's too
 - either (faulty 0x19) (\ours ->
@@ -4459,7 +4455,7 @@ why: the peer's limit, not ours
 + I.wantUpTo (tpActiveConnectionIdLimit (csParameters (cSettings c'))) (cOurIds c')
 
 why: the endpoint is told the server's token
-- forM_ (I.tokenInUse peers) $ \t -> emit (ToEndpoint (PeerToken (pInfo (cPath c)) t True))
+- forM_ token $ \t -> emit (ToEndpoint (PeerToken info t True))
 + pure ()
 
 why: a retired ID is replaced
@@ -4467,28 +4463,24 @@ why: a retired ID is replaced
 + Right (c { cOurIds = ours }, [])
 
 why: packets go to the ID now in use
-- | Just (_, i) <- I.inUse peers, i /= pPeerId (cPath c) =
-+ | Just (_, i) <- I.inUse peers, i /= pPeerId (cPath c), False =
+- modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pPeerId = i, pSpin = spin }) c')
++ modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pSpin = spin }) c')
 
 why: a new ID has a spin bit of its own
-- (\(w, rest) -> (onPath (\p -> p { pSpin = odd w }) c) { cEntropy = rest })
-+ (\(_, rest) -> c { cEntropy = rest })
+- modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pPeerId = i, pSpin = spin }) c')
++ modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pPeerId = i }) c')
 
 why: the entropy is used once
-- (\(w, rest) -> (onPath (\p -> p { pSpin = odd w }) c) { cEntropy = rest })
-+ (\(w, _) -> onPath (\p -> p { pSpin = odd w }) c)
-
-why: the endpoint is told the new token
-- [ ToEndpoint (PeerToken (pInfo (cPath c)) t True) | Just t <- [I.tokenInUse peers] ]
-+ []
+- pSpin = spin }) c') { cEntropy = rest })
++ pSpin = spin }) c') { cEntropy = seq rest (cEntropy c') })
 
 why: and to forget the old one, which may not be looked for
-- ++ [ ToEndpoint (PeerToken (pInfo (cPath c)) t False) | Just t <- [I.tokenInUse (cPeerIds c)] ] )
-+ )
+- forM_ (paths c) $ \p -> when (gone p) $ untold (cPeerIds c) p
++ pure ()
 
 why: once draining no token is looked for
-- [ t | cState c < Draining, Just t
-+ [ t | Just t
+- connResetTokens info c = [ t | cState c < Draining, Just p
++ connResetTokens info c = [ t | Just p
 
 why: a 1-RTT packet too short could not be answered by a stateless reset
 - minShort = 30
@@ -5109,3 +5101,595 @@ why: and one with packets in flight, until they are acknowledged or lost
 why: no other is
 - kept c = c `elem` named || inFlight c sps > 0
 + kept c = c `elem` named || inFlight c sps >= 0
+
+# Validation and migration (step 5, part 5d-iii)
+
+file: src/Hyperdrive/QUIC/PathValidation.hs
+
+why: a validation begins with one challenge
+- Validation { vOut = [], vDue = 1,
++ Validation { vOut = [], vDue = 2,
+
+why: and waits before it sends more
+- vDue = 1, vWakes = addDuration now wait,
++ vDue = 1, vWakes = now,
+
+why: any of the last three may be answered
+- maxChallenges = 3
++ maxChallenges = 2
+
+why: the room kept is for the timer's two challenges as well
+- First -> vDue v + 2
++ First -> vDue v
+
+why: a lost path heard from may still answer the challenges it was sent
+- (start now wait) { vOut = vOut v }
++ (start now wait) { vOut = take 0 (vOut v) }
+
+why: the timer sends two
+- First -> Just $! (more 2) { vStage = Second }
++ First -> Just $! (more 1) { vStage = Second }
+
+why: and the second time gives the path up
+- Second -> Nothing
++ Second -> Just (more 1)
+
+why: a lost path is asked for ever
+- Lost -> Just $! more 1
++ Lost -> Nothing
+
+why: one challenge at a time, however few of them could go
+- (n + if vStage v == Lost then 0 else vDue v)
++ (n + vDue v)
+
+why: each wait is twice the last
+- then maxBound else 2 * d)
++ then maxBound else d)
+
+why: only the challenge's own octets answer it
+- find (\(Challenge b _) -> b == bytes) (vOut v)
++ find (\(Challenge b _) -> b == bytes || b /= bytes) (vOut v)
+
+file: src/Hyperdrive/QUIC/ConnectionIds.hs
+
+why: every path uses an empty ID
+- [(n, PeerId (ConnectionId i) _)] | B.null i -> Just n
++ [(n, PeerId (ConnectionId i) _)] | B.null i, null used -> Just n
+
+why: no ID is used on two paths (RFC 9000 Section 9.5)
+- fst <$> find ((`notElem` used) . fst) live
++ fst <$> find ((>= minimum (0 : used)) . fst) live
+
+why: an empty ID is not retired
+- Just (PeerId (ConnectionId i) _) | not (B.null i) -> retire n p
++ Just (PeerId (ConnectionId i) _) | B.length i >= 0 -> retire n p
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: a challenge is ack-eliciting
+- (SentPacket pn now True gen [] size False False Nothing noContext)
++ (SentPacket pn now False gen [] size False False Nothing noContext)
+
+why: a packet sent elsewhere takes no room of the path in use
+- (SentPacket pn now True gen [] size False False Nothing noContext)
++ (SentPacket pn now True gen [] size True False Nothing noContext)
+
+why: and is no context's, or its loss is congestion there
+- (SentPacket pn now True gen [] size False False Nothing noContext)
++ (SentPacket pn now True gen [] size False False Nothing (ContextId 0))
+
+file: src/Hyperdrive/QUIC/Connection/Types.hs
+
+why: no other host is at a loopback address
+- Loopback -> kind (addrIP from) == Loopback
++ Loopback -> kind (addrIP from) /= Nowhere
+
+why: nothing is sent to an unspecified, multicast or broadcast address
+- Nowhere -> False
++ Nowhere -> True
+
+why: the unspecified address of IPv6
+- IPv6 0 0 -> Nowhere
++ IPv6 0 0 -> Ordinary
+
+why: the loopback address of IPv6
+- IPv6 0 1 -> Loopback
++ IPv6 0 1 -> Ordinary
+
+why: an IPv4 address in an IPv6 one is judged as itself
+- lo `shiftR` 32 == 0xffff -> v4
++ lo `shiftR` 32 == 0xfffe -> v4
+
+why: IPv6's multicast addresses
+- hi `shiftR` 56 == 0xff -> Nowhere
++ hi `shiftR` 56 == 0xfe -> Nowhere
+
+why: every loopback address of IPv4
+- | first == 127 = Loopback
++ | first == 128 = Loopback
+
+why: IPv4's multicast addresses
+- | first == 0 || first >= 224 = Nowhere
++ | first == 0 || first >= 240 = Nowhere
+
+why: and its unspecified one
+- | first == 0 || first >= 224 = Nowhere
++ | first >= 224 = Nowhere
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: a connection closing answers no new address (RFC 9000 Section 10.2.1)
+- | elsewhere, cState c == Closing = Refuse AfterClose
++ | elsewhere, cState c == Closing, size < 0 = Refuse AfterClose
+
+why: a client's packets come from its server alone
+- | elsewhere, cRole c == Client = Refuse UnknownServer
++ | elsewhere, cRole c == Client, size < 0 = Refuse UnknownServer
+
+why: no move before the handshake is confirmed
+- | elsewhere, cState c /= Confirmed = Refuse EarlyMove
++ | elsewhere, cState c /= Confirmed, size < 0 = Refuse EarlyMove
+
+why: an address the rule refuses makes no path
+- | isNothing (pathAt info c), not (allowed
++ | isNothing (pathAt info c), size < 0, not (allowed
+
+why: the datagram that makes a path counts for its budget
+- else c { cAside = Just (path, n) }) { cEntryDatagram = False })
++ else c { cAside = Just (path, 0) }) { cEntryDatagram = False })
+
+why: four paths at most
+- maxPaths = 4
++ maxPaths = 5
+
+why: a failed move finds its way back with an ID: the home path takes one first
+- where rank p | pHome p = 0 :: Int
++ where rank p | pHome p = 3 :: Int
+
+why: closing, nothing is validated any more
+- onePath c = (onPath (\p -> p { pValidation = Nothing, pOwes = Nothing }) c)
++ onePath c = (onPath (\p -> p { pOwes = Nothing }) c)
+
+why: and there is one path
+- c) { cOthers = [], cAside = Nothing, cMoving = Nothing }
++ c) { cAside = Nothing, cMoving = Nothing }
+
+why: the wait is the larger of the two
+- in max (R.ptoPeriod (peerMaxAckDelay c) (cRecovery c)) (Duration
++ in min (R.ptoPeriod (peerMaxAckDelay c) (cRecovery c)) (Duration
+
+why: a new address makes a path
+- when (cRole c0 == Server && isNothing (pathAt info c0)) $ makePath info op
++ when (cRole c0 == Client && isNothing (pathAt info c0)) $ makePath info op
+
+why: the newest challenge is answered
+- asked -> Just $! B.copy (last asked)
++ asked -> pOwes p <|> (Just $! B.copy (last asked))
+
+why: of one packet too
+- asked -> Just $! B.copy (last asked)
++ asked -> Just $! B.copy (head asked)
+
+why: a path is kept while packets come by it
+- pOurSeq = opOurSequence op, pUsedAt = cNow c, pOwes
++ pOurSeq = opOurSequence op, pOwes
+
+why: which of our IDs the peer uses there now says who moved
+- p { pOurSeq = opOurSequence op, pUsedAt = cNow c, pOwes
++ p { pUsedAt = cNow c, pOwes
+
+why: a lost path heard from is validated as any
+- $ \v -> when (PV.isLost v) $ do
++ $ \v -> when (PV.isLost v && PV.due v > 9) $ do
+
+why: only the largest number moves the connection
+- newest = cRole c == Server && maybe True (< opNumber op) (cNonProbing c) && not
++ newest = cRole c == Server && not
+
+why: a probing packet does not
+- (cNonProbing c) && not (all probing frames)
++ (cNonProbing c) && not (null frames)
+
+why: PATH_CHALLENGE is probing
+- F.PathChallenge _ -> True
++ F.PathChallenge _ -> False
+
+why: PATH_RESPONSE is
+- F.PathResponse _ -> True
++ F.PathResponse _ -> False
+
+why: NEW_CONNECTION_ID is
+- F.NewConnectionId {} -> True
++ F.NewConnectionId {} -> False
+
+why: PADDING is
+- F.Padding _ -> True
++ F.Padding _ -> False
+
+why: a move waiting for an ID is undone by a later packet from the address in use
+- | info == pInfo active -> Nothing
++ | info == pInfo active -> cMoving c
+
+why: the path to go back to keeps its slot
+- p <- cOthers c, not (pHome p), Just (pInfo p) /= cMoving c ] of
++ p <- cOthers c, Just (pInfo p) /= cMoving c ] of
+
+why: so does the one the peer has moved to
+- p <- cOthers c, not (pHome p), Just (pInfo p) /= cMoving c ] of
++ p <- cOthers c, not (pHome p) ] of
+
+why: the longest unused goes, not the last used
+- dropPath (pInfo (minimumBy (comparing
++ dropPath (pInfo (minimumBy (flip $ comparing
+
+why: one being validated, only if every other is
+- (\p -> (isJust (pValidation p) || isJust (pOwes p), pUsedAt p))
++ pUsedAt
+
+why: but then it does: a peer that moves is followed
+- not (pHome p), Just (pInfo p) /= cMoving c ] of
++ not (pHome p), isNothing (pValidation p), Just (pInfo p) /= cMoving c ] of
+
+why: a path owing a response takes an ID
+- || isJust (pOwes p) || isJust (pValidation p) ||
++ || isJust (pValidation p) ||
+
+why: and the one the peer moved to
+- || cMoving c0 == Just (pInfo p))) $ do
++ )) $ do
+
+why: an address that only sent a probe without a challenge does not
+- when (isNothing (pNumber p) && (pInfo p == pInfo (cPath c0) || isJust
++ when (isNothing (pNumber p) && (pInfo p /= pInfo (cPath c0) || isJust
+
+why: a NAT's new address keeps the peer's ID: the client sees no other
+- number = shared <|> I.spare
++ number = I.spare
+
+why: a client that moved uses a new ID of ours, and gets a new one of its own
+- q <- paths c, pOurSeq q == pOurSeq p, pathLocal
++ q <- paths c, pathLocal
+
+why: the ID the path in use gets lets a PTO go that had waited
+- when (info == pInfo (cPath c)) rearmed
++ pure ()
+
+why: a validation running goes on
+- Just v | not (PV.isLost v) -> p
++ Just v | PV.due v > 9 -> p
+
+why: the address moved to is challenged
+- cPath = challenge to { pActiveFrom
++ cPath = to { pActiveFrom
+
+why: and the one left (RFC 9000 Section 9.3.3)
+- cOthers = challenge from { pMtu
++ cOthers = from { pMtu
+
+why: what was sent before the move says nothing of the new path's size
+- { pActiveFrom = S.nextPacketNumber (spaceOf ApplicationSpace c) }
++ { pActiveFrom = 0 }
+
+why: a size probe out on the path left is judged by nobody
+- { pMtu = (pMtu from) { pmOut = Nothing } }
++ { pMtu = pMtu from }
+
+why: the probes owed were the other path's
+-         , cProbes = 0, cProbeSpaces = [] }
++ }
+
+why: the shell is told of the move
+- emit (PathActive info)
++ pure ()
+
+why: a new address starts with a window of its own
+- if sameHosts then back (R.contextInUse r)
++ if True then back (R.contextInUse r)
+
+why: a new port alone keeps the window
+- if sameHosts then back (R.contextInUse r)
++ if False then back (R.contextInUse r)
+
+why: an address used before gets its window back
+- else back (pContext to)))
++ else Nothing))
+
+why: the window is in datagrams of the new path's size
+- R.onMtu (pmSize (pMtu to)) (fromMaybe anew
++ (fromMaybe anew
+
+why: a path not in use keeps its context
+- R.forgetContexts (map pContext (paths c))
++ R.forgetContexts (map pContext [cPath c])
+
+why: a forgotten path's context goes when its packets have
+- if R.anyAway (cRecovery c) then keepContexts c else c)
++ c)
+
+why: a response validates the path challenged, whichever it is
+- (pInfo p, full) | p <- paths c, Just full
++ (pInfo p, full) | p <- [cPath c], Just full
+
+why: a challenge in a small datagram is asked again with 1200 octets
+- let more = if full then Nothing else
++ let more = if True then Nothing else
+
+why: the shell is told once the path can carry QUIC
+- when full $ emit (PathValidated info)
++ emit (PathValidated info)
+
+why: which is what makes it the one to go back to
+- when full $ modify settled
++ modify settled
+
+why: data that waited for the budget goes once there is none
+-       when full $ modify settled
++       when full (modify settled); let { rearmed = pure () }
+
+why: there is one path to go back to
+- cOthers = [ p { pHome = False } | p <- cOthers c ] }
++ cOthers = cOthers c }
+
+why: the last address validated is the one to go back to
+- p { pHome = True, pMtu = searched (pMtu p) }
++ p { pMtu = searched (pMtu p) }
+
+why: a path searched before is not searched from the start
+- pmSize pm > minDatagram || not (null (pmList pm)) = pm
++ pmSize pm < minDatagram = pm
+
+why: a new one is searched
+- pmSize pm > minDatagram || not (null (pmList pm)) = pm
++ pmSize pm > 0 = pm
+
+why: a path that failed has to be validated again
+- unproven v p = p { pValidated = False, pReceived = 0,
++ unproven v p = p { pReceived = 0,
+
+why: and has the budget of what comes from it since
+- pReceived = 0, pSent = 0, pValidation = v }
++ pSent = 0, pValidation = v }
+
+why: with what was sent before forgotten
+- pReceived = 0, pSent = 0, pValidation = v }
++ pReceived = 0, pValidation = v }
+
+why: the path to go back to is kept though it does not answer (RFC 9000 Section 9.3.2)
+- if pHome p then modify (overPath info (unproven Nothing)) else dropPath info
++ dropPath info
+
+why: a failed move goes back
+- switchTo (pInfo home)
++ pure ()
+
+why: gone back to an address that had not answered, it is asked as a lost one
+- unless (pValidated home) $ do
++ when (pValidated home) $ do
+
+why: gone back to one with no ID and none left, it takes the failed path's
+- when (isNothing (pNumber (cPath back))) $ forM_ (pNumber p) (takes (pInfo home))
++ pure ()
+
+why: one left is taken first
+- when (isNothing (pNumber (cPath back))) $ forM_
++ when (isNothing (pNumber home)) $ forM_
+
+why: a move that waits for an ID outlives a revert
+- if cMoving c == Just (pInfo home) then Nothing else cMoving c })
++ Nothing })
+
+why: a move waiting for a path forgotten is forgotten too
+- cMoving = if cMoving c' == Just info then Nothing else cMoving c' })
++ cMoving = cMoving c' })
+
+why: a forgotten path's token is looked for no more
+- pathRemote info) (paths left)) $ untold (cPeerIds c) p
++ pathRemote info) (paths left)) $ pure ()
+
+why: but by a path to the same address of the peer's that shares it
+- unless (any (\q -> pNumber q == pNumber p && pathRemote (pInfo q) == pathRemote info) (paths left)) $ untold
++ unless (any (const False) (paths left)) $ untold
+
+why: one to another address does not keep it
+- pNumber q == pNumber p && pathRemote (pInfo q) == pathRemote info
++ pNumber q == pNumber p
+
+why: nor does a path to the same address with another ID
+- (\q -> pNumber q == pNumber p && pathRemote (pInfo q) == pathRemote info)
++ (\q -> pathRemote (pInfo q) == pathRemote info)
+
+why: an ID another path shares is not retired
+- unless (Just n `elem` map pNumber (paths left)) $
++ unless (Just n `elem` map pNumber (take 0 (paths left))) $
+
+why: one no path uses is
+- unless (Just n `elem` map pNumber (paths left)) $
++ unless (n >= 0) $
+
+why: a forgotten path is told to the shell
+- emit (PathAbandoned info)
++ pure ()
+
+why: the path to go back to is never too old
+- pInfo p == pInfo (cPath c) || pHome p || isJust (pValidation p)
++ pInfo p == pInfo (cPath c) || isJust (pValidation p)
+
+why: nor one being validated
+- pHome p || isJust (pValidation p) || cMoving c == Just
++ pHome p || cMoving c == Just
+
+why: nor one waiting to be moved to
+- || isJust (pValidation p) || cMoving c == Just (pInfo p) = Nothing
++ || isJust (pValidation p) = Nothing
+
+why: three PTOs, for what is still on its way
+- Just (addDuration (pUsedAt p) (threePto c))
++ Just (addDuration (pUsedAt p) (pto c))
+
+why: the deadline is the paths' as well
+- ++ concat [ [PV.wakeAt <$> pValidation p, unusedAt c p] | p <- paths c ]
++ ++ concat [ [unusedAt c p] | p <- paths c ]
+
+why: both of theirs
+- ++ concat [ [PV.wakeAt <$> pValidation p, unusedAt c p] | p <- paths c ]
++ ++ concat [ [PV.wakeAt <$> pValidation p] | p <- paths c ]
+
+why: a path that does not answer has failed
+- Nothing -> pathFailed info
++ Nothing -> pure ()
+
+why: one not in use is forgotten in time
+- now >= t ] $ unlessClosing . dropPath
++ now > t, now < t ] $ unlessClosing . dropPath
+
+why: nothing is sent to a path without an ID
+- PV.due v > 0, isJust (pNumber p), B.length (cEntropy c) >= 8 -> do
++ PV.due v > 0, B.length (cEntropy c) >= 8 -> do
+
+why: a challenge is eight octets nobody can guess
+- isJust (pNumber p), B.length (cEntropy c) >= 8 -> do
++ isJust (pNumber p) -> do
+
+why: and used once
+- modify (\c' -> c' { cEntropy = rest })
++ pure ()
+
+why: 1200 octets when the budget has them
+- size = if not lost && room >= minDatagram then
++ size = if lost && room >= minDatagram then
+
+why: and no more than the budget has
+- if not lost && room >= minDatagram then minDatagram
++ if not lost then minDatagram
+
+why: a challenge on the path in use is in its flight, no other is
+- context = if info == pInfo (cPath c) then Just (R.contextInUse (cRecovery c)) else Nothing
++ context = Just (R.contextInUse (cRecovery c))
+
+why: a lost path is asked though its budget is spent
+- when (lost || size <= room) $ do
++ when (size <= room) $ do
+
+why: no other
+- when (lost || size <= room) $ do
++ when True $ do
+
+why: a lost path's challenges leave the budget to what comes after
+- pSent = if lost then pSent q else pSent q + size }
++ pSent = pSent q + size }
+
+why: any other's are counted
+- pSent = if lost then pSent q else pSent q + size }
++ pSent = pSent q }
+
+why: a challenge that went in fewer than 1200 octets proves no size
+- PV.sent bytes (size >= minDatagram) <$!> pValidation q
++ PV.sent bytes (size > 0) <$!> pValidation q
+
+why: all that are due go
+- when went (challenges info)
++ pure ()
+
+why: a response on the path in use is no probing packet (RFC 9000 Section 9.3.3)
+- (if active then encodeFrame F.Ping else B.empty)
++ B.empty
+
+why: on another it is
+- (if active then encodeFrame F.Ping else B.empty)
++ encodeFrame F.Ping
+
+why: a response leaves the challenges their room
+- room = spared p (pathAllowance c p)
++ room = pathAllowance c p
+
+why: a response is of 1200 octets when it may be
+- size = if room >= minDatagram then minDatagram else aloneSize c p frames
++ size = aloneSize c p frames
+
+why: and smaller when it may not
+- size = if room >= minDatagram then minDatagram else aloneSize c p frames
++ size = minDatagram
+
+why: responses on a validated path are in its window, or its peer has us send without end
+- | not active, isJust (R.inContext (pContext p) (cRecovery c)) = Just (pContext p)
++ | not active, isJust (R.inContext (pContext p) (cRecovery c)) = Nothing
+
+why: one on a path not validated is in no window
+- context | not active, not (pValidated p) = Nothing
++ context | not active, not (pValidated p) = Just (R.contextInUse (cRecovery c))
+
+why: which holds them
+- (cSpaces c) + size <= CC.ccWindow (R.congestion r)) (R.inContext
++ (cSpaces c) - size <= CC.ccWindow (R.congestion r) * 99) (R.inContext
+
+why: a response is within the budget
+- when (size <= room && maybe True admitted context) $
++ when (maybe True admitted context) $
+
+why: and counted in it
+- (\_ q -> q { pOwes = Nothing, pSent = pSent q + size }))
++ (\_ q -> q { pOwes = Nothing }))
+
+why: a challenge is answered once
+- (\_ q -> q { pOwes = Nothing, pSent = pSent q + size }))
++ (\_ q -> q { pSent = pSent q + size }))
+
+why: a packet on another path goes there
+- forM_ dg $ \d -> emit (Transmit info [d])
++ forM_ dg $ \d -> get >>= \c -> emit (Transmit (pInfo (cPath c)) [d])
+
+why: it has the peer's ID of its path
+- let header = packetHeader c { cPath = path } ApplicationSpace phase
++ let header = packetHeader c ApplicationSpace phase
+
+why: a packet of no context is not in flight
+- Nothing -> S.packetSentOutside now generation size sp
++ Nothing -> S.packetSentCarrying (R.contextInUse (cRecovery c)) now True generation size carried sp
+
+why: short, a packet is still long enough for its header protection
+- in max minShort (B.length (packetHeader c { cPath = path }
++ in max 0 (B.length (packetHeader c { cPath = path }
+
+why: data leaves an unvalidated address's challenges their room
+- maybe 0 ((challengeRoom *) . PV.toCome) (pValidation p)
++ maybe 0 ((0 *) . PV.toCome) (pValidation p)
+
+why: enough for one
+- challengeRoom = 64
++ challengeRoom = 20
+
+why: a path without an ID of the peer's sends nothing
+- | isNothing (pNumber p) = 0
++ | isNothing (pNumber p), False = 0
+
+why: what is out on another path takes nothing of this one's window
+- inFlightNow c = R.inFlight (R.contextInUse (cRecovery c)) (cSpaces c)
++ inFlightNow c = S.bytesInFlight (spaceOf ApplicationSpace c)
+
+why: only the packets sent on the path in use are lost for its size
+- = filter ((>= pActiveFrom (cPath c)) . S.sentNumber)
++ = filter ((>= 0) . S.sentNumber)
+
+why: the size of a path not in use falls too
+- then shrunk else overPath info (fallen c))
++ then shrunk else id)
+
+why: a path in use that cannot carry 1200 octets fails, when there is one to go back to
+- active, not (any pHome (cOthers c)) -> closeUs noViablePath
++ active -> closeUs noViablePath
+
+why: and closes when there is none
+- active, not (any pHome (cOthers c)) -> closeUs noViablePath
++ active, null (paths c) -> closeUs noViablePath
+
+why: entropy for two challenges on two paths, and a skip
+- pathEntropy = 40
++ pathEntropy = 32
+
+why: a server alone has paths to validate
+- where kept | cRole c == Server, cState c == Confirmed = pathEntropy
++ where kept | cState c == Confirmed = pathEntropy
+
+why: a datagram from another path says nothing of the one in use
+- cState c0 < Closing && path == pInfo (cPath c0)) $ recover
++ cState c0 < Closing) $ recover

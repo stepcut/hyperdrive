@@ -40,6 +40,7 @@ library
                     Hyperdrive.QUIC.Keys
                     Hyperdrive.QUIC.Packet
                     Hyperdrive.QUIC.PathMtu
+                    Hyperdrive.QUIC.PathValidation
                     Hyperdrive.QUIC.Recovery
                     Hyperdrive.QUIC.Congestion
                     Hyperdrive.QUIC.Space
@@ -80,6 +81,7 @@ test-suite hyperdrive-quic-tests
                     FrameTests
                     KeysTests
                     KeyUpdateTests
+                    MigrationTests
                     PacketTests
                     PathMtuTests
                     PathTests

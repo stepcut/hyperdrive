@@ -66,6 +66,8 @@ module RecoveryModel
   , initialize
   , initializeWith
   , onPacketSent
+  , onPacketSentIn
+  , outside
   , onPacketUnsent
   , onDatagramReceived
   , onAckReceived
@@ -75,6 +77,7 @@ module RecoveryModel
   , onNewContext
   , onContextReturned
   , onContextsForgotten
+  , onLimitChanged
   , onLateAcked
   , flightOf
     -- * What only the departures read
@@ -221,14 +224,25 @@ kPersistentCongestionThreshold = 3
 -- | A.5; first, whether the packet is a path MTU probe.
 onPacketSent :: Bool -> Env -> Integer -> Integer -> Space -> Bool -> Bool -> Integer -> Model -> Model
 onPacketSent is_mtu_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0 =
-  let p = SentP packet_number' ack_eliciting' in_flight' sent_bytes' now is_mtu_probe' (current m0)
+  onPacketSentIn (current m0) is_mtu_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0
+
+-- | A.5 for a packet of another path (step 5, part 5d-iii): in flight in
+-- its own context, or in none ('outside').
+onPacketSentIn :: Int -> Bool -> Env -> Integer -> Integer -> Space -> Bool -> Bool -> Integer -> Model -> Model
+onPacketSentIn context is_mtu_probe' env now packet_number' pn_space ack_eliciting' in_flight' sent_bytes' m0 =
+  let p = SentP packet_number' ack_eliciting' in_flight' sent_bytes' now is_mtu_probe' context
       m = m0 { sent_packets = M.adjust (M.insert packet_number' p) pn_space (sent_packets m0)
              , sent_limited = if limited_until m0 > 0 then S.insert packet_number' (sent_limited m0) else sent_limited m0 }
   in if in_flight'
        then setLossDetectionTimer env now
               (if ack_eliciting' then m { time_of_last_ack_eliciting_packet = M.insert pn_space (Just now) (time_of_last_ack_eliciting_packet m) } else m)
-                { bytes_in_flight = bytes_in_flight m + sent_bytes' }
+                { bytes_in_flight = if context == current m then bytes_in_flight m + sent_bytes' else bytes_in_flight m }
        else m
+
+-- | No context: a challenge on a path that is not in use, or an answer on
+-- one not validated. Not in flight.
+outside :: Int
+outside = -1
 
 -- | What a timeout did.
 data Fire = NoFire | LostOnTimer Space [Integer] | Probed Space | AntiDeadlock Space
@@ -511,7 +525,8 @@ onNewContext env now kInitialRtt mds m
   | otherwise = switched env now (variablesOf (initialize kInitialRtt mds) (putAway m)
       { current = next_context m, next_context = next_context m + 1 })
 
--- | To a path of a context kept.
+-- | To a path of a context kept, the one in use among them (a peer whose
+-- port alone changed).
 onContextReturned :: Env -> Integer -> Int -> Model -> Model
 onContextReturned env now c m
   | c == current m = switched env now m
@@ -521,6 +536,12 @@ onContextReturned env now c m
 
 switched :: Env -> Integer -> Model -> Model
 switched env now m = setLossDetectionTimer env now m { pto_count = 0, bytes_in_flight = flightOf (current m) m }
+
+-- | SetLossDetectionTimer at a change of what may be sent on the path in
+-- use, as A.6 is at a server's limit: ours, for a path validated, given
+-- up or without a connection ID (step 5, part 5d-iii).
+onLimitChanged :: Env -> Integer -> Model -> Model
+onLimitChanged = setLossDetectionTimer
 
 putAway :: Model -> Model
 putAway m = m { others = M.insert (current m) m { others = M.empty } (others m) }

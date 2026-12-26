@@ -10,3 +10,13 @@ PATH_RESPONSE frame.
 reason = '''
 Deliberately not followed: one PATH_RESPONSE is kept per path, and a newer PATH_CHALLENGE replaces an unanswered one, so a flood of challenges cannot queue responses without bound. picoquic, msquic and lsquic do the same; quic-go's CVE-2023-49295 and quiche's CVE-2023-6193 were unbounded queues here (docs/quic-design.md, Q9, decided 2026-12-02).
 '''
+
+[[exception]]
+quote = '''
+An endpoint MUST NOT delay transmission of a
+packet containing a PATH_RESPONSE frame unless constrained by
+congestion control.
+'''
+reason = '''
+Followed but where another requirement forbids it: a PATH_RESPONSE to a new address also waits for a connection ID of the client's not used elsewhere, as Section 9.5 requires (Section 9.3: without one an endpoint "will not be able to send anything on the new path until the peer provides one"), and for three times what came from there to hold it, as Section 8.1 requires (docs/quic-design.md, step 5, part 5d-iii; Connection.hs, claims and pathPackets).
+'''

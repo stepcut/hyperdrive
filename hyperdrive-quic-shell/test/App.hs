@@ -163,6 +163,10 @@ output o a = case o of
   StreamAcknowledged (StreamId sid) n -> (withStr sid (logged (\l -> l { slAcknowledged = slAcknowledged l + n })) a, [])
   ProtocolMisuse m -> (a { aMisuses = m : aMisuses a }, [])
   ProbeAcked _ -> (a, [])
+  PathNew _ -> (a, [])
+  PathValidated _ -> (a, [])
+  PathActive _ -> (a, [])
+  PathAbandoned _ -> (a, [])
   PeerStreamLimit _ _ -> (a, [])
   -- the connection's and its driver's, each named, so that a new output
   -- is not passed over here

@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-24, step 4 done, step 5 planned)
+# Handoff (updated 2026-12-25, step 4 done, step 5 built through part 5d)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -8,7 +8,7 @@ user" sections.
 
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
-spec conformance. Branch `rfc9110-core`, pushed through part 5c
+spec conformance. Branch `rfc9110-core`, pushed through part 5d
 of step 5, this file's update with it.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
@@ -46,8 +46,11 @@ aioquic test now runs through it. Fable reviewed it
 (2026-12-24) and reviewed by Fable
 (`fable-step5d1-build-review.md`). **Part 5d-ii, the per-path fields
 and recovery contexts with one path, is built** (2026-12-25) and
-reviewed by Fable (`fable-step5d2-build-review.md`); its "As built" says what 5d-iii must heed. Part 5d-iii, validation and migration,
-is next.
+reviewed by Fable (`fable-step5d2-build-review.md`). **Part 5d-iii,
+validation and migration, is built** (2026-12-25; `PathValidation.hs`,
+and "Paths" in `Connection.hs`) and reviewed by Fable
+(`fable-step5d3-build-review.md`). Part 5e-i, the aioquic runs, is next,
+then 5e-ii, ngtcp2's comparison, which needs a short plan of its own.
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and
@@ -180,7 +183,7 @@ L5 and L7 were left.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 5: the endpoint** (routing, Version Negotiation, Retry,
-   stateless reset, connection IDs, paths), in parts 5a to 5e; 5d-iii next.
+   stateless reset, connection IDs, paths), in parts 5a to 5e; 5e-i next.
 2. Then step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s
    default become 1472), step 7

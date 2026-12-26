@@ -65,7 +65,7 @@ everyInput = ioProperty $ do
   -- a stateless reset, from a server that has lost the connection
   lost <- start defaultSetup
   flush lost
-  tokens <- connResetTokens <$> connOf lost TheClient
+  tokens <- connResetTokens clientPath <$> connOf lost TheClient
   ConnectionId theirs <- connPeerId <$> connOf lost TheClient
   forM_ tokens $ \(ResetToken t) -> deliver lost TheClient (B.cons 0x41 theirs <> B.replicate 20 0x99 <> t)
   seen <- Set.toList . Set.unions <$> (mapM (feedInputsSeen . snd) . concat =<< mapM feedsOf [retried, early, updated, s, lost])

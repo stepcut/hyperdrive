@@ -698,9 +698,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[implementation]:    handshake cannot issue a new connection ID.
 
   SECTION: [Consuming and Retiring Connection IDs](#section-5.1.2)
-    TEXT[!SHOULD]: Endpoints SHOULD retire connection IDs when
-    TEXT[!SHOULD]:    they are no longer actively using either the local or destination
-    TEXT[!SHOULD]:    address for which the connection ID was used.
+    TEXT[implementation]:    An endpoint can change the connection ID it uses for a peer to
+    TEXT[implementation]:    another available one at any time during the connection.
+    TEXT[!SHOULD,implementation]: Endpoints SHOULD retire connection IDs when
+    TEXT[!SHOULD,implementation]:    they are no longer actively using either the local or destination
+    TEXT[!SHOULD,implementation]:    address for which the connection ID was used.
     TEXT[!SHOULD]: The endpoint SHOULD continue to
     TEXT[!SHOULD]:    accept the previously issued connection IDs until they are retired by
     TEXT[!SHOULD]:    the peer.
@@ -1049,20 +1051,23 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    PATH_RESPONSE frames used for path validation.
 
   SECTION: [Initiating Path Validation](#section-8.2.1)
-    TEXT[!MAY]:    An endpoint MAY send multiple PATH_CHALLENGE frames to guard against
-    TEXT[!MAY]:    packet loss.
+    TEXT[!MAY,implementation]:    An endpoint MAY send multiple PATH_CHALLENGE frames to guard against
+    TEXT[!MAY,implementation]:    packet loss.
     TEXT[!SHOULD]: However, an endpoint SHOULD NOT send multiple
     TEXT[!SHOULD]:    PATH_CHALLENGE frames in a single packet.
-    TEXT[!SHOULD]:    An endpoint SHOULD NOT probe a new path with packets containing a
-    TEXT[!SHOULD]:    PATH_CHALLENGE frame more frequently than it would send an Initial
-    TEXT[!SHOULD]:    packet.
-    TEXT[!MUST]:    The endpoint MUST use unpredictable data in every PATH_CHALLENGE
-    TEXT[!MUST]:    frame so that it can associate the peer's response with the
-    TEXT[!MUST]:    corresponding PATH_CHALLENGE.
-    TEXT[!MUST]:    An endpoint MUST expand datagrams that contain a PATH_CHALLENGE frame
-    TEXT[!MUST]:    to at least the smallest allowed maximum datagram size of 1200 bytes,
-    TEXT[!MUST]:    unless the anti-amplification limit for the path does not permit
-    TEXT[!MUST]:    sending a datagram of this size.
+    TEXT[!SHOULD,implementation]:    An endpoint SHOULD NOT probe a new path with packets containing a
+    TEXT[!SHOULD,implementation]:    PATH_CHALLENGE frame more frequently than it would send an Initial
+    TEXT[!SHOULD,implementation]:    packet.
+    TEXT[!MUST,implementation]:    The endpoint MUST use unpredictable data in every PATH_CHALLENGE
+    TEXT[!MUST,implementation]:    frame so that it can associate the peer's response with the
+    TEXT[!MUST,implementation]:    corresponding PATH_CHALLENGE.
+    TEXT[!MUST,implementation]:    An endpoint MUST expand datagrams that contain a PATH_CHALLENGE frame
+    TEXT[!MUST,implementation]:    to at least the smallest allowed maximum datagram size of 1200 bytes,
+    TEXT[!MUST,implementation]:    unless the anti-amplification limit for the path does not permit
+    TEXT[!MUST,implementation]:    sending a datagram of this size.
+    TEXT[test]: Sending UDP datagrams of this size
+    TEXT[test]:    ensures that the network path from the endpoint to the peer can be
+    TEXT[test]:    used for QUIC; see Section 14.
     TEXT[!MUST]: To ensure that the path MTU is large enough, the endpoint
     TEXT[!MUST]:    MUST perform a second path validation by sending a PATH_CHALLENGE
     TEXT[!MUST]:    frame in a datagram of at least 1200 bytes.
@@ -1074,32 +1079,36 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MUST,exception]:    On receiving a PATH_CHALLENGE frame, an endpoint MUST respond by
     TEXT[!MUST,exception]:    echoing the data contained in the PATH_CHALLENGE frame in a
     TEXT[!MUST,exception]:    PATH_RESPONSE frame.
-    TEXT[!MUST]: An endpoint MUST NOT delay transmission of a
-    TEXT[!MUST]:    packet containing a PATH_RESPONSE frame unless constrained by
-    TEXT[!MUST]:    congestion control.
-    TEXT[!MUST]:    A PATH_RESPONSE frame MUST be sent on the network path where the
-    TEXT[!MUST]:    PATH_CHALLENGE frame was received.
+    TEXT[!MUST,implementation,exception]: An endpoint MUST NOT delay transmission of a
+    TEXT[!MUST,implementation,exception]:    packet containing a PATH_RESPONSE frame unless constrained by
+    TEXT[!MUST,implementation,exception]:    congestion control.
+    TEXT[!MUST,implementation]:    A PATH_RESPONSE frame MUST be sent on the network path where the
+    TEXT[!MUST,implementation]:    PATH_CHALLENGE frame was received.
     TEXT[!MUST]:    This requirement MUST NOT be enforced by the endpoint that initiates
     TEXT[!MUST]:    path validation, as that would enable an attack on migration; see
     TEXT[!MUST]:    Section 9.3.3.
     TEXT[!MUST]:    An endpoint MUST expand datagrams that contain a PATH_RESPONSE frame
     TEXT[!MUST]:    to at least the smallest allowed maximum datagram size of 1200 bytes.
-    TEXT[!MUST]: However, an endpoint MUST NOT expand the
-    TEXT[!MUST]:    datagram containing the PATH_RESPONSE if the resulting data exceeds
-    TEXT[!MUST]:    the anti-amplification limit.
+    TEXT[!MUST,implementation]: However, an endpoint MUST NOT expand the
+    TEXT[!MUST,implementation]:    datagram containing the PATH_RESPONSE if the resulting data exceeds
+    TEXT[!MUST,implementation]:    the anti-amplification limit.
     TEXT[!MUST]:    An endpoint MUST NOT send more than one PATH_RESPONSE frame in
     TEXT[!MUST]:    response to one PATH_CHALLENGE frame; see Section 13.3.
 
   SECTION: [Successful Path Validation](#section-8.2.3)
-    TEXT[!MUST]: However, the endpoint MUST initiate
-    TEXT[!MUST]:    another path validation with an expanded datagram to verify that the
-    TEXT[!MUST]:    path supports the required MTU.
+    TEXT[implementation]:    Path validation succeeds when a PATH_RESPONSE frame is received that
+    TEXT[implementation]:    contains the data that was sent in a previous PATH_CHALLENGE frame.
+    TEXT[implementation]:    A PATH_RESPONSE frame received on any network path validates the path
+    TEXT[implementation]:    on which the PATH_CHALLENGE was sent.
+    TEXT[!MUST,implementation]: However, the endpoint MUST initiate
+    TEXT[!MUST,implementation]:    another path validation with an expanded datagram to verify that the
+    TEXT[!MUST,implementation]:    path supports the required MTU.
 
   SECTION: [Failed Path Validation](#section-8.2.4)
-    TEXT[!SHOULD]:    Endpoints SHOULD abandon path validation based on a timer.
-    TEXT[!SHOULD]: A value of
-    TEXT[!SHOULD]:    three times the larger of the current PTO or the PTO for the new path
-    TEXT[!SHOULD]:    (using kInitialRtt, as defined in [QUIC-RECOVERY]) is RECOMMENDED.
+    TEXT[!SHOULD,exception]:    Endpoints SHOULD abandon path validation based on a timer.
+    TEXT[!SHOULD,implementation]: A value of
+    TEXT[!SHOULD,implementation]:    three times the larger of the current PTO or the PTO for the new path
+    TEXT[!SHOULD,implementation]:    (using kInitialRtt, as defined in [QUIC-RECOVERY]) is RECOMMENDED.
     TEXT[!MAY]: An endpoint
     TEXT[!MAY]:    that has no valid network path to its peer MAY signal this using the
     TEXT[!MAY]:    NO_VIABLE_PATH connection error, noting that this is only possible if
@@ -1107,9 +1116,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    (Section 14).
 
   SECTION: [Connection Migration](#section-9)
-    TEXT[!MUST,exception]: An endpoint MUST NOT initiate
-    TEXT[!MUST,exception]:    connection migration before the handshake is confirmed, as defined in
-    TEXT[!MUST,exception]:    Section 4.1.2 of [QUIC-TLS].
+    TEXT[!MUST,implementation,exception]: An endpoint MUST NOT initiate
+    TEXT[!MUST,implementation,exception]:    connection migration before the handshake is confirmed, as defined in
+    TEXT[!MUST,implementation,exception]:    Section 4.1.2 of [QUIC-TLS].
     TEXT[!MUST]:    If the peer sent the disable_active_migration transport parameter, an
     TEXT[!MUST]:    endpoint also MUST NOT send packets (including probing packets; see
     TEXT[!MUST]:    Section 9.1) from a different local address to the address the peer
@@ -1127,14 +1136,18 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]: An endpoint capable of connection
     TEXT[!MAY]:    migration MAY wait for a new path to become available before
     TEXT[!MAY]:    discarding connection state.
-    TEXT[!MUST,exception]: If a client receives
-    TEXT[!MUST,exception]:    packets from an unknown server address, the client MUST discard these
-    TEXT[!MUST,exception]:    packets.
+    TEXT[!MUST,implementation,exception]: If a client receives
+    TEXT[!MUST,implementation,exception]:    packets from an unknown server address, the client MUST discard these
+    TEXT[!MUST,implementation,exception]:    packets.
 
   SECTION: [Probing a New Path](#section-9.1)
     TEXT[!MAY,exception]:    An endpoint MAY probe for peer reachability from a new local address
     TEXT[!MAY,exception]:    using path validation (Section 8.2) prior to migrating the connection
     TEXT[!MAY,exception]:    to the new local address.
+    TEXT[implementation]:    PATH_CHALLENGE, PATH_RESPONSE, NEW_CONNECTION_ID, and PADDING frames
+    TEXT[implementation]:    are "probing frames", and all other frames are "non-probing frames".
+    TEXT[implementation]:    A packet containing only probing frames is a "probing packet", and a
+    TEXT[implementation]:    packet containing any other frame is a "non-probing packet".
 
   SECTION: [Initiating Connection Migration](#section-9.2)
     TEXT[!MAY]: An endpoint MAY defer path
@@ -1142,22 +1155,32 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    new address.
 
   SECTION: [Responding to Connection Migration](#section-9.3)
-    TEXT[!MUST]:    If the recipient permits the migration, it MUST send subsequent
-    TEXT[!MUST]:    packets to the new peer address and MUST initiate path validation
-    TEXT[!MUST]:    (Section 8.2) to verify the peer's ownership of the address if
-    TEXT[!MUST]:    validation is not already underway.
+    TEXT[!MUST,implementation]:    If the recipient permits the migration, it MUST send subsequent
+    TEXT[!MUST,implementation]:    packets to the new peer address and MUST initiate path validation
+    TEXT[!MUST,implementation]:    (Section 8.2) to verify the peer's ownership of the address if
+    TEXT[!MUST,implementation]:    validation is not already underway.
+    TEXT[implementation]: If the recipient has no unused
+    TEXT[implementation]:    connection IDs from the peer, it will not be able to send anything on
+    TEXT[implementation]:    the new path until the peer provides one; see Section 9.5.
+    TEXT[implementation]:    An endpoint only changes the address to which it sends packets in
+    TEXT[implementation]:    response to the highest-numbered non-probing packet.
     TEXT[!MUST]:    An endpoint MAY send data to an unvalidated peer address, but it MUST
     TEXT[!MUST]:    protect against potential attacks as described in Sections 9.3.1 and
     TEXT[!MUST]:    9.3.2.
     TEXT[!MAY]: An endpoint MAY skip validation of a peer address if that
     TEXT[!MAY]:    address has been seen recently.
+    TEXT[implementation]: In particular, if an endpoint
+    TEXT[implementation]:    returns to a previously validated path after detecting some form of
+    TEXT[implementation]:    spurious migration, skipping address validation and restoring loss
+    TEXT[implementation]:    detection and congestion state can reduce the performance impact of
+    TEXT[implementation]:    the attack.
     TEXT[!SHOULD,exception]:    After verifying a new client address, the server SHOULD send new
     TEXT[!SHOULD,exception]:    address validation tokens (Section 8) to the client.
 
   SECTION: [On-Path Address Spoofing](#section-9.3.2)
-    TEXT[!MUST]:    To protect the connection from failing due to such a spurious
-    TEXT[!MUST]:    migration, an endpoint MUST revert to using the last validated peer
-    TEXT[!MUST]:    address when validation of a new peer address fails.
+    TEXT[!MUST,implementation]:    To protect the connection from failing due to such a spurious
+    TEXT[!MUST,implementation]:    migration, an endpoint MUST revert to using the last validated peer
+    TEXT[!MUST,implementation]:    address when validation of a new peer address fails.
     TEXT[!MUST]:    If an endpoint has no state about the last validated peer address, it
     TEXT[!MUST]:    MUST close the connection silently by discarding all connection
     TEXT[!MUST]:    state.
@@ -1165,41 +1188,47 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    response to any further incoming packets.
 
   SECTION: [Off-Path Packet Forwarding](#section-9.3.3)
-    TEXT[!MUST]:    In response to an apparent migration, endpoints MUST validate the
-    TEXT[!MUST]:    previously active path using a PATH_CHALLENGE frame.
-    TEXT[!SHOULD]:    An endpoint that receives a PATH_CHALLENGE on an active path SHOULD
-    TEXT[!SHOULD]:    send a non-probing packet in response.
+    TEXT[!MUST,implementation]:    In response to an apparent migration, endpoints MUST validate the
+    TEXT[!MUST,implementation]:    previously active path using a PATH_CHALLENGE frame.
+    TEXT[!SHOULD,implementation]:    An endpoint that receives a PATH_CHALLENGE on an active path SHOULD
+    TEXT[!SHOULD,implementation]:    send a non-probing packet in response.
 
   SECTION: [Loss Detection and Congestion Control](#section-9.4)
     TEXT[!MUST,implementation,exception]: Packets sent on the old path MUST NOT contribute to
     TEXT[!MUST,implementation,exception]:    congestion control or RTT estimation for the new path.
-    TEXT[!MUST]:    On confirming a peer's ownership of its new address, an endpoint MUST
-    TEXT[!MUST]:    immediately reset the congestion controller and round-trip time
-    TEXT[!MUST]:    estimator for the new path to initial values (see Appendices A.3 and
-    TEXT[!MUST]:    B.3 of [QUIC-RECOVERY]) unless the only change in the peer's address
-    TEXT[!MUST]:    is its port number.
+    TEXT[!MUST,implementation]:    On confirming a peer's ownership of its new address, an endpoint MUST
+    TEXT[!MUST,implementation]:    immediately reset the congestion controller and round-trip time
+    TEXT[!MUST,implementation]:    estimator for the new path to initial values (see Appendices A.3 and
+    TEXT[!MUST,implementation]:    B.3 of [QUIC-RECOVERY]) unless the only change in the peer's address
+    TEXT[!MUST,implementation]:    is its port number.
     TEXT[!MAY]: Because port-only changes are commonly the
     TEXT[!MAY]:    result of NAT rebinding or other middlebox activity, the endpoint MAY
     TEXT[!MAY]:    instead retain its congestion control state and round-trip estimate
     TEXT[!MAY]:    in those cases instead of reverting to initial values.
-    TEXT[!MUST]:    This timer SHOULD be set as described in Section 6.2.1 of
-    TEXT[!MUST]:    [QUIC-RECOVERY] and MUST NOT be more aggressive.
+    TEXT[implementation]:    A sender can make exceptions for probe packets so that their loss
+    TEXT[implementation]:    detection is independent and does not unduly cause the congestion
+    TEXT[implementation]:    controller to reduce its sending rate.
+    TEXT[implementation]: If the timer fires
+    TEXT[implementation]:    before the PATH_RESPONSE is received, the endpoint might send a new
+    TEXT[implementation]:    PATH_CHALLENGE and restart the timer for a longer period of time.
+    TEXT[!MUST,implementation]:    This timer SHOULD be set as described in Section 6.2.1 of
+    TEXT[!MUST,implementation]:    [QUIC-RECOVERY] and MUST NOT be more aggressive.
 
   SECTION: [Privacy Implications of Connection Migration](#section-9.5)
     TEXT[!MAY]:    At any time, endpoints MAY change the Destination Connection ID they
     TEXT[!MAY]:    transmit with to a value that has not been used on another path.
-    TEXT[!MUST]:    An endpoint MUST NOT reuse a connection ID when sending from more
-    TEXT[!MUST]:    than one local address -- for example, when initiating connection
-    TEXT[!MUST]:    migration as described in Section 9.2 or when probing a new network
-    TEXT[!MUST]:    path as described in Section 9.1.
-    TEXT[!MUST]:    Similarly, an endpoint MUST NOT reuse a connection ID when sending to
-    TEXT[!MUST]:    more than one destination address.
-    TEXT[!MAY]: Due to network changes outside
-    TEXT[!MAY]:    the control of its peer, an endpoint might receive packets from a new
-    TEXT[!MAY]:    source address with the same Destination Connection ID field value,
-    TEXT[!MAY]:    in which case it MAY continue to use the current connection ID with
-    TEXT[!MAY]:    the new remote address while still sending from the same local
-    TEXT[!MAY]:    address.
+    TEXT[!MUST,implementation]:    An endpoint MUST NOT reuse a connection ID when sending from more
+    TEXT[!MUST,implementation]:    than one local address -- for example, when initiating connection
+    TEXT[!MUST,implementation]:    migration as described in Section 9.2 or when probing a new network
+    TEXT[!MUST,implementation]:    path as described in Section 9.1.
+    TEXT[!MUST,implementation,exception]:    Similarly, an endpoint MUST NOT reuse a connection ID when sending to
+    TEXT[!MUST,implementation,exception]:    more than one destination address.
+    TEXT[!MAY,implementation]: Due to network changes outside
+    TEXT[!MAY,implementation]:    the control of its peer, an endpoint might receive packets from a new
+    TEXT[!MAY,implementation]:    source address with the same Destination Connection ID field value,
+    TEXT[!MAY,implementation]:    in which case it MAY continue to use the current connection ID with
+    TEXT[!MAY,implementation]:    the new remote address while still sending from the same local
+    TEXT[!MAY,implementation]:    address.
     TEXT[!SHOULD,exception]:    An endpoint SHOULD NOT initiate migration with a peer that has
     TEXT[!SHOULD,exception]:    requested a zero-length connection ID, because traffic over the new
     TEXT[!SHOULD,exception]:    path might be trivially linkable to traffic over the old one.
@@ -1352,10 +1381,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]: To minimize the state that an endpoint
     TEXT[!MAY]:    maintains for a closing connection, endpoints MAY send the exact same
     TEXT[!MAY]:    packet in response to any received packet.
-    TEXT[!MUST]: An endpoint in the closing state MUST either discard
-    TEXT[!MUST]:    packets received from an unvalidated address or limit the cumulative
-    TEXT[!MUST]:    size of packets it sends to an unvalidated address to three times the
-    TEXT[!MUST]:    size of packets it receives from that address.
+    TEXT[!MUST,implementation]: An endpoint in the closing state MUST either discard
+    TEXT[!MUST,implementation]:    packets received from an unvalidated address or limit the cumulative
+    TEXT[!MUST,implementation]:    size of packets it sends to an unvalidated address to three times the
+    TEXT[!MUST,implementation]:    size of packets it receives from that address.
     TEXT[test]:    An endpoint is not expected to handle key updates when it is closing
 
   SECTION: [Draining Connection State](#section-10.2.2)
@@ -2342,10 +2371,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
   SECTION: [Generic Request Forgery Countermeasures](#section-21.5.6)
     TEXT[!MAY]: Endpoints MAY prevent connection attempts or
     TEXT[!MAY]:    migration to a loopback address.
-    TEXT[!SHOULD]: Endpoints SHOULD NOT allow
-    TEXT[!SHOULD]:    connections or migration to a loopback address if the same service
-    TEXT[!SHOULD]:    was previously available at a different interface or if the address
-    TEXT[!SHOULD]:    was provided by a service at a non-loopback address.
+    TEXT[!SHOULD,implementation]: Endpoints SHOULD NOT allow
+    TEXT[!SHOULD,implementation]:    connections or migration to a loopback address if the same service
+    TEXT[!SHOULD,implementation]:    was previously available at a different interface or if the address
+    TEXT[!SHOULD,implementation]:    was provided by a service at a non-loopback address.
     TEXT[!SHOULD]: Endpoints SHOULD NOT refuse to use
     TEXT[!SHOULD]:    an address unless they have specific knowledge about the network
     TEXT[!SHOULD]:    indicating that sending datagrams to unvalidated addresses in a given
