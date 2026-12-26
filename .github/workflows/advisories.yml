@@ -20,5 +20,5 @@ jobs:
         run: |
           set -euo pipefail
           nix develop -c ghc-pkg list --simple-output > packages
-          aws_lc=$(nix eval --raw --impure --expr '(builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux.aws-lc.version')
+          aws_lc=$(nix eval --raw --impure --expr '(builtins.getFlake "git+file://'"$PWD"'?shallow=1").inputs.nixpkgs.legacyPackages.x86_64-linux.aws-lc.version')
           nix develop -c python3 scripts/check-advisories .github/advisories-accepted.txt "$aws_lc" < packages

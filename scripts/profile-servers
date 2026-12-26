@@ -25,7 +25,7 @@ mkdir -p "$OUT"
 
 # the bench shell's binaries are stripped; build them again without
 nix build --impure -o "$OUT/bench" --expr "
-  let f = builtins.getFlake (toString $here);
+  let f = builtins.getFlake \"git+file://$here\"; # a bare path would copy dist-* to the store
       lib = f.inputs.nixpkgs.legacyPackages.\${builtins.currentSystem}.haskell.lib;
   in lib.dontStrip f.packages.\${builtins.currentSystem}.hyperdrive-bench"
 

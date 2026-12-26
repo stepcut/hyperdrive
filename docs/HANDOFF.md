@@ -526,8 +526,13 @@ Open:
 - No timing worktrees or build copies are left in `/tmp` (removed
   2026-12-09). `dist-ticky/` in the repository is a ticky
   build, ignored like the other `dist-*` directories.
-- Disk: `path:` flake references copy whole directories (with `dist-*`
-  and `.git`) into `/nix/store`; use the git reference (`.#…`).
+- Disk: Nix copies only the tracked files (17 MB) of a git repository
+  into `/nix/store`, but the whole directory, `dist-*` and all (over
+  800 MB, again after every change), for a `path:` reference, for
+  `builtins.getFlake` of a bare path, and for any directory without a
+  `.git`. So use `.#…` or `builtins.getFlake "git+file://$PWD"`, and make
+  copies to build in (reviews included) with `scripts/work-copy DIR`,
+  not `cp` or `rsync --exclude .git`.
 - The kernel profiling settings (`perf_event_paranoid` 1,
   `kptr_restrict` 0, `/sys/kernel/tracing` opened) may still be set
   from 2026-11-20; a reboot restores the defaults.

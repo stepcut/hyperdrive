@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Copy the project, with its uncommitted changes, to a new directory to
+# build and edit in without touching this one:
+#
+#   scripts/work-copy DIR
+#
+# The copy is a git repository of its own, holding what git does not
+# ignore. Without a .git directory, `nix develop` in a copy puts the whole
+# directory in the Nix store, build outputs and all (some 800 MB), and
+# again each time any file in it has changed; in a git repository it
+# takes the tracked files only (about 17 MB). `git add` a new file in the
+# copy before Nix can see it.
+set -euo pipefail
+
+[ $# -eq 1 ] || { echo "usage: scripts/work-copy DIR" >&2; exit 2; }
+here=$(cd "$(dirname "$0")/.." && pwd)
+[ ! -e "$1" ] || { echo "$1 exists already" >&2; exit 1; }
+mkdir -p "$1"
+to=$(cd "$1" && pwd)
+
+cd "$here"
+# a file deleted here but not yet from the index is still listed
+git ls-files -z --cached --others --exclude-standard \
+  | while IFS= read -r -d '' f; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi; done \
+  | tar --null --files-from=- -cf - | tar -xf - -C "$to"
+cd "$to"
+git init -q
+git add -A
+git -c user.name=work-copy -c user.email=work-copy@localhost -c commit.gpgsign=false \
+  commit -q --no-verify -m "copy of $here"
+echo "$to"
