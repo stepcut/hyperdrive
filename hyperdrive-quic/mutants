@@ -5123,16 +5123,32 @@ why: any of the last three may be answered
 + maxChallenges = 2
 
 why: the room kept is for the timer's two challenges as well
-- First -> vDue v + 2
-+ First -> vDue v
+- _ -> vDue v + 2
++ _ -> vDue v
+
+why: a first challenge that waited has its three waits from when it goes
+- | vAsked v || isLost v = went
++ | otherwise = went
+
+why: no later one starts them again
+- | vAsked v || isLost v = went
++ | isLost v = went
+
+why: nor one to a lost path, whose waits only grow
+- | vAsked v || isLost v = went
++ | vAsked v = went
+
+why: the timer adds none while the first waits
+- (if vAsked v then 2 else 0)
++ 2
 
 why: a lost path heard from may still answer the challenges it was sent
 - (start now wait) { vOut = vOut v }
 + (start now wait) { vOut = take 0 (vOut v) }
 
 why: the timer sends two
-- First -> Just $! (more 2) { vStage = Second }
-+ First -> Just $! (more 1) { vStage = Second }
+- (if vAsked v then 2 else 0)
++ (if vAsked v then 1 else 0)
 
 why: and the second time gives the path up
 - Second -> Nothing
@@ -5250,6 +5266,42 @@ why: a failed move finds its way back with an ID: the home path takes one first
 - where rank p | pHome p = 0 :: Int
 + where rank p | pHome p = 3 :: Int
 
+why: an address left that had stopped answering may still answer what it was asked
+- Just v | PV.isLost v -> p { pValidation = Just $! PV.again now (validationWait c) v }
++ Just v | PV.isLost v -> p { pValidation = Just $! PV.start now (validationWait c) }
+
+why: no path takes an ID before it is known where the peer is
+- when (gone (cPath c)) rearmed
++ when (gone (cPath c)) (claims >> rearmed)
+
+why: the address the peer has moved to takes an ID before the one it left
+- forM_ (sortOn (\p -> Just (pInfo p) /= cMoving c0) (paths c0)) $ \p -> do
++ forM_ (paths c0) $ \p -> do
+
+why: a challenge out holds no ID: the next address the peer moves to may need it
+- maybe False (asks c p) (pValidation p) || cMoving c
++ isJust (pValidation p) || cMoving c
+
+why: a validation without an ID takes one to be asked again
+- maybe False (asks c p) (pValidation p) || cMoving c
++ cMoving c
+
+why: nor does one whose address has no budget for it
+- PV.due v > 0 && budget c p >= aloneSize c p (encodeFrame (F.PathChallenge (B.replicate 8 0)))
++ PV.due v > 0
+
+why: the address in use takes none as such when the peer has moved
+- inUse = pInfo p == pInfo (cPath c) && not followed
++ inUse = pInfo p == pInfo (cPath c)
+
+why: the address left, its ID retired by the packet that moved, takes one to be challenged
+- $ switchTo to >> claims
++ $ switchTo to
+
+why: a challenge the timer makes due takes an ID at once
+- unlessClosing claims
++ pure ()
+
 why: closing, nothing is validated any more
 - onePath c = (onPath (\p -> p { pValidation = Nothing, pOwes = Nothing }) c)
 + onePath c = (onPath (\p -> p { pOwes = Nothing }) c)
@@ -5335,16 +5387,16 @@ why: but then it does: a peer that moves is followed
 + not (pHome p), isNothing (pValidation p), Just (pInfo p) /= cMoving c ] of
 
 why: a path owing a response takes an ID
-- || isJust (pOwes p) || isJust (pValidation p) ||
-+ || isJust (pValidation p) ||
+- (inUse || isJust (pOwes p) || maybe
++ (inUse || maybe
 
 why: and the one the peer moved to
-- || cMoving c0 == Just (pInfo p))) $ do
+- || cMoving c == Just (pInfo p))) $ do
 + )) $ do
 
 why: an address that only sent a probe without a challenge does not
-- when (isNothing (pNumber p) && (pInfo p == pInfo (cPath c0) || isJust
-+ when (isNothing (pNumber p) && (pInfo p /= pInfo (cPath c0) || isJust
+- when (isNothing (pNumber p) && (inUse || isJust
++ when (isNothing (pNumber p) && (pInfo p /= pInfo (cPath c) || isJust
 
 why: a NAT's new address keeps the peer's ID: the client sees no other
 - number = shared <|> I.spare
@@ -5355,12 +5407,12 @@ why: a client that moved uses a new ID of ours, and gets a new one of its own
 + q <- paths c, pathLocal
 
 why: the ID the path in use gets lets a PTO go that had waited
-- when (info == pInfo (cPath c)) rearmed
-+ pure ()
+- forM_ token $ \t -> emit (ToEndpoint (PeerToken info t True))
++ forM_ token (\t -> emit (ToEndpoint (PeerToken info t True))); let { rearmed = pure () }
 
 why: a validation running goes on
-- Just v | not (PV.isLost v) -> p
-+ Just v | PV.due v > 9 -> p
+- Just v | PV.isLost v -> p {
++ Just v | PV.isLost v || PV.due v >= 0 -> p {
 
 why: the address moved to is challenged
 - cPath = challenge to { pActiveFrom
@@ -5423,16 +5475,40 @@ why: the shell is told once the path can carry QUIC
 + emit (PathValidated info)
 
 why: which is what makes it the one to go back to
-- when full $ modify settled
-+ modify settled
+- when full $ modify (settled info)
++ modify (settled info)
+
+why: an address that answers after the peer has left it is the one to go back to
+- modify (settled info)
++ when (info == pInfo (cPath c)) $ modify (settled info)
+
+why: a path that answers as the peer moves there is the last in use
+- p <- sortOn (\p -> Just (pInfo p) /= cMoving c) (cPath c : cOthers c), pHome p || pInfo p == info
++ p <- cPath c : cOthers c, pHome p || pInfo p == info
+
+why: and of the others, the last in use comes first
+- p <- sortOn (\p -> Just (pInfo p) /= cMoving c) (cPath c : cOthers c), pHome p || pInfo p == info
++ p <- sortOn (\p -> Just (pInfo p) /= cMoving c) (paths c), pHome p || pInfo p == info
+
+why: but not if the present one was in use after it
+- pHome p || pInfo p == info ], pHome later = c
++ pHome p || pInfo p == info ], pInfo later == info && pHome later = c
 
 why: data that waited for the budget goes once there is none
--       when full $ modify settled
-+       when full (modify settled); let { rearmed = pure () }
+- pValidation = more }))
++ pValidation = more })); let { rearmed = pure () }
 
 why: there is one path to go back to
 - cOthers = [ p { pHome = False } | p <- cOthers c ] }
 + cOthers = cOthers c }
+
+why: one that answered comes before one that failed
+- <|> find pValidated (cOthers c) <|> find pHome
++ <|> find pHome
+
+why: but not before the one in use before it, if that did too
+- find (\q -> pHome q && pValidated q) (cOthers c) <|> find
++ find
 
 why: the last address validated is the one to go back to
 - p { pHome = True, pMtu = searched (pMtu p) }
@@ -5471,7 +5547,7 @@ why: gone back to an address that had not answered, it is asked as a lost one
 + when (pValidated home) $ do
 
 why: gone back to one with no ID and none left, it takes the failed path's
-- when (isNothing (pNumber (cPath back))) $ forM_ (pNumber p) (takes (pInfo home))
+- takes (pInfo home) n
 + pure ()
 
 why: one left is taken first
@@ -5538,6 +5614,14 @@ why: both of theirs
 - ++ concat [ [PV.wakeAt <$> pValidation p, unusedAt c p] | p <- paths c ]
 + ++ concat [ [PV.wakeAt <$> pValidation p] | p <- paths c ]
 
+why: an address that shared the ID gone back with has it no more
+- modify (overPath (pInfo q) (\q' -> q' { pNumber = Nothing }))
++ pure ()
+
+why: nor is its token looked for there
+- untold (cPeerIds back) q
++ pure ()
+
 why: a path that does not answer has failed
 - Nothing -> pathFailed info
 + Nothing -> pure ()
@@ -5587,8 +5671,8 @@ why: any other's are counted
 + pSent = pSent q }
 
 why: a challenge that went in fewer than 1200 octets proves no size
-- PV.sent bytes (size >= minDatagram) <$!> pValidation q
-+ PV.sent bytes (size > 0) <$!> pValidation q
+- bytes (size >= minDatagram) <$!> pValidation q
++ bytes (size > 0) <$!> pValidation q
 
 why: all that are due go
 - when went (challenges info)

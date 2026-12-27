@@ -558,7 +558,7 @@ tokens =
        [ connResetTokens path c0 === [tok 0x55], [ e | e@PeerToken {} <- toEndpoint o0 ] === [PeerToken path (tok 0x55) True]
        , connResetTokens path c1 === [tok 0x55], toEndpoint o1 === []
        , connResetTokens path c2 === [peerToken 1]
-       , toEndpoint o2 === [PeerToken path (peerToken 1) True, PeerToken path (tok 0x55) False]
+       , toEndpoint o2 === [PeerToken path (tok 0x55) False, PeerToken path (peerToken 1) True]
          -- a client's first ID has none
        , connResetTokens path s0 === [], [ e | e@PeerToken {} <- toEndpoint os0 ] === []
        , connResetTokens path s1 === [peerToken 1], toEndpoint os1 === [PeerToken path (peerToken 1) True]

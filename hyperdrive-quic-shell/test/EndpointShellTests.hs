@@ -44,6 +44,7 @@ endpointShellTests = testGroup "The endpoint's shell (step 5, part 5c)"
     ]
   , testGroup "stateless resets"
     [ testProperty "a lost connection's ID draws one with its token, smaller than the datagram" (once resetsSent)
+    , testProperty "a reset's octets, which ngtcp2 reads in hyperdrive-quic's differential" (once resetOctets)
     , testProperty "a client's is found by its token, from its address only" (once resetsFound)
     ]
   , testGroup "Retry"
@@ -295,6 +296,18 @@ resetsSent = ioProperty $ do
     .&&. case other of
       [Reply _ r] -> B.takeEnd 16 r === expected .&&. expected =/= token
       _ -> counterexample (show other) False
+
+-- | The two of 'shellsResets' in hyperdrive-quic/test-ngtcp2/PathTests.hs.
+resetOctets :: Property
+resetOctets = ioProperty $ do
+  es <- endpointWith plain [B.pack [0xf1 .. 0xf5], B.pack [0x81 .. 0x9a]]
+  small <- arrives es t0 path (shortTo gone 22)
+  large <- arrives es t0 path (shortTo gone 1200)
+  pure $ small === [Reply path (B.pack [0x71, 0xf2, 0xf3, 0xf4, 0xf5] <> token)]
+    .&&. large === [Reply path (B.pack (0x41 : [0x82 .. 0x9a]) <> token)]
+  where
+    gone = "4\0\0\0\0\0\0\1"
+    token = B.pack [0x62, 0xb9, 0xa6, 0xd6, 0x40, 0x6e, 0x53, 0x94, 0x5a, 0x43, 0x68, 0x2f, 0x1c, 0x02, 0xcc, 0xbd]
 
 resetsFound :: Property
 resetsFound = ioProperty $ do

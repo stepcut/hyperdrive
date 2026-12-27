@@ -979,8 +979,8 @@ why: a path used before has its own window and RTT
 + else Nothing))
 
 why: loss recovery's timer is set again as the budget goes
--       when full $ modify settled
-+       when full (modify settled); let { rearmed = pure () }
+- pValidation = more }))
++ pValidation = more })); let { rearmed = pure () }
 
 why: data keeps to the budget of an address not validated
 - | cRole c == Client || pValidated p = maxBound

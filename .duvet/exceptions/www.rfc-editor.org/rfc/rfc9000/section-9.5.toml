@@ -7,7 +7,7 @@ Similarly, an endpoint MUST NOT reuse a connection ID when sending to
 more than one destination address.
 '''
 reason = '''
-Followed but for one case: when a new address fails its validation, and the one gone back to has none of the client's connection IDs and none is left unused, the ID of the failed address goes with it. Retiring that ID would leave nothing to send with, not even the RETIRE_CONNECTION_ID that has the client issue another; the failed address is sent nothing more (docs/quic-design.md, step 5, part 5d-iii; Connection.hs, pathFailed).
+Followed but for one case: when a new address fails its validation, and the one gone back to has none of the client's connection IDs and none is left unused, the ID of the failed address goes with it. Retiring that ID would leave nothing to send with, not even the RETIRE_CONNECTION_ID that has the client issue another; the failed address is sent nothing more, and a third that shared the ID waits for one of its own (docs/quic-design.md, step 5, part 5d-iii; Connection.hs, pathFailed).
 '''
 
 [[exception]]

@@ -27,6 +27,7 @@ data Validation = Validation
   , vDue   :: !Int           -- ^ to be sent as soon as the path's budget lets them
   , vWakes :: !Time          -- ^ when the timer fires
   , vWait  :: !Duration      -- ^ how long it was set for
+  , vAsked :: !Bool          -- ^ whether a challenge of this validation has gone
   , vStage :: !Stage
   } deriving (Eq, Show)
 
@@ -47,7 +48,9 @@ maxChallenges = 3
 
 -- | A validation of a path, given the timer: the larger of the PTO in use
 -- and one of the initial RTT. One challenge at once, two when the timer
--- fires, and twice that wait again before the path is given up.
+-- fires, and twice that wait again before the path is given up. A first
+-- challenge that had to wait, for an ID or for octets, has those three
+-- waits from when it goes ('sent'); one that never goes, from the start.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-8.2.1
 -- # An endpoint MAY send multiple PATH_CHALLENGE frames to guard against
@@ -72,7 +75,7 @@ maxChallenges = 3
 -- # This timer SHOULD be set as described in Section 6.2.1 of
 -- # [QUIC-RECOVERY] and MUST NOT be more aggressive.
 start :: Time -> Duration -> Validation
-start now wait = Validation { vOut = [], vDue = 1, vWakes = addDuration now wait, vWait = wait, vStage = First }
+start now wait = Validation { vOut = [], vDue = 1, vWakes = addDuration now wait, vWait = wait, vAsked = False, vStage = First }
 
 -- | No address answers (question 5): this one, the last that did, is
 -- asked again at each firing, the wait doubling, and is never given up.
@@ -91,14 +94,19 @@ due = vDue
 -- the budget.
 toCome :: Validation -> Int
 toCome v = case vStage v of
-  First -> vDue v + 2
-  Second -> vDue v
   Lost -> 0
+  Second | vAsked v -> vDue v
+  _ -> vDue v + 2
 
--- | A challenge went: its data, and whether in 1200 octets.
-sent :: ByteString -> Bool -> Validation -> Validation
-sent bytes full v = v { vOut = foldr seq out out, vDue = max 0 (vDue v - 1) }
-  where out = take maxChallenges (Challenge bytes full : vOut v)
+-- | A challenge went: its data, and whether in 1200 octets. With the
+-- first of them the timer starts, as 'start' would set it: the path has
+-- had nothing to answer until now.
+sent :: Time -> Duration -> ByteString -> Bool -> Validation -> Validation
+sent now wait bytes full v
+  | vAsked v || isLost v = went
+  | otherwise = (start now wait) { vOut = vOut went, vDue = vDue went, vAsked = True }
+  where went = v { vOut = foldr seq out out, vDue = max 0 (vDue v - 1) }
+        out = take maxChallenges (Challenge bytes full : vOut v)
 
 -- | Begun again, at a sign of life from a path that was lost: the
 -- challenges out may still be answered.
@@ -120,7 +128,7 @@ wakeAt = vWakes
 -- | The timer fired: more to send, or nothing, the path given up.
 fire :: Time -> Validation -> Maybe Validation
 fire now v = case vStage v of
-  First -> Just $! (more 2) { vStage = Second }
+  First -> Just $! (more (if vAsked v then 2 else 0)) { vStage = Second }
   Second -> Nothing
   Lost -> Just $! more 1
   where

@@ -53,6 +53,11 @@ migrationTests = testGroup "validation and migration (step 5, part 5d-iii)"
     , testProperty "one that is not the largest moves nothing" (once reordered)
     , testProperty "a new port and our same ID: the peer's ID and the window kept; a new IP: the ID kept, the window anew" (once rebound)
     , testProperty "without a spare ID nothing is sent there; the move is made when one comes, unless undone since" (once waitsForId)
+    , testProperty "the ID in use retired by the packet that moves, and one given: it is for the new address" (once movesWithLast)
+    , testProperty "and two given: the address left has the other, and is asked at once" (once movesWithSpare)
+    , testProperty "an address with no octets left to ask it with takes none" (once noBudget)
+    , testProperty "an ID retired where a challenge waits for its answer: another is taken when the next challenge goes" (once takenToAsk)
+    , testProperty "an address left with a challenge out takes none for having been in use" (once leftTakesNone)
     , testProperty "the ID in use retired and none given: nothing is sent; when one comes, what had waited goes" (once withoutId)
     , testProperty "a move that waits for an ID outlives a revert, and not its path" (once waitsOn)
     , testProperty "back at a validated address: its window and RTT, sent to freely at once, and challenged again" (once returns)
@@ -67,11 +72,19 @@ migrationTests = testGroup "validation and migration (step 5, part 5d-iii)"
     , testProperty "data leaves the challenges their room" (once reserve)
     , testProperty "not answered: back to the last address validated, the other forgotten and its ID retired" (once fails)
     , testProperty "back to one that has no ID: it takes the failed one's" (once takesOver)
+    , testProperty "and a third address that shared it waits for one of its own" (once sharedTaken)
     , testProperty "the same, of an address of ours: its token is still looked for" (once sameRemote)
     , testProperty "a PTO at the same moment sends no probe to the address gone back to" (once failsLate)
     , testProperty "a second move before the first is validated: still back to the last validated" (once twice)
     , testProperty "neither answers: challenges alone, at the address in use, until one is answered" (once neither)
+    , testProperty "the connection gone from there, the last of them may still be answered" (once lostThenLeft)
+    , testProperty "one that answers after the peer has left it is gone back to" (once answersLate)
+    , testProperty "but not if the peer had left it for an address validated before" (once answersLater)
     , testProperty "the old address fails while the new is not validated: it is kept" (once oldFails)
+    , testProperty "but one that answered in few octets is gone back to before it" (once oldFailsFew)
+    , testProperty "and not before it while it is validated" (once oldAnswersFew)
+    , testProperty "one that answers as the client moves there is the one to go back to" (once answersMoving)
+    , testProperty "an address that could not be asked at first has its three waits from when it is" (once askedLate)
     , testProperty "a datagram of 1200 refused by the socket: as a validation failed" (once refused)
     ]
   , testGroup "being challenged"
@@ -299,27 +312,35 @@ streamed r = [ (sTo s, B.length x) | s <- sent r, Stream _ _ x _ <- sFrames s ]
 ------------------------------------------------------------------------
 -- One validation
 
+wentAt :: Word64 -> ByteString -> Bool -> PV.Validation -> PV.Validation
+wentAt ms = PV.sent (at ms) (milliseconds 100)
+
 validationTimes :: Property
 validationTimes =
   let wait = milliseconds 100
       v0 = PV.start t0 wait
-      v1 = PV.sent "11111111" True v0
+      v1 = wentAt 0 "11111111" True v0
       v2 = PV.fire (at 100) v1
-      v3 = PV.sent "33333333" True . PV.sent "22222222" True <$> v2
+      v3 = wentAt 100 "33333333" True . wentAt 100 "22222222" True <$> v2
+      held = PV.fire (at 100) v0
+      late = wentAt 290 "11111111" True <$> held
   in conjoin
        [ (PV.due v0, PV.toCome v0, PV.wakeAt v0) === (1, 3, at 100)
        , (PV.due v1, PV.toCome v1) === (0, 2)
        , (fmap PV.due v2, fmap PV.toCome v2, fmap PV.wakeAt v2) === (Just 2, Just 2, Just (at 300))
        , fmap PV.due v3 === Just 0
-       , counterexample "one the budget held is still due" (fmap PV.due (PV.fire (at 100) v0) === Just 3)
+       , counterexample "one the budget held is still due, alone" ((fmap PV.due held, fmap PV.toCome held, fmap PV.wakeAt held) === (Just 1, Just 3, Just (at 300)))
+       , counterexample "and never sent, given up" ((held >>= PV.fire (at 300)) === Nothing)
+       , counterexample "sent late, it has its three waits" ((fmap PV.due late, fmap PV.toCome late, fmap PV.wakeAt late) === (Just 0, Just 2, Just (at 390)))
+       , counterexample "two more, and twice the wait" (let two = PV.fire (at 390) =<< late in (fmap PV.due two, fmap PV.wakeAt two) === (Just 2, Just (at 590)))
        , counterexample "given up" ((v3 >>= PV.fire (at 300)) === Nothing)
        , counterexample "not lost" (PV.isLost v0 === False) ]
 
 lostTimes :: Property
 lostTimes =
-  let go v = PV.fire (PV.wakeAt v) (PV.sent "11111111" False v)
+  let go v = PV.fire (PV.wakeAt v) (wentAt 50 "11111111" False v)
       chain = take 40 (iterate (>>= go) (Just (PV.startLost t0 (milliseconds 100))))
-      revived = PV.again (at 1000) (milliseconds 100) (PV.sent "11111111" True (PV.startLost t0 (milliseconds 100)))
+      revived = PV.again (at 1000) (milliseconds 100) (wentAt 0 "11111111" True (PV.startLost t0 (milliseconds 100)))
   in conjoin
        [ fmap (fmap PV.wakeAt) (take 4 chain) === map (Just . at) [100, 300, 700, 1500]
        , counterexample "one at a time, outside the budget" (map (fmap (\v -> (PV.due v, PV.toCome v, PV.isLost v))) chain === replicate 40 (Just (1, 0, True)))
@@ -329,7 +350,7 @@ lostTimes =
 
 answers :: Property
 answers =
-  let v = foldl' (\w (x, full) -> PV.sent x full w) (PV.start t0 (milliseconds 100))
+  let v = foldl' (\w (x, full) -> wentAt 0 x full w) (PV.start t0 (milliseconds 100))
             [("aaaaaaaa", True), ("bbbbbbbb", False), ("cccccccc", True), ("dddddddd", False)]
   in conjoin
        [ map (`PV.answer` v) ["aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd", "eeeeeeee"] === [Nothing, Just False, Just True, Just False, Nothing]
@@ -583,6 +604,73 @@ waitsForId =
        , counterexample "from where it was" (events elsewhere' === [PathActive b])
        , counterexample "undone" (events undone === [] .&&. responses undone === [(b, 1200, "12345678")] .&&. challenges undone === [])
        , counterexample "kept while it waits" (sort (infos (until' 5000 r2)) === sort [a, b]) ]
+
+-- | Found by the comparison with ngtcp2 (part 5e-ii): the address left
+-- took the one ID there was, and the client, no longer there, heard
+-- nothing more.
+movesWithLast :: Property
+movesWithLast =
+  let moved = hearNew 10 b [Ping, newPrior 1 1] (serverWith 0 settingsHere)
+      home = until' 3500 moved
+  in conjoin
+       [ events moved === [PathNew b, PathActive b]
+       , map (\v -> (viewInfo v, viewNumber v)) (views moved) === [(b, Just 1), (a, Nothing)]
+       , counterexample "and says so there" (retired moved === [0] .&&. nub (map sTo (sent moved)) === [b])
+       , counterexample "a move that fails still has an ID to go back with" (map (\v -> (viewInfo v, viewNumber v)) (views home) === [(a, Just 1)]) ]
+
+-- | The same with an ID more: the address left is asked at once.
+movesWithSpare :: Property
+movesWithSpare =
+  let moved = hearNew 10 b [Ping, newPrior 2 1] (serverWith 1 settingsHere)
+  in conjoin
+       [ sort (map (\v -> (viewInfo v, viewNumber v)) (views moved)) === sort [(a, Just 2), (b, Just 1)]
+       , sort (map (\(to, _, _) -> to) (challenges moved)) === sort [a, b] ]
+
+-- | Found by the same comparison: neither address had answered, and the
+-- one left had taken an ID while nothing could be sent there, so that
+-- there was none for where the client went next.
+noBudget :: Property
+noBudget =
+  let failed = until' 3500 (hearNew 10 b [Ping] (serverWith 1 settingsHere))
+      more = hearTo 2 1200 3510 b [Ping, new 2] failed       -- b's ID, a having gone back to its own
+      bare = hearTo 2 1200 3520 b [newPrior 3 1] more         -- a's
+      moved = hearTo 3 1200 3530 c [Ping] bare
+      heard = hearTo 2 1200 3530 a [new 4] bare
+      numbers r = sort (map (\v -> (viewInfo v, viewNumber v)) (views r))
+  in conjoin
+       [ counterexample "a not asked" (numbers more === sort [(a, Just 0), (b, Just 2)] .&&. [ () | (to, _, _) <- challenges more, to == a ] === [])
+       , counterexample "none taken" (numbers bare === sort [(a, Nothing), (b, Just 2)])
+       , counterexample "followed at once" (numbers moved === sort [(a, Nothing), (b, Just 2), (c, Just 3)])
+       , counterexample "heard from, it is asked" (numbers heard === sort [(a, Just 3), (b, Just 2)] .&&. take 1 [ to | (to, _, _) <- challenges heard ] === [a]) ]
+
+-- | Found by the same comparison: the address left had taken an ID that
+-- it sent nothing to, and there was none for where the client went next.
+takenToAsk :: Property
+takenToAsk =
+  let left = hearNew 10 b [Ping] (serverWith 2 settingsHere)
+      both = hearNew 20 b [newPrior 3 2] left                 -- a's ID and b's
+      moved = hearTo 2 1200 30 c [Ping] both
+      given = hearTo 2 1200 40 c [new 4] moved
+      asks = until' 1100 given
+      numbers r = sort (map (\v -> (viewInfo v, viewNumber v)) (views r))
+  in conjoin
+       [ counterexample "both asked" (sort (map (\(to, _, _) -> to) (challenges left)) === sort [a, b])
+       , counterexample "b alone sends" (numbers both === sort [(a, Nothing), (b, Just 2)])
+       , counterexample "followed at once" (events moved === [PathNew c, PathActive c] .&&. numbers moved === sort [(a, Nothing), (b, Just 2), (c, Just 3)])
+       , counterexample "not for being there" (numbers given === numbers moved)
+       , counterexample "asked again" (numbers asks === sort [(a, Just 4), (b, Just 2), (c, Just 3)] .&&. length [ () | (to, _, _) <- challenges asks, to == a ] === 2) ]
+
+-- | Found by the same comparison: the address in use, about to be left,
+-- took one as such.
+leftTakesNone :: Property
+leftTakesNone =
+  let left = hearNew 10 b [Ping] (serverWith 2 settingsHere)
+      back = hearTo 2 1200 20 a [Ping, newPrior 3 2] left     -- a's ID and b's
+      moved = hearTo 3 1200 30 c [Ping] back
+      numbers r = sort (map (\v -> (viewInfo v, viewNumber v)) (views r))
+  in conjoin
+       [ counterexample "a alone sends" (numbers back === sort [(a, Just 2), (b, Nothing)])
+       , counterexample "followed at once" (events moved === [PathNew c, PathActive c] .&&. numbers moved === sort [(a, Just 2), (b, Nothing), (c, Just 3)]) ]
 
 -- | A server whose client gave it two IDs, the second retired since, with
 -- a path that is forgotten; so that the first can be retired without
@@ -850,6 +938,26 @@ takesOver =
        , counterexample "but one left first"
            (let spare = until' 3500 (hearNew 31 b [new 3] r3) in (map viewNumber (views spare), 2 `elem` retired spare) === ([Just 3], True)) ]
 
+-- | c is b behind a NAT that moved, and has its ID when b fails: a and c
+-- must not both use it, and a needs it.
+sharedTaken :: Property
+sharedTaken =
+  let r1 = hearTo 2 1200 10 b [Ping] (serverWith 1 settingsHere)
+      r2 = hear 20 a [PathResponse (challengeTo a r1)] r1
+      r3 = hearTo 2 1200 30 b [newPrior 2 2] r2
+      both = hearTo 2 1200 3000 c [PathChallenge "12345678"] (until' 2999 r3)
+      gone = until' 3500 both
+      asks = hearTo 2 1200 3510 c [PathChallenge "87654321"] gone
+      given = hear 3520 a [new 3] asks
+      numbers r = sort (map (\v -> (viewInfo v, viewNumber v)) (views r))
+      told r = [ (i, t, u) | ToEndpoint (PeerToken i t u) <- rOuts r ]
+  in conjoin
+       [ numbers both === sort [(a, Nothing), (b, Just 2), (c, Just 2)]
+       , numbers gone === sort [(a, Just 2), (c, Nothing)]
+       , counterexample "its token is a's alone" (sort (told gone) === sort [(a, peerTokenOf 2, True), (b, peerTokenOf 2, False), (c, peerTokenOf 2, False)])
+       , counterexample "nothing to c" ([ s | s <- sent asks, sTo s == c ] === [])
+       , counterexample "until it has one" (numbers given === sort [(a, Just 2), (c, Just 3)] .&&. responses given === [(c, 1200, "87654321")]) ]
+
 -- | The client moves to another address of ours, keeping its own, and it
 -- fails. The endpoint knows tokens by the client's address, so the one that
 -- a takes over is told and never untold; one that a does not take is.
@@ -923,6 +1031,39 @@ neither =
        , counterexample "a sign" (viewValidated (view a sign) === False .&&. fmap PV.isLost (viewValidation (view a sign)) === Just False)
        , counterexample "within its budget" (sum [ sSize s | s <- sent sign ] <= 900) ]
 
+-- | Found by the comparison with ngtcp2 (test-ngtcp2/PathDiff.hs).
+lostThenLeft :: Property
+lostThenLeft =
+  let lost = until' 3500 (hearNew 10 b [Ping] server)
+      left = hearNew 3510 b [Ping] lost
+      reply = hearNew 3520 b [PathResponse (challengeTo a lost)] left
+  in conjoin
+       [ infos left === [b, a], viewValidated (view a left) === False
+       , counterexample "answered" (viewValidated (view a reply) === True) ]
+
+answersLate :: Property
+answersLate =
+  let r1 = hearNew 10 b [Ping] server
+      r2 = hearTo 2 1200 20 c [Ping] r1
+      r3 = hearNew 30 b [PathResponse (challengeTo b r1)] r2
+      r4 = until' 9000 r3
+  in conjoin
+       [ take 1 (infos r3) === [c]
+       , [ i | i <- infos r3, viewHome (view i r3) ] === [b]
+       , counterexample "gone back to" (take 1 (infos r4) === [b]) ]
+
+answersLater :: Property
+answersLater =
+  let r1 = hearNew 10 b [Ping] server
+      r2 = hearNew 20 a [Ping] r1
+      r3 = hearNew 30 b [PathResponse (challengeTo b r1)] r2
+      r4 = hearTo 2 1200 40 c [Ping] r3
+      r5 = until' 9000 r4
+  in conjoin
+       [ take 1 (infos r2) === [a]
+       , [ i | i <- infos r4, viewHome (view i r4) ] === [a]
+       , counterexample "gone back to" (take 1 (infos r5) === [a]) ]
+
 oldFails :: Property
 oldFails =
   let -- b was moved to at 10, and again from c at 2900: a's validation, begun
@@ -935,6 +1076,60 @@ oldFails =
        [ counterexample "kept" (a `elem` infos r3 .&&. viewValidated (view a r3) === False .&&. viewHome (view a r3) === True)
        , take 1 (infos r3) === [c]
        , counterexample "and gone back to, to be asked" (infos r4 === [a] .&&. fmap PV.isLost (viewValidation (view a r4)) === Just True) ]
+
+oldFailsFew :: Property
+oldFailsFew =
+  let r1 = hearTo 1 100 10 b [Ping] server
+      r2 = hearTo 2 1200 20 c [Ping] r1
+      r3 = hearTo 2 1200 1000 c [PathResponse (challengeTo b r1)] r2
+      r4 = until' 3500 r3
+      r5 = until' 9000 r4
+  in conjoin
+       [ counterexample "answered in few octets" (viewValidated (view b r3) === True .&&. viewHome (view b r3) === False)
+       , counterexample "gone back to" (take 1 (infos r4) === [b] .&&. viewValidated (view a r4) === False)
+       , counterexample "and with no answer in 1200, the old one" (infos r5 === [a] .&&. fmap PV.isLost (viewValidation (view a r5)) === Just True) ]
+
+oldAnswersFew :: Property
+oldAnswersFew =
+  let r1 = hearTo 1 100 10 b [Ping] server
+      r2 = hearTo 2 1200 20 c [Ping] r1
+      r3 = hear 30 a [PathResponse (challengeTo a r1)] r2
+      r4 = hearTo 2 1200 1000 c [PathResponse (challengeTo b r1)] r3
+      r5 = until' 3500 r4
+  in conjoin
+       [ counterexample "both validated" (map (\i -> viewValidated (view i r4)) [a, b] === [True, True] .&&. take 1 (infos r4) === [c])
+       , counterexample "gone back to" (take 1 (infos r5) === [a] .&&. b `elem` infos r5) ]
+
+-- | c is validated, and b by the packet that the client moves there with:
+-- b is the last in use when a fails.
+answersMoving :: Property
+answersMoving =
+  let r1 = hearTo 1 1200 10 b [Ping] server
+      r2 = hearTo 2 1200 20 c [Ping] r1
+      r3 = hearTo 2 1200 30 c [PathResponse (challengeTo c r2)] r2
+      r4 = hearTo 1 1200 40 b [Ping, PathResponse (challengeTo b r1)] r3
+      r5 = until' 3100 (hear 50 a [Ping] r4)
+      home r = [ i | i <- [a, b, c], i `elem` infos r, viewHome (view i r) ]
+  in conjoin
+       [ counterexample "the one to go back to" (map home [r2, r3, r4] === [[a], [c], [b]])
+       , counterexample "gone back to" (take 1 (infos r5) === [b]) ]
+
+-- | b validated, and a, gone back to and left again, with no octets to ask
+-- it with until 2.9 seconds later.
+askedLate :: Property
+askedLate =
+  let failed = until' 3500 (hearNew 10 b [Ping] (serverWith 1 settingsHere))
+      moved = hearTo 2 1200 3510 b [Ping, new 2] failed
+      there = hearTo 2 1200 3520 b [PathResponse (challengeTo b moved)] moved
+      late = hearTo 2 1200 6400 a [new 2] (until' 6399 there)
+      asked r = length [ () | (to, _, _) <- challenges r, to == a ]
+  in conjoin
+       [ counterexample "not asked" (asked moved + asked there === 0 .&&. a `elem` infos (until' 6399 there))
+       , counterexample "asked" (asked late === 1)
+       , counterexample "still there" (a `elem` infos (until' 9300 late))
+       , counterexample "twice more" (asked (until' 9300 late) === 2)
+       , counterexample "then given up" (infos (until' 9700 late) === [b])
+       , counterexample "never asked: given up from the start" (infos (until' 6700 there) === [b]) ]
 
 refused :: Property
 refused =

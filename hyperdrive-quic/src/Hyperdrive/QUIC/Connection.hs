@@ -111,7 +111,7 @@ data Path = Path
   , pValidation    :: !(Maybe PV.Validation) -- ^ the validation running
   , pOwes          :: !(Maybe ByteString)    -- ^ the last PATH_CHALLENGE's data, its response owed
   , pActiveFrom    :: !Word64                -- ^ the 1-RTT packets that say something of 'pMtu': from this number on
-  , pHome          :: !Bool                  -- ^ the last path fully validated while in use, which a failed move goes back to
+  , pHome          :: !Bool                  -- ^ of the paths fully validated, the last in use, which a failed move goes back to
   }
 
 data Conn = Conn
@@ -119,7 +119,7 @@ data Conn = Conn
   , cSettings      :: !ConnSettings
   , cState         :: !State
   , cPath          :: !Path                  -- ^ the path in use (step 5, part 5d-ii)
-  , cOthers        :: ![Path]                -- ^ a server's others, at most 'maxPaths' less one (part 5d-iii)
+  , cOthers        :: ![Path]                -- ^ a server's others, at most 'maxPaths' less one, the last left before those left earlier (part 5d-iii); a new one goes first, but was never in use nor validated
   , cAside         :: !(Maybe (PathInfo, Int)) -- ^ the last datagram from an address that is no path yet: its octets
   , cMoving        :: !(Maybe PathInfo)      -- ^ the peer moved there, and we have no ID of its to follow with
   , cNonProbing    :: !(Maybe Word64)        -- ^ the largest number of a 1-RTT packet that was not probing
@@ -2308,9 +2308,10 @@ askingForIds c = case I.ask (cOurIds c) of
   (0, _) -> (c, [])
   (n, ours) -> (c { cOurIds = ours }, [ToEndpoint (WantIds n)])
 
--- | The peer's IDs after a frame. A path whose ID was retired takes
--- another, if there is one and it has something to send ('claims'), and
--- the endpoint is told which tokens to look for.
+-- | The peer's IDs after a frame. A path whose ID was retired has none,
+-- and the endpoint is told to look for that one's token no more; which
+-- path takes another is decided after the packet's last frame, when it is
+-- known where the peer is ('packetOn').
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1
 -- # An endpoint MUST NOT check for any stateless reset tokens associated
@@ -2322,7 +2323,6 @@ peerIdsNow peers = do
   let gone p = maybe False (\n -> isNothing (I.peerId n peers)) (pNumber p)
       bare p = if gone p then p { pNumber = Nothing } else p
   modify (\c' -> c' { cPeerIds = peers, cPath = bare (cPath c'), cOthers = map bare (cOthers c') })
-  claims
   forM_ (paths c) $ \p -> when (gone p) $ untold (cPeerIds c) p
   when (gone (cPath c)) rearmed
 
@@ -2497,7 +2497,7 @@ packetOn info op frames = do
     when (info == pInfo (cPath heard)) rearmed
   claims
   c2 <- get
-  forM_ (cMoving c2) $ \to -> when (isJust (pNumber =<< pathAt to c2)) $ switchTo to
+  forM_ (cMoving c2) $ \to -> when (isJust (pNumber =<< pathAt to c2)) $ switchTo to >> claims
   where
     -- the newest challenge alone: a peer that sends more has given up the
     -- others, or will ask again. Copied now: it may wait long, and is a
@@ -2534,7 +2534,15 @@ makePath info op = do
 -- one, while there are any. A path at which our same ID is used as at
 -- another shares the other's: the peer did not move, its NAT did. Any
 -- other needs an ID not used yet, and without one waits for the peer to
--- issue it.
+-- issue it. The address the peer has moved to comes first: a packet that
+-- moves may also retire the ID in use and bring one new, and given to the
+-- address left, nothing would tell the peer that another is needed. For
+-- the same reason a validation takes one when a challenge is to be sent,
+-- not while it waits for an answer or for octets from the address: an ID
+-- that nothing was sent to is there for the address the peer moves to
+-- next. The address in use needs
+-- none as such once the peer has moved and can be followed; the challenge
+-- it is then owed ('switchTo') may take one.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-9.5
 -- # Due to network changes outside
@@ -2551,12 +2559,16 @@ makePath info op = do
 claims :: S ()
 claims = do
   c0 <- get
-  when (isNothing (pNumber (cPath c0)) || any (isNothing . pNumber) (cOthers c0)) $ forM_ (paths c0) $ \p ->
-    when (isNothing (pNumber p) && (pInfo p == pInfo (cPath c0) || isJust (pOwes p) || isJust (pValidation p) || cMoving c0 == Just (pInfo p))) $ do
-      c <- get
+  when (isNothing (pNumber (cPath c0)) || any (isNothing . pNumber) (cOthers c0)) $ forM_ (sortOn (\p -> Just (pInfo p) /= cMoving c0) (paths c0)) $ \p -> do
+    c <- get
+    let followed = isJust (pNumber =<< (`pathAt` c) =<< cMoving c)
+        inUse = pInfo p == pInfo (cPath c) && not followed
+    when (isNothing (pNumber p) && (inUse || isJust (pOwes p) || maybe False (asks c p) (pValidation p) || cMoving c == Just (pInfo p))) $ do
       let shared = listToMaybe [ n | q <- paths c, pOurSeq q == pOurSeq p, pathLocal (pInfo q) == pathLocal (pInfo p), Just n <- [pNumber q] ]
           number = shared <|> I.spare (mapMaybe pNumber (paths c)) (cPeerIds c)
       forM_ number (takes (pInfo p))
+  where
+    asks c p v = PV.due v > 0 && budget c p >= aloneSize c p (encodeFrame (F.PathChallenge (B.replicate 8 0)))
 
 -- | A path sends to the peer's ID of a number from now on.
 takes :: PathInfo -> Word64 -> S ()
@@ -2602,8 +2614,9 @@ switchTo info = do
     let now = cNow c
         from = cPath c
         challenge p = case pValidation p of
-          Just v | not (PV.isLost v) -> p
-          _ -> p { pValidation = Just $! PV.start now (validationWait c) }
+          Just v | PV.isLost v -> p { pValidation = Just $! PV.again now (validationWait c) v }
+                 | otherwise -> p
+          Nothing -> p { pValidation = Just $! PV.start now (validationWait c) }
         moved = c { cPath = challenge to { pActiveFrom = S.nextPacketNumber (spaceOf ApplicationSpace c) }
                   -- its probe out will be judged by nobody
                   , cOthers = challenge from { pMtu = (pMtu from) { pmOut = Nothing } } : filter ((/= info) . pInfo) (cOthers c)
@@ -2660,16 +2673,19 @@ answered bytes = do
     let more = if full then Nothing else Just $! PV.start (cNow c) (validationWait c)
     modify (overPath info (\p -> p { pValidated = True, pValidation = more }))
     when full $ emit (PathValidated info)
-    when (info == pInfo (cPath c)) $ do
-      when full $ modify settled
-      rearmed
+    when full $ modify (settled info)
+    when (info == pInfo (cPath c)) rearmed
 
--- | The path in use is validated: a failed move goes back to it from now
--- on, and the search for its datagram size starts, if it has had none.
-settled :: Conn -> Conn
-settled c
-  | pHome (cPath c) = c
-  | otherwise = (onPath (\p -> p { pHome = True, pMtu = searched (pMtu p) }) c) { cOthers = [ p { pHome = False } | p <- cOthers c ] }
+-- | A path is validated: a failed move goes back to it from now on, and
+-- the search for its datagram size starts, if it has had none. The answer
+-- may come when the peer has moved on, and the path is still the one to go
+-- back to, unless the present one was in use after it; it is itself, if
+-- the peer moves there with the answer.
+settled :: PathInfo -> Conn -> Conn
+settled info c
+  | later : _ <- [ p | p <- sortOn (\p -> Just (pInfo p) /= cMoving c) (cPath c : cOthers c), pHome p || pInfo p == info ], pHome later = c
+  | otherwise = overPath info (\p -> p { pHome = True, pMtu = searched (pMtu p) })
+      c { cPath = (cPath c) { pHome = False }, cOthers = [ p { pHome = False } | p <- cOthers c ] }
   where searched pm | pmSize pm > minDatagram || not (null (pmList pm)) = pm
                     | otherwise = PM.search (mtuSizes c) (S.nextPacketNumber (spaceOf ApplicationSpace c)) pm
 
@@ -2677,7 +2693,8 @@ settled c
 -- use: back to the last that was validated, or with none, this one is
 -- asked for as long as the connection lasts, and sent nothing else
 -- (docs/quic-design.md, "Step 5: the endpoint", question 5). Another is
--- forgotten, but for the one to go back to.
+-- forgotten, but for the one to go back to. If that one has failed too, an
+-- address that answered, if only in few octets, comes before it.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3.2
 -- # To protect the connection from failing due to such a spurious
@@ -2688,7 +2705,8 @@ settled c
 -- left, it takes over the failed path's: retired, that would leave none to
 -- send anything to, not even the RETIRE_CONNECTION_ID that gets us
 -- another. Section 9.5's one ID for one address gives way, as the failed
--- one is sent nothing more.
+-- one is sent nothing more; a third that shared the ID, its NAT having
+-- moved, waits for one of its own.
 pathFailed :: PathInfo -> S ()
 pathFailed info = do
   c <- get
@@ -2696,7 +2714,7 @@ pathFailed info = do
       unproven v p = p { pValidated = False, pReceived = 0, pSent = 0, pValidation = v }
   forM_ (pathAt info c) $ \p ->
     if | info /= pInfo (cPath c) -> if pHome p then modify (overPath info (unproven Nothing)) else dropPath info
-       | Just home <- find pHome (cOthers c) -> do
+       | Just home <- find (\q -> pHome q && pValidated q) (cOthers c) <|> find pValidated (cOthers c) <|> find pHome (cOthers c) -> do
            switchTo (pInfo home)
            -- a move still waiting for an ID waits on
            modify (\c' -> c' { cMoving = if cMoving c == Just (pInfo home) then Nothing else cMoving c })
@@ -2705,7 +2723,11 @@ pathFailed info = do
              rearmed
            claims
            back <- get
-           when (isNothing (pNumber (cPath back))) $ forM_ (pNumber p) (takes (pInfo home))
+           when (isNothing (pNumber (cPath back))) $ forM_ (pNumber p) $ \n -> do
+             forM_ [ q | q <- cOthers back, pInfo q /= info, pNumber q == Just n ] $ \q -> do
+               untold (cPeerIds back) q
+               modify (overPath (pInfo q) (\q' -> q' { pNumber = Nothing }))
+             takes (pInfo home) n
            dropPath info
        | otherwise -> do
            modify (onPath (unproven lost))
@@ -2753,6 +2775,7 @@ pathTimers = do
       Nothing -> pathFailed info
   c1 <- get
   forM_ [ pInfo p | p <- cOthers c1, Just t <- [unusedAt c1 p], now >= t ] $ unlessClosing . dropPath
+  unlessClosing claims
 
 -- | What the paths themselves owe: challenges, then a response, each in a
 -- datagram of its own, on its path. 1200 octets if the path's budget has
@@ -2797,7 +2820,7 @@ pathPackets now = do
           when (lost || size <= room) $ do
             modify (\c' -> c' { cEntropy = rest })
             went <- transmitted info $ alone now p context False [S.CarriedChallenge] size frames $ \_ q ->
-              q { pValidation = PV.sent bytes (size >= minDatagram) <$!> pValidation q, pSent = if lost then pSent q else pSent q + size }
+              q { pValidation = PV.sent now (validationWait c) bytes (size >= minDatagram) <$!> pValidation q, pSent = if lost then pSent q else pSent q + size }
             when went (challenges info)
         _ -> pure ()
     -- on the path in use, with a PING, so that the packet is not a
@@ -2917,16 +2940,22 @@ challengeRoom :: Int
 challengeRoom = 64
 
 -- | What may still be sent on a path: without one of the peer's IDs to
--- send to, nothing; and what a server may to an unvalidated address.
+-- send to, nothing.
+pathAllowance :: Conn -> Path -> Int
+pathAllowance c p
+  | isNothing (pNumber p) = 0
+  | otherwise = budget c p
+
+-- | What may be sent to a path's address, a server's to an unvalidated
+-- one limited.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-8
 -- # Therefore, after receiving packets from an address that is
 -- # not yet validated, an endpoint MUST limit the amount of data it sends
 -- # to the unvalidated address to three times the amount of data received
 -- # from that address.
-pathAllowance :: Conn -> Path -> Int
-pathAllowance c p
-  | isNothing (pNumber p) = 0
+budget :: Conn -> Path -> Int
+budget c p
   | cRole c == Client || pValidated p = maxBound
   | otherwise =
       let limit = csAmplification (cSettings c) * pReceived p
