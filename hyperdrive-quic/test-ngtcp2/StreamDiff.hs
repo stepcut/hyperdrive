@@ -834,7 +834,7 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
         Just "4: STREAM_DATA_BLOCKED's offset: ngtcp2 holds it to the stream's final size (an earlier one charged, or this one past it); we ignore it (R5)"
   (_, Closes 0x03 _)
     | culprit (\_ f -> case f of { StreamDataBlocked sid v -> v > streamLimit ps theirs sid; _ -> False })
-      || culprit (\i f -> isJust (streamOf f) && chargedTotal i > lConn theirs && not (connPastIn theirs (upTo i))) ->
+      || culprit overcharged || overchargedAtOdds ->
         Just "4: STREAM_DATA_BLOCKED's offset: ngtcp2 charged it to flow control, past its limit; we ignore it (R5)"
   -- (5, a STREAM frame past a final size and a window, is retired: ours
   -- checks the windows first too, R6; Fable's audit of part 3d, L1)
@@ -856,7 +856,7 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
   (Closes c _, t)
     | or [ live sid && not (Set.member sid (snd (ssHeld s)))
            && c == (if pastAt ours i then 0x03 else 0x06)
-           && prefix i == [Closes c Nothing] && (i == 0 || (prefix (i - 1) == [Taken] && not (pastAt theirs (i - 1))))
+           && prefix i == [Closes c Nothing] && (i == 0 || (prefix (i - 1) == [Taken] && not (pastTheirs (i - 1))))
            && (t == Taken || any theirsCould [i + 1 .. length frames - 1])
          | (i, f) <- zip [0 :: Int ..] frames, Just sid <- [atOdds i f] ] ->
         Just "9: a frame at odds with a final size on a stream ngtcp2 freed earlier in the packet: ngtcp2 ignores it; we still hold the stream and close (Section 4.5, \"even after a stream is closed\")"
@@ -877,8 +877,15 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
     -- (ngtcp2 stops at it; ours may close at a later frame of the same
     -- packet). Fable's review of the build, M3.
     culprit p = case [ i | (i, f) <- zip [0 :: Int ..] frames, p i f ] of
-      i : _ -> prefix i == [Taken] && (i == 0 || not (pastAt theirs (i - 1)))
+      i : _ -> prefix i == [Taken] && (i == 0 || not (pastTheirs (i - 1)))
                && (codeOf (ssOurs s) /= Taken || not (any mustReject [i + 1 .. length frames - 1]))
+      [] -> False
+    -- the connection's sum is past ngtcp2's limit by its charges alone
+    overcharged i f = isJust (streamOf f) && chargedTotal i > lConn theirs && not (connPastIn theirs (upTo i))
+    -- at a frame ours closes at too, for its final size (a survey found it)
+    overchargedAtOdds = case [ (i, f) | (i, f) <- zip [0 :: Int ..] frames, overcharged i f ] of
+      (i, f) : _ -> isJust (atOdds i f) && prefix i == [Closes 0x06 Nothing]
+                    && (i == 0 || prefix (i - 1) == [Taken] && not (pastTheirs (i - 1)))
       [] -> False
     -- the stream of a frame at odds with the final size known before the
     -- packet's ith frame: data past it, a fin at another size, a
@@ -894,11 +901,13 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
     -- not freed earlier in the packet (a peer's unidirectional stream is
     -- freed as its receiving part ends, R9; Fable's review of the audit's
     -- fixes, M2)
-    mustReject k = pastAt ours k || case frames !! k of
+    -- (nor does what ours ignores count toward a window: a survey found it)
+    mustReject k = streamPastIn ours (heeded k) || connPastIn ours (heeded k) || case frames !! k of
       Stream sid off d fin | live sid, not (oursFreed k sid), Just fv <- finalAt k sid ->
         let e = off + fromIntegral (B.length d) in e > fv || (fin && e /= fv)
       ResetStream sid _ final | live sid, not (oursFreed k sid), Just fv <- finalAt k sid -> final /= fv
       _ -> False
+    heeded k = [ f | (i, f) <- zip [0 ..] (upTo k), maybe True (not . oursFreed i) (streamOf f) ]
     -- ours held the stream after the ACK or opened it earlier in the
     -- packet, and no longer holds it before the packet's kth frame
     oursFreed k sid =
@@ -906,7 +915,8 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
       && not (Set.member sid (if k == 0 then ssAckHeld s else ssPrefixHeld s !! (k - 1)))
     -- a frame ngtcp2 could close on: past its limits, at odds with a
     -- final size, naming a peer's stream past the count it sent or a
-    -- stream of the server's (none is opened in these scenarios), or a
+    -- stream of the server's (none is opened in these scenarios), or the
+    -- sending part of one where it has none, or a
     -- BLOCKED frame above what it sent or a final size
     theirsCould k = pastAt theirs k || isJust (atOdds k (frames !! k)) || pastCount (frames !! k) || serverStream (frames !! k) || case frames !! k of
       StreamDataBlocked sid v -> v > streamLimit ps theirs sid || maybe False (v >) (finalAt k sid)
@@ -916,17 +926,21 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
     serverStream f = case f of
       Stream sid _ _ _ -> not (peerStream sid)
       ResetStream sid _ _ -> not (peerStream sid)
-      StopSending sid _ -> not (peerStream sid)
-      MaxStreamData sid _ -> not (peerStream sid)
+      StopSending sid _ -> not (peerStream sid && bidiStream sid)
+      MaxStreamData sid _ -> not (peerStream sid && bidiStream sid)
       StreamDataBlocked sid _ -> not (peerStream sid)
       _ -> False
-    pastCount f = case streamOf f of
+    pastCount f = case named f of
       Just sid -> peerStream sid && sid `div` 4 >= countOf (if bidiStream sid then Bidirectional else Unidirectional) theirs
       Nothing -> False
     refused f = case f of
       Stream _ off d _ -> off + fromIntegral (B.length d) > 2 ^ (62 :: Int) - 1
       MaxStreams _ v -> v > 2 ^ (60 :: Int)
       _ -> False
+    named f = case f of
+      StopSending sid _ -> Just sid
+      MaxStreamData sid _ -> Just sid
+      _ -> streamOf f
     streamOf f = case f of
       Stream sid _ _ _ -> Just sid
       ResetStream sid _ _ -> Just sid
@@ -967,6 +981,11 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
                                   + sum [ e - psHighest (peerOf sid) | (sid, e) <- M.toList (M.fromListWith max es), e > psHighest (peerOf sid) ]
                       in total > lConn l
     pastAt l k = streamPastIn l (upTo k) || connPastIn l (upTo k)
+    -- the same of ngtcp2, but for frames on a peer's unidirectional stream
+    -- that ended earlier in the packet: it frees that as we do, and ignores
+    -- them (a survey found it)
+    pastTheirs k = streamPastIn theirs fs || connPastIn theirs fs
+      where fs = [ f | (i, f) <- zip [0 ..] (upTo k), maybe True (\sid -> bidiStream sid || not (oursFreed i sid)) (streamOf f) ]
     -- the first frame whose end, or the connection's sum with it, is past
     -- one server's sent limit is within the other's: the one past closes
     -- there with FLOW_CONTROL_ERROR, and the other takes it (and may

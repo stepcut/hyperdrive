@@ -141,6 +141,9 @@ knownTransportParameters k
   , [(ps, "")] <- reads ids :: [([Word64], String)]
   , not (null ps), all (`elem` [0x11, 0x20, 0x2ab2]) ps =
       Just "extensions ngtcp2 implements and validates (version_information, RFC 9368; max_datagram_frame_size, RFC 9221; grease_quic_bit, RFC 9287); we do not, and ignore them (RFC 9000 Section 7.4.2)"
+  -- ours accepts it only when empty, so what ngtcp2 refuses is the length
+  | k == "we accept, ngtcp2 rejects (-216) parameters [12]" =
+      Just "disable_active_migration's zero length in two octets or more: ngtcp2's decode_zero_param takes only one; RFC 9000 Section 16 allows any"
   | otherwise = Nothing
 
 ------------------------------------------------------------------------
