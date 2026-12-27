@@ -12908,3 +12908,241 @@ period, as with a path MTU probe. There are three at most in a validation,
 and whatever else was lost with them counts as before. A PATH_RESPONSE on
 the path in use has a PING with it and is no probing packet; its loss
 counts.
+
+### Plan: part 5e-ii, paths and resets against ngtcp2 (2026-12-26)
+
+Our reading of RFC 9000 Sections 8.2, 9 and 10.3 is held by our own
+tests and by aioquic, whose client answers everything from one place and
+never probes. ngtcp2 is an independent reading, whose server follows a
+client as ours does. Tests only; the library should not change. What
+follows was read in ngtcp2 1.23.0, the version the differential shell
+pins, and revised after two reviews by Fable, which ran several of the
+cases against it (marked "run" below). F1 to F3 are for the user.
+
+**F1. Two servers, one client, and three kinds of check.** 4f put every
+known difference into one model as a departure to be switched on. That
+fitted arithmetic with ten small differences. Here the two designs are
+unlike: ngtcp2 runs one validation at a time and keeps a list of
+addresses validated in the last ten minutes, where ours runs one for each
+path and validates again after every move. A model with switches for all
+of that would be two servers written out again, ngtcp2's from its own
+source, and would show little. Recommended instead:
+
+1. **The same decisions, up to the first known difference.** Both servers
+   get the same datagrams at the same times. After each event the
+   decisions below must agree. If the event is one of the known
+   differences (P1 to P14), both answers must be exactly what its row
+   says, and that schedule is compared no further, though both servers
+   run on to its end for the second check.
+2. **One judge of the wire for both.** Rules from the RFC's text, applied
+   to each server's datagrams alone. That ngtcp2 passes is a check of the
+   judge, which today only our own server has met. Where a server breaks
+   a rule, the rule and the case are written down, and the case must
+   occur.
+3. **Named scenarios,** one or more for each known difference and for the
+   server's half of each of ngtcp2's own tests of paths
+   (`server_path_validation`, `recv_path_challenge`,
+   `retire_stale_bound_dcid`, `recv_stateless_reset`), with both servers'
+   answers written out by hand and the RFC's sentence beside them. These
+   say what happens after the first difference, which the comparison does
+   not.
+
+**Decisions compared after each event:**
+- the path in use, from each side's state; and where stream data goes,
+  when both sent some (ngtcp2's two challenges can use up what a new
+  address allows, ours' one leaves room);
+- whether that path is validated;
+- after a move to an address new to both, that it is challenged at once,
+  and whether the first challenge is in 1200 octets or fewer;
+- a PATH_CHALLENGE answered with its own octets, to where it came from;
+- whether a move kept the client's ID or took another. The numbers of the
+  IDs are not compared: the two retire at different times.
+
+Not compared, since the RFC leaves them open:
+- how many challenges go and when: ngtcp2 two at once and two after a
+  wait, ours one and then two; both give up at three waits;
+- the size of a challenge cut by the limit: ngtcp2's is bare, ours fills
+  what is left;
+- when the address left is challenged: ours at the move, ngtcp2 only once
+  the new one is validated in full, and never if that fails or the client
+  returns first;
+- recovery and the window after a move: ngtcp2 starts anew, ours restores
+  what a validated path had (Section 9.4), which 5d-iii's model holds;
+- ACKs; path MTU probes, off in both.
+
+**Known differences.** Each ends a schedule's comparison. The last column
+says what the RFC asks and who departs from it:
+
+| | the event | ngtcp2 1.23.0 | ours | RFC 9000 |
+|---|---|---|---|---|
+| P1 (run) | the client, having moved from A and been validated at B, returns to A while ngtcp2 still validates A | not followed until that validation ends and another packet comes | followed at once | 9.3 "MUST send subsequent packets to the new peer address": ngtcp2 departs |
+| P2 (run) | a non-probing packet from a new address, below the largest number received but above every non-probing one | not followed | followed | open: 9.3 has "the highest-numbered non-probing packet", 9.3.3 a non-probing packet that "increases the maximum received packet number" |
+| P3 | a move that needs an ID when there is none unused; then one comes in a packet of probing frames | followed at the client's next non-probing packet | followed when the ID comes | 9.3, 9.5: nothing can be sent until there is one; when to move after that is open |
+| P4 | a return to an address ours still holds, whose challenge is then not answered in time | stays: it asked nothing | goes back to the other, or asks on if neither answers | 9.3 "MAY skip validation": both allowed |
+| P5 | neither the new address nor the old answers | goes back to the old and sends freely, having asked it nothing | goes back, and sends challenges alone (question 5) | 9.3.2; ours is a recorded departure from 8.2.4's SHOULD |
+| P6 | an answer to a challenge of a validation that a later move ended | ignored | validates that address | 8.2.3, and 8.2.4's last paragraph: both allowed |
+| P7 | a move with an ID of ours used before, though not by the client's latest packet at an address we hold | keeps the client's ID in use: it takes another only when a packet is the first ever to use an ID of ours, and the address changed | takes an unused one | 9.5: may continue with the current ID after a change of address "with the same Destination Connection ID"; ngtcp2 departs, on our reading of "same" |
+| P8 (run) | Retire Prior To covers the ID in use and none is unused | goes on using the retired one, and does not retire it | sends nothing until one comes | 5.1.2 "MUST stop using": ngtcp2 departs |
+| P9 | a second challenge from one address while the first's answer waits, for an ID or for the three times limit | answers up to four, newest first; one that cannot go holds up the rest | answers the newest of each path | 8.2.2, 19.17 "MUST": **ours** departs, as decided on 2026-12-02 against floods |
+| P10 (run) | a return to an address validated in the last ten minutes that ours no longer holds | followed, no challenge, no limit; with a new ID of ours the one it had is left and never retired | a new path: challenged, three times what came | 9.3 "MAY skip validation": both allowed; 5.1.2 SHOULD retire: ngtcp2 departs |
+| P11 (run) | a move to an address that had sent something without a PATH_CHALLENGE before, where the two counts put the first challenge on different sides of 1200 | counts the moving datagram and any that carried a PATH_CHALLENGE | counts all that came | 8: the most allowed is ours; ngtcp2 is stricter |
+| P12 (run) | during a validation, Retire Prior To covers the ID of the address left and none is unused | gives the validation up and stays, unvalidated and with no timer | goes on; when it fails, goes back with the ID of the path that failed | 9.3.2 revert, 8.2.4 SHOULD use a timer: ngtcp2 departs; the ID is ours' recorded departure from 9.5 |
+| P13 (run) | a move to an address first probed more than three PTO before and again within three PTO of that, by a packet to an ID of ours used before, or with none of the client's unused | the ID bound at the first probe is gone: keeps the one in use, or, if the ID of ours is new, does not follow | the path's own ID | 9.5: open, but for P7's reading |
+| P14 | the old address fails its validation in ours while the new one is not yet validated; the client returns to it | validated as it was | challenged, three times what came | 9.3 "MAY skip validation": both allowed |
+
+- **P8** cannot come of a fresh NEW_CONNECTION_ID, whose own ID is then
+  unused: it takes a second copy of one already given, with a higher
+  Retire Prior To.
+- **P9** needs its first answer to be waiting, so it is met with an ID
+  wanting or after a move from a new address in a small datagram.
+- **A move back to a path ours is still validating,** after its answer
+  came late (P6), is the same difference seen later and is not a row.
+- Five or more addresses at once are two differences of size (four paths
+  in ours; four bound IDs in ngtcp2), so schedules have at most four.
+
+The build may find rows missing; one is added only with its sentence of
+the RFC, a scenario that needs it, and Fable's eye. A difference where
+ours breaks the text, and that is not already recorded, is a fault of
+ours, fixed with a named test as its own commit.
+
+**The judge,** for each server's datagrams, written from the RFC alone and
+never from either server's code:
+- **three times:** at most three times all the octets that ever came from
+  an address (Section 8), unless it is the handshake's, or a challenge
+  sent there has been answered in the last ten minutes (9.3 "seen
+  recently", 9.3.1). A failed validation does not take that away here,
+  so ours' own stricter rule is left to our tests;
+- **challenges:** in 1200 octets unless what is left of that limit
+  forbids (8.2.1), the data never used twice; an answer only to a
+  challenge received, at most once, on the path it came by (8.2.2). The
+  client's challenges never repeat their data, so each answer has one;
+- **where:** anything but probing frames only to the address of the
+  highest-numbered non-probing packet; or to the address used before it,
+  while that packet is not the highest-numbered of all (9.3.3's reading),
+  while no ID could be had for the new one, or once three waits have
+  passed there with no answer (9.3.2);
+- **one ID, one address:** the packet that moved the connection must have
+  come to the same ID of ours as the client's latest at the address left,
+  for its ID to be used at both (9.5);
+- **retired IDs:** none used after Retire Prior To covers it or its
+  RETIRE_CONNECTION_ID was sent; none retired that was not given; no
+  RETIRE_CONNECTION_ID sent again once the client acknowledged one
+  (5.1.2, 13.3, 19.16).
+
+Expected breaches: ngtcp2 of the third in P1, the fourth in P7, the fifth
+in P8; ours of the fourth in P12. They are allowed by kind, wherever in a
+schedule they come: P7's can come at P13's event. An ID left and never
+retired (P10) is counted, not judged, as the text is a SHOULD.
+
+**The client** is the test's. It owns the packet numbers, the addresses,
+our IDs it uses and what it has received, for each server apart, since
+the two send different packets. An event names things by their place
+("the newest challenge out at B"), and is resolved for each server; the
+datagram's address, ID, number, size and time are the same for both, and
+so is whether it is probing. Where one server sent no such challenge, its
+client sends PADDING of the same size. ACKs come from the client's
+present address and make a packet non-probing; an answer from another
+address carries none, or it would move the connection. An address can be
+silent: nothing sent there arrives. ngtcp2 makes its own IDs at its first
+write, so the client reads both servers' NEW_CONNECTION_IDs and names an
+ID by its sequence number.
+
+**One clock, stopped at every timer.** A validation's wait is the larger
+of the PTO and an unknown path's on both sides, 1,024 ms here, and the
+client's ACKs come at once, so the waits agree. The instants agree only if
+both servers write at them: ngtcp2 sends its second challenges at the
+first write after a wait, and gives up two waits after that write (run:
+a write 76 ms late put its failure off by as much). So the clock goes to
+each timer of either side in turn, fires it and writes on both, and a
+wait past two stages is several steps. The timers of delayed ACKs are
+among them, so stops are many. So is the end of an ID ngtcp2 bound to a
+probed address: without a write there, a probe just after it is counted
+to the old ID and its answer waits (run). ngtcp2 also neither challenges,
+answers nor notices a failure while its window is full: data is a few
+datagrams at a time, and the shim reports a full window, which fails the
+test.
+
+**Resets, F2.** At each event, with no effect on the schedule, the pairs
+of a token and an address at which each server would take a datagram for a
+reset: ours the `PeerToken`s told to the endpoint, which looks by the
+client's address; ngtcp2's by asking its own check of each ID it was
+given. The two sets are not compared, since the two retire at different
+times. Each must hold the ID and the address in use, if that ID has a
+token (the handshake's has none), and no ID that was never used at that
+address or is retired (10.3.1). Then, as a schedule's last event, a
+reset itself, made by ngtcp2's writer:
+- given to ngtcp2 as a datagram, and to our pure endpoint and then the
+  core: both drain and send nothing more;
+- the same with one bit of the token wrong, from another address, or of
+  20 octets: neither does;
+- one of ours, made by the shell with a fixed key and fixed random
+  octets, pinned by a test of the shell and read here by ngtcp2, at 21
+  octets (run: ngtcp2 drains) and at 42. aioquic does not look for
+  resets, so it cannot read one.
+
+Recommended to leave out: resets in the closing state, and a flood of
+them, which 5b's tests hold.
+
+**The shim** (`test-ngtcp2/conn.c`), added beside what the other
+differentials use, whose settings stay as they are:
+- `hdqc_new_paths`: a confirmed server as the others, with no path MTU
+  probes, no skipped numbers, no idle timeout, a stream of its own as the
+  sender has, and room for its client's IDs;
+- a read that is given the client's and our address, and a write that
+  reports the path of each datagram, into storage of its own (the present
+  one overwrites the path that reads use);
+- challenge data, IDs and tokens all distinct, drawn from a counter: with
+  the zeros of today any answer matches the first challenge, and P6 could
+  not be seen;
+- reading its state: the path in use, whether validated, what is being
+  validated and how, the fallback, the addresses in its list, the octets
+  counted for each, whether the window is full, and the reset pairs.
+
+**Schedules.** About 40 events: a packet from an address, probing or not,
+to one of our IDs, in 40 to 1200 octets, in order or held back and
+delivered late; an answer to a challenge, from there or elsewhere; a
+challenge; an ID given, or given again, with or without Retire Prior To;
+data to send; an address silent or not; an ACK; a wait, short, or past one
+stage of a validation or all of it.
+- **Half are calm,** so that the comparison goes on to the end: every
+  move is to an address not seen before, or back to the one left once
+  every challenge of either server's has been answered and within three
+  PTO of its last packet, so that ours still holds it; nothing is sent
+  from an address before the move but a PATH_CHALLENGE; every challenge
+  is answered at once from where it was asked; a spare ID is always
+  there, and no Retire Prior To. Four addresses give three moves, and a
+  return a fourth. A return before the new address has answered belongs
+  to the other half, as it leads to P6. Three moves and such a return meet
+  no row (run on ngtcp2's side, read on ours).
+- **The other half** draw from everything. Most will end at the second
+  move, at a row.
+- `checkCoverage` requires: schedules compared to the end, with two moves
+  or more; each of P1 to P14 met; a validation that succeeds, one in few
+  octets asked again in 1200, one that fails; a return during a
+  validation; a probe followed by a move; a rebinding with the same ID and
+  a move with another. A row too rare for it is met by a schedule steered
+  to it.
+- Events shrink, as 4f-ii's do. `NGTCP2_SURVEY=N` runs N/10 schedules and
+  lists what differs, `NGTCP2_PATHS='[...]'` traces one, and
+  `NGTCP2_WITHOUT='P1 P4'` treats rows as unknown.
+
+**Mutants,** in `mutants-ngtcp2`: of "Paths" in `Connection.hs` and of
+`PathValidation.hs`, for each decision compared; of each rule of the
+judge, which must be caught by made-up records as in 5e-i, since a judge
+that lets everything pass fails nothing. Of a row's condition, only one
+made wider, which could hide a fault of ours.
+
+**Where a fault of ours could still hide,** and what holds it: after a
+schedule's first difference, only the judge and the scenarios look; and a
+row that merely says what ours does would excuse it, which is why each
+carries the RFC's words.
+
+**Not reached:** the client's side (ngtcp2's client moves only when its
+application asks); the preferred address; `disable_active_migration`; ECN;
+the window and RTT after a move; the times at which an unused path and its
+ID are given up; more than four addresses.
+
+**F3. One part or two.** Recommended: one commit, built in the order shim
+and judge, scenarios, random schedules, mutants, unless the scenarios
+find a fault of ours, which then goes first by itself. It runs in the
+existing `differential-ngtcp2` check, so CI needs nothing new.
