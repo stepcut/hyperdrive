@@ -51,8 +51,16 @@ validation and migration, is built** (2026-12-25; `PathValidation.hs`,
 and "Paths" in `Connection.hs`) and reviewed by Fable
 (`fable-step5d3-build-review.md`). **Part 5e-i, the runs against aioquic
 of Retry, connection IDs and addresses, is built** (2026-12-26), and
-reviewed by Fable (`fable-step5e1-build-review.md`). Part
-5e-ii, ngtcp2's comparison, is next, and needs a short plan of its own.
+reviewed by Fable (`fable-step5e1-build-review.md`). **Part 5e-ii,
+paths and resets against ngtcp2, is built** (2026-12-27;
+`test-ngtcp2/PathDiff.hs`, `PathJudge.hs`, `PathTests.hs`): two servers
+hear one client that moves, 24 known differences, and a judge that holds
+each to the RFC. It found ten faults of ours, in who gets the client's
+connection IDs, which address a failed move goes back to, and when a
+validation is given up, fixed
+first, in a commit of their own. Reviewed three times by
+Fable (`fable-step5e2-build-review.md`, `fable-step5e2-rereview.md`,
+`fable-step5e2-review3.md`).
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and
@@ -185,7 +193,7 @@ L5 and L7 were left.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 5: the endpoint** (routing, Version Negotiation, Retry,
-   stateless reset, connection IDs, paths), in parts 5a to 5e; 5e-i next.
+   stateless reset, connection IDs, paths), in parts 5a to 5e, is done with 5e-ii.
 2. Then step 6 the UDP driver and interop runner (the driver
    sets the don't-fragment bit, and only then does `csMaxDatagram`'s
    default become 1472), step 7
@@ -294,10 +302,10 @@ Decisions the user made during them, each recorded in its note:
 rest expected, `scripts/h2spec-expected.txt`); tlsfuzzer
 (`scripts/tlsfuzzer`, every failure listed with its reason); llhttp,
 h11 and Go differentials for HTTP/1.1; nghttp2 for HPACK and frames;
-ngtcp2 for the QUIC codecs, key derivation, the connection and its
-streams (flake checks `differential-ngtcp2` and
+ngtcp2 for the QUIC codecs, key derivation, the connection, its
+streams, loss recovery, and paths and resets (flake checks `differential-ngtcp2` and
 `differential-ngtcp2-tls`); aioquic for the QUIC handshake, closing,
-key update and streams (runs 1-18). The differentials sit behind cabal flags and
+key update, streams, Retry, connection IDs and addresses (runs 1-29). The differentials sit behind cabal flags and
 their own nix shells (each script's header says how to run it).
 
 **Performance** (docs/benchmarks.md has every timing and method):
@@ -506,7 +514,8 @@ Open:
   differential lists every kind of difference (the stream survey runs
   N/10 scenarios); `NGTCP2_STREAM_SCENARIO='Scenario {...}'
   scripts/differential-ngtcp2` replays one stream scenario step by
-  step; `scripts/stream-survey-replay N` (or `--from FILE`) surveys N
+  step, and `NGTCP2_PATHS='[...]'` one schedule of a moving client;
+  `scripts/stream-survey-replay N` (or `--from FILE`) surveys N
   stream scenarios and replays each unexplained one.
 - `scripts/check-mutant-anchors [FILE ...]`: every mutant's anchor
   occurs exactly once (no build).

@@ -14,8 +14,12 @@
 #                                                     in their names, both states after each step
 #   NGTCP2_RECOVERY='[Queue 1 0,...]' scripts/differential-ngtcp2
 #                                                     the same of a random schedule, as a survey prints it
-#   NGTCP2_WITHOUT='D4 D6'                            with either of the above, or the survey: these
-#                                                     departures of the model of ngtcp2 turned off
+#   NGTCP2_PATHS='[Hear 1 1 1200 [Say],...]' scripts/differential-ngtcp2
+#                                                     a schedule of paths, what each server does
+#                                                     at each step
+#   NGTCP2_WITHOUT='D4 D6 P1'                         with any of the above three, or the survey:
+#                                                     these departures of the model of ngtcp2, or
+#                                                     known differences of paths, turned off
 #   NGTCP2_SURVEY=100000 scripts/differential-ngtcp2  every kind of disagreement in
 #                                                     that many inputs of each codec,
 #                                                     known or not, with an example
@@ -31,7 +35,7 @@ fi
 args=()
 for a in "$@"; do args+=("--test-option=$a"); done
 suites=(hyperdrive-quic:hyperdrive-quic-ngtcp2)
-if [ -z "${NGTCP2_SURVEY:-}${NGTCP2_RECOVERY:-}" ]; then suites+=(hyperdrive-tls:hyperdrive-tls-ngtcp2); fi
+if [ -z "${NGTCP2_SURVEY:-}${NGTCP2_RECOVERY:-}${NGTCP2_PATHS:-}" ]; then suites+=(hyperdrive-tls:hyperdrive-tls-ngtcp2); fi
 exec nix develop .#ngtcp2 -c cabal test --offline --builddir=dist-ngtcp2 \
   --constraint='hyperdrive-quic +ngtcp2' --constraint='hyperdrive-tls +ngtcp2' \
   --test-show-details=streaming "${suites[@]}" "${args[@]}"

@@ -428,6 +428,882 @@ why: the records go before the timer fires
 - (departing (fire . M.onEventBegun env (toInteger now)) w
 + (departing (M.onEventBegun env (toInteger now) . fire) w
 
+# Paths and resets (step 5, part 5e-ii). The core first: each changes
+# something that the comparison, the judge or a scenario's written-out
+# answers look at.
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: the highest-numbered non-probing packet says where the peer is
+- maybe True (< opNumber op) (cNonProbing c) && not (all probing frames)
++ not (all probing frames)
+
+why: a probing packet moves nobody
+- (cNonProbing c) && not (all probing frames)
++ (cNonProbing c)
+
+why: an answer may come by any path
+- [ (pInfo p, full) | p <- paths c, Just full
++ [ (pInfo p, full) | p <- take 1 (paths c), Just full
+
+why: the address moved to is asked
+- cPath = challenge to {
++ cPath = to {
+
+why: and so is the one left
+- cOthers = challenge from {
++ cOthers = from {
+
+why: in 1200 octets if they may be sent
+- size = if not lost && room >= minDatagram then minDatagram else
++ size = if not lost && room >= minDatagram then 1199 else
+
+why: and so is a challenge answered
+- size = if room >= minDatagram then minDatagram else
++ size = if room >= minDatagram then 1199 else
+
+why: a challenge is answered once
+- (\_ q -> q { pOwes = Nothing, pSent = pSent q + size })
++ (\_ q -> q { pSent = pSent q + size })
+
+why: a peer whose NAT moved it keeps its ID
+- | q <- paths c, pOurSeq q == pOurSeq p, pathLocal
++ | q <- paths c, pOurSeq q < pOurSeq p, pathLocal
+
+why: one that moved gets another
+- | q <- paths c, pOurSeq q == pOurSeq p, pathLocal
++ | q <- paths c, pathLocal
+
+why: a forgotten path's ID is retired
+- unless (Just n `elem` map pNumber (paths left)) $
++ unless (n >= 0) $
+
+why: a failed move goes back
+- | Just home <- find (\q
++ | Just home <- (\_ -> Nothing) =<< find (\q
+
+why: an answer to a challenge in few octets validates the address
+- p { pValidated = True, pValidation = more }
++ p { pValidated = full, pValidation = more }
+
+why: but not its MTU
+- let more = if full then Nothing
++ let more = if full || info == info then Nothing
+
+why: three times what came
+- csAmplification (cSettings c) * pReceived p
++ (1 + csAmplification (cSettings c)) * pReceived p
+
+why: the datagram that made the path counts
+- (\(from, n) -> if from == info then n else 0)
++ (\(from, n) -> if from == info then n - n else 0)
+
+why: nothing but challenges to an address that no longer answers
+- modify (onPath (\h -> h { pValidation = lost }))
++ modify (onPath (\h -> h { pValidation = Nothing, pValidated = True }))
+
+why: the address moved to is the first to take an ID
+- forM_ (sortOn (\p -> Just (pInfo p) /= cMoving c0) (paths c0))
++ forM_ (sortOn (\p -> Just (pInfo p) == cMoving c0) (paths c0))
+
+why: one that waits for an answer takes none
+- asks c p v = PV.due v > 0 && budget
++ asks c p v = PV.due v >= 0 && budget
+
+file: src/Hyperdrive/QUIC/PathValidation.hs
+
+why: the first challenge goes at once
+- Validation { vOut = [], vDue = 1,
++ Validation { vOut = [], vDue = 0,
+
+why: a validation that has waited twice has failed
+- Second -> Nothing
++ Second -> Just (more 1)
+
+why: the second wait is twice the first
+- then maxBound else 2 * d)
++ then maxBound else d)
+
+why: a challenge in few octets is asked again in 1200
+- take maxChallenges (Challenge bytes full : vOut v)
++ take maxChallenges (Challenge bytes (full || True) : vOut v)
+
+why: only the challenge's own octets answer it
+- find (\(Challenge b _) -> b == bytes) (vOut v)
++ find (\(Challenge b _) -> b == bytes || b /= bytes) (vOut v)
+
+# The judge: made-up records must catch each, since one that lets
+# everything pass fails nothing else.
+
+file: test-ngtcp2/PathJudge.hs
+
+why: three times what came
+- | not known, size > remains ]
++ | not known, size > remains + 1 ]
+
+why: all that came
+- remaining x s = 3 * M.findWithDefault 0 x (got s) - M.findWithDefault 0 x (gave s)
++ remaining x s = 3 * M.findWithDefault 0 x (got s)
+
+why: a small challenge past the limit counts toward no other
+- if loneChallenge r && reSize r > remaining port s0 then gave s0 else M.insertWith
++ M.insertWith
+
+why: but one within it does
+- if loneChallenge r && reSize r > remaining port s0 then gave s0 else M.insertWith
++ if loneChallenge r then gave s0 else M.insertWith
+
+why: an address answered for ten minutes ago is limited again
+- known = port == first || maybe False (\t -> now < t + 600 * 1000000000) (M.lookup port (owned s))
++ known = port == first || M.member port (owned s)
+
+why: one address's answer lifts no other's limit
+- known = port == first || maybe False (\t -> now < t + 600 * 1000000000) (M.lookup port (owned s))
++ known = port == first || not (M.null (owned s))
+
+why: 1200 octets where three times allow them
+- M.findWithDefault 0 port (lately s) >= 1200)
++ M.findWithDefault 0 port (lately s) >= 1201)
+
+why: no fewer where the client was validated
+- small = size < 1200 && (settled ||
++ small = size < 1200 && (
+
+why: a challenge's data is used once
+- | M.member x (asked s) ]
++ | M.member x (asked s), size < 0 ]
+
+why: a challenge is answered once
+- Just True -> [(Challenges, "a challenge answered twice")]
++ Just True -> []
+
+why: and an answer has a challenge
+- Nothing -> [(Challenges, "an answer to no challenge from there")]
++ Nothing -> []
+
+why: everything goes where the client is
+- | probing frames || x == port -> []
++ | probing frames || x == port || Just port == before s -> []
+
+why: but probing packets
+- | probing frames || x == port -> []
++ | x == port -> []
+
+why: the address left while the client's was given up, no other
+- || (port `elem` kept s : back x || home s == x && port `elem` (first : map fst (late s)) || port `elem` (first : map fst (late s)) && all (waitedAt wait now s) (filter (/= x) (back x))) &&
++ || (Just port /= here s) &&
+
+why: or, once each of those was asked again in vain, any validated before
+- port `elem` (first : map fst (late s)) && all (waitedAt wait now s) (filter (/= x) (back x))) &&
++ False) &&
+
+why: not before that
+- port `elem` (first : map fst (late s)) && all (waitedAt wait now s) (filter (/= x) (back x))) &&
++ port `elem` (first : map fst (late s))) &&
+
+why: the client's address left three waits ago is given up too
+- || overdue wait now s x || lapsed wait now s x) -> []
++ || overdue wait now s x) -> []
+
+why: after three waits
+- lapsed wait now s x = maybe False (\t -> now >= t + 3 * wait &&
++ lapsed wait now s x = maybe False (\t -> now >= t + 2 * wait &&
+
+why: the last address to answer is one to go back to
+- concat [ take 1 ys ++ lastLeft ys ++
++ concat [ lastLeft ys ++
+
+why: so is the last the client left
+- lastLeft ys = take 1 (
++ lastLeft ys = take 0 (
+
+why: the last time it left, not the first with no answer since
+- (sortOn (\y -> Down (M.lookup y (quit s))) (filter (`M.member` quit s)
++ (sortOn (\y -> Down (M.lookup y (left s))) (filter (`M.member` quit s)
+
+why: so is the last that the client was at
+- ++ firstSure (sortOn (\y -> Down (M.lookup y (quit s))) (filter (\y -> lookup y (late s) /= Just Few) able))
++ ++ []
+
+why: or those before one that may be forgotten
+- let (unsure, sure) = span (\y -> Set.member y (forgot s) || lookup y (late s) == Just Either) ys
++ let (unsure, sure) = span (\y -> lookup y (late s) == Just Either) ys
+
+why: or whose 1200 octets may have gone unnoticed
+- let (unsure, sure) = span (\y -> Set.member y (forgot s) || lookup y (late s) == Just Either) ys
++ let (unsure, sure) = span (\y -> Set.member y (forgot s)) ys
+
+why: and none before that
+- unsure ++ take 1 sure
++ unsure ++ sure
+
+why: in the order the client left them
+- firstSure (sortOn (\y -> Down (M.lookup y (quit s)))
++ firstSure (id
+
+why: one forgotten is passed over
+- | ys <- [able, filter (`Set.notMember` forgot s) able] ]
++ | ys <- [able] ]
+
+why: and none that answered in fewer
+- (filter (\y -> lookup y (late s) /= Just Few) able)
++ able
+
+why: or any, if the client's own was the last validated
+- port `elem` kept s : back x || home s == x && port `elem` (first : map fst (late s)) || port
++ port `elem` kept s : back x || port
+
+why: the handshake's among them
+- home s == x && port `elem` (first : map fst (late s)) ||
++ home s == x && port `elem` map fst (late s) ||
+
+why: but no other time
+- port `elem` kept s : back x || home s == x && port `elem` (first : map fst (late s)) || port
++ port `elem` kept s : back x || port `elem` map fst (late s) || port
+
+why: an answer to a validation begun after one that was given up counts
+- maybe True (\t -> reAt r < t + 3 * wait || sent >= t + 3 * wait) (M.lookup to (waiting s))
++ maybe True (\t -> reAt r < t + 3 * wait) (M.lookup to (waiting s))
+
+why: and one to that one does not
+- maybe True (\t -> reAt r < t + 3 * wait || sent >= t + 3 * wait) (M.lookup to (waiting s))
++ True
+
+why: an answer to an old challenge may go unnoticed
+- y == to, M.lookup c (nth s) > M.lookup x (nth s) ] < 3,
++ y == to, M.lookup c (nth s) > M.lookup x (nth s) ] < 300,
+
+why: but not to one of the last three
+- y == to, M.lookup c (nth s) > M.lookup x (nth s) ] < 3,
++ y == to, M.lookup c (nth s) > M.lookup x (nth s) ] < 1,
+
+why: which some of may have gone at once
+- , nth = M.insert x (M.size (nth s)) (nth s)
++ , nth = M.insert x (fromIntegral (reAt r)) (nth s)
+
+why: an address whose ID is gone is passed over
+- y == port || or [ True | n <- liveAt y s, maybe False (Set.notMember x) (M.lookup n (usedAt s)) ] ]
++ y == port || y /= port ]
+
+why: and one whose ID was the client's address's too
+- maybe False (Set.notMember x) (M.lookup n (usedAt s)) ] ]
++ maybe False (Set.member y) (M.lookup n (usedAt s)) ] ]
+
+why: three waits
+- (\t -> now >= t + 3 * wait) (M.lookup x (waiting s))
++ (\t -> now >= t + 2 * wait) (M.lookup x (waiting s))
+
+why: an ID there is, and unused, can be used
+- (noneFor (reId r) x told || spent
++ (noneFor (reId r) x told || Set.size (given s) > 0 && (Just port == before s) || spent
+
+why: an ID at two addresses
+- not (any (\x -> Set.member (x, port) (joined s)) ports) ->
++ not (any (\x -> Set.member (x, port) (joined s) || x /= port) ports) ->
+
+why: may be, if the client kept its own
+- not (any (\x -> Set.member (x, port) (joined s)) ports) ->
++ True ->
+
+why: an ID under Retire Prior To
+- | n < prior s ]
++ | n + 1 < prior s ]
+
+why: an ID that the server retired
+- | M.member n (retiring s) ])
++ | M.member n (retiring s), n < 0 ])
+
+why: an ID never given
+- Nothing -> [(Retired, "to an ID the client never gave")]
++ Nothing -> []
+
+why: nor retired
+- | not (Set.member n (given s)) ]
++ | not (Set.member n (given s)), n < 0 ]
+
+why: a packet does not retire the ID it is sent to
+- | reId r == Just n ]
++ | reId r == Just n, n > 0 ]
+
+why: a retirement acknowledged is not sent again
+- | Set.member n (confirmed s) ]
++ | Set.member n (confirmed s), n > 0 ]
+
+why: what moves the client is not a probing packet
+- still = probing (reFrames r) || not newest
++ still = not newest
+
+why: nor one overtaken
+- still = probing (reFrames r) || not newest
++ still = probing (reFrames r)
+
+# What a server must do yet
+
+why: what was due at an instant is late after it
+- (missed, yet) = partition (maybe False (reAt r >) . duBy) waits
++ (missed, yet) = partition (maybe False (reAt r >=) . duBy) waits
+
+why: a challenge is answered with its own data
+- to port q && PathResponse x `elem` reFrames q)
++ to port q && or [ True | PathResponse _ <- reFrames q ])
+
+why: an answer is owed with the ID that the address had, if it can be said that it is done with
+- (noneUnused Nothing port s), here s0 == Just port && active s0 || canSay port,
++ (noneUnused Nothing port s),
+
+why: and where the client was, with it alone
+- (noneUnused Nothing port s), here s0 == Just port && active s0 || canSay port,
++ (noneUnused Nothing port s), canSay port,
+
+why: and elsewhere
+- (noneUnused Nothing port s), here s0 == Just port && active s0 || canSay port,
++ (noneUnused Nothing port s), here s0 == Just port && active s0,
+
+why: unless there is no ID for its address
+- ownFor Nothing port s || not (noneUnused Nothing port s), here
++ here
+
+why: one of its own will do
+- ownFor Nothing port s || not (noneUnused Nothing port s), here
++ not (noneUnused Nothing port s), here
+
+why: and so will one unused
+- ownFor Nothing port s || not (noneUnused Nothing port s), here
++ ownFor Nothing port s, here
+
+why: or that was given up
+- canSay port, not (waitedAt wait now s0 port) ]
++ canSay port ]
+
+why: and one of an address that non-probing packets may go to
+- y <- fromMaybe (home s) (before s) : maybe [] pure (here s), y /= x
++ y <- home s : fromMaybe (home s) (before s) : maybe [] pure (here s), y /= x
+
+why: the ID it is said with is of an address not forgotten
+- maybe True (any (`elem` kept x)) (M.lookup n (usedAt s))
++ M.lookup n (usedAt s) /= Just (Set.singleton x)
+
+why: an answer may be to a challenge of a validation given up, another begun since
+- || Just to == here s0 && Just sent < M.lookup to (begun s0) then
++ then
+
+why: which has octets for it, or no limit
+- , unlimited y now s || not (waitedAt wait now s y) && M.findWithDefault 0 y (lately s) >= 300 ]
++ ]
+
+why: nor is one given up
+- , unlimited y now s || not (waitedAt wait now s y) &&
++ , unlimited y now s ||
+
+why: one done with is not gone back to, but the one left before it
+- lastLeft (filter (\y -> Set.notMember y (done s) && not (waitedAt wait now s y)) ys)
++ []
+
+why: but only then
+- lastLeft (filter (\y -> Set.notMember y (done s) && not (waitedAt wait now s y)) ys)
++ ys
+
+why: an ID goes with an address asked in vain since the client left it
+- (\x -> waitedAt wait now s x || lapsed wait now s x || M.
++ (\x -> waitedAt wait now s x || M.
+
+why: a new address is challenged, unless it is being already
+- unknown port, M.notMember port (waiting s),
++ unknown port,
+
+why: or too little came from it
+- remaining port s >= 120
++ remaining port s >= 0
+
+why: or the one ID there is was used to answer a probe
+- , canSay port ]
++ ]
+
+why: at that address
+- (\q -> to x q && or [ True | PathChallenge _ <- reFrames q ])
++ (\q -> wentOut q && or [ True | PathChallenge _ <- reFrames q ])
+
+why: within a wait
+- (Just (now + wait)) (\_ _ -> False)
++ (Just (now + 2 * wait)) (\_ _ -> False)
+
+why: unless the client has gone on
+- (\s' -> here s' /= here s || since s' /= since s || noneFor Nothing x s')
++ (\s' -> noneFor Nothing x s')
+
+why: or there is no ID to do it with
+- (\s' -> here s' /= here s || since s' /= since s || noneFor Nothing x s')
++ (\s' -> here s' /= here s || since s' /= since s)
+
+why: an address left that nothing went to is not challenged
+- not (proven s0), wasActive s, Just x
++ not (proven s0), Just x
+
+why: an ID is to be retired with the next packet that is no probe
+- reAt q > now && not (probing (reFrames q)) && (unlimited
++ reAt q > now && (unlimited
+
+why: which has octets for it
+- (unlimited (rePort q) (reAt q) was || M.findWithDefault 0 (rePort q) (lately was) >= reSize q + 300)) (const False)
++ True) (const False)
+
+why: the address left wants an ID too
+- maybe id (:) (before s) (filter robbed (home s : firm s : M.keys (waiting s)))
++ filter robbed (home s : firm s : M.keys (waiting s))
+
+why: but only one that the client's address leaves
+- if length unused > length first' then
++ if True then
+
+why: and the one to go back to, once the client has its ID retired
+- maybe id (:) (before s) (filter robbed (home s : firm s : M.keys (waiting s)))
++ maybe id (:) (before s) []
+
+why: but not one that has no ID for another reason
+- filter robbed (home s : firm s : M.keys (waiting s))
++ (home s : firm s : M.keys (waiting s))
+
+why: and any that was asked
+- filter robbed (home s : firm s : M.keys (waiting s))
++ filter robbed [home s, firm s]
+
+why: an address given up is no more validated
+- | Set.member to (forgot s) || M.lookup to (ended s) > M.lookup to (answered s) = Nothing
++ | Set.member to (forgot s) = Nothing
+
+why: nor is one that may have been forgotten
+- | Set.member to (forgot s) || M.lookup to (ended s) > M.lookup to (answered s) = Nothing
++ | M.lookup to (ended s) > M.lookup to (answered s) = Nothing
+
+why: nor may one count that comes after a validation begun as the client came
+- || Just to == here s0 && sinceCame wait (reAt r) s0 to && sent < arrived s0 + 3 * wait
++ || False
+
+why: that is, with no answer since
+- == here s0 && sinceCame wait
++ == here s0 && overdue wait
+
+why: but one to a challenge sent after that counts
+- && sinceCame wait (reAt r) s0 to && sent < arrived s0 + 3 * wait
++ && sinceCame wait (reAt r) s0 to
+
+why: and one that comes in time
+- Just to == here s0 && sinceCame wait (reAt r) s0 to && sent
++ Just to == here s0 && sent
+
+why: an address given up may be forgotten with its octets
+- || lapsed wait (reAt r) s0 port)) ||
++ )) ||
+
+why: an answer may come after the validation it was for
+- if lapsed wait (reAt r) s to && fmap
++ if False && fmap
+
+why: but not one asked since
+- && fmap (+ 3 * wait) (M.lookup to (left s)) > Just sent
++ && True
+
+why: an answer in few octets, beside one in 1200, takes nothing back
+- | was == Just Full && M.lookup to (answered s) == Just (reAt r) = Full
++ | False = Full
+
+why: nor does a later one, for certain
+- if maybe True (== Few) was then Few else Either
++ Few
+
+why: one in 1200 after a small one's may go unnoticed
+- if Set.notMember x (stale s) || was == Just Full then Full else Either
++ Full
+
+why: but not if one did not
+- if Set.notMember x (stale s) || was == Just Full then Full else Either
++ if Set.notMember x (stale s) then Full else Either
+
+why: the wait goes on from then
+- Either -> Just began; Few
++ Either -> Nothing; Few
+
+why: and from the answer, if that was to few octets
+- Few -> Just (reAt r) }
++ Few -> Just began }
+
+why: one only probed from may have left its ID with an address it is joined to
+- null [ y | (y, z) <- Set.toList (joined s), z == x, M.member y (quit s), here s /= Just y ])
++ True)
+
+why: unless the client left it before
+- && (M.member x (quit s) || or
++ && (or
+
+why: or it was asked
+- || or [ True | (y, _, _) <- M.elems (asked s), y == x ] || null
++ || null
+
+why: joined to it, no other
+- z == x, M.member y (quit s), here s /= Just y ])
++ M.member y (quit s), here s /= Just y ])
+
+why: one the client left
+- z == x, M.member y (quit s), here s /= Just y ])
++ z == x, here s /= Just y ])
+
+why: and is not at now
+- M.member y (quit s), here s /= Just y ])
++ M.member y (quit s) ])
+
+why: an address that answered with the client elsewhere may be done with
+- && Set.notMember x (done s)
++ && True
+
+why: but not the client's
+- done = if Just to == here s then done s else Set.insert to (done s)
++ done = Set.insert to (done s)
+
+why: nor one sent to since
+- , done = if all answering (reFrames r) then done s0 else Set.delete port (done s0)
++ , done = done s0
+
+why: but for an answer that goes there
+- if all answering (reFrames r) then done s0 else Set.delete port (done s0)
++ Set.delete port (done s0)
+
+why: the ID of one given up before its last packet goes with the server
+- || M.lookup x (ended s) > M.lookup x (answered s)) (maybe [] Set.toList
++ ) (maybe [] Set.toList
+
+why: one sent as it began, before it, is not its own
+- sent > began || sent == began && Set.notMember x (stale s)
++ sent >= began
+
+why: an address validated and then given up has its limit again
+- && M.lookup x (ended was) <= M.lookup x (answered was) && not (waitedAt wait t was x)
++ && True
+
+why: one given up is not gone back to, but the one left before it
+- lastLeft (filter (not . waitedAt wait now s) ys)
++ []
+
+why: but only then
+- lastLeft (filter (not . waitedAt wait now s) ys)
++ ys
+
+why: the client's address given up excuses what goes elsewhere
+- inVain = maybe False asked' (here s)
++ inVain = False
+
+why: and one given up is one whose wait is over
+- asked' x = waitedAt wait now s x || here s == Just x && overdue wait now s x
++ asked' x = waitedAt wait now s x
+
+why: a second address may be asked small, the client's given up
+- || goneBack && maybe False (\x -> x /= port && M.member x (ended s) && M.notMember x (waiting s)) (here s)
++ || False
+
+why: the handshake's too
+- goneBack = port `elem` first : maybe
++ goneBack = port `elem` maybe
+
+why: the one left is asked again from when the client left it
+- || lapsed wait now s port || unasked wait now s port
++ || unasked wait now s port
+
+why: and one with no ID to ask it with, from then
+- || lapsed wait now s port || unasked wait now s port
++ || lapsed wait now s port
+
+why: an ID goes with the server to where it goes back alone
+- OneAddress -> goneBack
++ OneAddress -> True
+
+why: but not before it is
+- x /= port && M.member x (ended s) && M.notMember x (waiting s)) (here s)
++ x /= port) (here s)
+
+why: an address only probed from may have lost its ID
+- || spent x && noneUnused (reId r) x told) ||
++ ) ||
+
+why: but only if none is unused
+- || spent x && noneUnused (reId r) x told) ||
++ || spent x) ||
+
+why: and with no octets to say it
+- && not known && M.findWithDefault 0 port (lately s) < 300
++ && not known
+
+why: and one asked is not that
+- spent x = null [ () | (q, _, _) <- M.elems (asked s), q == x ] && not known
++ spent x = not known
+
+why: an ID that the packet retires is none to be had
+- told = s { retiring = foldr
++ told = s { retiring = if M.size (retiring s) >= 0 then retiring s else foldr
+
+why: one asked in vain since the client came there is given up
+- || overdue wait now s x || lapsed
++ || lapsed
+
+why: after three waits
+- y == x, now >= t + 3 * wait
++ y == x, now >= t + 2 * wait
+
+why: without an answer
+- sinceCame wait now s x = M.lookup x (answered s) < Just (arrived s)
++ sinceCame wait now s x = True
+
+why: and asked since it came
+- y == x, t >= arrived s, now >= t + 3 * wait ]
++ y == x, now >= t + 3 * wait ]
+
+why: or left half validated
+- half = maybe False (/= Full) (lookup x (late s))
++ half = False
+
+why: half is not in 1200 octets, for certain
+- half = maybe False (/= Full) (lookup x (late s))
++ half = True
+
+why: by a challenge no older than the answer
+- , now >= t + 3 * wait, Just t >= was ]
++ , now >= t + 3 * wait ]
+
+why: one left with its ID and octets, and not asked, waits for nothing
+- && (or [ True | (y, _, sent) <- M.elems (asked s), y == x, sent >= t ] ||
++ && (True ||
+
+why: and one asked since
+- && (or [ True | (y, _, sent) <- M.elems (asked s), y == x, sent >= t ] || null (liveAt x s)
++ && (null (liveAt x s)
+
+why: and one with no ID to be asked with
+- || null (liveAt x s) || M.findWithDefault 0 x (lately s) < 300
++ || M.findWithDefault 0 x (lately s) < 300
+
+why: and one with few octets
+- || null (liveAt x s) || M.findWithDefault 0 x (lately s) < 300 && x /= shook s && M.notMember x (answered s)
++ || null (liveAt x s)
+
+why: which are no reason at the handshake's address
+- (lately s) < 300 && x /= shook s && M.notMember x (answered s)
++ (lately s) < 300 && M.notMember x (answered s)
+
+why: nor at one that answered
+- (lately s) < 300 && x /= shook s && M.notMember x (answered s)
++ (lately s) < 300 && x /= shook s
+
+why: a validation may have begun as an address last called on
+- Just t | Just port /= here s0, reAt r < t + 3 * wait, M.lookup port (answered s0) < Just t -> t
++ Just t | False -> t
+
+why: and not since it answered
+- reAt r < t + 3 * wait, M.lookup port (answered s0) < Just t -> t
++ reAt r < t + 3 * wait -> t
+
+why: the first call in three waits is the one
+- if new < was + 3 * wait then was else new
++ if new < was then was else new
+
+why: an address done with, and gone to again, may be forgotten
+- , forgot = if port `elem` map fst (late s0) && M.notMember port (waiting s0) then Set.insert port (forgot s0) else forgot s0
++ , forgot = forgot s0
+
+why: until it answers
+- , forgot = Set.delete to (forgot s)
++ , forgot = forgot s
+
+why: a validation over as the client returns was given up
+- , ended = over
++ , ended = ended s0
+
+why: the client leaves an address with a packet
+- , quit = maybe id (`M.insert` pn) (here s0) (quit s0)
++ , quit = quit s0
+
+why: the same answer again says nothing
+- PathResponse x -> (validating x s)
++ PathResponse x -> (validating x s { taken = Set.empty })
+
+why: a challenge after the wait an address was left in is another validation's
+- || (waitedAt wait (reAt r) s0 port || overWith) && or [ True | PathChallenge _ <- reFrames r ] then M.delete
++ then M.delete
+
+why: and the first after one was given up
+- (waitedAt wait (reAt r) s0 port || overWith)
++ waitedAt wait (reAt r) s0 port
+
+why: where the client was at the last answer
+- port `elem` kept s : back x || home
++ port `elem` back x || home
+
+why: if that was validated, and else the one that answered
+- s { kept = if maybe False (`M.member` answered s) (here s) then home s else to }
++ s { kept = fromMaybe to (here s) }
+
+why: and only then
+- s { kept = if maybe False (`M.member` answered s) (here s) then home s else to }
++ s { kept = to }
+
+why: one that answered since it was left need not be asked
+- , M.lookup x (owned s) < Just gone ]
++ ]
+
+why: the address gone back to wants an ID
+- if waited wait (reAt r) s then nub [home s, firm s] else []
++ []
+
+why: but only when the client's own has failed
+- if waited wait (reAt r) s then nub [home s, firm s] else []
++ nub [home s, firm s]
+
+why: the address before is one to go back to
+- back x = maybe id (:) (before s) (home s
++ back x = (home s
+
+why: and the last in 1200 octets
+- (home s : firm s : others x)
++ (home s : others x)
+
+why: and any the client left, with no ID for its own
+- || M.member port (left s)) && (noneFor
++ ) && (noneFor
+
+why: an ID at the client's address that nothing used since may be done with
+- here s0 == Just port && active s0 || canSay
++ here s0 == Just port || canSay
+
+why: an answer too late for a validation ends no limit
+- (ended was) <= M.lookup x (answered was)
++ (ended was) <= M.lookup x (owned was)
+
+why: the last in 1200 octets is one to go back to
+- ++ take 1 [ y | (y, Full) <- rest ]
++ ++ []
+
+# The known differences, each made wider: a calm schedule or another's
+# scenario must then end where it should not.
+
+file: test-ngtcp2/PathDiff.hs
+
+why: P1 is a return while the address left is asked
+- | moves, pn > highest, p /= hIn bT, maybe False heAsking (at bT p) && hIn aT /= p || hBack bT == Just p && hIn aT /= p && maybe False heAsking (at aT p) ]
++ | moves, pn > highest, p /= hIn bT ]
+
+why: P2 is a move by a packet overtaken
+- | moves, pn < highest ]
++ | moves ]
+
+why: P4 is a return that ngtcp2 asked nothing at
+- | ends, not asksT ]
++ | ends ]
+
+why: P5 has nowhere good to go back to
+- | ends, asksT, not homeGood ]
++ | ends, asksT ]
+
+why: P7 is a move to an ID used before
+- | moves, isNothing (at bT p), usedBefore, isNothing (heId =<< at bO p)
++ | moves, isNothing (at bT p), isNothing (heId =<< at bO p)
+
+why: P10 is a return to an address ours has forgotten
+- | moves, not (maybe False heValidated (at bO p) && maybe False heValidated (at aO p)), p `elem` hList bT,
++ | moves, p `elem` hList bT,
+
+why: P11 is a move whose octets the two count on two sides of 1200
+- not (maybe False heAsking (at bO p)), 3 * countedT < 1200, 3 * countedO - maybe 0 heGave (at bO p) >= 1200 ]
++ not (maybe False heAsking (at bO p)) ]
+
+why: P16 is an answer that waits for an ID
+- | not (null asksHere), not moves, isJust (heId =<< at aO p), answeredAt p sO, spare <= 0, isNothing (at bT p) ]
++ | not (null asksHere), not moves ]
+
+why: P18 is a return with an ID of ours not used before
+- | moves, p /= hIn bT, isNothing (at bT p) || doneWith, not usedBefore, spare > 0, isJust (idIn bO), (heId =<< at bO p) == idIn bO ]
++ | moves, p /= hIn bT ]
+
+why: P19 is a validation in few octets that then fails in ngtcp2
+- | not ends, asksT, validIn bT, validIn bO, hIn aT /= hIn bT ] ]
++ | not ends, asksT ] ]
+
+why: P22 goes by an octet-bound second challenge of the first two as well
+- t `elem` there, t > minimum there ] ]
++ t == maximum there ] ]
+
+why: P23 had no octets for its second challenges when they were due
+- heAsking x, not (heValidated x), or [ 3 * heGot y - heGave y < 35 | Just y <- [atDue] ]
++ heAsking x, not (heValidated x), or [ 3 * heGot y - heGave y < 35 | Just y <- [at bT (hIn bT)] ]
+
+why: P15 is what is left being kept
+- [ left >= 36 && left < 36 + 3 * 64
++ [ left < 36
+
+why: P9 is late for ours too, if it keeps what is left
+- || answeredAt p sO || keptBack))
++ || answeredAt p sO))
+
+why: an answer goes to challenges of one size in both
+- sd <- [wTheirs w, wOurs w] ], inT == inO ->
++ sd <- [wTheirs w, wOurs w] ], inT || not inO || inO ->
+
+why: beside P24, ours may follow the client where it waited to
+- say "ours moved" (hIn aO == hIn bO || hWaits bO == Just (hIn aO)))
++ say "ours moved" (hIn aO == hIn bO))
+
+why: P24 is an address asked again
+- | not moves || hIn aT /= p, hIn aT /= hIn bT, Just x <- [at bT (hIn aT)], heValidated x, heAsking x
++ | not moves || hIn aT /= p, Just x <- [at bT (hIn aT)], heValidated x
+
+why: which may come with a move neither has an ID for
+- | not moves || hIn aT /= p, hIn aT /= hIn bT
++ | not moves, hIn aT /= hIn bT
+
+why: P21 is one of two challenges answered
+- | null (answersIn dT) /= null (answersIn dO), hIn aT == hIn aO, validIn aT /= validIn aO, validIn aT == null (answersIn dO) ]
++ | not (null (answersIn dT)) ]
+
+why: P6 is, at a failed move, an answer ngtcp2 no longer looked for
+- hBack bT /= Just q, isNothing (at bT q) ]
++ isNothing (at bT q) || hBack bT == Just q ]
+
+why: P5 may go to one that answered in few octets
+- (if hIn aO == hIn bO || hBack bO == Just (hIn aO) then
++ (if True then
+
+why: P8 is known by an ID retired before too
+- gone n = retiredBy arrival n || n < wPrior w
++ gone n = retiredBy arrival n
+
+why: and by its being replaced on a move
+- , or [ i < wPrior w && idIn aT /= Just i | Just i <- [idIn bT, heId =<< at bT p] ] ]
++ , False ]
+
+why: the ID it went on with
+- Just i <- [idIn bT, heId =<< at bT p] ] ]
++ Just i <- [heId =<< at bT p] ] ]
+
+why: and only one retired
+- , or [ i < wPrior w && idIn aT /= Just i |
++ , or [ idIn aT /= Just i |
+
+why: P11 is one that waited, at a timer
+- 3 * heGot y - heGave y < 45 -> [P11]
++ 3 * heGot y - heGave y < 0 -> [P11]
+
+why: P16 is one ngtcp2 no longer holds the address of
+- (Nothing, _) -> [P16]
++ (Nothing, _) -> []
+
+why: or cannot get to
+- _ | blocked q x -> [P16]
++ _ | False -> [P16]
+
+why: which is one from elsewhere
+- rePort r /= q && maybe True cannot (at bT (rePort r))
++ rePort r == q
+
+why: with no ID, or no octets
+- cannot y = isNothing (heId y) || not (heValidated y) && 3 * heGot y - heGave y < 45
++ cannot y = isNothing (heId y)
+
 file: test-ngtcp2/StreamDiff.hs
 
 why: a charge past the window, at a frame ours closes at too

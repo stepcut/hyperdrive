@@ -29,6 +29,10 @@
  * numbers, a unidirectional stream of its own, and flow control windows
  * no schedule fills. What it does is read from the library's own state,
  * in the functions at the end.
+ *
+ * For paths and resets (part 5e-ii), hdqc_new_paths is a sender whose
+ * connection IDs, reset tokens and challenges are all distinct; a read is
+ * given the addresses, a write says where each datagram goes.
  */
 #include <stdarg.h>
 #include <stdint.h>
@@ -40,9 +44,11 @@
 
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2-internal/ngtcp2_conn.h>
+#include <ngtcp2-internal/ngtcp2_dcidtr.h>
 #include <ngtcp2-internal/ngtcp2_frame_chain.h>
 #include <ngtcp2-internal/ngtcp2_ksl.h>
 #include <ngtcp2-internal/ngtcp2_pq.h>
+#include <ngtcp2-internal/ngtcp2_pv.h>
 #include <ngtcp2-internal/ngtcp2_rtb.h>
 
 #define TAG 16
@@ -89,6 +95,9 @@ typedef struct {
   ngtcp2_crypto_aead_ctx aead0;
   uint8_t secret0[32];
   int64_t sid;          /* a sender's stream (part 4f) */
+  int paths;            /* IDs, tokens and challenges all distinct (part 5e-ii) */
+  uint32_t drawn;       /* how many of them so far */
+  size_t queued;        /* octets of data not yet taken by the library */
 } hdqc;
 
 static hdqc_strm *strm_of(hdqc *h, int64_t id) {
@@ -231,8 +240,22 @@ static void rand_cb(uint8_t *dest, size_t len, const ngtcp2_rand_ctx *ctx) {
   memset(dest, 0x5a, len);
 }
 
+/* Octets never given before: a kind's own octet, zeros, and a count. */
+static void distinct(hdqc *h, uint8_t kind, uint8_t *dest, size_t len) {
+  uint32_t n = htonl(++h->drawn);
+  memset(dest, 0, len);
+  dest[0] = kind;
+  memcpy(dest + len - sizeof(n), &n, sizeof(n));
+}
+
 static int new_cid_cb(ngtcp2_conn *conn, ngtcp2_cid *cid, uint8_t *token, size_t cidlen, void *user_data) {
-  (void)user_data;
+  hdqc *h = user_data;
+  if (h->paths) {
+    distinct(h, 0x71, cid->data, cidlen);
+    cid->datalen = cidlen;
+    distinct(h, 0x72, token, NGTCP2_STATELESS_RESET_TOKENLEN);
+    return 0;
+  }
   memset(cid->data, (int)(conn->scid.last_seq + 2), cidlen);
   cid->datalen = cidlen;
   memset(token, 0, NGTCP2_STATELESS_RESET_TOKENLEN);
@@ -243,8 +266,10 @@ static void delete_aead_cb(ngtcp2_conn *c, ngtcp2_crypto_aead_ctx *x, void *u) {
 static void delete_cipher_cb(ngtcp2_conn *c, ngtcp2_crypto_cipher_ctx *x, void *u) { (void)c; (void)x; (void)u; }
 
 static int challenge_cb(ngtcp2_conn *conn, uint8_t *data, void *user_data) {
-  (void)conn; (void)user_data;
-  memset(data, 0, NGTCP2_PATH_CHALLENGE_DATALEN);
+  (void)conn;
+  hdqc *h = user_data;
+  if (h->paths) distinct(h, 0x73, data, NGTCP2_PATH_CHALLENGE_DATALEN);
+  else memset(data, 0, NGTCP2_PATH_CHALLENGE_DATALEN);
   return 0;
 }
 
@@ -661,4 +686,135 @@ int hdqc_recovery(hdqc *h, uint64_t *out, int max) {
     out[n++] = (uint64_t)e->hd.pkt_num;
   }
   return n;
+}
+
+/* Paths and resets (part 5e-ii). */
+
+/* A sender whose IDs, tokens and challenges are all distinct. */
+hdqc *hdqc_new_paths(uint64_t ts) {
+  hdqc *h = hdqc_new_sender(ts);
+  if (h) h->paths = 1;
+  return h;
+}
+
+static uint16_t port_of(const ngtcp2_addr *a) {
+  return a->addrlen ? ntohs(((const struct sockaddr_in *)a->addr)->sin_port) : 0;
+}
+
+static void path_from(ngtcp2_path_storage *ps, uint16_t remote_port) {
+  struct sockaddr_in local, remote;
+  addr(&local, 4433);
+  addr(&remote, remote_port);
+  ngtcp2_path_storage_init(ps, (struct sockaddr *)&local, sizeof(local), (struct sockaddr *)&remote, sizeof(remote),
+                           NULL);
+}
+
+/* A datagram from a port at ts: ngtcp2's result. */
+int hdqc_read_from(hdqc *h, uint16_t port, const uint8_t *pkt, size_t len, uint64_t ts) {
+  ngtcp2_path_storage ps;
+  path_from(&ps, port);
+  return ngtcp2_conn_read_pkt(h->conn, &ps.path, NULL, pkt, len, ts);
+}
+
+/* A write at ts, until ngtcp2 sends nothing more, with more new data
+ * offered first, and before it what earlier writes could not take. Each
+ * datagram is written to out: its port and size (two octets each), its
+ * packet number (four), and itself. The octets written, or a negative
+ * library error; HDQC_FULL if out cannot hold them. */
+int hdqc_write_paths(hdqc *h, uint64_t ts, size_t more, uint8_t *out, size_t max) {
+  size_t n = 0;
+  h->queued += more;
+  for (;;) {
+    uint8_t buf[1500];
+    ngtcp2_path_storage ps;
+    ngtcp2_path_storage_zero(&ps);
+    ngtcp2_ssize accepted = -1;
+    if (h->queued > OFFERED) return HDQC_FULL;
+    ngtcp2_vec v = {offered, h->queued};
+    ngtcp2_ssize w = ngtcp2_conn_writev_stream(h->conn, &ps.path, NULL, buf, sizeof(buf), &accepted, 0,
+                                               v.len ? h->sid : -1, v.len ? &v : NULL, v.len ? 1 : 0, ts);
+    if (w < 0) return (int)w;
+    if (w == 0) return (int)n;
+    if (accepted > 0) h->queued -= (size_t)accepted;
+    if (n + 8 + (size_t)w > max) return HDQC_FULL;
+    uint16_t port = port_of(&ps.path.remote);
+    uint32_t pn = (uint32_t)h->conn->pktns.tx.last_pkt_num;
+    uint8_t head[8] = {(uint8_t)(port >> 8), (uint8_t)port,      (uint8_t)(w >> 8),  (uint8_t)w,
+                       (uint8_t)(pn >> 24),  (uint8_t)(pn >> 16), (uint8_t)(pn >> 8), (uint8_t)pn};
+    memcpy(out + n, head, sizeof(head));
+    memcpy(out + n + sizeof(head), buf, (size_t)w);
+    n += sizeof(head) + (size_t)w;
+  }
+}
+
+/* When ngtcp2 next has something to do (UINT64_MAX for never). */
+uint64_t hdqc_expiry(hdqc *h) { return ngtcp2_conn_get_expiry(h->conn); }
+
+static int put_dcid(uint64_t *out, const ngtcp2_dcid *d) {
+  out[0] = port_of(&d->ps.path.remote);
+  out[1] = d->seq;
+  out[2] = (d->flags & NGTCP2_DCID_FLAG_PATH_VALIDATED) != 0;
+  out[3] = d->bytes_recv;
+  out[4] = d->bytes_sent;
+  return 5;
+}
+
+/* What ngtcp2 holds of its paths at ts, HDQC_PATHS numbers: whether it is
+ * draining, what its window has left, how many IDs are unused, how many
+ * challenges wait for their answer; the path in use, the one being
+ * validated and the one to go back to, five numbers each (zeros for
+ * none), with whether the validation is one whose result it ignores; the
+ * four newest addresses of its list, those still good; and the four IDs
+ * bound to an address by a probe, five each. */
+#define HDQC_PATHS (4 + 15 + 1 + 4 + 20)
+int hdqc_paths(hdqc *h, uint64_t ts, uint64_t *out) {
+  ngtcp2_conn *c = h->conn;
+  uint64_t *p = out;
+  memset(out, 0, HDQC_PATHS * sizeof(*out));
+  *p++ = c->state == NGTCP2_CS_DRAINING;
+  *p++ = c->cstat.cwnd > c->cstat.bytes_in_flight ? c->cstat.cwnd - c->cstat.bytes_in_flight : 0;
+  *p++ = ngtcp2_dcidtr_unused_len(&c->dcid.dtr);
+  *p++ = ngtcp2_ringbuf_len(&c->rx.path_challenge.rb);
+  p += put_dcid(p, &c->dcid.current);
+  if (c->pv) {
+    put_dcid(p, &c->pv->dcid);
+    if (c->pv->flags & NGTCP2_PV_FLAG_FALLBACK_PRESENT) put_dcid(p + 5, &c->pv->fallback_dcid);
+    p[10] = (c->pv->flags & NGTCP2_PV_FLAG_DONT_CARE) != 0;
+  }
+  p += 11;
+  for (size_t i = 0; i < 4 && i < ngtcp2_ringbuf_len(&c->path_history.rb); i++) {
+    const ngtcp2_path_history_entry *e = ngtcp2_ringbuf_get(&c->path_history.rb, i);
+    if (ngtcp2_conn_find_path_history(c, &e->ps.path, ts)) p[i] = port_of(&e->ps.path.remote);
+  }
+  p += 4;
+  for (size_t i = 0; i < ngtcp2_dcidtr_bound_len(&c->dcid.dtr) && i < 4; i++)
+    p += put_dcid(p, ngtcp2_ringbuf_get(&c->dcid.dtr.bound.rb, i));
+  return HDQC_PATHS;
+}
+
+/* Whether ngtcp2 would take a datagram from a port for a reset, ending
+ * with a token: the checks of its conn_on_stateless_reset, which is not
+ * exported, in its order. */
+int hdqc_takes_token(hdqc *h, uint16_t port, const uint8_t *octets) {
+  ngtcp2_conn *c = h->conn;
+  ngtcp2_path_storage ps;
+  ngtcp2_stateless_reset_token token;
+  path_from(&ps, port);
+  memcpy(token.data, octets, sizeof(token.data));
+  if (ngtcp2_dcid_verify_stateless_reset_token(&c->dcid.current, &ps.path, &token) == 0) return 1;
+  if (c->pv) {
+    if (ngtcp2_dcid_verify_stateless_reset_token(&c->pv->dcid, &ps.path, &token) == 0) return 1;
+    if ((c->pv->flags & NGTCP2_PV_FLAG_FALLBACK_PRESENT) &&
+        ngtcp2_dcid_verify_stateless_reset_token(&c->pv->fallback_dcid, &ps.path, &token) == 0)
+      return 1;
+  }
+  return ngtcp2_dcidtr_verify_stateless_reset(&c->dcid.dtr, &ps.path, &token) == 0;
+}
+
+/* A stateless reset by ngtcp2's writer, with so many random octets; its
+ * size, or a negative library error. */
+int hdqc_reset(const uint8_t *octets, const uint8_t *random, size_t len, uint8_t *out, size_t max) {
+  ngtcp2_stateless_reset_token token;
+  memcpy(token.data, octets, sizeof(token.data));
+  return (int)ngtcp2_pkt_write_stateless_reset2(out, max, &token, random, len);
 }

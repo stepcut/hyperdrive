@@ -12,14 +12,18 @@
 --       state of both after each step
 --   NGTCP2_RECOVERY='[Queue 1 0,...]' scripts/differential-ngtcp2
 --       the same of a random schedule (a survey's example)
---   NGTCP2_WITHOUT='D4 D6'    these departures turned off in the two
---       above and in the survey
+--   NGTCP2_PATHS='[Hear 1 1 1200 [Say],...]' scripts/differential-ngtcp2
+--       a schedule of paths (a survey's example, or one of 'PathTests'),
+--       what each server does at each step
+--   NGTCP2_WITHOUT='D4 D6 P1'    these departures (D) and known
+--       differences of paths (P) turned off in the three above and in
+--       the survey
 --   NGTCP2_SURVEY=100000 scripts/differential-ngtcp2    every kind of
 --       disagreement in that many inputs of each codec, with how often
 --       and an example, known or not; and in a tenth as many key update
 --       scenarios at the connection ('ConnDiff'), stream scenarios
---       ('StreamDiff') and loss recovery schedules ('RecoveryDiff'),
---       with what the last two exercised
+--       ('StreamDiff'), loss recovery schedules ('RecoveryDiff') and
+--       three kinds of schedules of paths ('PathDiff')
 module Main (main) where
 
 import Control.Exception (evaluate)
@@ -33,12 +37,14 @@ import ConnDiff
 import qualified Data.Set as Set
 import StreamDiff hiding (Event(..), scenario)
 import qualified StreamDiff
+import qualified PathDiff
 import qualified RecoveryDiff
 import Gen
 import Hyperdrive.QUIC.Connection.Types (OutDatagram(..), OutPacket(..))
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
 import Hyperdrive.QUIC.Packet (PacketType(OneRtt))
 import Known
+import PathTests (pathTests, surveyPaths)
 import SendScenario (serverDatagrams)
 import Numeric (showHex)
 import System.Environment (lookupEnv)
@@ -54,9 +60,14 @@ main = do
   case one of
     Just sc -> showStreams (read sc) >> exitSuccess
     Nothing -> pure ()
+  without <- maybe [] words <$> lookupEnv "NGTCP2_WITHOUT"
+  let departures = RecoveryDiff.allDepartures `Set.difference` Set.fromList [ read w | w@('D' : _) <- without ]
+      rows = PathDiff.allRows `Set.difference` Set.fromList [ read w | w@('P' : _) <- without ]
+  paths <- lookupEnv "NGTCP2_PATHS"
+  case paths of
+    Just events -> PathDiff.trace rows (read events) >> exitSuccess
+    Nothing -> pure ()
   recovery <- lookupEnv "NGTCP2_RECOVERY"
-  without <- maybe Set.empty (Set.fromList . map read . words) <$> lookupEnv "NGTCP2_WITHOUT"
-  let departures = RecoveryDiff.allDepartures `Set.difference` without
   case recovery of
     Just events@('[' : _) -> RecoveryDiff.traceSchedule departures (read events) >> exitSuccess
     Just part -> do
@@ -72,6 +83,7 @@ main = do
       surveyConn (read n `div` 10)
       surveyStreams (read n `div` 10)
       surveyRecovery departures (read n `div` 10)
+      surveyPaths rows (read n `div` 10)
     Nothing -> defaultMain $ testGroup "hyperdrive-quic against ngtcp2"
       [ testProperty "frame payloads: agreed, or a known difference" (withMaxSuccess 20000 (agrees payload compareFrames))
       , testProperty "transport parameters: agreed, or a known difference"
@@ -100,6 +112,7 @@ main = do
           (withMaxSuccess 2000 (forAll ConnDiff.scenario (\es -> ioProperty (connAgrees es <$> runScenario es))))
       , testGroup "streams at the connection (part 3d-ii)" streamTests
       , testGroup "loss recovery and congestion control (step 4, part 4f)" recoveryTests
+      , testGroup "paths and resets (step 5, part 5e-ii)" pathTests
       ]
 
 -- | Each scenario with ngtcp2's departures from RFC 9002, and with each
