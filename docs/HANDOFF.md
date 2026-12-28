@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-26, step 4 done, step 5 built through part 5e-i)
+# Handoff (updated 2026-12-28, steps 1 to 5 done, step 6 planned)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -8,8 +8,8 @@ user" sections.
 
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
-spec conformance. Branch `rfc9110-core`, pushed through part 5d
-of step 5, this file's update with it.
+spec conformance. Branch `rfc9110-core`, pushed through
+step 6's plan, this file's update with it.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
 limit were haddock deadlocking on a dependency (StateVar, tasty-hunit;
@@ -30,9 +30,16 @@ mutation job in this branch's `ci.yml` never ran (found 2026-12-23).
 HTTP/1.1, HTTP/2 and TLS are built, hardened and benchmarked. **The
 main line is HTTP/3. QUIC step 2 (the handshake, parts 1-6, to
 2026-12-10), step 3 (streams and flow control, 2026-12-10 to 12-16) and
-step 4 (loss recovery, to 2026-12-24) are done. Step 5, the endpoint, is
-planned** (the last section of docs/quic-design.md), reviewed twice by
-Fable, its five questions decided by the user as recommended. **Part 5a,
+step 4 (loss recovery, to 2026-12-24) and step 5 (the endpoint, to
+2026-12-28) are done. Step 6, the UDP driver, is planned** (the last
+section of docs/quic-design.md, 2026-12-28), from three surveys, reviewed
+twice by Fable (`fable-step6-plan-review.md`, `-rereview.md`); the user
+decided questions 1 to 3 as recommended. Question 4, the types HTTP/3 will
+stand on, waits for a survey (`step6-survey-h3-boundary.md`) and is to be
+decided before part 6d-ii. **Next: part 6a.**
+
+Step 5's plan is "Step 5: the endpoint" there, its five questions decided
+by the user as recommended. **Part 5a,
 connection IDs in the core, is built** (2026-12-24) and reviewed by Fable
 (`fable-step5a-build-review.md`; its "As built" says what 5c and 5d must
 heed). **Part 5b, the pure endpoint (`Endpoint.hs`), is built** (2026-12-24)
@@ -62,7 +69,11 @@ first, in a commit of their own. Reviewed three times by
 Fable (`fable-step5e2-build-review.md`, `fable-step5e2-rereview.md`,
 `fable-step5e2-review3.md`). A PATH_RESPONSE then came to go before
 our own challenges (P15, the user's decision), which showed two more
-faults, fixed with it.
+faults, fixed with it. **Three more checks before step 6** (2026-12-28;
+40df3c2 to 5401837): larger surveys of the stream and path comparisons,
+hostile clients with an audit of the advisories for step 5
+(`cve-audit-step5-2026-12-28.md`), and a review of the whole step. Then
+Version Negotiation and Retry got a rate limit each (be10e66).
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and
@@ -195,9 +206,9 @@ L5 and L7 were left.
 
 **Next, in order** (the plan is "Order of work" in docs/quic-design.md):
 1. **Step 5: the endpoint** (routing, Version Negotiation, Retry,
-   stateless reset, connection IDs, paths), in parts 5a to 5e, is done with 5e-ii.
-2. Then step 6 the UDP driver and interop runner (the driver
-   sets the don't-fragment bit, and only then does `csMaxDatagram`'s
+   stateless reset, connection IDs, paths), in parts 5a to 5e, is done.
+2. Now step 6, the UDP driver and interop runner, in parts 6a to 6g (the
+   driver sets the don't-fragment bit, and only then does `csMaxDatagram`'s
    default become 1472), step 7
    HTTP/3 and QPACK (with the 3d audit's step 7 list: M4,
    unidirectional streams and a peer's stream count against a real
@@ -213,6 +224,8 @@ asks of steps 5, 6 and 7 is in "Order of work".
   4d-iv, which failed runs 1 and 2 the same way; its output was not
   kept, so this is not certain.
 - The CI log upload is untried until a run fails.
+- Still owed: the test of the 20,000-packet tier; what change M1 of step
+  4's review did to speed (a timing).
 
 **Other candidates the user has been offered (2026-12-09):**
 - Re-measure HTTP/1.1, HTTP/2 and TLS against warp: the last timings

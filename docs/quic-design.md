@@ -13562,3 +13562,588 @@ empties Retry's own.
 
 **Left as it is:** a Retry token can be used again within its 10 seconds,
 bounded by the limit for each address prefix.
+
+## Step 6: the UDP driver (plan, 2026-12-28; revised after Fable's two reviews)
+
+Fable's review is `~/src/quic-survey/fable-step6-plan-review.md`; "(F n)"
+marks what it changed, and "(G n)" what the review of the revised plan did
+(`fable-step6-plan-rereview.md` there). Three surveys were made for the
+plan: `~/src/quic-survey/step6-survey-udp.md` (sockets, with experiments),
+`step6-survey-dispatch.md` (dispatcher, owners, timers, closing) and
+`step6-survey-interop.md` (the interop runner, qlog, h3spec). "(U)", "(D)"
+and "(I)" say which one a decision rests on. Nothing is built.
+
+Step 6 ends with a server on a real socket that other people's clients
+can fetch files from, over HTTP/0.9 in test code. HTTP/3 is step 7, and
+so is anything a user of `hyperdrive-server` sees: `withServer` and
+`Alt-Svc` do not change here.
+
+### What is decided already
+
+- One dispatcher thread for each socket, one owner thread for each
+  connection, a handler thread for each request; 32 datagrams a wake-up,
+  256 an inbox, 64 MiB for all inboxes (Q3).
+- GHC's timer manager, one registration for each owner, made again only
+  when the deadline moves earlier (Q15).
+- A dual-stack socket through our own C binding, one datagram a call; the
+  owner calls `sendmsg` itself (Q16).
+- PROBE through both socket options (Q12); `contextPeer` from the
+  validated path in use (Missing decision 16); qlog off by default (14).
+- The lists under "Order of work", item 6.
+
+### What this plan changes in them
+
+1. **A closing connection does not keep its owner** (Q9, Missing decision
+   15; question 1). The endpoint answers for it from a small stand-in.
+2. **A bug met on one datagram does not end the server** (item 6's
+   "fatal"; question 2).
+3. **An owner whose send is refused with EAGAIN goes on reading** (Q16
+   had `threadWaitWrite` alone, which hears nothing meanwhile).
+4. **Sending has a limit a turn too:** 32 datagrams, with a look at the
+   inbox between them.
+5. **No pool of buffers, and no `Sent n`.** The endpoint's shell copies
+   each datagram it routes, so the dispatcher needs one buffer, used
+   again at each receive. With one datagram a `sendmsg`, it was either
+   sent or not, so nothing can be sent in part. `Sent n` comes with GSO
+   (step 9). Q16's "no copy between the socket and the protection call"
+   is wrong of what is built, which copies twice; its text is corrected,
+   and sparing a copy waits for step 9's timings.
+6. **`max_udp_payload_size` is 2048**, the buffer's size (Q12 left it to
+   here). A longer datagram is cut (MSG_TRUNC), dropped and counted. With
+   64 KiB buffers an inbox of 256 could hold 16 MiB, a quarter of the
+   budget; with these, 512 KiB. Clients send at most about 1500.
+7. **IPv6 flow labels need no code:** with `sin6_flowinfo` 0 Linux sets
+   one from a hash of the addresses (U).
+8. **The design's note that "AES wins on AES hardware"** is wrong of
+   AWS-LC 5.12.0: there the client's order decides (I). Corrected.
+
+### The core and the shell (part 6a)
+
+**What a closing connection holds.** `enterClosing` and `enterDraining`
+keep `cStreams`, `cSends`, `cCrypto` and the spaces, `end` the first two,
+though none can be used again: up to 2 MiB of response data for 3 PTO, or
+20 GB for 10,000 connections. Found by the survey and confirmed by
+reading. All three free them. Whatever still looks at a stream after that
+(a late `StreamConsumed`, `StreamRelease`) is already passed over in
+those states; a test gives every input there.
+
+**Packet numbers for `SendFailed`.** The input wants the refused
+datagram's packets, and the shell gives only octets. Its `Sent` becomes
+
+```haskell
+data Outgoing = Outgoing
+  { outPath    :: !PathInfo
+  , outOctets  :: !ByteString
+  , outPackets :: ![(Level, Word64)]   -- none for a CONNECTION_CLOSE
+  }
+type Sent = ([Outgoing], [Output])
+```
+
+`OutPacket` gets its level for this, so that the shell need not parse
+headers it has just written (F21). The harness's own way of finding the
+numbers goes, so the driver and the tests use the same one.
+
+**The hand-over.** On entering closing or draining the core says to the
+endpoint, beside `ClosingUntil` or `DrainingUntil`,
+
+```haskell
+ConnClosing !Time !PathInfo !Int !Bool   -- closing: until when, the
+                                         -- address, the octets that may
+                                         -- still go there unanswered,
+                                         -- whether the close has gone
+ConnDraining !Time
+```
+
+and the shell adds the sealed close. The core's own closing and draining
+states stay as they are: a client uses them, and the comparisons with
+ngtcp2 are of them. A server's driver ends the shell at that point.
+
+**Refusing a handshake at shutdown** needs an input the core lacks:
+`Shutdown` is the application's close, which in an Initial or Handshake
+packet reads APPLICATION_ERROR. `Refuse` closes a connection whose
+handshake is not complete with CONNECTION_REFUSED, which says what
+happened, as quic-go's does (F23); after that it does nothing.
+
+### The endpoint's stand-ins (part 6b)
+
+On `ConnClosing` the endpoint puts a stand-in in the connection's place:
+the sealed octets (under 1200), the address, the end, a count of
+datagrams, and what may still be sent. `ConnDraining` leaves one that
+answers nothing.
+
+- **All its routes stay until the stand-in ends:** our IDs, and the
+  client's first ID too (F1). Most closes come during the handshake, while
+  the client still repeats its Initial to that ID; without the route the
+  repeat would begin a second connection, and the close not be sent again.
+- **Everything else goes at once:** its place among the 10,000 live, the
+  handshakes and those of its address. So the most there can be is 10,000
+  live and 10,000 stand-ins.
+- **The peer's reset tokens stay** too, a few hashes, so that a stateless
+  reset is still known and makes the stand-in silent, as the core's closing
+  state does (G14).
+- **They are kept apart from the connections** (F10): an event of the
+  connection's that the dispatcher finds after the hand-over, `WantIds`
+  say, finds no connection and changes nothing. One before it is applied
+  before it, IDs and all, as the inbox is in order.
+- **Answers** go after the 1st, 2nd, 4th, 8th ... datagram, to the address
+  the connection last used, and to no other; datagrams from elsewhere are
+  dropped, and count neither for the doubling nor for the limit (G15) ("MUST
+  either discard packets received from an unvalidated address or limit ...",
+  Section 10.2.1). A close not yet sent, for the amplification limit or
+  because the socket would not take it (F9), goes with the first datagram
+  that allows it. When the dispatcher drops a stand-in's `Reply` for EAGAIN
+  it tells the endpoint, and the close then counts as not sent (G7).
+- **Three times what comes in is the limit, always.** The read keys are
+  gone, and "such endpoints MUST limit the cumulative size of packets it
+  sends to three times the cumulative size of the packets that are
+  received and attributed to the connection". That could be counted over
+  the connection's whole life; we count from the hand-over, which is
+  stricter, beginning with what the core said was left on an unvalidated
+  address and with nothing on a validated one. An answer is still allowed
+  in the usual case: a 1-RTT close is about 45 octets, and the smallest
+  packet of the client's allows 63. A longer one, with a reason phrase,
+  waits for a few datagrams.
+- **What is lost:** the client's own CONNECTION_CLOSE cannot be read, so
+  closing never becomes draining: a few more answers, which the doubling
+  bounds.
+- **At most 10,000 stand-ins**, about 13 MB; at the bound the one that ends
+  soonest goes. A flood of connections that fail can so push out others'
+  stand-ins, whose clients then get a stateless reset while there is
+  allowance for one (10 a second), or nothing, and time out (F25). It
+  costs them no more than a lost close does. Those of established
+  connections go first, as theirs end within a few hundred ms and a failed
+  handshake's after 3 s (G11).
+- **No timer.** They are kept in the order of their ends, which is not that
+  of their making (3 PTO is from under 1 s to many), in a map by end and
+  handle (F4). The endpoint's next entry of any kind takes away those that
+  are past, at most 64 at a time (G12); one past and not yet taken away
+  answers nothing. A server that hears nothing keeps at most the 13 MB.
+  Tests that say the endpoint holds nothing move the clock first.
+- **After a stateless reset** from the peer the connection drains, as any
+  that ends by the peer's hand: "the endpoint MUST enter the draining
+  period and not send any further packets on this connection" (Section
+  10.3.1).
+
+### The socket (part 6c)
+
+`Hyperdrive.Server.UDP` over `cbits/udp.c`, in `hyperdrive-server` as the
+package outline has it. The rest of the driver sees a record of functions,
+so that tests can give it any errno:
+
+```haskell
+data Socket = Socket
+  { recvOne    :: IO Received        -- Got path octets | Refused why |
+                                     -- NothingNow | Failed errno
+  , sendOne    :: PathInfo -> ByteString -> IO SendResult
+                                     -- Gone | WouldBlock | TooLarge | Failed errno
+  , onReadable :: IO () -> IO (IO ())
+  , onWritable :: IO () -> IO (IO ())  -- as 'Transport' has them
+  , closeUdp   :: IO ()
+  , udpFacts   :: UdpFacts           -- the address bound, buffer sizes as
+                                     -- read back, whether DF is set
+  }
+```
+
+- **Opening.** Fatal: `socket`, `bind`, V6ONLY off for a dual-stack
+  listener, and PKTINFO on a wildcard address, without which replies leave
+  from the wrong one. Not fatal, one line logged: MTU_DISCOVER, buffer
+  sizes. Both families' options go on the IPv6 socket, as each rules only
+  its own (U, measured). No RECVERR, and no REUSEPORT, which would split
+  packets between two processes unseen. IPV6_DONTFRAG is not set: beside
+  PROBE it made no difference (U). Where the system has no IPv6 at all
+  (EAFNOSUPPORT, as in some containers), a listener on the wildcard
+  address opens an IPv4 socket instead, and logs it (F17).
+- **Path MTU:** `csMaxDatagram` is 1472 if every family the socket serves
+  has don't-fragment set, else 1200. The default stays 1200.
+- **Buffers:** 7 MiB asked for each way, by RCVBUFFORCE and SNDBUFFORCE and
+  then the plain options, read back and logged (G2). SO_RXQ_OVFL gives the
+  kernel's own count of drops.
+- **Receiving.** Mapped addresses are unmapped. Dropped and counted: no
+  octets, MSG_TRUNC, MSG_CTRUNC, source port 0, PKTINFO missing where it was
+  asked for (G16), a multicast or broadcast destination. The control buffer
+  has 256 octets, since an IPv4 datagram on such a socket brings both
+  families' PKTINFO.
+- **Sending** from the path's local address, by one control message with
+  interface index 0; the peer's scope is kept for link-local addresses;
+  none when bound to one address.
+- **Closing** is by `closeFdWith`, never C's `close` alone, which would
+  leave registrations behind in GHC's event managers to fire for whatever
+  next has the number (F5).
+- **Other systems** build behind `#ifdef`: with no don't-fragment bit, no
+  probes. Only Linux is tested, and the documentation says so.
+
+### The inboxes (part 6d-i)
+
+An owner's inbox is an `IORef` beside an `MVar`, as HTTP/2's (V1-V6), with
+two parts:
+
+- **datagrams**, bounded: 256, or max(16, what the budget allows each
+  live connection) when the budget is short, within 64 MiB over all, a
+  hard limit. The newest is dropped and counted (`InboxFull`,
+  `BufferBudget`);
+- **everything else**, never refused: the handlers' inputs, `Tell`'s,
+  shutdown. Each handler has at most one write waiting, and the endpoint's
+  answers follow requests, so this is bounded by the streams.
+
+Closing an inbox gives its octets back to the budget and refuses what
+comes later, in one atomic step; the dispatcher can still be holding a
+datagram for an owner that has just ended. Such datagrams are counted.
+
+**Datagrams that the socket would not take** (EAGAIN) are held by their
+owners, and all owners meet it together, as it is one socket: 256 each
+would be 3.7 GB for 10,000 (F3). They have a budget of their own, 16 MiB
+for all; what does not fit is let go. A budget shared with the inboxes
+would let slow sending stop receiving.
+
+The dispatcher's inbox, for `ToEndpoint` events, has no bound: a dropped
+`ConnClosed` would be a leak, and an owner waiting on the dispatcher could
+stop it. It is emptied before every datagram, so it holds what the owners
+said during one.
+
+### The owner (parts 6d-i and 6d-ii)
+
+`Hyperdrive.Server.QUIC.Owner`. The dispatcher forks it, masked, with its
+inbox already in the map; if the fork itself fails the dispatcher posts
+`ConnClosed` (F24). The owner makes the shell (`newServer`), so TLS work is
+never the dispatcher's. Its turn:
+
+1. **the monotonic clock** (`getMonotonicTimeNSec`), read once, here, and
+   given to every entry of the turn (G1). An older reading would spoil the
+   round-trip times, and a reading only after a wait would let a client that
+   never pauses put its deadlines off, as kazu's and tokio-quiche's could
+   be;
+2. everything in the inbox's second part;
+3. at most 32 datagrams;
+4. `Timeout` if the last `Deadline` has passed by that clock, and `runTick`
+   if the application's has. One that passes during the turn is seen in the
+   next;
+5. sending: at least one datagram, at most 32, stopping when the inbox has
+   something; then `yield` if any are left;
+6. with nothing to do, the wait, as HTTP/2's (`Wait.hs`): empty the
+   `MVar`, look at both parts of the inbox, arm what is to wake it, take
+   the `MVar`, cancel. Three things fill it: the inbox, the timer, and a
+   socket that takes data again. The timer is armed for the earliest of the
+   connection's deadline, the application's, and the 100 ms of the oldest
+   datagram held for EAGAIN (G3); one already past fires at once.
+
+- **The timer** is one registration, moved with `updateTimeout` when the
+  deadline becomes earlier, and made anew only once it has fired, which its
+  callback notes in a flag, as `updateTimeout` on one that has fired does
+  nothing and says nothing (G20). A wake that finds no deadline passed does
+  nothing.
+- **The event manager,** read in GHC 9.14.1's source (F12): each capability
+  has its own, and a one-shot registration costs a system call. A
+  registration still waiting is kept, not made twice (G20). When the socket
+  takes data again every owner waiting on it wakes. That is for EAGAIN only,
+  which 7 MiB of buffer should make rare; both are counted, for step 9.
+- **Outputs.** The last `Deadline` of an entry counts; none means no timer.
+  A `Deadline` not after `now` straight after a `Timeout` waits 1 ms and is
+  counted: it would be a bug of the core's, and must not spin. The same
+  holds for the application's after a `runTick` (G5). Deadlines are rounded
+  up to 1 ms, never down, as an early `Timeout` does nothing. How late the
+  timer comes is counted, for step 9: the pacer's burst is 2 ms at its rate.
+- **EAGAIN.** The datagram and those behind it are kept, 256 at most and
+  within their budget, the newest let go first, and the owner waits for
+  the socket, the inbox and the timer together. What has waited 100 ms is
+  let go as lost, and counted: no buffer that drains at all takes so long,
+  and older data would only make the round-trip times wrong. Loss recovery
+  sees no difference from a loss in the network (F14). When the connection
+  moves (`PathActive`), what is held for the address it left goes (F26).
+- **EMSGSIZE** is `SendFailed`, with the packets' numbers. The core knows
+  a probe from an ordinary datagram. No other error but EBADF and ENOTSOCK
+  says more than that one datagram is lost: counted by errno.
+- **Closing.** On `ClosingUntil`: all handlers are woken with the
+  connection's end; datagrams kept from before the close are let go, and the
+  close is sent, ahead of anything held (G19); the hand-over goes to the
+  endpoint; the shell is closed; the owner ends. On `DrainingUntil` nothing
+  more is sent, whatever is held. On `Closed`, which alone comes for an idle
+  timeout: the handlers are woken and the endpoint told.
+- **In a `finally`:** the inbox closed, `ConnClosed` posted unless a
+  hand-over was, the shell closed, the timer unregistered, `runEnd` called
+  if it was not, the handlers given their grace and then killed as HTTP/2's
+  are, the live count lowered. If the shell threw, nothing is sent: its
+  state cannot be trusted, and the client gets a stateless reset once the
+  routes are gone.
+- **Handshake steps** take the semaphore that TCP's take (T5), so that
+  signatures do not hold every capability. A permit is held for one call
+  of the shell and never over a wait, a `yield` or a send, and the
+  dispatcher never takes one, so it cannot lock (F15). An owner waiting
+  for one is late for its timer by tens of ms with 1000 handshakes.
+- **`contextPeer`:** the owner keeps one address, the path in use if
+  validated, else the last that was; path events change it and are not
+  kept.
+
+**The application's side**, which test code uses now and HTTP/3 in step 7.
+It is internal, said so in its module, and may change in step 7: nothing
+outside the repository is to be written against it (F2, F16).
+
+```haskell
+data Protocol = Protocol
+  { protocolALPN  :: !ByteString        -- one; it goes into the shell's settings
+  , protocolBug   :: !ErrorCode         -- the close's code when one of these throws
+  , protocolStart :: Connection -> IO (Running, Said) }  -- the handshake is complete
+data Running = Running
+  { runEvent :: Output -> IO Said       -- in the owner's thread; which ones: below
+  , runTick  :: Time -> IO Said         -- its deadline has passed, or 'wake' was called
+  , runStop  :: IO Said                 -- shutdown has begun
+  , runEnd   :: CloseReason -> IO () }  -- once, at closing; wakes every handler
+data Said = Said ![Input] !(Maybe Time) -- for the connection; its deadline from now on
+data Connection = Connection
+  { post :: Input -> IO ()              -- from a handler's thread, for HTTP/0.9
+  , wake :: IO ()                       -- likewise: call 'runTick'
+  , fork :: IO () -> IO ()              -- starts a handler, which the owner can kill
+  , peer :: IO SockAddr, local :: SockAddr }
+```
+
+A pure HTTP/3 core fits in `Running`: its own deadline (Q15's
+`H3Deadline`), the streams it opens at the start in `protocolStart`'s
+`Said`, a GOAWAY from `runStop`, and what handlers tell it, in an inbox of
+its own, after `wake`.
+
+- **`runEvent` is given** every output that the shell and the owner do not
+  use up themselves: those about streams, and also `PeerStreamLimit`,
+  `ProbeAcked` and `ProtocolMisuse` (G8).
+- **Each `Said` states the deadline anew;** `Nothing` is none, as with the
+  core's (G5).
+- **`runTick` does both** each time: it looks at the application's inbox
+  and at its deadline (G10).
+- **`post` goes round the application's core.** The HTTP/0.9 responder may
+  use it; HTTP/3's handlers must not, as their octets become frames in its
+  core (G9).
+- **Handlers are started with `fork`,** so the owner has their threads and
+  can end them as HTTP/2's does (G4).
+- **If one of these throws,** the connection closes with `protocolBug` and
+  it is reported; the shell is sound, so the close is sent. After that only
+  `runEnd` is called, itself under `try`. An asynchronous exception is not
+  caught here: it ends the owner (G18).
+
+There is no queue of connections to accept, so none can end while waiting
+in one (HAProxy CVE-2026-158572). Streams that arrive before
+`protocolStart` has returned cannot be seen, as both are the owner's.
+
+### The dispatcher, failures and shutdown (part 6d-iii)
+
+`Hyperdrive.Server.QUIC`: `withQuic :: Settings -> QuicSettings -> Protocol
+-> (QuicServer -> IO a) -> IO a`. Its loop: the inbox; one datagram; the
+answers; and only after `NothingNow` a wait for either, which cancels the
+other's registration when it ends (F27). After 32 datagrams it yields. A
+`Reply` that meets EAGAIN is dropped and counted: the dispatcher never waits
+to send. It reads the clock for each datagram (G26).
+
+**Failures**
+
+- **Receiving:** EINTR again at once; any other error is counted, logged
+  at a limited rate, and followed by a wait of 1 ms, doubling to 100 ms,
+  until a receive succeeds. After 10 s of nothing else, or at once on
+  EBADF, ENOTSOCK, EINVAL or EFAULT, the dispatcher fails.
+- **A throw while the endpoint handles a datagram:** the endpoint is as it
+  was, so the datagram is dropped, counted as a bug and reported through
+  `settingsOnException` at most once a second (question 2).
+- **A throw while it applies a connection's event** is fatal: IDs asked
+  for once would never come, or a route never go. So is a failure of the
+  entropy source, wherever it is met. That includes four IDs drawn in a
+  row that were all taken, which only a broken source gives: it is a
+  `ShellBug` now. The shell wraps both in one exception type of their own,
+  and the dispatcher goes by the type (F11, G17).
+- **When the dispatcher fails** its own thread closes down (F5, G6). It
+  calls `settingsOnException` at once and stops receiving; closes every
+  owner with the transport's INTERNAL_ERROR, handshakes too, by an input
+  beside `Refuse` (G21); waits for them as in a forced shutdown, going on
+  emptying its own inbox; closes the socket; and then throws the failure to
+  `withQuic`'s thread, which is most often blocked in the action it was
+  given. If that has just ended, `withQuic` finds the failure as it cleans
+  up, and throws it. The socket is closed by whoever takes it from an
+  `MVar`, so once, though an orderly stop may be running: a second close
+  could hit whatever next has the number. kazu's dispatcher died in
+  silence, the socket still bound.
+
+**Shutdown**, in the stages the server has: at `beginShutdown` the endpoint
+refuses new connections, those still in their handshake close (question 3),
+and the others are told by `runStop`. When the grace is over all are given
+`Shutdown`. The server waits for the owners, each of which has then sent its
+close, not for the 3 PTO, which can be longer than the second allowed. Then
+the dispatcher is stopped and waited for, and only then is the socket
+closed. A connection begun as shutdown begins learns of it because it joins
+`Timers` before it looks; that flag is what owners act on, and it wakes them
+all (G25).
+
+**For whoever deploys it** the documentation says: datagrams from source
+ports below 1024 are dropped by default; which buffer sizes to allow; and
+that IPv6 flow labels are the kernel's (`auto_flowlabels`).
+
+**Counters** in one record, read by tests and by whoever wants them:
+datagrams in and out, every `DropCause`, errnos, the kernel's drops,
+EAGAIN, datagrams let go, late timers, bugs; and of stand-ins those made,
+pushed out and ended, their answers, and those the limit refused (G13).
+
+### Tests against other people's clients (parts 6e to 6g)
+
+**6e, every day.** The HTTP/0.9 responder is test code, with a handler
+thread for each request, as HTTP/3 will have: it waits for the FIN, takes
+4 KiB at most and only `[0-9A-Za-z./_-]`, refuses `..`, and answers an
+error by resetting that stream. A request not complete in 10 s is reset
+too. No handler runs until the FIN has come, so requests that never end
+hold no threads. For a real server the time limit and the least rate for a
+stream (Q13; `docs/advisories.md` D9) are HTTP/3's, in step 7, and that
+row will say so (F7). With it:
+
+- our own client shell, over loopback;
+- ngtcp2's example client, in two unprivileged network namespaces with
+  `netem` between: transfer, loss, ChaCha20, Retry, key update, a client
+  whose address changes, a path of a smaller MTU, IPv6. That it speaks
+  HTTP/0.9 to a server is not yet tried (G22); if it does not, the runner's
+  image of it does;
+- h3spec 0.1.15's cases for QUIC servers (I). It is not known to work
+  against a server without HTTP/3; if it does not, it waits for step 7.
+
+**6f, qlog and a key log.** qlog in the drafts' current form (main schema
+and events, both -16), JSON text sequences, the Core events. Events are
+recorded after validation; ranges, frames and parameters have caps, as
+ngtcp2's two CVEs were peers' values overflowing its writer. A bounded
+queue leads to one writer, which drops and counts when it falls behind;
+files have a size, a number, and names from our IDs, created exclusively;
+the first write error ends it for good. The key log needs one function
+more in the TLS shim. Both are off unless asked for in `QuicSettings`; the
+key log's setting says that it gives away every connection's contents.
+
+**6g, the interop runner.** An image made by nix, and a job weekly and on
+demand, from `master` as the others are, with the runner and the clients'
+images at fixed versions. Clients: ngtcp2, picoquic, aioquic, kwik, rama,
+quic-go.
+
+- **Expected to pass:** handshake, longrtt, transfer, chacha20,
+  multiplexing, retry, blackhole, keyupdate, amplificationlimit,
+  transferloss, transfercorruption, handshakeloss, handshakecorruption,
+  rebind-port, rebind-addr, ipv6.
+- **What those need of us** (F6): source ports below 1024 allowed, or 1.6%
+  of the rebinds would fail; for the two multiconnect cases, 180 s for the
+  handshake and no path MTU probes; the image sets its own routes; a key
+  file with an EC PARAMETERS block first, read or skipped; and the cases
+  for which the runner tells the server only "transfer" work with one
+  configuration.
+- **Answered 127, "not supported":** resumption, zerortt, ecn, v2,
+  connectionmigration, and http3 until step 7.
+- goodput and crosstraffic wait for step 9.
+- A file says what each client is expected to do in each case, with the
+  reason for a failure; the job fails on any difference, better or worse.
+  handshakeloss and handshakecorruption fail now and then for every
+  server, so a failure there is run once more before it counts.
+
+### Parts, each committed when its tests and mutants pass
+
+- **6a, the core and the shell:** freeing at closing; `Outgoing`; the
+  hand-over's outputs; `Refuse` and the close for a server's failure.
+  *Tests:* what a closing, a draining and an ended connection hold, measured
+  with 1 MiB owed on a stream; every input given in those states; the
+  numbers of a datagram against what the client opens, coalesced and not.
+  *Mutants:* each field kept; numbers of the wrong level.
+- **6b, the stand-ins:** *Tests:* against a model over random datagrams,
+  addresses and times: the limit of three, the doubling, silence when
+  draining, the end, the bound, with 10,001 of different ends; haproxy's
+  bugs in its own (D, Q3) each as a case. Beside a core in its closing
+  state, for datagrams of one good packet that is no close, from one
+  validated address: the same answers (elsewhere they differ by rule: the
+  core counts packets that open, F8). A client's Initial repeated after the
+  close draws the close and no second connection (F1). And a real client
+  that lost the close, which gets it from the stand-in. A dropped reply, and
+  an answer owed to one address with datagrams from another. *Mutants:*
+  every check. The comment on `esRetries` is made exact here: a flood of
+  unknown versions no longer empties it, one of forged Initials does (F30).
+- **6c, the socket:** *Tests:* on real sockets, both families and mapped:
+  the local address a datagram came to is the one the answer leaves from
+  (127.0.0.2 and the like); no octets, too many; each option read back;
+  in a network namespace with a small MTU, that a probe is refused and
+  never fragmented; a forged ICMP message changes nothing. *Mutants:* each
+  option, each drop.
+- **6d-i, the inboxes and the owner's turn** (F19), over the fake socket and
+  a clock the test moves. *Tests:* every errno; a full inbox for ever, with
+  the handshake still ending at 10 s and something still sent; a deadline
+  that passes during the 32nd datagram, met in the next turn; an ACK after a
+  long wait, with its true round-trip time; 100 ms held on an idle
+  connection; EAGAIN with a timer and with shutdown; the limits of 32,
+  counted in the fake socket's calls, and those of 100 ms and 1 ms by the
+  clock (F20); a datagram put in an inbox between any two steps of its
+  closing, by a hook there; both budgets back at zero after any end.
+- **6d-ii, an owner's life:** the application's side, closing and the
+  hand-over, the `finally`, the semaphore, `contextPeer`. *Tests:* an
+  exception, ordinary and asynchronous, at each place an owner can meet
+  one, with no key, timer, thread or octet left; a handler blocked on a
+  write or a read woken at closing; the address through a migration that
+  succeeds and one that fails.
+- **6d-iii, dispatcher, failures, shutdown.** *Tests:* over loopback with
+  our client: many connections at once, each with several streams; the
+  dispatcher's death reaching all three places, with the socket closed last
+  and once, and `withQuic`'s thread blocked in its action; an owner's bug
+  ending one connection and no other; shutdown in each stage, with
+  handshakes in progress, with a connection beginning; residency after
+  10,000 short connections, and thread and descriptor counts.
+- **6e, 6f, 6g** as above.
+
+Advisories met here beside those in `docs/advisories.md` (F7, G27): haproxy
+7183, one bad datagram ending the emptying (question 2); kazu 170, a closed
+inbox still written to (6d-i); picoquic CVE-2025-24946 and lsquic
+CVE-2025-24947, hash floods on first IDs, whose map stays ordered though
+stand-ins keep them longer (6b).
+
+Fable reviews 6a with 6b, 6c, 6d-i, 6d-ii with 6d-iii, 6e, 6f, and 6g.
+After 6d the survey of advisories is looked through again for the driver's
+sake, as after steps 4 and 5.
+
+Without a go-ahead no timing is made: allocation for each datagram, in and
+out, and residency for each connection are counted in 6d-iii.
+
+### Not in step 6
+
+HTTP/3 and `Alt-Svc` (step 7); GSO, GRO, `recvmmsg`, sockets for each
+core, the timer wheel, where the dispatcher's thread is bound, room for a
+stream's data that grows with the window (a download now stops near
+168 Mbit/s at 50 ms), all step 9; ECN. GRO's buffers will want
+`max_udp_payload_size` unsent again (F18). Retry's one allowance of 1000 a
+second can be emptied by forged Initials, 1.2 MB/s of them, which then
+keeps new clients out while more than 100 handshakes are in progress; a
+share for each prefix would be the next step (F29).
+
+### Questions for the user
+
+**Decided by the user (2026-12-28):** 1 to 3 as recommended. 4 waits for a
+survey of how others join HTTP/3 to their transport
+(`~/src/quic-survey/step6-survey-h3-boundary.md`), and is decided before
+part 6d-ii.
+
+1. **Who answers for a closing connection?** Q9 says its owner, counted
+   among the 10,000 until 3 PTO have passed, about 3 s for a handshake that
+   failed. **Recommended: the stand-in.** quic-go, haproxy and lsquic keep
+   something as small; msquic, s2n, neqo and picoquic keep the whole
+   connection but no thread for it; quinn keeps its task too, and has no cap
+   to count it in (G24). The cost is new code in the endpoint, where
+   haproxy's own had bugs; that a client's close is no longer read once ours
+   is sent; and that a flood of connections that fail can push out others'
+   stand-ins, so that a client whose close was lost waits for its own
+   timeout. (To refuse new stand-ins at the bound instead would favour the
+   flood's, which came first.) The other choice keeps the owner, with its
+   streams freed, and leaves out 6b.
+2. **A bug in the endpoint, met on one datagram.** Item 6 says fatal.
+   **Recommended:** drop it, count it, report it, go on; fatal only for a
+   connection's event or for entropy, a broken source included. Otherwise
+   whoever finds such a datagram can stop the server at will. The other
+   choice makes a bug impossible to miss.
+3. **Handshakes in progress when shutdown begins.** **Recommended:** close
+   them at once with CONNECTION_REFUSED, as quic-go does; they have asked
+   for nothing yet. The client sees an error, unless it can fall back to
+   TCP. The other choice lets them finish and use what is left of the grace.
+4. **`Protocol`, `Running` and `Connection`,** which HTTP/3 will stand on.
+   **Recommended:** as above, internal until step 7 has used them. The
+   other choice is to settle HTTP/3's own needs first, on paper, and fix
+   the types once.
+
+### Not taken from the review
+
+- **F22, keep nothing after a peer's stateless reset,** as quic-go does:
+  Section 10.3.1 has a MUST for the draining period.
+- **F9's first answer free of the limit** on a validated path: the MUST in
+  Section 10.2.1 has no such exception, and the usual close fits.
+- **F25's order of eviction,** those that have answered most first: ends
+  are at most seconds apart, and it would want a second order kept.
+
+Of the second review all is taken but G23, no Retry in the multiconnect
+cases: Retry is allowed there, and testing it under loss is a gain.
