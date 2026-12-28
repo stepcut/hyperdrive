@@ -1498,6 +1498,14 @@ why: what ours ignores counts toward no window
 - (i, f) <- zip [0 ..] (upTo k), maybe True (not . oursFreed i) (streamOf f) ]
 + (i, f) <- zip [0 :: Int ..] (upTo k), maybe True (const True) (streamOf f) ]
 
+why: nor in the packets after it
+- r1 = foldl' stand (if null afters then r else last afters) twice
++ r1 = foldl' stand (if null afters then r else last afters) (take 0 twice)
+
+why: as the stream stood when it ended, not before
+- zip [1 ..] (zip afters prefixes)
++ zip [1 ..] (zip (r : afters) prefixes)
+
 why: MAX_STREAM_DATA past the count is one ngtcp2 could close at too
 - MaxStreamData sid _ -> Just sid
 + MaxStreamData _ _ -> Nothing

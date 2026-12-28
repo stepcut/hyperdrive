@@ -13350,7 +13350,7 @@ the address, after it had failed and before the client's own did. It is
 now asked in 1200 octets while there is room, and what is within the
 budget is counted; only what goes past it is not, as before.
 
-**The stream comparison,** older than this part, had five gaps in how it
+**The stream comparison,** older than this part, had seven gaps in how it
 knows its differences, which the surveys met. Two are of difference 4
 (ngtcp2 charges STREAM_DATA_BLOCKED to flow control): a frame that ours
 closes at as well, for its final size, and data past a window on a stream
@@ -13358,9 +13358,12 @@ that ours had freed. Two are of difference 9 (ngtcp2 frees a stream before
 we do): the later frame that ngtcp2 closes at may be a MAX_STREAM_DATA or
 a STOP_SENDING, and either may name a unidirectional stream of the
 client's. The fifth: in a packet that both closes and frees, frames on a
-unidirectional stream of the client's that had ended earlier in the packet are ignored.
-Ours was right each time; they are mended in a commit of
-their own, with the scenarios kept.
+unidirectional stream of the client's that had ended earlier in the packet
+are ignored. The sixth, of difference 4 again: data after a reset, on a
+stream that both sides had freed at it, is not of the connection's sum.
+The seventh, of difference 9: nor is it past that stream's window.
+Ours was right each time; they are mended in a commit of their own, with
+the scenarios kept.
 
 The last survey also met one in the codecs' comparison:
 `disable_active_migration` with its zero length written in two octets,
@@ -13371,8 +13374,8 @@ taken from the address in use, and none of an ID that was never used
 there; ours takes none of a retired ID. Six tests give a reset itself to
 both, ngtcp2's and ours.
 
-**Mutants:** 260 in `mutants-ngtcp2` for this part (and seven for the stream
-comparison's five gaps, and one for the codecs' new row), besides those of
+**Mutants:** 260 in `mutants-ngtcp2` for this part (and nine for the stream
+comparison's seven gaps, and one for the codecs' new row), besides those of
 the ten faults. Each was caught, though not all in one run: those of the
 judge were run again after its last change, and the six that then survived
 once more, with records made for them. In the

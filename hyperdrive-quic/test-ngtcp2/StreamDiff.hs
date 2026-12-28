@@ -64,7 +64,7 @@ import Data.Bits ((.&.))
 import qualified Data.ByteString as B
 import Data.List (foldl')
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Foreign.Marshal.Array (withArray)
@@ -459,10 +459,28 @@ runStreams sc = do
           -- the ACK can free a stream (Fable's review of the audit's
           -- fixes, L2)
           (_, cAck, _) = if null ackO then (Nothing, rConn r, []) else ourRead (rNow r) (rConn r) pn 0 False ackO
-      (frames, r1) <- case e of
-        Send _ fevs -> pure (resolve ps r cAck theirBefore fevs)
-        AckAllBut _ fevs -> pure (resolve ps r cAck theirBefore fevs)
-        Wait _ -> pure ([], r)
+          (frames, afters) = case e of
+            Send _ fevs -> resolve ps r cAck theirBefore fevs
+            AckAllBut _ fevs -> resolve ps r cAck theirBefore fevs
+            Wait _ -> ([], [])
+          -- a peer's unidirectional stream that ended in the packet is
+          -- freed there by both (R9): it stands as it did then, and later
+          -- frames on it move nothing (a survey found it). The prefixes
+          -- are read only where two frames name such a stream.
+          r1 = foldl' stand (if null afters then r else last afters) twice
+          twice = [ sid | sid <- M.keys (M.fromListWith (+) [ (sid, 1 :: Int) | sid <- mapMaybe named' frames ])
+                        , length (filter ((== Just sid) . named') frames) > 1 ]
+          stand r' sid = case [ a | (k, (a, (_, held))) <- zip [1 ..] (zip afters prefixes)
+                                  , any ((== Just sid) . named') (take k frames), not (Set.member sid held) ] of
+            a : _ | Just s <- M.lookup sid (rStreams a) -> r' { rStreams = M.insert sid s (rStreams r') }
+            _ -> r'
+          named' f = case f of
+            Stream sid _ _ _ | peerStream sid, not (bidiStream sid) -> Just sid
+            ResetStream sid _ _ | peerStream sid, not (bidiStream sid) -> Just sid
+            _ -> Nothing
+          prefixes = [ let (tried, ck, o) = ourRead (rNow r) (rConn r) pn 0 False (ackO ++ take k frames)
+                       in (outcome tried o, Set.fromList [ sid | sid <- M.keys (rStreams (last afters)), not (null (connMentions sid ck)) ])
+                     | k <- [1 .. length frames] ]
       let now = case e of
             Wait ms -> rNow r1 + ms * 1000000
             _ -> rNow r1
@@ -504,9 +522,6 @@ runStreams sc = do
                      (map fst prefixes) (ourSent, theirSent) lost
                      (Set.fromList [ sid | sid <- M.keys (rStreams r), not (null (connMentions sid cAck)) ])
                      (map snd prefixes)
-          prefixes = [ let (tried, ck, o) = ourRead now (rConn r1) pn 0 False (ackO ++ take k frames)
-                       in (outcome tried o, Set.fromList [ sid | sid <- named, not (null (connMentions sid ck)) ])
-                     | k <- [1 .. length frames] ]
           stop = codeOf oursOut /= codeOf theirOut || isClose oursOut || isClose theirOut
                  || lStreams ourAfter /= lStreams theirAfter || oursHeld /= theirHeld
                  || not (null (ssBreaches st)) || not (null misuse)
@@ -562,11 +577,12 @@ noteSent l f = case f of
 ------------------------------------------------------------------------
 -- Resolving the peer's frames
 
-resolve :: Params -> Run -> Conn -> Limits -> [FrameEv] -> ([Frame], Run)
-resolve ps r0 cAck theirs fevs = go r0 fevs []
+-- | The frames, and the run after each.
+resolve :: Params -> Run -> Conn -> Limits -> [FrameEv] -> ([Frame], [Run])
+resolve ps r0 cAck theirs fevs = unzip (go r0 fevs)
   where
-    go r [] acc = (reverse acc, r)
-    go r (f : fs) acc = let (fr, r') = one r f in go r' fs (fr : acc)
+    go _ [] = []
+    go r (f : fs) = let (fr, r') = one r f in (fr, r') : go r' fs
     ours = rOurs r0
     lower sid = min (streamLimit ps ours sid) (streamLimit ps theirs sid)
     higher sid = max (streamLimit ps ours sid) (streamLimit ps theirs sid)
@@ -856,7 +872,7 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
   (Closes c _, t)
     | or [ live sid && not (Set.member sid (snd (ssHeld s)))
            && c == (if pastAt ours i then 0x03 else 0x06)
-           && prefix i == [Closes c Nothing] && (i == 0 || (prefix (i - 1) == [Taken] && not (pastTheirs (i - 1))))
+           && prefix i == [Closes c Nothing] && (i == 0 || (prefix (i - 1) == [Taken] && not (pastAt theirs (i - 1))))
            && (t == Taken || any theirsCould [i + 1 .. length frames - 1])
          | (i, f) <- zip [0 :: Int ..] frames, Just sid <- [atOdds i f] ] ->
         Just "9: a frame at odds with a final size on a stream ngtcp2 freed earlier in the packet: ngtcp2 ignores it; we still hold the stream and close (Section 4.5, \"even after a stream is closed\")"
@@ -877,7 +893,7 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
     -- (ngtcp2 stops at it; ours may close at a later frame of the same
     -- packet). Fable's review of the build, M3.
     culprit p = case [ i | (i, f) <- zip [0 :: Int ..] frames, p i f ] of
-      i : _ -> prefix i == [Taken] && (i == 0 || not (pastTheirs (i - 1)))
+      i : _ -> prefix i == [Taken] && (i == 0 || not (pastAt theirs (i - 1)))
                && (codeOf (ssOurs s) /= Taken || not (any mustReject [i + 1 .. length frames - 1]))
       [] -> False
     -- the connection's sum is past ngtcp2's limit by its charges alone
@@ -885,7 +901,7 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
     -- at a frame ours closes at too, for its final size (a survey found it)
     overchargedAtOdds = case [ (i, f) | (i, f) <- zip [0 :: Int ..] frames, overcharged i f ] of
       (i, f) : _ -> isJust (atOdds i f) && prefix i == [Closes 0x06 Nothing]
-                    && (i == 0 || prefix (i - 1) == [Taken] && not (pastTheirs (i - 1)))
+                    && (i == 0 || prefix (i - 1) == [Taken] && not (pastAt theirs (i - 1)))
       [] -> False
     -- the stream of a frame at odds with the final size known before the
     -- packet's ith frame: data past it, a fin at another size, a
@@ -980,11 +996,10 @@ knownStream sc before s = case (codeOf (ssOurs s), codeOf (ssTheirs s)) of
                           total = sum (map psHighest (M.elems (ssPeerBefore s)))
                                   + sum [ e - psHighest (peerOf sid) | (sid, e) <- M.toList (M.fromListWith max es), e > psHighest (peerOf sid) ]
                       in total > lConn l
-    pastAt l k = streamPastIn l (upTo k) || connPastIn l (upTo k)
-    -- the same of ngtcp2, but for frames on a peer's unidirectional stream
-    -- that ended earlier in the packet: it frees that as we do, and ignores
-    -- them (a survey found it)
-    pastTheirs k = streamPastIn theirs fs || connPastIn theirs fs
+    -- (but for frames on a peer's unidirectional stream that ended earlier
+    -- in the packet: both free it there, and ignore them; two surveys
+    -- found it)
+    pastAt l k = streamPastIn l fs || connPastIn l fs
       where fs = [ f | (i, f) <- zip [0 ..] (upTo k), maybe True (\sid -> bidiStream sid || not (oursFreed i sid)) (streamOf f) ]
     -- the first frame whose end, or the connection's sum with it, is past
     -- one server's sent limit is within the other's: the one past closes
