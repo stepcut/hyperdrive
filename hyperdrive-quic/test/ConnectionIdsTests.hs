@@ -570,7 +570,7 @@ resetDrains :: Property
 resetDrains =
   let (c1, o1) = feed [Probe 1, PeerReset] client
       (c2, o2) = feed [Probe 2, to 0 0 [Ping], PeerReset] c1
-      end = [ t | DrainingUntil t <- o1 ]
+      end = [ t | DrainingUntil t _ <- o1 ]
       (c3, o3) = feedAt (after 100000) [Timeout] c2
       -- from closing, the reason stays our close's
       (k1, _) = feed [Shutdown 7 "bye"] client

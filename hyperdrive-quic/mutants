@@ -917,8 +917,8 @@ why: each packet takes room from the next in the datagram
 + Just b -> (b :) <$> fill ok room initialCrypto rest
 
 why: the packet number's offset is the header's end less its length
-- in OutPacket (bKey b) (bNumber b) header (B.length header - bPnLen b) (bPayload b)
-+ in OutPacket (bKey b) (bNumber b) header (B.length header - 1) (bPayload b)
+- in OutPacket (bLevel b) (bKey b) (bNumber b) header (B.length header - bPnLen b) (bPayload b)
++ in OutPacket (bLevel b) (bKey b) (bNumber b) header (B.length header - 1) (bPayload b)
 
 why: padding fills the datagram to 1200 (RFC 9000 Section 14.1)
 - in init bs ++ [lastB { bPayload = B.replicate short 0 <> bPayload lastB }]
@@ -1055,16 +1055,28 @@ why: the peer's close in closing moves to draining (RFC 9000 Section 10.2.2)
 + | (_ : _) <- [ peerClose e ft why | F.ConnectionClose e ft why <- fs ] -> pure ()
 
 why: draining sends nothing (RFC 9000 Section 10.2.2)
-- emit (DrainingUntil until')
-+ emit (DrainingUntil until') >> sendClose
+- emit (DrainingUntil until' why)
++ emit (DrainingUntil until' why) >> sendClose
 
 why: draining from closing ends when closing would have (RFC 9000 Section 10.2.2)
 - until' = if fromClosing then fromMaybe (cNow c) (cEnd c) else addDuration (cNow c) (threePto c)
 + until' = addDuration (cNow c) (threePto c)
 
 why: draining keys our own close as the reason, once we closed first
-- , cEndReason = if fromClosing then cEndReason c' else Just reason })
+- !why = if fromClosing then fromMaybe reason (cEndReason c) else reason
++ !why = reason
+
+why: draining's end gives the same reason as its start
+- , cEndReason = Just why })
 + , cEndReason = Just reason })
+
+why: draining says at its start what ended the connection
+- emit (DrainingUntil until' why)
++ emit (DrainingUntil until' reason)
+
+why: closing says at its start why, as its owner is gone before the end
+- emit (ClosingUntil until' reason)
++ emit (ClosingUntil until' IdleTimeout)
 
 why: draining frees every key at once
 - mapM_ keyAction actions   -- every key, at once
@@ -1075,8 +1087,8 @@ why: closing frees the write keys once the close is sealed (part 4 review S1)
 + pure ()
 
 why: buffered packets go when closing begins (part 4 review C7)
-- modify (\c'' -> (onePath c'') { cState = Closing, cKeys = keys', cBuffered = [], cEnd = Just until'
-+ modify (\c'' -> (onePath c'') { cState = Closing, cKeys = keys', cEnd = Just until'
+- { cBuffered = [], cCrypto = M.empty, cPing = [], cPingsOut = Set.empty
++ { cCrypto = M.empty, cPing = [], cPingsOut = Set.empty
 
 why: closing and draining last three PTOs (RFC 9000 Section 10.2)
 - threePto c = let Duration d = pto c in Duration (3 * d)
@@ -1091,8 +1103,8 @@ why: the end comes at, not after, its time
 + st | st == Closing || st == Draining, Just e <- cEnd c, now > e ->
 
 why: the end is once: the connection is then Ended
-- (onePath c') { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
-+ (onePath c') { cKeys = keys', cBuffered = [], cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
+- (emptied c') { cState = Ended, cKeys = keys', cEnd = Nothing, cSpaces = S.newSpaces }
++ (emptied c') { cKeys = keys', cSpaces = S.newSpaces }
 
 why: TLS is not acted on while closing
 - if cState c >= Closing then case ev of
@@ -1190,13 +1202,9 @@ why: a packet in flight is never forgotten, or its bytes leave flight by no even
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
-why: the end empties the Initial and Handshake spaces (space-leak review L-6)
-- [InitialSpace, HandshakeSpace, ApplicationSpace])
-+ [ApplicationSpace])
-
-why: the end empties the 1-RTT space (L-6)
-- [InitialSpace, HandshakeSpace, ApplicationSpace])
-+ [InitialSpace, HandshakeSpace])
+why: the end empties the spaces (space-leak review L-6)
+- (emptied c') { cState = Ended, cKeys = keys', cEnd = Nothing, cSpaces = S.newSpaces }
++ (emptied c') { cState = Ended, cKeys = keys', cEnd = Nothing }
 
 file: src/Hyperdrive/QUIC/Connection/Types.hs
 
@@ -2786,7 +2794,7 @@ why: one anti-deadlock probe (A.9)
 + R.AntiDeadlockFired lvl -> modify (\c' -> c' { cProbes = 2, cProbeSpaces = [lvl] })
 
 why: a datagram can unblock a server (A.6)
-- when (cState c0 < Closing && path == pInfo (cPath c0)) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
+- when (cState c0 < Closing) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
 + when False $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
 
 why: loss detection's timer is among the deadlines
@@ -3166,8 +3174,8 @@ why: a stream's lost ranges go before its new data, without credit
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: an ended connection holds no CRYPTO (C2, as the spaces, space-leak review L-6)
-- (onePath c') { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
-+ (onePath c') { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cPing = [], cPingsOut = Set.empty }
+- { cBuffered = [], cCrypto = M.empty, cPing = [], cPingsOut = Set.empty
++ { cBuffered = [], cPing = [], cPingsOut = Set.empty
 
 why: a discarded level's CRYPTO is dropped (C3)
 - modify (\c' -> setSpace lvl (S.newSpace lvl) c' { cKeys = keys', cDiscarded = lvl : cDiscarded c', cCrypto = M.delete lvl (cCrypto c') })
@@ -4545,8 +4553,8 @@ why: the port rule comes before everything
 + | False = (e, [EDropped PortRule])
 
 why: a datagram for a connection is its
-- | Just c <- routeOf remote bs e = (e, [ERoute (ConnHandle c) path bs])
-+ | False, Just c <- routeOf remote bs e = (e, [ERoute (ConnHandle c) path bs])
+- | Just c <- routeOf remote bs e = case IM.lookup c (eStandIns e) of
++ | False, Just c <- routeOf remote bs e = case IM.lookup c (eStandIns e) of
 
 why: a client's reset can have 21 octets
 - | B.length bs >= smallestReset, M.member remote (eTokens e) = (e, [EHashToken path bs])
@@ -4873,12 +4881,12 @@ why: an address with others is not
 + InProgress x y | a == x || b == y -> Nothing
 
 why: a closed connection's entry goes
-- { eConns = IM.delete c (eConns e)
-+ { eConns = eConns e
+- closed c en e0 = (forgotten c en e) { eConns = IM.delete c (eConns e), eLive = eLive e - 1 }
++ closed c en e0 = (forgotten c en e) { eLive = eLive e - 1 }
 
 why: and its IDs
-- , eOurIds = foldr IM.delete (eOurIds e) (enIds en)
-+ , eOurIds = eOurIds e
+- { eOurIds = foldr IM.delete (eOurIds e) (enIds en)
++ { eOurIds = eOurIds e
 
 why: and its original ID
 - , eFirst = M.delete (enFirst en) (eFirst e)
@@ -4973,8 +4981,8 @@ why: connections are counted
 + , eLive = eLive e
 
 why: and counted off
-- , eLive = eLive e - 1
-+ , eLive = eLive e
+- closed c en e0 = (forgotten c en e) { eConns = IM.delete c (eConns e), eLive = eLive e - 1 }
++ closed c en e0 = (forgotten c en e) { eConns = IM.delete c (eConns e) }
 
 why: a token out of use is not kept with its connection
 - { eConns = IM.insert c en { enTokens = S.delete (addr, t) (enTokens en) } (eConns e)
@@ -5842,10 +5850,6 @@ why: a server alone has paths to validate
 - where kept | cRole c == Server, cState c == Confirmed = pathEntropy
 + where kept | cState c == Confirmed = pathEntropy
 
-why: a datagram from another path says nothing of the one in use
-- cState c0 < Closing && path == pInfo (cPath c0)) $ recover
-+ cState c0 < Closing) $ recover
-
 why: a packet's CRYPTO goes to TLS in one piece, for the first may free it (step 5, the hostile client)
 - outs0 ++ provideOnce outs, frames
 + outs0 ++ outs, frames
@@ -5913,3 +5917,286 @@ why: a path dropped for another may close the connection, and the other is not m
 why: a retirement of our own that is one too many closes
 - Left (I.Fault code why) -> closeUs code Nothing why
 + Left (I.Fault _ _) -> pure ()
+
+# Step 6, part 6a: what a closing connection holds, what the endpoint is
+# told, and the two inputs of the server around it
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: closing holds no more than it needs: not the streams, their data or their bookkeeping (RFC 9000 Section 10.2.1)
+- modify (\c'' -> (emptied c'') { cState = Closing, cKeys = keys', cSpaces = S.overSpaces S.receivedOnly (cSpaces c''), cEnd = Just until'
++ modify (\c'' -> (onePath c'') { cState = Closing, cKeys = keys', cSpaces = S.overSpaces S.receivedOnly (cSpaces c''), cEnd = Just until'
+
+why: nor the packets sent
+- cSpaces = S.overSpaces S.receivedOnly (cSpaces c''), cEnd = Just until'
++ cEnd = Just until'
+
+why: but it still knows the numbers received
+- cSpaces = S.overSpaces S.receivedOnly (cSpaces c''), cEnd = Just until'
++ cSpaces = S.newSpaces, cEnd = Just until'
+
+why: draining holds none either
+- modify (\c' -> (emptied c') { cState = Draining, cKeys = keys', cSpaces = S.newSpaces, cEnd = Just until'
++ modify (\c' -> (onePath c') { cState = Draining, cKeys = keys', cSpaces = S.newSpaces, cEnd = Just until'
+
+why: nor its spaces
+- modify (\c' -> (emptied c') { cState = Draining, cKeys = keys', cSpaces = S.newSpaces, cEnd = Just until'
++ modify (\c' -> (emptied c') { cState = Draining, cKeys = keys', cEnd = Just until'
+
+why: the numbers of the probes go
+- { cBuffered = [], cCrypto = M.empty, cPing = [], cPingsOut = Set.empty
++ { cBuffered = [], cCrypto = M.empty, cPing = []
+
+why: the receiving parts go
+- , cStreams = M.empty, cStreamPieces = 0, cSends = M.empty
++ , cStreamPieces = 0, cSends = M.empty
+
+why: the sending parts go
+- , cStreams = M.empty, cStreamPieces = 0, cSends = M.empty
++ , cStreams = M.empty, cStreamPieces = 0
+
+why: and their octets are not counted
+- , cHeld = 0, cSchedule = Sch.empty, cWaiting = Set.empty
++ , cSchedule = Sch.empty, cWaiting = Set.empty
+
+why: the schedule is emptied
+- , cHeld = 0, cSchedule = Sch.empty, cWaiting = Set.empty
++ , cHeld = 0, cWaiting = Set.empty
+
+why: no stream waits to be told of room
+- , cHeld = 0, cSchedule = Sch.empty, cWaiting = Set.empty
++ , cHeld = 0, cSchedule = Sch.empty
+
+why: no stream's credit is owed
+- , cStreamDataDue = Set.empty, cResetDue = Set.empty, cStopDue = M.empty, cStreamBlockedDue = Set.empty }
++ , cResetDue = Set.empty, cStopDue = M.empty, cStreamBlockedDue = Set.empty }
+
+why: no reset is owed
+- , cStreamDataDue = Set.empty, cResetDue = Set.empty, cStopDue = M.empty, cStreamBlockedDue = Set.empty }
++ , cStreamDataDue = Set.empty, cStopDue = M.empty, cStreamBlockedDue = Set.empty }
+
+why: no stop is owed
+- , cStreamDataDue = Set.empty, cResetDue = Set.empty, cStopDue = M.empty, cStreamBlockedDue = Set.empty }
++ , cStreamDataDue = Set.empty, cResetDue = Set.empty, cStreamBlockedDue = Set.empty }
+
+why: the reason kept until the end does not keep the connection it came from
+- !reason = ClosedByUs code phrase   -- held until the end: evaluated, not the connection it came from
++ reason = ClosedByUs code phrase
+
+why: the endpoint is told of closing
+- emit (ToEndpoint (if silent then ConnDraining until'
++ when silent $ emit (ToEndpoint (if silent then ConnDraining until'
+
+why: no close is handed over that goes to an ID the peer retired (RFC 9000 Section 5.1.2)
+- let silent = isNothing (pNumber (cPath after))
++ let silent = False
+
+why: with what may still be sent after the close, not before it (RFC 9000 Section 10.2.1)
+- after <- get
++ after <- pure c'
+
+why: the endpoint is told of draining
+- emit (ToEndpoint (ConnDraining until'))
++ pure ()
+
+why: a refused handshake is closed with CONNECTION_REFUSED
+- when (cState c < Complete) $ closeUs connectionRefused Nothing "the server is shutting down"
++ when (cState c < Complete) $ closeUs internalError Nothing "the server is shutting down"
+
+why: a completed one is HTTP/3's to end
+- when (cState c < Complete) $ closeUs connectionRefused Nothing "the server is shutting down"
++ when (cState c < Confirmed) $ closeUs connectionRefused Nothing "the server is shutting down"
+
+why: a server that failed says so with INTERNAL_ERROR
+- ServerFailed -> unlessClosing (closeUs internalError Nothing "the server failed")
++ ServerFailed -> unlessClosing (closeUs connectionRefused Nothing "the server failed")
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: closing forgets the packets sent
+- receivedOnly sp = (forgetSent sp) { spSkipped = M.empty, spCryptoPieces = M.empty }
++ receivedOnly sp = sp { spSkipped = M.empty, spCryptoPieces = M.empty }
+
+why: and the CRYPTO received out of order
+- receivedOnly sp = (forgetSent sp) { spSkipped = M.empty, spCryptoPieces = M.empty }
++ receivedOnly sp = (forgetSent sp) { spSkipped = M.empty }
+
+# Step 6, part 6b: the stand-ins
+
+file: src/Hyperdrive/QUIC/Endpoint.hs
+
+why: a stand-in answers, not its connection
+- Nothing -> (e, [ERoute (ConnHandle c) path bs])
++ _ -> (e, [ERoute (ConnHandle c) path bs])
+
+why: the peer's reset silences a stand-in
+- | Just s <- IM.lookup c (eStandIns e) -> (e { eStandIns = IM.insert c s { siClose = Nothing } (eStandIns e) }, [EDropped ClosedReset])
++ | Just s <- IM.lookup c (eStandIns e) -> (e { eStandIns = IM.insert c s (eStandIns e) }, [EDropped ClosedReset])
+
+why: and is not for a connection
+- | Just s <- IM.lookup c (eStandIns e) -> (e { eStandIns = IM.insert c s { siClose = Nothing } (eStandIns e) }, [EDropped ClosedReset])
++ | False, Just s <- IM.lookup c (eStandIns e) -> (e { eStandIns = IM.insert c s { siClose = Nothing } (eStandIns e) }, [EDropped ClosedReset])
+
+why: one past its time and not swept answers nothing
+- | siUntil s <= now -> (e, [EDropped ClosedQuiet])   -- past, and not yet swept
++ | False -> (e, [EDropped ClosedQuiet])   -- past, and not yet swept
+
+why: another address draws nothing
+- | pathRemote path /= pathRemote (coPath cl) -> (e, [EDropped ClosedElsewhere])
++ | False -> (e, [EDropped ClosedElsewhere])
+
+why: nor by its port
+- | pathRemote path /= pathRemote (coPath cl) -> (e, [EDropped ClosedElsewhere])
++ | addrIP (pathRemote path) /= addrIP (pathRemote (coPath cl)) -> (e, [EDropped ClosedElsewhere])
+
+why: the limit
+- | octets > coLeft heard -> (keeping heard, [EDropped ClosedLimit])
++ | False -> (keeping heard, [EDropped ClosedLimit])
+
+why: to the octet
+- | octets > coLeft heard -> (keeping heard, [EDropped ClosedLimit])
++ | octets >= coLeft heard -> (keeping heard, [EDropped ClosedLimit])
+
+why: what is sent counts against it
+- | otherwise -> ( keeping heard { coLeft = coLeft heard - octets, coOwed = False, coGiven = True }
++ | otherwise -> ( keeping heard { coOwed = False, coGiven = True }
+
+why: what went is no longer owed
+- | otherwise -> ( keeping heard { coLeft = coLeft heard - octets, coOwed = False, coGiven = True }
++ | otherwise -> ( keeping heard { coLeft = coLeft heard - octets, coGiven = True }
+
+why: an answer given can be said not to have gone, also after another was
+- | otherwise -> ( keeping heard { coLeft = coLeft heard - octets, coOwed = False, coGiven = True }
++ | otherwise -> ( keeping heard { coLeft = coLeft heard - octets, coOwed = False }
+
+why: one that could not go is owed
+- | octets > coLeft heard -> (keeping heard, [EDropped ClosedLimit])
++ | octets > coLeft heard -> (keeping heard { coOwed = False }, [EDropped ClosedLimit])
+
+why: a datagram not answered counts too
+- | not owed -> (keeping heard, [EDropped ClosedQuiet])
++ | not owed -> (e, [EDropped ClosedQuiet])
+
+why: doubling
+- owed = coOwed cl || n .&. (n - 1) == 0
++ owed = True
+
+why: what is owed goes with the next
+- owed = coOwed cl || n .&. (n - 1) == 0
++ owed = n .&. (n - 1) == 0
+
+why: three times
+- heard = cl { coLeft = coLeft cl + 3 * size, coHeard = n, coOwed = owed }
++ heard = cl { coLeft = coLeft cl + 4 * size, coHeard = n, coOwed = owed }
+
+why: each datagram counted
+- heard = cl { coLeft = coLeft cl + 3 * size, coHeard = n, coOwed = owed }
++ heard = cl { coLeft = coLeft cl + 3 * size, coOwed = owed }
+
+why: a validated address starts from nothing
+- , coLeft = if hoLeft ho == maxBound then 0 else hoLeft ho
++ , coLeft = hoLeft ho
+
+why: one that is not, from what was left
+- , coLeft = if hoLeft ho == maxBound then 0 else hoLeft ho
++ , coLeft = 0
+
+why: an answer that did not go gives its octets back
+- | coGiven cl = cl { coLeft = coLeft cl + B.length (coOctets cl), coOwed = True, coGiven = False }
++ | coGiven cl = cl { coOwed = True, coGiven = False }
+
+why: and is owed
+- | coGiven cl = cl { coLeft = coLeft cl + B.length (coOctets cl), coOwed = True, coGiven = False }
++ | coGiven cl = cl { coLeft = coLeft cl + B.length (coOctets cl), coGiven = False }
+
+why: said twice, they are given back once
+- | coGiven cl = cl { coLeft = coLeft cl + B.length (coOctets cl), coOwed = True, coGiven = False }
++ | coGiven cl = cl { coLeft = coLeft cl + B.length (coOctets cl), coOwed = True }
+
+why: the connection's own close may be the one that did not go
+- , coGiven = True }   -- the connection's own
++ , coGiven = False }
+
+why: with no octets for a close, nothing is answered
+- | B.null (hoOctets ho) = Nothing
++ | False = Nothing
+
+why: a closed connection is no longer one
+- , eConns = IM.delete c (eConns e), eLive = eLive e - 1
++ , eLive = eLive e - 1
+
+why: its place among the live is free
+- , eConns = IM.delete c (eConns e), eLive = eLive e - 1
++ , eConns = IM.delete c (eConns e)
+
+why: and among the handshakes
+- !e = handshakeOver c en e0
++ !e = e0
+
+why: the bound
+- Just soonest | S.size (eEnds e1) > esStandIns (eSettings e1) ->
++ Just soonest | False ->
+
+why: ten thousand, not one fewer
+- Just soonest | S.size (eEnds e1) > esStandIns (eSettings e1) ->
++ Just soonest | S.size (eEnds e1) >= esStandIns (eSettings e1) ->
+
+why: its size
+- , esStandIns = 10000 }
++ , esStandIns = 10001 }
+
+why: the soonest goes
+- pushed e1 = case S.lookupMin (eEnds e1) of
++ pushed e1 = case S.lookupMax (eEnds e1) of
+
+why: pushed out, it is counted
+- in e2 { eTotals = (eTotals e2) { standInsPushedOut = standInsPushedOut (eTotals e2) + 1 } }
++ in e2 { eTotals = (eTotals e2) { standInsPushedOut = standInsPushedOut (eTotals e2) } }
+
+why: made, it is counted
+- , eTotals = (eTotals e) { standInsMade = standInsMade (eTotals e) + 1 } }
++ , eTotals = (eTotals e) { standInsMade = standInsMade (eTotals e) } }
+
+why: ended, it is counted
+- in go (n - 1) e1 { eTotals = (eTotals e1) { standInsEnded = standInsEnded (eTotals e1) + 1 } }
++ in go (n - 1) e1 { eTotals = (eTotals e1) { standInsEnded = standInsEnded (eTotals e1) } }
+
+why: past ones go
+- !e = swept now e0
++ !e = e0
+
+why: 64 at a time
+- swept now = go (64 :: Int)
++ swept now = go (65 :: Int)
+
+why: all of 64
+- swept now = go (64 :: Int)
++ swept now = go (63 :: Int)
+
+why: no more than that
+- Just end@(End t _) | n > 0, t <= now ->
++ Just end@(End t _) | t <= now ->
+
+why: at its end
+- Just end@(End t _) | n > 0, t <= now ->
++ Just end@(End t _) | n > 0, t < now ->
+
+why: its routes and tokens go with it
+- Just s -> (forgotten c (siEntry s) e) { eStandIns = IM.delete c (eStandIns e), eEnds = S.delete end (eEnds e) }
++ Just s -> e { eStandIns = IM.delete c (eStandIns e), eEnds = S.delete end (eEnds e) }
+
+why: and itself
+- Just s -> (forgotten c (siEntry s) e) { eStandIns = IM.delete c (eStandIns e), eEnds = S.delete end (eEnds e) }
++ Just s -> (forgotten c (siEntry s) e) { eEnds = S.delete end (eEnds e) }
+
+why: draining, it answers nothing
+- EConnDraining h until' -> (onEntry h (replaced until' Nothing) e, [])
++ EConnDraining h until' -> (onEntry h (replaced until' (closeOf (HandOver until' (PathInfo (Address (IPv4 0) 0) (Address (IPv4 0) 0)) maxBound (B.replicate 60 0)))) e, [])
+
+why: no thunk is kept in a hand-over
+- | otherwise = Just $! Close
++ | otherwise = Just $ Close
+
+why: nor after an answer that did not go
+- unsent s = s { siClose = again <$!> siClose s }
++ unsent s = s { siClose = again <$> siClose s }

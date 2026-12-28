@@ -61,6 +61,21 @@ endpointTests = testGroup "Endpoint (step 5, part 5b)"
     , testProperty "nor when nobody looked inside the outputs" (once noThunksUnforced)
     , testProperty "two connections with one reset token: the last has it, and closing the first leaves it" (once sharedToken)
     ]
+  , testGroup "stand-ins (step 6, part 6b)"
+    [ testProperty "a client that has not heard repeats its Initial: it draws the close, and no second connection" (once standInFirst)
+    , testProperty "answers after the 1st, 2nd, 4th, 8th ... datagram, for a short one too" (once standInDoubles)
+    , testProperty "three times what has come, to the octet; one that could not go is owed" (once standInLimit)
+    , testProperty "draining: no answer, and no second connection" (once standInDrains)
+    , testProperty "no octets for a close: no answer" (once standInEmpty)
+    , testProperty "from another address: dropped, and not counted" (once standInElsewhere)
+    , testProperty "the peer's reset ends its answers; from an address with no token it is nothing" (once standInReset)
+    , testProperty "an answer that did not go is owed, and its octets given back" (once standInUnsent)
+    , testProperty "at its end, not before, it is gone, and its ID draws a reset" (once standInEnds)
+    , testProperty "10,000, and that which ends soonest goes for another, be it the new one" (once standInBound)
+    , testProperty "200 past at once go 64 in a step; one not gone yet answers nothing" (once standInSweep)
+    , testProperty "a closed connection's place is free at once, among the live and the handshakes" (once standInPlace)
+    , testProperty "no thunk, when nobody looked inside the outputs" (once standInThunks)
+    ]
   ]
 
 ------------------------------------------------------------------------
@@ -169,7 +184,12 @@ respond e sh out = case out of
       where bent xs k = (Shell (made sh + fromIntegral k) Straight, xs)
     -- an ID that routes now: found by asking the endpoint
     taken = firstOf [ i | k <- [made sh, made sh - 1 .. 1], let i@(ConnectionId c, _) = ourId k
-                     , [ERoute _ _ _] <- [snd (endpointStep (Time 0) (EDatagram (from 50000) (build (ShortTo c 100))) e)] ]
+                     , [o] <- [snd (endpointStep (Time 0) (EDatagram (from 50000) (build (ShortTo c 100))) e)], routes o ]
+    routes o = case o of
+      ERoute {} -> True
+      EAnswerClose {} -> True
+      EDropped c -> c `elem` [ClosedQuiet, ClosedElsewhere, ClosedLimit]
+      _ -> False
 
 -- | One input with every question it leads to answered: what was asked,
 -- and the outputs at the end.
@@ -195,9 +215,18 @@ data MConn = MConn
   }
   deriving Show
 
+-- | A closed connection's: every datagram counted is kept.
+data MStand = MStand
+  { msConn :: MConn, msEnd :: Time
+  , msClose :: Maybe (Address, ByteString)   -- ^ none: silent
+  , msStart :: Int, msSizes :: [Int], msSent :: Int, msOwed :: Bool
+  , msGiven :: Bool }                        -- ^ the last close given to send may still be said not to have gone
+
 data Model = Model
   { mNext   :: Int
   , mConns  :: [MConn]
+  , mStands :: [MStand]
+  , mTotals :: (Int, Int, Int)               -- ^ made, pushed out, ended
   , mTokens :: [((Address, ByteString), Int)]
   , mVersions, mRetries, mResets, mRefusals, mThrottled :: (Rational, Rational)   -- ^ what is in it, and since when, in seconds
   , mShut   :: Bool }
@@ -211,10 +240,11 @@ testSettings = defaultEndpointSettings
   , esRetries = BucketSettings 4 5
   , esResets = BucketSettings 3 3
   , esRefusals = BucketSettings 3 2
-  , esThrottled = BucketSettings 2 1 }
+  , esThrottled = BucketSettings 2 1
+  , esStandIns = 3 }
 
 newModel :: Model
-newModel = Model 0 [] [] (3, 0) (4, 0) (3, 0) (3, 0) (2, 0) False
+newModel = Model 0 [] [] (0, 0, 0) [] (3, 0) (4, 0) (3, 0) (3, 0) (2, 0) False
 
 seconds :: Time -> Rational
 seconds (Time t) = fromIntegral t / 1000000000
@@ -231,7 +261,10 @@ draw size rate now (held, at)
 fate :: Time -> Address -> Shape -> Shell -> Model -> (Model, ([Question], [EOutput]))
 fate now addr shape sh m
   | addrPort addr < 1024 = (m, ([], [EDropped PortRule]))
+  | Just c <- route, [s] <- standsFor c = stood s
   | Just c <- route = (m, ([], [ERoute (ConnHandle c) path bs]))
+  | hashes, Just c <- lookup (addr, B.takeEnd 16 bs) (mTokens m), [s] <- standsFor c
+      = (changeStand s { msClose = Nothing } m, ([Hashed], [EDropped ClosedReset]))
   | hashes, Just c <- lookup (addr, B.takeEnd 16 bs) (mTokens m) = (m, ([Hashed], [EResetDetected (ConnHandle c)]))
   | addrPort addr == 5353 = case draw 2 1 now (mThrottled m) of
       Nothing -> (m, (asked, [EDropped ThrottledPort]))
@@ -243,14 +276,27 @@ fate now addr shape sh m
     hashes = B.length bs >= 21 && addr `elem` map (fst . fst) (mTokens m)
     asked = [ Hashed | hashes ]
     route = routed shape
+    standsFor c = [ s | s <- mStands m, mHandle (msConn s) == c ]
+    stood s = case msClose s of
+      Nothing -> (m, ([], [EDropped ClosedQuiet]))
+      Just (a, close)
+        | a /= addr -> (m, ([], [EDropped ClosedElsewhere]))
+        | not owed -> (changeStand s' m, ([], [EDropped ClosedQuiet]))
+        | sent > msStart s + 3 * sum sizes -> (changeStand s' { msOwed = True } m, ([], [EDropped ClosedLimit]))
+        | otherwise -> (changeStand s' { msOwed = False, msSent = sent, msGiven = True } m, ([], [EAnswerClose (ConnHandle (mHandle (msConn s))) (PathInfo server a) close]))
+        where
+          sizes = B.length bs : msSizes s
+          s' = s { msSizes = sizes }
+          sent = msSent s + B.length close
+          owed = msOwed s || length sizes `elem` takeWhile (<= 1000) (iterate (* 2) 1)
     routed s = case s of
       ShortTo d _ -> byId d
       LongTo _ d -> byId d
       Init d _ _ | Just c <- byId d -> Just c
-                 | otherwise -> pick [ mHandle c | c <- mConns m, mAddr c == addr, mFirst c == d ]
+                 | otherwise -> pick [ mHandle c | c <- everyone m, mAddr c == addr, mFirst c == d ]
       EndingIn _ s' -> routed s'
       _ -> Nothing
-    byId d = pick [ mHandle c | c <- mConns m, d `elem` mIds c ]
+    byId d = pick [ mHandle c | c <- everyone m, d `elem` mIds c ]
     pick xs = case xs of { x : _ -> Just x; [] -> Nothing }
     rest m1 s = case s of
       Empty -> gone NotQuic
@@ -296,7 +342,7 @@ fate now addr shape sh m
         inProgress = length [ () | c <- mConns m1, isJust (mHandshake c) ]
         ofPrefix v = length [ () | c <- mConns m1, mHandshake c == Just v, samePrefix (mAddr c) addr ]
         start qs d o =
-          let twice = quirk sh `elem` [WrongLength, Collides] && (quirk sh == WrongLength || not (null (mConns m1) || null (concatMap mIds (mConns m1))))
+          let twice = quirk sh `elem` [WrongLength, Collides] && (quirk sh == WrongLength || any (not . null . mIds) (everyone m1))
               n = made sh + 1
               h = mNext m1
               conn = MConn h addr d [cidOf n] (Just (isJust o)) []
@@ -310,6 +356,36 @@ fate now addr shape sh m
                      , ncValidated = isJust o, ncSpin = True
                      , ncEntropy = entropyOf (madeAfter n) } bs ] ) )
         madeAfter n = if quirk sh == OneMore then n + 1 else n
+
+-- | The connections that are routed, the closed ones among them.
+everyone :: Model -> [MConn]
+everyone m = mConns m ++ map msConn (mStands m)
+
+changeStand :: MStand -> Model -> Model
+changeStand s m = m { mStands = [ if mHandle (msConn x) == mHandle (msConn s) then s else x | x <- mStands m ] }
+
+-- | Without the stand-ins of these handles, and their clients' tokens.
+withoutStands :: [Int] -> Model -> Model
+withoutStands hs m = m
+  { mStands = [ s | s <- mStands m, mHandle (msConn s) `notElem` hs ]
+  , mTokens = [ x | x <- mTokens m, snd x `notElem` hs ] }
+
+-- | Without those whose time is past, as at the start of every step.
+expired :: Time -> Model -> Model
+expired now m = (withoutStands past m) { mTotals = (a, b, c + length past) }
+  where
+    past = [ mHandle (msConn s) | s <- mStands m, msEnd s <= now ]
+    (a, b, c) = mTotals m
+
+-- | One in a connection's place; a fourth, and that which ends soonest goes.
+standIn :: MStand -> Model -> Model
+standIn s m
+  | length (mStands m1) > 3 = (withoutStands [soonest] m1) { mTotals = (a + 1, b + 1, c) }
+  | otherwise = m1 { mTotals = (a + 1, b, c) }
+  where
+    (a, b, c) = mTotals m
+    m1 = m { mConns = [ x | x <- mConns m, mHandle x /= mHandle (msConn s) ], mStands = s : mStands m }
+    soonest = snd (minimum [ (msEnd x, mHandle (msConn x)) | x <- mStands m1 ])
 
 cidOf :: Word64 -> ByteString
 cidOf n = let (ConnectionId c, _) = ourId n in c
@@ -330,6 +406,12 @@ data Op
   | Wait Int                               -- ^ tenths of a second
   | Completed Int
   | Close Int
+  | WeClose Int (Maybe Int) Int (Maybe Int) Int
+                                           -- ^ the address, if not its first; for how long; what may go; whether it
+                                           --   went; its size
+  | PeerCloses Int Int
+  | Unsent Int
+  | Late Int Int                           -- ^ an event from a connection that has closed
   | Want Int Int Quirk
   | Retire Int Int Int                     -- ^ by one connection, an ID of another's
   | Token Int Int Int Bool                 -- ^ connection, address, token
@@ -340,6 +422,7 @@ data Op
 -- | A datagram, with connections by number: those there are, taken in
 -- turn.
 data Aim = Plain Shape | AtId Int Int Bool Int | AtOldId Word64 Int | AtFirst Int TokenKind
+         | AtStand Int Int Bool Int | AtStandFirst Int TokenKind   -- ^ from its address, for one of two
   deriving Show
 
 addresses :: [Address]
@@ -371,7 +454,12 @@ instance Arbitrary Op where
     [ (20, Arrive <$> choose (0, length addresses - 1) <*> aim <*> aQuirk)
     , (3, Wait <$> frequency [(4, choose (1, 6)), (1, choose (7, 50))])
     , (3, Completed <$> small)
-    , (2, Close <$> small)
+    , (1, Close <$> small)
+    , (3, WeClose <$> small <*> frequency [(3, pure Nothing), (1, Just <$> choose (0, length addresses - 1))] <*> choose (1, 40)
+            <*> oneof [pure Nothing, Just <$> elements [0, 30, 1200, 3600]] <*> elements [30, 200, 1200])
+    , (1, PeerCloses <$> small <*> choose (1, 40))
+    , (1, Unsent <$> small)
+    , (1, Late <$> small <*> choose (0, 6))
     , (3, Want <$> small <*> choose (0, 4) <*> aQuirk)
     , (3, Retire <$> small <*> small <*> small)
     , (4, Token <$> small <*> choose (0, length addresses - 1) <*> choose (0, 2) <*> frequency [(3, pure True), (1, pure False)])
@@ -384,6 +472,8 @@ instance Arbitrary Op where
         , (4, AtId <$> small <*> small <*> arbitrary <*> shortSize)
         , (2, AtOldId <$> choose (1, 12) <*> shortSize)
         , (2, AtFirst <$> small <*> kind)
+        , (9, AtStand <$> small <*> small <*> arbitrary <*> shortSize)
+        , (2, AtStandFirst <$> small <*> kind)
         , (8, Plain <$> other) ]
       kind = frequency [(5, pure Absent), (3, Good <$> elements ["original", "another-one"]), (1, pure Bad), (1, pure Foreign)]
       initial = Init <$> firstId <*> kind <*> frequency [(8, pure 1200), (1, pure 1199), (1, pure 1400)]
@@ -435,31 +525,55 @@ instance Arbitrary Scenario where
 againstModel :: Scenario -> Property
 againstModel (Scenario ops) =
   tabulate "outcome" (concatMap names results) $
-  conjoin (zipWith same [0 :: Int ..] results) .&&. left === EndpointCounts 0 0 0 0 0 0 0
+  conjoin (zipWith same [0 :: Int ..] results) .&&. left === EndpointCounts 0 0 0 0 0 0 0 0
   where
     start = (Time 0, (newEndpoint testSettings (Time 0), Shell 0 Straight), newModel)
     ((end, st, model), results) = mapAccumL run start ops
     same i (op, got, want, counts, counts') =
       counterexample ("step " ++ show i ++ ": " ++ show op) (got === want .&&. counts === counts')
-    left = endpointCounts (fst (foldl' (\s c -> fst (settle end (EConnClosed (ConnHandle (mHandle c))) s)) st (mConns model)))
+    -- the last a step that changes nothing, when every stand-in's time is past
+    left = endpointCounts (fst (foldl' (\s (t, h) -> fst (settle t (EConnClosed (ConnHandle h)) s)) st
+      ([ (end, mHandle c) | c <- mConns model ] ++ [(let Time t = end in Time (t + 10000000000), 999)])))
     names (_, (_, outs), _, _, _) = map (firstOf . words . show) outs ++ [ show c | EDropped c <- outs ]
 
-type Result = (Op, ([Question], [EOutput]), ([Question], [EOutput]), EndpointCounts, EndpointCounts)
+type Counts = (EndpointCounts, StandInTotals)
+
+type Result = (Op, ([Question], [EOutput]), ([Question], [EOutput]), Counts, Counts)
 
 run :: (Time, (Endpoint, Shell), Model) -> Op -> ((Time, (Endpoint, Shell), Model), Result)
-run (now@(Time t), st@(e, sh), m) op = case op of
+run (now@(Time t), st@(e, sh), m0) op = case op of
   Arrive a i q ->
-    let addr = addresses !! a
+    let addr = case i of
+          AtStand s _ _ _ | even a, Just x <- stand s, Just (home, _) <- msClose x -> home
+          AtStandFirst s _ | even a, Just x <- stand s -> mAddr (msConn x)
+          _ -> addresses !! a
         shape = aimed i
         sh' = sh { quirk = q }
         (m', want) = fate now addr shape sh' m
     in step now (e, sh') (EDatagram (PathInfo server addr) (build shape)) m' want
   Wait n -> let now' = Time (t + fromIntegral n * 100000000)
-            in ((now', st, m), (op, ([], []), ([], []), endpointCounts e, counted m))
+            in ((now', st, m0), (op, ([], []), ([], []), (endpointCounts e, standInTotals e), counted m0))
   Completed i -> event (at i) EHandshakeCompleted (\c -> change c { mHandshake = Nothing })
   Close i -> event (at i) EConnClosed
     (\c -> m { mConns = [ x | x <- mConns m, mHandle x /= mHandle c ]
              , mTokens = [ x | x <- mTokens m, snd x /= mHandle c ] })
+  WeClose i a lasts left size ->
+    let to c = maybe (mAddr c) (addresses !!) a
+        close = BC.replicate size 'x'
+    in event' (at i) (\h c -> EConnClosing h (HandOver (ending lasts) (PathInfo server (to c)) (maybe maxBound id left) close))
+         (\c -> standIn (MStand c { mHandshake = Nothing } (ending lasts) (Just (to c, close)) (maybe 0 id left) [] 0 False True) m)
+  PeerCloses i lasts -> event (at i) (\h -> EConnDraining h (ending lasts))
+    (\c -> standIn (MStand c { mHandshake = Nothing } (ending lasts) Nothing 0 [] 0 False False) m)
+  Unsent i -> step now st (ECloseUnsent (ConnHandle (maybe 999 (mHandle . msConn) (stand i))))
+    (case stand i of
+       Just s | Just (_, close) <- msClose s, msGiven s -> changeStand s { msSent = msSent s - B.length close, msOwed = True, msGiven = False } m
+       _ -> m) ([], [])
+  Late i k ->
+    let h = ConnHandle (maybe 999 (mHandle . msConn) (stand i))
+        its = maybe (cidOf 999) (\s -> firstOf (mIds (msConn s) ++ [cidOf 999])) (stand i)
+    in step now st ([ EHandshakeCompleted h, EConnClosed h, EWantIds h 2, ERetireId h (ConnectionId its)
+                    , EPeerToken h (addresses !! 0) (hashOf tokenA) True, EConnDraining h (ending 50)
+                    , EConnClosing h (HandOver (ending 50) (from 50000) maxBound "late") ] !! k) m ([], [])
   Want i n q ->
     let ids = [ made sh + k | k <- [1 .. fromIntegral n] ]
         sh' = sh { quirk = q }
@@ -467,11 +581,11 @@ run (now@(Time t), st@(e, sh), m) op = case op of
         want = case at i of
           Nothing -> ([], [])
           -- a bent answer has one good ID fewer, unless none was asked for
-          Just _ -> ( if q == WrongLength || (q == Collides && any (not . null . mIds) (mConns m))
+          Just _ -> ( if q == WrongLength || (q == Collides && any (not . null . mIds) (everyone m))
                         then (if n == 0 then [Made] else [Made, Made]) else [Made]
                     , [EGiveIds (ConnHandle h) (map ourId ids)] )
     in if n == 0 && q /= Straight
-         then run (now, st, m) (Want i n Straight)
+         then run (now, st, m0) (Want i n Straight)
          else step now (e, sh') (EWantIds (ConnHandle h) n)
                 (maybe m (\c -> change c { mIds = mIds c ++ map cidOf ids }) (at i)) want
   Retire i j k ->
@@ -491,13 +605,17 @@ run (now@(Time t), st@(e, sh), m) op = case op of
   Shut -> step now st EShutdown m { mShut = True } ([], [])
   Oversized a -> step now st (ETruncated (PathInfo server (addresses !! a))) m ([], [EDropped TruncatedDatagram])
   where
+    m = expired now m0
     at i = case mConns m of { [] -> Nothing; cs -> Just (cs !! (i `mod` length cs)) }
+    stand i = case mStands m of { [] -> Nothing; ss -> Just (ss !! (i `mod` length ss)) }
+    ending lasts = Time (t + fromIntegral (lasts :: Int) * 100000000)
     change c = m { mConns = [ if mHandle x == mHandle c then c else x | x <- mConns m ] }
     -- one for a connection that never was, when there are none
-    event c input f = step now st (input (ConnHandle (maybe 999 mHandle c))) (maybe m f c) ([], [])
+    event c input = event' c (\h _ -> input h)
+    event' c input f = step now st (maybe (EConnClosed (ConnHandle 999)) (\x -> input (ConnHandle (mHandle x)) x) c) (maybe m f c) ([], [])
     step now' s input m' want =
       let (s', got) = settle now' input s
-      in ((now', s', m'), (op, got, want, endpointCounts (fst s'), counted m'))
+      in ((now', s', m'), (op, got, want, (endpointCounts (fst s'), standInTotals (fst s')), counted m'))
     aimed i = case i of
       Plain s -> s
       AtId c k isShort size -> case at c of
@@ -506,17 +624,25 @@ run (now@(Time t), st@(e, sh), m) op = case op of
           in if isShort then ShortTo d size else if even k then LongTo 0xe0 d else Init d Absent 1200
         _ -> ShortTo "nobody's" size
       AtOldId n size -> ShortTo (cidOf n) size
+      AtStand s k isShort size -> case stand s of
+        Just x | not (null (mIds (msConn x))) ->
+          let ids = mIds (msConn x)
+              d = ids !! (k `mod` length ids)
+          in if isShort then ShortTo d size else if even k then LongTo 0xe0 d else Init d Absent 1200
+        _ -> ShortTo "nobody's" size
+      AtStandFirst s k -> maybe (Init "client-1" k 1200) (\x -> Init (mFirst (msConn x)) k 1200) (stand s)
       AtFirst c k -> maybe (Init "client-1" k 1200) (\x -> Init (mFirst x) k 1200) (at c)
 
-counted :: Model -> EndpointCounts
-counted m = EndpointCounts
+counted :: Model -> Counts
+counted m = (\c -> (c, let (a, b, z) = mTotals m in StandInTotals a b z)) EndpointCounts
   { countConnections = length (mConns m)
-  , countIds = length (concatMap mIds (mConns m))
-  , countFirst = length (mConns m)
+  , countIds = length (concatMap mIds (everyone m))
+  , countFirst = length (everyone m)
   , countTokens = length (nub (map (fst . fst) (mTokens m)))
   , countHandshakes = length progressing
   , countPrefixes = length (firsts progressing)
-  , countKept = sum [ length (mIds c) + length (mGiven c) | c <- mConns m ] }
+  , countKept = sum [ length (mIds c) + length (mGiven c) | c <- everyone m ]
+  , countStandIns = length (mStands m) }
   where
     progressing = [ mAddr c | c <- mConns m, isJust (mHandshake c) ]
     firsts xs = case xs of { [] -> []; a : as -> a : firsts (filter (not . samePrefix a) as) }
@@ -946,6 +1072,189 @@ noThunksUnforced = ioProperty $ do
     start e (port, n) = case endpointStep (Time 0) (EDatagram (from port) (build (hello "original"))) e of
       (e', [EPrepare a]) -> fst (endpointStep (Time 0) (EPrepared a (Fresh (ourId n) True (entropyOf n))) e')
       _ -> error "not admitted"
+
+------------------------------------------------------------------------
+-- Stand-ins
+
+-- | The same connection, closed by us: its close, for a time, on a
+-- validated address, sent already.
+theClose :: ByteString
+theClose = BC.replicate 60 'x'
+
+handOver :: HandOver
+handOver = HandOver (Time 1000000000) (from 50000) maxBound theClose
+
+closedBy :: HandOver -> World
+closedBy ho = tell (EConnClosing connection ho) connected
+
+closesIt :: ByteString -> [EOutput]
+closesIt bs = [EAnswerClose connection (from 50000) bs]
+
+-- | What each of some datagrams in turn draws.
+answersTo :: [(PathInfo, Shape)] -> World -> (World, [[EOutput]])
+answersTo ds w = mapAccumL (\v (p, s) -> sendTo (Time 0) p s v) w ds
+
+toOurs :: Int -> (PathInfo, Shape)
+toOurs size = (from 50000, ShortTo (cidOf 1) size)
+
+quiet, limited :: [EOutput]
+quiet = [EDropped ClosedQuiet]
+limited = [EDropped ClosedLimit]
+
+standInFirst :: Property
+standInFirst = conjoin
+  [ outcome (Time 0) (from 50000) (hello "original") (closedBy handOver) === closesIt theClose
+  , counterexample "with a token" $ outcome (Time 0) (from 50000) (Init "original" (Good "another-one") 1200) (closedBy handOver) === closesIt theClose
+  , counterexample "a stateless reset for none of its IDs" $ outcome (Time 0) (from 50000) (ShortTo (cidOf 1) 100) (closedBy handOver) === closesIt theClose
+  , counterexample "another client's is its own" $ property (isAccept (outcome (Time 0) (from 50000) (hello "client-1") (closedBy handOver))) ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint SHOULD limit the rate at which it generates packets in
+-- # the closing state.
+standInDoubles :: Property
+standInDoubles = conjoin
+  [ [ n | (n, outs) <- zip [1 :: Int ..] (snd (answersTo (replicate 40 (toOurs size)) (closedBy handOver))), outs == closesIt theClose ]
+      === [1, 2, 4, 8, 16, 32]
+  | size <- [21, 100, 1200] ]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # To avoid being used for an amplification attack,
+-- # such endpoints MUST limit the cumulative size of packets it sends to
+-- # three times the cumulative size of the packets that are received and
+-- # attributed to the connection.
+standInLimit :: Property
+standInLimit = conjoin
+  [ counterexample "on a validated address, from nothing" $
+      snd (answersTo (replicate 5 (toOurs 20)) (closedBy handOver { hoOctets = theClose <> "y" }))
+        -- the 2nd draws the 1st's and its own at once
+        === [limited, closesIt (theClose <> "y"), quiet, closesIt (theClose <> "y"), quiet]
+  , counterexample "on one that is not, what was left to it" $
+      [ take 1 (snd (answersTo [toOurs 100] (closedBy handOver { hoLeft = left, hoOctets = big }))) | left <- [899, 900] ]
+        === [[limited], [closesIt big]]
+  , counterexample "nothing left" $
+      snd (answersTo (replicate 6 (toOurs 100)) (closedBy handOver { hoLeft = 0, hoOctets = big }))
+        === [limited, limited, limited, closesIt big, quiet, quiet] ]
+  where big = BC.replicate 1200 'x'
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
+-- # While otherwise identical to the closing state, an
+-- # endpoint in the draining state MUST NOT send any packets.
+standInDrains :: Property
+standInDrains = conjoin
+  [ snd (answersTo ((from 50000, hello "original") : replicate 9 (toOurs 1200)) drained) === replicate 10 quiet
+  , outcome (Time 0) (from 50000) (hello "original") (fst (settle (Time 1000000000) (EConnClosed (ConnHandle 999)) drained)) =/= quiet ]
+  where drained = tell (EConnDraining connection (Time 1000000000)) connected
+
+-- | A hand-over with nothing in it, as it leaves the core.
+standInEmpty :: Property
+standInEmpty = snd (answersTo (replicate 9 (toOurs 1200)) (closedBy handOver { hoOctets = B.empty })) === replicate 9 quiet
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint in the closing state MUST either discard
+-- # packets received from an unvalidated address or limit the cumulative
+-- # size of packets it sends to an unvalidated address to three times the
+-- # size of packets it receives from that address.
+standInElsewhere :: Property
+standInElsewhere = snd (answersTo ([ (from p, ShortTo (cidOf 1) 1200) | p <- [50001, 50002, 50001] ] ++ replicate 3 (toOurs 20)) (closedBy handOver))
+  === replicate 3 [EDropped ClosedElsewhere] ++ [closesIt theClose, closesIt theClose, quiet]
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1
+-- # If the last 16 bytes of the datagram are identical in value to a
+-- # stateless reset token, the endpoint MUST enter the draining period
+-- # and not send any further packets on this connection.
+standInReset :: Property
+standInReset = conjoin
+  [ snd (answersTo [(from 50000, Reset tokenA 40), toOurs 1200, toOurs 1200] closing') === [[EDropped ClosedReset], quiet, quiet]
+  , counterexample "elsewhere" $ snd (answersTo [(from 50001, NoFixedBit 40), toOurs 1200] closing') === [[EDropped NotQuic], closesIt theClose]
+  , counterexample "its token goes with it" $
+      countTokens (endpointCounts (fst (fst (settle (Time 1000000000) (EConnClosed (ConnHandle 999)) closing')))) === 0 ]
+  where closing' = tell (EConnClosing connection handOver) withToken
+
+standInUnsent :: Property
+standInUnsent = conjoin
+  [ counterexample "owed" $ snd (answersTo (replicate 2 (toOurs 100)) (tell (ECloseUnsent connection) after3)) === [closesIt theClose, quiet]
+  , counterexample "its octets given back" $
+      -- 60 may go after the 20 octets, and 60 went, unsent: the next may go whatever its size
+      snd (answersTo [toOurs 9] (tell (ECloseUnsent connection) (fst (answersTo [toOurs 20] (closedBy handOver))))) === [closesIt theClose]
+  , counterexample "said twice, given back once" $
+      -- room for one of 1200, and none for the next, which the doubling calls for
+      snd (answersTo [toOurs 9, toOurs 9] (tell (ECloseUnsent connection) (tell (ECloseUnsent connection) (closedBy handOver { hoOctets = big }))))
+        === [closesIt big, limited]
+  , counterexample "each of two that did not go" $
+      snd (answersTo [toOurs 9] (tell (ECloseUnsent connection) (fst (answersTo [toOurs 9] (tell (ECloseUnsent connection) (fst (answersTo [toOurs 20] (closedBy handOver))))))))
+        === [closesIt theClose]
+  , counterexample "the connection's own" $ snd (answersTo [toOurs 9] (tell (ECloseUnsent connection) (closedBy handOver))) === [closesIt theClose]
+  , counterexample "sent, it is not" $ snd (answersTo [toOurs 9] (fst (answersTo [toOurs 20] (closedBy handOver)))) === [limited]
+  , counterexample "nothing to one that drains" $
+      snd (answersTo [toOurs 100] (tell (ECloseUnsent connection) (tell (EConnDraining connection (Time 1)) connected))) === [quiet] ]
+  where
+    after3 = fst (answersTo (replicate 5 (toOurs 100)) (closedBy handOver))
+    big = BC.replicate 1200 'x'
+
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2
+-- # Once its closing or draining state ends, an endpoint SHOULD discard
+-- # all connection state.
+standInEnds :: Property
+standInEnds = conjoin
+  [ outcome (Time 999999999) (from 50000) (ShortTo (cidOf 1) 100) w === closesIt theClose
+  , outcome (Time 1000000000) (from 50000) (ShortTo (cidOf 1) 100) w === [ESend (from 50000) (ReplyReset (ConnectionId (cidOf 1)) 42)]
+  , counterexample "its first Initial begins another" $ property (isAccept (outcome (Time 1000000000) (from 50000) (hello "original") w))
+  , let (e, _) = fst (settle (Time 1000000000) (EConnClosed (ConnHandle 999)) w)
+    in (endpointCounts e, standInTotals e) === (EndpointCounts 0 0 0 0 0 0 0 0, StandInTotals 1 0 1) ]
+  where w = closedBy handOver
+
+-- | So many connections, each closed at once, ending when it is said.
+manyClosed :: [Word64] -> World
+manyClosed ends = foldl' one (world defaultEndpointSettings) (zip [1 ..] ends)
+  where one w (n, end) = tell (EConnClosing (ConnHandle (fromIntegral n - 1)) handOver { hoUntil = Time end, hoPath = fromHost n })
+                           (fst (sendTo (Time 0) (fromHost n) (hello "client-1") w))
+
+standInBound :: Property
+standInBound = conjoin
+  [ counterexample "the 5,000th" $ gone 5000 [ if n == 5000 then 7 else 10 + n | n <- [1 .. 10001] ]
+  , counterexample "the new one" $ gone 10001 [ 20000 - n | n <- [1 .. 10001] ]
+  , countStandIns (endpointCounts (fst (manyClosed [10 .. 10009]))) === 10000 ]
+  where
+    gone k ends =
+      let w@(e, _) = manyClosed ends
+          at n = outcome (Time 0) (fromHost n) (ShortTo (cidOf n) 100) w
+      in conjoin
+           [ (countStandIns (endpointCounts e), countIds (endpointCounts e), countFirst (endpointCounts e)) === (10000, 10000, 10000)
+           , standInTotals e === StandInTotals 10001 1 0
+           , [ n | n <- [1 .. 10001], [EAnswerClose {}] <- [at n] ] === filter (/= k) [1 .. 10001]
+           , at k === [ESend (fromHost k) (ReplyReset (ConnectionId (cidOf k)) 42)] ]
+
+standInSweep :: Property
+standInSweep = conjoin
+  [ map fst steps === [136, 72, 8, 0]
+  , map snd steps === replicate 3 quiet ++ [[ESend (fromHost 200) (ReplyReset (ConnectionId (cidOf 200)) 42)]] ]
+  where
+    -- each a datagram for the last to end
+    steps = snd (mapAccumL (\w _ -> let (w', outs) = sendTo (Time 1000) (fromHost 200) (ShortTo (cidOf 200) 100) w
+                                    in (w', (countStandIns (endpointCounts (fst w')), outs))) (manyClosed [1 .. 200]) [1 :: Int .. 4])
+
+standInPlace :: Property
+standInPlace = conjoin
+  [ (countConnections c, countHandshakes c, countPrefixes c, countStandIns c) === (0, 0, 0, 1)
+  , counterexample "validated" $ countPrefixes (endpointCounts (fst (tell (EConnDraining connection (Time 9)) valid))) === 0 ]
+  where
+    c = endpointCounts (fst (closedBy handOver))
+    valid = fst (sendTo (Time 0) (from 50000) (Init "retry-id" (Good "original") 1200) (world defaultEndpointSettings))
+
+standInThunks :: Property
+standInThunks = ioProperty $ conjoin <$> mapM look
+  [ [], [closing'], [EConnDraining connection (Time 1000)]
+  , [closing', to 100], [closing', to 100, to 100, to 100], [EConnClosing connection handOver { hoLeft = 0, hoOctets = BC.replicate 1200 'x' }, to 50]
+  , [closing', to 100, ECloseUnsent connection], [closing', EDatagram (from 9999) (build (ShortTo (cidOf 1) 100))]
+  , [closing', ETokenHashed (from 50000) (build (Reset tokenA 40)) (hashOf tokenA)] ]
+  where
+    closing' = EConnClosing connection handOver
+    to size = EDatagram (from 50000) (build (ShortTo (cidOf 1) size))
+    look is = do
+      let e = foldl' (\s i -> fst (endpointStep (Time 0) i s)) (fst withToken) is
+      paths <- e `seq` thunkPaths e
+      swept <- let e' = fst (endpointStep (Time 2000000000) (EConnClosed (ConnHandle 999)) e) in e' `seq` thunkPaths e'
+      pure (counterexample (show is ++ "\n" ++ unlines (map unwords (paths ++ swept))) (null paths && null swept))
 
 sharedToken :: Property
 sharedToken = conjoin

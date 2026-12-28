@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-28, steps 1 to 5 done, step 6 planned)
+# Handoff (updated 2026-12-28, steps 1 to 5 done, step 6 under way)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -9,7 +9,7 @@ user" sections.
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
 spec conformance. Branch `rfc9110-core`, pushed through
-step 6's plan, this file's update with it.
+parts 6a and 6b, this file's update with them.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
 limit were haddock deadlocking on a dependency (StateVar, tasty-hunit;
@@ -35,8 +35,26 @@ step 4 (loss recovery, to 2026-12-24) and step 5 (the endpoint, to
 section of docs/quic-design.md, 2026-12-28), from three surveys, reviewed
 twice by Fable (`fable-step6-plan-review.md`, `-rereview.md`); the user
 decided questions 1 to 3 as recommended. Question 4, the types HTTP/3 will
-stand on, waits for a survey (`step6-survey-h3-boundary.md`) and is to be
-decided before part 6d-ii. **Next: part 6a.**
+stand on, was decided the same day after a survey of nine others
+(`step6-survey-h3-boundary.md`): "The application's side" in the plan has
+them, to be built in part 6d-ii; `ClosingUntil` and `DrainingUntil` carry the
+reason already. **Parts 6a (freeing at closing, `Outgoing`,
+the hand-over, `RefuseHandshake`, `ServerFailed`) and 6b (the endpoint's
+stand-ins for closed connections) are built** (2026-12-28) and reviewed by
+Fable (`fable-step6ab-build-review.md`; its six findings are fixed).
+**Next: part 6c, the socket.** The aioquic runs go all at once, and on a
+machine busy with mutants some then outlast the 5 s their peer is given:
+`scripts/interop-aioquic -j 3` there.
+
+The weekly run of 2026-12-28 (on 92030cd) failed by seven mutants. Three
+are settled: a duplicate's did not compile (mended in 241d303), one is no
+longer there, and one was no difference, so its check is out of the code (a
+datagram from another path). Three were caught here the same day, so
+whether the tests catch them hangs on seeds or the collector: "the path to
+go back to keeps its slot", "loss recovery's timer is set again as the
+budget goes" and "the plaintext is copied out of the receive buffer". The
+last is `mutants-ngtcp2`'s "with none between them acknowledged", not run
+again since. **To do:** tests that catch these four every time.
 
 Step 5's plan is "Step 5: the endpoint" there, its five questions decided
 by the user as recommended. **Part 5a,
@@ -257,7 +275,7 @@ when the user says. Fable's reviews are kept in `~/src/quic-survey/`
   12-08; P7, P8 and P10 were built in c83e5ad.
 - **Space-leak review** (`docs/independent-review/space-leaks-2026-12-07.md`,
   L-1 to L-14): all fixed. L-8 to L-10 were found and tested by walking
-  the heap (`Thunks.hs` in the hyperdrive-quic and hyperdrive-http2
+  the heap (`Thunks.hs` in hyperdrive-quic's `test-model`, for its shell too, and hyperdrive-http2's
   tests, `thunkPaths`/`thunkPathsForcing`); L-11 (c5144fb) copies small
   HTTP/1.1 heads, trailers and body pieces out of large buffers, as
   HTTP/2 does (C3, L-13).

@@ -705,10 +705,16 @@ routed r now from d act = readIORef (rEndpoint r) >>= \e -> case e of
     path <- pathFor r from
     answers <- datagram es now path d
     ended <- isJust <$> readIORef (rEnded r)
+    closing <- any (>= Closing) . take 1 <$> readIORef (rStates r)
     case answers of
       [Deliver h p d'] | h == ours, p == path, d' == d -> act
       [Reply to reply] | ended -> sendTo' r (pathRemote to) reply
-      [Ignored _] | ended -> pure ()
+      -- a stand-in answers for a connection that closes
+      [AnswerClose h to close] | h == ours -> do
+        mine <- maybe (pure Nothing) sealedClose =<< runShell r
+        when (Just close /= mine) $ problem r "the stand-in answers with something other than our close"
+        sendTo' r (pathRemote to) close
+      [Ignored _] | ended || closing -> pure ()
       _ -> problem r ("the endpoint, with a datagram from aioquic: " ++ take 200 (show answers))
 
 -- | A datagram from the peer: read back with the keys before 'receive'
@@ -767,7 +773,7 @@ entryPoint r now (dgrams, outs) = withShell r $ \sh -> do
   closedBefore <- isJust <$> readIORef (rClose r)
   forM_ [ d | SealClose d <- outs ] $ \d -> writeIORef (rClose r) (Just (d, False))
   sealedBytes <- sealedClose sh
-  forM_ dgrams $ \(path, d) -> do
+  forM_ dgrams $ \(Outgoing path d _) -> do
     (pkts, pad) <- if Just d == sealedBytes then (\ps -> (ps, 0)) <$> closeBack r
                    else do
                      when closedBefore $ problem r "we sent something other than our close after closing"

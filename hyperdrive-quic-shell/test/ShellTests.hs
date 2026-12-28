@@ -27,6 +27,7 @@ import Hyperdrive.QUIC.Shell
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Time
 import Harness
+import Thunks (thunkPaths)
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), initialSecrets, newPacketKeys, openInPlace, retryIntegrityTag)
 import Numeric (readHex)
 import Test.QuickCheck
@@ -45,6 +46,7 @@ shellTests rfc = testGroup "Shell (step 2, parts 3.3b and 3.3c)"
   , testProperty "a packet that fills its buffer is sealed, in an octet less it is not (step 5, part 5c)" (once fills)
   , testProperty "A.2's client Initial through receive: its ClientHello reaches TLS" (once (a2Received rfc))
   , testProperty "Retry: a bad tag and a wrong ID dropped, a good one acted on" (once retries)
+  , testProperty "what is given back to send holds no thunk, which could hold the packets unsealed (step 6, part 6a)" (once outgoingThunks)
   , testProperty "too short to sample: dropped, not a failed decryption" (once tooShort)
   , testProperty "a Fixed Bit of zero: dropped and counted" (once fixedBitZero)
   , testProperty "another version: dropped and counted" (once otherVersion)
@@ -119,7 +121,7 @@ openAs keys packet pnAt pn = withCopy packet 0 $ \p -> do
 
 sealAs :: PacketKeys -> ByteString -> ByteString -> Int -> Word64 -> IO (Maybe ByteString)
 sealAs keys header payload pnAt pn = withCopy B.empty 2048 $ \p -> do
-  r <- sealPacket keys p 2048 (OutPacket (K.KeyId 0) pn header pnAt payload)
+  r <- sealPacket keys p 2048 (OutPacket InitialSpace (K.KeyId 0) pn header pnAt payload)
   traverse (\n -> B.packCStringLen (castPtr p, n)) r
 
 a2 :: String -> Property
@@ -151,7 +153,7 @@ a3 rfc = monadicIO $ do
 fills :: Property
 fills = ioProperty $ do
   (_, sk) <- initialKeys
-  let op = OutPacket (K.KeyId 0) 0 "\x41-header-\x00\x00" 9 (B.replicate 30 1)
+  let op = OutPacket InitialSpace (K.KeyId 0) 0 "\x41-header-\x00\x00" 9 (B.replicate 30 1)
       size = B.length (outHeader op) + 30 + 16
   exact <- withCopy B.empty size $ \p -> sealPacket sk p size op
   less <- withCopy B.empty size $ \p -> sealPacket sk p (size - 1) op
@@ -249,11 +251,19 @@ retries = ioProperty $ do
   pure $ dropsOf o1 === [WrongConnectionId]
     .&&. dropsOf o2 === [RetryDiscarded]
     .&&. dropsOf o3 === []
-    .&&. counterexample "the first Initial had no token" (tokenOf (snd first) === Just ("", odcid))
-    .&&. counterexample "the next carries the token, to the Retry's ID" (map (tokenOf . snd) sent === [Just (token, newScid)])
+    .&&. counterexample "the first Initial had no token" (tokenOf (outOctets first) === Just ("", odcid))
+    .&&. counterexample "the next carries the token, to the Retry's ID" (map (tokenOf . outOctets) sent === [Just (token, newScid)])
     -- a Retry at once (0 ns): the floor's 10 ms, so the PTO is as it was
     -- (Fable's review of 4a-ii, C1)
     .&&. counterexample "the initial RTT floored" (R.smoothedRtt (connRecovery c) === R.retryRttFloor)
+
+-- | As the shell gives them back: nobody has looked at them yet.
+outgoingThunks :: Property
+outgoingThunks = ioProperty $ do
+  cc <- clientConfig
+  Right (_, (out, _)) <- newClient cc t0 clientStart
+  paths <- out `seq` thunkPaths out
+  pure $ paths === [] .&&. property (not (null out))
 
 -- = https://www.rfc-editor.org/rfc/rfc9001#section-5.4.2
 -- # An endpoint MUST discard packets that are not long enough to contain
@@ -312,7 +322,7 @@ shortInitial :: Property
 shortInitial = ioProperty $ do
   sc <- serverConfig
   cc <- clientConfig
-  Right (_, ((_, first) : _, _)) <- newClient cc t0 clientStart
+  Right (_, (Outgoing _ first _ : _, _)) <- newClient cc t0 clientStart
   (sh, _) <- acceptFirst sc t0 first
   let ClientStart _ (ConnectionId odcid) (ConnectionId scid) _ _ _ = clientStart
       ConnectionId sid = ourId
@@ -320,7 +330,7 @@ shortInitial = ioProperty $ do
       header = longHeader Initial odcid scid B.empty 2 1 (B.length payload + 16)
   (clientSecret, _) <- initialSecrets odcid
   Just keys <- newPacketKeys AES128GCM clientSecret
-  dgram <- sealWith keys (OutPacket (K.KeyId 0) 1 header (B.length header - 2) payload)
+  dgram <- sealWith keys (OutPacket InitialSpace (K.KeyId 0) 1 header (B.length header - 2) payload)
   (sent, outs) <- receive sh t0 path dgram
   c <- shellConn sh
   pure $ counterexample (show (B.length dgram, sid)) $

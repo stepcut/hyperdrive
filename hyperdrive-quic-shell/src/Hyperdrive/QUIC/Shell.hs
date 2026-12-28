@@ -34,6 +34,7 @@ module Hyperdrive.QUIC.Shell
     -- * Connections
   , Shell
   , Sent
+  , Outgoing(..)
   , newServer
   , newClient
   , receive
@@ -134,7 +135,7 @@ data St = St
   , stSend      :: !(ForeignPtr Word8)         -- ^ sealing's scratch buffer, reused
   , stSendCap   :: !Int
   , stReplays   :: ![(PathInfo, Time, ByteString)]   -- ^ waiting for the datagram being read to be done
-  , stOut       :: ![(PathInfo, ByteString)]   -- ^ datagrams to send, newest first
+  , stOut       :: ![Outgoing]                  -- ^ datagrams to send, newest first
   , stOutputs   :: ![Output]                   -- ^ for the caller, newest first
   , stWiped     :: !(Maybe Bool)               -- ^ whether TLS's secrets were all wiped when it was freed
   , stClose     :: !(Maybe ByteString)         -- ^ our CONNECTION_CLOSE, sealed once, sent on each 'SendClose'
@@ -142,12 +143,22 @@ data St = St
   , stObserver  :: !(Maybe Observer)           -- ^ the configuration's 'scObserver'
   }
 
+-- | A datagram to send, and the packets in it by their levels and
+-- numbers: what the core is given back if the socket refuses it for its
+-- size ('SendFailed'). None for a CONNECTION_CLOSE, which is not sent
+-- again in smaller datagrams.
+data Outgoing = Outgoing
+  { outPath    :: !PathInfo
+  , outOctets  :: !ByteString
+  , outPackets :: ![(Level, Word64)]
+  } deriving (Eq, Show)
+
 -- | What an entry point gives back: the datagrams to send, in order,
 -- and the outputs the shell does not consume ('Deadline', 'ToEndpoint',
 -- 'Dropped', 'ClosingUntil', 'DrainingUntil', 'Closed'), with
 -- 'SealClose' and 'SendClose', which it performs, for the caller to see
 -- what the close holds and when it went.
-type Sent = ([(PathInfo, ByteString)], [Output])
+type Sent = ([Outgoing], [Output])
 
 -- | A mistake in the core or the shell, never the peer's: a 'KeyId' not
 -- in the table (review E4 of part 3), TLS asked for after it was freed,
@@ -299,20 +310,23 @@ handle now outs st0 = go outs st0
         (bytes, st') <- seal d st
         pure $! out o st' { stClose = Just bytes }
       SendClose path -> case stClose st of
-        Just bytes -> pure $! out o st { stOut = (path, bytes) : stOut st }
+        Just bytes -> pure $! out o st { stOut = Outgoing path bytes [] : stOut st }
         Nothing -> bug "a close sent before it was sealed"
       Replay ps -> pure st { stReplays = stReplays st ++ ps }
       Deadline _ -> pure $! out o st
+      ToEndpoint (ConnClosing until' path left _) -> case stClose st of
+        Just bytes -> pure $! out (ToEndpoint (ConnClosing until' path left bytes)) st
+        Nothing -> bug "a close handed over before it was sealed"
       ToEndpoint _ -> pure $! out o st
       Dropped _ -> pure $! out o st
-      ClosingUntil _ -> pure $! out o st
+      ClosingUntil _ _ -> pure $! out o st
       -- and what this entry sealed before it, an ACK whose delay had
       -- passed, is not sent: the caller would send it from draining
       --
       -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
       -- # While otherwise identical to the closing state, an
       -- # endpoint in the draining state MUST NOT send any packets.
-      DrainingUntil _ -> pure $! out o st { stOut = [] }
+      DrainingUntil _ _ -> pure $! out o st { stOut = [] }
       -- the application's (step 3), passed on
       StreamOpened _ -> pure $! out o st
       StreamData {} -> pure $! out o st
@@ -605,11 +619,16 @@ sealPacket keys p cap op = do
         protected <- Q.protectHeader keys p (hl + n) (outPnOffset op)
         pure (if protected then Just (hl + n) else Nothing)
 
--- | A datagram the core built, sealed and queued to send.
+-- | A datagram the core built, sealed and queued to send. Its packets'
+-- names are evaluated: as thunks they held the packets, unsealed, for as
+-- long as the caller holds the datagram.
 sealDatagram :: PathInfo -> OutDatagram -> St -> IO St
-sealDatagram path d st = do
+sealDatagram path d@(OutDatagram ps) st = do
   (bytes, st1) <- seal d st
-  pure st1 { stOut = (path, bytes) : stOut st1 }
+  let named = [ (outLevel p, outNumber p) | p <- ps ]
+      !packets = foldr (\(l, n) r -> l `seq` n `seq` r) named named
+      !sent = Outgoing path bytes packets
+  pure st1 { stOut = sent : stOut st1 }
 
 -- | A datagram the core built, sealed packet by packet into the scratch
 -- buffer and copied out whole.

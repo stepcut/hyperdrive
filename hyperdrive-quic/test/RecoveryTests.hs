@@ -739,7 +739,7 @@ offWhenClosing =
   in conjoin
        [ counterexample "armed before" (fmap snd armed === Just (PtoMode ApplicationSpace))
        , connState c1 === Closing
-       , counterexample "only closing's end" ([ t | Deadline t <- o1 ] === [ t | ClosingUntil t <- o1 ])
+       , counterexample "only closing's end" ([ t | Deadline t <- o1 ] === [ t | ClosingUntil t _ <- o1 ])
        , counterexample "nothing sent" (datagramsOf o2 === [] .&&. [ () | SendClose _ <- o2 ] === []) ]
   where
     clientParams = encodeTransportParameters defaultTransportParameters { tpInitialSourceConnectionId = Just (bytesOf clientScid) } []

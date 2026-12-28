@@ -11614,7 +11614,7 @@ the `OutDatagram`, and its size. Ignored once closing.
   but probes and CONNECTION_CLOSE, and owing the packets again would
   otherwise send them for ever.
 
-Step 6's `Sent n` uses the same functions.
+Step 6's `SendFailed` uses the same functions.
 
 **Three commits** (F19), each with its tests, mutants and Fable's review:
 
@@ -13623,7 +13623,11 @@ so is anything a user of `hyperdrive-server` sees: `withServer` and
 keep `cStreams`, `cSends`, `cCrypto` and the spaces, `end` the first two,
 though none can be used again: up to 2 MiB of response data for 3 PTO, or
 20 GB for 10,000 connections. Found by the survey and confirmed by
-reading. All three free them. Whatever still looks at a stream after that
+reading. All three free them. Of the spaces, closing keeps the numbers
+received, by which it still decodes packets (`Space.receivedOnly`; one
+that comes twice counts twice toward the doubling); draining and the end keep nothing. The close's
+reason is evaluated when it is kept: as a thunk it held the whole
+connection as it was, which the test of this found. Whatever still looks at a stream after that
 (a late `StreamConsumed`, `StreamRelease`) is already passed over in
 those states; a test gives every input there.
 
@@ -13644,25 +13648,32 @@ headers it has just written (F21). The harness's own way of finding the
 numbers goes, so the driver and the tests use the same one.
 
 **The hand-over.** On entering closing or draining the core says to the
-endpoint, beside `ClosingUntil` or `DrainingUntil`,
+endpoint, beside `ClosingUntil` or `DrainingUntil` (which both say why, for the
+application: question 4),
 
 ```haskell
-ConnClosing !Time !PathInfo !Int !Bool   -- closing: until when, the
+ConnClosing !Time !PathInfo !Int         -- closing: until when, the
                                          -- address, the octets that may
-                                         -- still go there unanswered,
-                                         -- whether the close has gone
+                                         -- still go there unanswered
+             !ByteString                 -- the close, sealed
 ConnDraining !Time
 ```
 
-and the shell adds the sealed close. The core's own closing and draining
-states stay as they are: a client uses them, and the comparisons with
-ngtcp2 are of them. A server's driver ends the shell at that point.
+The core leaves the last empty, and the connection's shell puts the
+sealed close there: so whoever carries the event to the endpoint has all
+of it. (Whether the close had gone was to be told as well. It changes
+nothing: the first datagram from the address draws it either way.) The
+core's own closing and draining states stay as they are: a client uses
+them, and the comparisons with ngtcp2 are of them. A server's driver ends
+the shell at that point.
 
 **Refusing a handshake at shutdown** needs an input the core lacks:
 `Shutdown` is the application's close, which in an Initial or Handshake
-packet reads APPLICATION_ERROR. `Refuse` closes a connection whose
+packet reads APPLICATION_ERROR. `RefuseHandshake` closes a connection whose
 handshake is not complete with CONNECTION_REFUSED, which says what
-happened, as quic-go's does (F23); after that it does nothing.
+happened, as quic-go's does (F23); after that it does nothing. A second
+input, `ServerFailed`, closes with INTERNAL_ERROR, at any time before
+closing: for when the code around the connection has thrown.
 
 ### The endpoint's stand-ins (part 6b)
 
@@ -13691,8 +13702,13 @@ answers nothing.
   either discard packets received from an unvalidated address or limit ...",
   Section 10.2.1). A close not yet sent, for the amplification limit or
   because the socket would not take it (F9), goes with the first datagram
-  that allows it. When the dispatcher drops a stand-in's `Reply` for EAGAIN
-  it tells the endpoint, and the close then counts as not sent (G7).
+  that allows it. The answer is an `Answer` of its own,
+  `AnswerClose`, with the handle: when the dispatcher drops one for EAGAIN
+  it says so with `closeUnsent`, and the close then counts as not sent (G7).
+  That holds once for each close given; said again it changes nothing. An
+  owner whose own close met EAGAIN says so the same way, after its
+  `ConnClosing` (6d-i): before it there is no stand-in to tell.
+  One that a doubling called for and the limit held back stays owed too.
 - **Three times what comes in is the limit, always.** The read keys are
   gone, and "such endpoints MUST limit the cumulative size of packets it
   sends to three times the cumulative size of the packets that are
@@ -13701,8 +13717,12 @@ answers nothing.
   stricter, beginning with what the core said was left on an unvalidated
   address and with nothing on a validated one. An answer is still allowed
   in the usual case: a 1-RTT close is about 45 octets, and the smallest
-  packet of the client's allows 63. A longer one, with a reason phrase,
+  1-RTT packet of the client's allows 63. A longer one, with a reason phrase,
   waits for a few datagrams.
+- **None of the client's IDs to send to:** it retired the one in use and
+  gave no other. The close names the retired ID, so the core hands over
+  `ConnDraining`, and the stand-in is silent (Section 5.1.2). So is one
+  whose hand-over has no octets.
 - **What is lost:** the client's own CONNECTION_CLOSE cannot be read, so
   closing never becomes draining: a few more answers, which the doubling
   bounds.
@@ -13860,7 +13880,7 @@ never the dispatcher's. Its turn:
   timeout: the handlers are woken and the endpoint told.
 - **In a `finally`:** the inbox closed, `ConnClosed` posted unless a
   hand-over was, the shell closed, the timer unregistered, `runEnd` called
-  if it was not, the handlers given their grace and then killed as HTTP/2's
+  if it was not (with `Broke`), the handlers given their grace and then killed as HTTP/2's
   are, the live count lowered. If the shell threw, nothing is sent: its
   state cannot be trusted, and the client gets a stateless reset once the
   routes are gone.
@@ -13879,47 +13899,117 @@ outside the repository is to be written against it (F2, F16).
 
 ```haskell
 data Protocol = Protocol
-  { protocolALPN  :: !ByteString        -- one; it goes into the shell's settings
-  , protocolBug   :: !ErrorCode         -- the close's code when one of these throws
-  , protocolStart :: Connection -> IO (Running, Said) }  -- the handshake is complete
-data Running = Running
-  { runEvent :: Output -> IO Said       -- in the owner's thread; which ones: below
+  { protocolALPN    :: !ByteString      -- one; it goes into the shell's settings
+  , protocolBug     :: !Word64          -- the close's code when one of these throws
+  , protocolStopped :: !Word64          -- the close's code when the shutdown's grace is over
+  , protocolStart   :: Connection -> Time -> IO (Running, Said) }  -- the handshake is complete
+data Running = Running                  -- all in the owner's thread, with the turn's time; none may wait
+  { runEvent :: Time -> Event -> IO Said
   , runTick  :: Time -> IO Said         -- its deadline has passed, or 'wake' was called
-  , runStop  :: IO Said                 -- shutdown has begun
-  , runEnd   :: CloseReason -> IO () }  -- once, at closing; wakes every handler
-data Said = Said ![Input] !(Maybe Time) -- for the connection; its deadline from now on
+  , runStop  :: Time -> IO Said         -- shutdown has begun; at most once
+  , runEnd   :: Ended -> IO () }        -- once, and the last; wakes every handler
+data Said = Said ![Action] !(Maybe Time) -- for the connection; its deadline from now on
+data Ended
+  = Ended !CloseReason
+  | Broke                               -- the shell threw, or the owner was killed
 data Connection = Connection
-  { post :: Input -> IO ()              -- from a handler's thread, for HTTP/0.9
-  , wake :: IO ()                       -- likewise: call 'runTick'
-  , fork :: IO () -> IO ()              -- starts a handler, which the owner can kill
-  , peer :: IO SockAddr, local :: SockAddr }
+  { wake  :: IO ()                      -- from any thread, at any time; never waits
+  , fork  :: IO () -> IO ()             -- starts a handler, which the owner can kill; from its thread only
+  , peer  :: IO SockAddr
+  , local :: !SockAddr }
+
+data Event
+  = Opened       !StreamId
+  | Arrived      !StreamId !ByteString !Bool   -- octets, and whether they are the last
+  | WasReset     !StreamId !Word64
+  | WasStopped   !StreamId !Word64             -- STOP_SENDING
+  | Writable     !StreamId !Int                -- the answer to a 'Send': this much more
+  | Acknowledged !StreamId !Int
+  | PeerAllows   !StreamKind !Word64           -- streams we may open
+  | ProbeCame    !Word64
+data Action
+  = Send       !StreamId ![ByteString] !Bool
+  | Reset      !StreamId !Word64
+  | Stop       !StreamId !Word64
+  | Consumed   !StreamId !Int
+  | Release    !StreamId
+  | Prioritise !StreamId !Priority
+  | Ping       !Word64
+  | Close      !Word64 !ByteString
 ```
 
+This is what the user decided on 2026-12-28 (question 4), after the survey
+`~/src/quic-survey/step6-survey-h3-boundary.md`; "(H n)" is its section 5.n.
 A pure HTTP/3 core fits in `Running`: its own deadline (Q15's
 `H3Deadline`), the streams it opens at the start in `protocolStart`'s
 `Said`, a GOAWAY from `runStop`, and what handlers tell it, in an inbox of
 its own, after `wake`.
 
-- **`runEvent` is given** every output that the shell and the owner do not
-  use up themselves: those about streams, and also `PeerStreamLimit`,
-  `ProbeAcked` and `ProtocolMisuse` (G8).
+- **`Event` and `Action` are narrower than the core's `Output` and
+  `Input`,** so a protocol cannot say `Timeout` or `Tls`, and need not pass
+  over what it is never given. The owner turns the one into the other in two
+  functions without a wildcard, so that an output added later has to be
+  decided on (H 10).
+- **`ProtocolMisuse` is the owner's** to report, through
+  `settingsOnException`: it comes together with the close, so the protocol
+  could do nothing with it (H 9; G8 had given it to `runEvent`).
+- **Every call is given the turn's time** (G1), as a request's time limit
+  starts with its first event (H 2).
+- **Why it ended is known when closing starts** (H 1): `ClosingUntil` and
+  `DrainingUntil` carry what `Closed` will say (built with 6a), as the owner
+  is gone by then. `Broke` is for the two ends that have no such reason.
+- **The code after the grace is the protocol's** (`protocolStopped`):
+  H3_NO_ERROR for HTTP/3, 0 for HTTP/0.9 (H 3; haproxy had that bug).
 - **Each `Said` states the deadline anew;** `Nothing` is none, as with the
   core's (G5).
+- **What comes before `HandshakeCompleted` is kept** (H 4). The core tells
+  the peer's stream limits just before it, in the same list. The owner keeps
+  the events from before it, calls `protocolStart` there, applies its
+  `Said`, and then gives the kept ones and the later ones in order. If
+  `protocolStart` throws there is no `Running`: the connection closes with
+  `protocolBug`, no `runEnd` is called, and the threads already forked are
+  ended. If shutdown has begun by then, `runStop` follows at once.
+- **Order.** The `Said` of one event is applied before the next is given;
+  outputs which that makes go to the end of the queue. After `ClosingUntil`,
+  `DrainingUntil` or `Closed`, whichever is first, only `runEnd` is called.
+- **`wake` sets a flag** and fills the owner's `MVar`; it has no entry in the
+  inbox, and after the end it does nothing. A handler writes to the
+  application's inbox first and wakes after. The owner clears the flag
+  before `runTick` reads that inbox, as tokio-quiche does: the other way
+  round a wake is lost. The flag counts as "something in the inbox" in the
+  turn's steps 5 and 6, or a handler would wait for 32 datagrams.
 - **`runTick` does both** each time: it looks at the application's inbox
-  and at its deadline (G10).
-- **`post` goes round the application's core.** The HTTP/0.9 responder may
-  use it; HTTP/3's handlers must not, as their octets become frames in its
-  core (G9).
+  and at its deadline (G10). At most once a turn, at its step 4.
+- **There is no `post`** by which a handler's input goes round the
+  application's core (H 5). HTTP/3 may not use one (G9), so step 6 would test
+  a way that step 7 does not take. The HTTP/0.9 responder has a small inbox
+  of its own.
 - **Handlers are started with `fork`,** so the owner has their threads and
-  can end them as HTTP/2's does (G4).
+  can end them as HTTP/2's does (G4). It is masked: the thread is in the
+  owner's table before it can be interrupted, and leaves it in a `finally`
+  of the owner's wrapper, which also reports what escapes a handler. Only
+  the owner's thread calls it, so none is made once the owner has begun to
+  kill them.
+- **`runEnd` sets a state that stays,** which every read and write of a
+  handler looks at first, and then wakes them: one that begins to wait
+  after it sees it (kazu quic's #243 and #244 were this). It is called
+  before the shell is closed and before the grace. A flag set before the
+  call keeps the `finally` from calling again one that threw. Handlers never
+  hold the shell.
 - **If one of these throws,** the connection closes with `protocolBug` and
   it is reported; the shell is sound, so the close is sent. After that only
   `runEnd` is called, itself under `try`. An asynchronous exception is not
   caught here: it ends the owner (G18).
 
+**Left to step 7,** which may change these types: an event for a stream
+whose octets and FIN are all acknowledged, without which HTTP/3 cannot know
+that its last response arrived before it closes (H 6); a list of protocols,
+chosen by the ALPN agreed (H 7); and what HTTP/3 does with a peer that
+allows fewer than three unidirectional streams (H 8; closing with
+H3_GENERAL_PROTOCOL_ERROR is recommended there).
+
 There is no queue of connections to accept, so none can end while waiting
-in one (HAProxy CVE-2026-158572). Streams that arrive before
-`protocolStart` has returned cannot be seen, as both are the owner's.
+in one (HAProxy CVE-2026-158572).
 
 ### The dispatcher, failures and shutdown (part 6d-iii)
 
@@ -13948,7 +14038,7 @@ to send. It reads the clock for each datagram (G26).
 - **When the dispatcher fails** its own thread closes down (F5, G6). It
   calls `settingsOnException` at once and stops receiving; closes every
   owner with the transport's INTERNAL_ERROR, handshakes too, by an input
-  beside `Refuse` (G21); waits for them as in a forced shutdown, going on
+  beside `RefuseHandshake` (G21); waits for them as in a forced shutdown, going on
   emptying its own inbox; closes the socket; and then throws the failure to
   `withQuic`'s thread, which is most often blocked in the action it was
   given. If that has just ended, `withQuic` finds the failure as it cleans
@@ -13960,8 +14050,9 @@ to send. It reads the clock for each datagram (G26).
 **Shutdown**, in the stages the server has: at `beginShutdown` the endpoint
 refuses new connections, those still in their handshake close (question 3),
 and the others are told by `runStop`. When the grace is over all are given
-`Shutdown`. The server waits for the owners, each of which has then sent its
-close, not for the 3 PTO, which can be longer than the second allowed. Then
+`Shutdown` with `protocolStopped`. The server waits for the owners, each of
+which has then sent its close, not for the 3 PTO, which can be longer than
+the second allowed. Then
 the dispatcher is stopped and waited for, and only then is the socket
 closed. A connection begun as shutdown begins learns of it because it joins
 `Timers` before it looks; that flag is what owners act on, and it wakes them
@@ -13975,6 +14066,8 @@ that IPv6 flow labels are the kernel's (`auto_flowlabels`).
 datagrams in and out, every `DropCause`, errnos, the kernel's drops,
 EAGAIN, datagrams let go, late timers, bugs; and of stand-ins those made,
 pushed out and ended, their answers, and those the limit refused (G13).
+`StandInTotals` has the first three; the driver counts the answers
+(`AnswerClose`) and the refusals (`Ignored ClosedLimit`).
 
 ### Tests against other people's clients (parts 6e to 6g)
 
@@ -14032,15 +14125,17 @@ quic-go.
 ### Parts, each committed when its tests and mutants pass
 
 - **6a, the core and the shell:** freeing at closing; `Outgoing`; the
-  hand-over's outputs; `Refuse` and the close for a server's failure.
+  hand-over's outputs; `RefuseHandshake` and the close for a server's failure.
   *Tests:* what a closing, a draining and an ended connection hold, measured
   with 1 MiB owed on a stream; every input given in those states; the
   numbers of a datagram against what the client opens, coalesced and not.
   *Mutants:* each field kept; numbers of the wrong level.
-- **6b, the stand-ins:** *Tests:* against a model over random datagrams,
+- **6b, the stand-ins:** (built with 6a, 2026-12-28) *Tests:* against a model over random datagrams,
   addresses and times: the limit of three, the doubling, silence when
-  draining, the end, the bound, with 10,001 of different ends; haproxy's
-  bugs in its own (D, Q3) each as a case. Beside a core in its closing
+  draining, the end, the bound, with 10,001 of different ends. haproxy's
+  bugs in its own (D, Q3) are met thus: members left unset, by the test for
+  thunks; endless wake-ups, by having no timer; the idle timeout while
+  closing, by the stand-in having only its end. Beside a core in its closing
   state, for datagrams of one good packet that is no close, from one
   validated address: the same answers (elsewhere they differ by rule: the
   core counts packets that open, F8). A client's Initial repeated after the
@@ -14105,10 +14200,10 @@ share for each prefix would be the next step (F29).
 
 ### Questions for the user
 
-**Decided by the user (2026-12-28):** 1 to 3 as recommended. 4 waits for a
-survey of how others join HTTP/3 to their transport
-(`~/src/quic-survey/step6-survey-h3-boundary.md`), and is decided before
-part 6d-ii.
+**Decided by the user (2026-12-28):** 1 to 3 as recommended. 4 after a
+survey of how nine others join HTTP/3 to their transport
+(`~/src/quic-survey/step6-survey-h3-boundary.md`): with the changes it
+recommended for now, which "The application's side" has.
 
 1. **Who answers for a closing connection?** Q9 says its owner, counted
    among the 10,000 until 3 PTO have passed, about 3 s for a handshake that
@@ -14132,7 +14227,7 @@ part 6d-ii.
    for nothing yet. The client sees an error, unless it can fall back to
    TCP. The other choice lets them finish and use what is left of the grace.
 4. **`Protocol`, `Running` and `Connection`,** which HTTP/3 will stand on.
-   **Recommended:** as above, internal until step 7 has used them. The
+   **Recommended:** as first planned, internal until step 7 has used them. The
    other choice is to settle HTTP/3's own needs first, on paper, and fix
    the types once.
 

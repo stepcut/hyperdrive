@@ -128,7 +128,7 @@ resets = conjoin
       ConnectionId cid <- connOurId <$> connOf l TheClient
       (sent, outs) <- toClient l (front cid <> inUseToken)
       c <- connOf l TheClient
-      pure $ conjoin [ dropsOf outs === [why], connState c === Draining, sent === [], length [ () | DrainingUntil _ <- outs ] === 1 ]
+      pure $ conjoin [ dropsOf outs === [why], connState c === Draining, sent === [], length [ () | DrainingUntil _ _ <- outs ] === 1 ]
   | (name, front, why) <-
       [ ("to an ID not ours", const (B.cons 0x41 (B.replicate 20 0x99)), WrongConnectionId)
       , ("the least there is", const (B.cons 0x41 (B.replicate 4 0x99)), TooShortToSample)

@@ -26,6 +26,7 @@ import Hyperdrive.QUIC.Frame (Frame(..))
 import Hyperdrive.QUIC.Keys (KeyId(..))
 import Hyperdrive.QUIC.Packet
 import Hyperdrive.QUIC.Shell (ShellBug)
+import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Shell.Endpoint
 import Hyperdrive.QUIC.Time
 import Hyperdrive.TLS.QUIC (PacketKeys, Suite(..), hmacSha256, initialSecrets, newPacketKeys, retryIntegrityTag, sealInPlace, unreleasedPacketKeys)
@@ -127,7 +128,7 @@ initialOf size dcid scid token = do
   let header n = longHeader Initial dcid scid token 2 7 n
       payload = size - B.length (header 1000) - 16
       h = header (payload + 16)
-  sealWith client (OutPacket (KeyId 0) 7 h (B.length h - 2) (B.cons 1 (B.replicate (payload - 1) 0)))
+  sealWith client (OutPacket InitialSpace (KeyId 0) 7 h (B.length h - 2) (B.cons 1 (B.replicate (payload - 1) 0)))
 
 clientsInitial :: IO ByteString
 clientsInitial = initialFor clientDcid clientScid ""
@@ -267,7 +268,7 @@ events = ioProperty $ do
     [ is again [Deliver h path d], none === [], countHandshakes open === 0, h' === h
     , routed === [[Deliver h path (to cid)] | cid <- [fst (ncOurId nc), one, two]]
     , counterexample (show retired) (isReply retired), ended === [], counterexample (show gone) (isReply gone)
-    , late === replicate 5 [], counts === EndpointCounts 0 0 0 0 0 0 0 ]
+    , late === replicate 5 [], counts === EndpointCounts 0 0 0 0 0 0 0 0 ]
 
 isReply :: [Answer] -> Bool
 isReply as = case as of

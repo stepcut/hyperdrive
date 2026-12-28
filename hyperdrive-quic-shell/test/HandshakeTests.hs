@@ -428,7 +428,7 @@ givenStays = ioProperty $ do
   let keep _ i _ _ = forM_ (octets i) $ \bs -> let !was = B.copy bs in modifyIORef' given ((bs, was) :)
   sc <- serverConfigFor su
   cc <- withStepObserver keep <$> clientConfigFor su
-  Right (client, sent@((_, d) : _, _)) <- newClient cc t0 (clientStartFor su)
+  Right (client, sent@(Outgoing _ d _ : _, _)) <- newClient cc t0 (clientStartFor su)
   server <- serverFor sc su t0 d
   l <- newLink t0 (suClientDcid su) server client sent
   flush l
@@ -457,7 +457,7 @@ retriedWith :: Setup -> Maybe ByteString -> IO (Link, Shell, (ByteString, ByteSt
 retriedWith su wrong = do
   (sc, sf) <- observed =<< serverConfigFor su
   (cc, cf) <- observed =<< clientConfigFor su
-  Right (client, ((_, first) : _, _)) <- newClient cc t0 (clientStartFor su)
+  Right (client, (Outgoing _ first _ : _, _)) <- newClient cc t0 (clientStartFor su)
   let retryScid = B.cons 0xe7 (B.replicate 7 0x44)
       byHand = (,) "a token" $ \d -> serverByHand sc su t0 d (fromMaybe (suClientDcid su) wrong) (Just retryScid)
   (retry, (token, server')) <- if not (routable (suServerId su)) then (, byHand) <$> retryFor su retryScid "a token" else do
@@ -469,7 +469,7 @@ retriedWith su wrong = do
       _ -> fail ("the endpoint did not send a Retry: " ++ show answers)
   sent@(next, _) <- receive client t0 clientPath retry
   case next of
-    (_, d) : _ -> do
+    Outgoing _ d _ : _ -> do
       server <- server' d
       l <- newLink t0 retryScid server client sent
       watch l TheServer sf
@@ -495,7 +495,7 @@ retried = ioProperty $ do
   Just oldKeys <- newPacketKeys AES128GCM oldServer
   let payload = encodeFrames [Ping] <> B.replicate 1100 0
       header = longHeader Initial (suClientScid su) (suServerId su) B.empty 2 0 (B.length payload + 16)
-  stale <- sealWith oldKeys (OutPacket (K.KeyId 0) 0 header (B.length header - 2) payload)
+  stale <- sealWith oldKeys (OutPacket InitialSpace (K.KeyId 0) 0 header (B.length header - 2) payload)
   (_, o3) <- receive client t0 clientPath stale
   recs <- records l
   first <- maybe (fail "nothing sent") pure (headMaybe recs)
@@ -612,7 +612,7 @@ freedByShell = ioProperty $ do
   before <- unreleasedPacketKeys
   (sc, sf) <- observed =<< serverConfigFor su
   (cc, cf) <- observed =<< clientConfigFor su
-  Right (client, sent@((_, d) : _, _)) <- newClient cc t0 (clientStartFor su)
+  Right (client, sent@(Outgoing _ d _ : _, _)) <- newClient cc t0 (clientStartFor su)
   server <- serverFor sc su t0 d
   m0 <- unreleasedPacketKeys
   l <- newLink t0 (suClientDcid su) server client sent
@@ -647,7 +647,7 @@ provideRefused = ioProperty $ do
       handshakePacket pn off d =
         let payload = encodeFrames [Crypto off d]
             header = longHeader Handshake (suServerId defaultSetup) (suClientScid defaultSetup) B.empty 2 pn (B.length payload + 16)
-        in sealWith keys (OutPacket (K.KeyId 0) pn header (B.length header - 2) payload)
+        in sealWith keys (OutPacket HandshakeSpace (K.KeyId 0) pn header (B.length header - 2) payload)
       -- [5, 16388) in pieces, then [4, 5)
       offsets = takeWhile (< 16388) [5, 5 + piece ..]
   first <- handshakePacket 100 0 (B.pack [20, 0x00, 0x3e, 0x80])
@@ -680,7 +680,7 @@ behindFinished = ioProperty $ conjoin <$> mapM one [[B.singleton 0], [B.pack [24
           offsets = scanl (+) (B.length finished) (map B.length more)
           payload = encodeFrames (Crypto 0 finished : [ Crypto (fromIntegral o) d | (o, d) <- zip offsets more ])
           header = longHeader Handshake (suServerId defaultSetup) (suClientScid defaultSetup) B.empty 2 100 (B.length payload + 16)
-      sealWith keys (OutPacket (K.KeyId 0) 100 header (B.length header - 2) payload) >>= deliver l TheServer
+      sealWith keys (OutPacket HandshakeSpace (K.KeyId 0) 100 header (B.length header - 2) payload) >>= deliver l TheServer
       flush l
       so <- outputsOf l TheServer
       s <- connOf l TheServer
@@ -727,7 +727,7 @@ verdictFirst = ioProperty $ do
       handshakePacket pn fs =
         let payload = encodeFrames fs
             header = longHeader Handshake (suServerId defaultSetup) (suClientScid defaultSetup) B.empty 2 pn (B.length payload + 16)
-        in sealWith keys (OutPacket (K.KeyId 0) pn header (B.length header - 2) payload)
+        in sealWith keys (OutPacket HandshakeSpace (K.KeyId 0) pn header (B.length header - 2) payload)
       offsets = takeWhile (< 16388) [5, 5 + piece ..]
   first <- handshakePacket 100 [Crypto 0 (B.pack [20, 0x00, 0x3e, 0x80])]
   held' <- mapM (\(pn, o) -> handshakePacket pn [Crypto (fromIntegral o) (B.replicate (min piece (16388 - o)) 0)]) (zip [101 ..] offsets)

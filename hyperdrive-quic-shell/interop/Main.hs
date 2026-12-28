@@ -156,7 +156,7 @@ drained threePto code ds outs states =
   case [ d | d <- ds, dWay d == In, any (any isClose . fromMaybe [] . pkFrames) (dPkts d) ] of
     carrier : _ -> conjoin
       [ counterexample "draining ends three PTOs after aioquic's close"
-          ([ t | DrainingUntil t <- outs ] === [addDuration (dTime carrier) threePto])
+          ([ t | DrainingUntil t _ <- outs ] === [addDuration (dTime carrier) threePto])
       , counterexample "nothing of ours after it"
           ([ B.length (dBytes d) | d <- ds, dWay d == Out, dEntry d >= dEntry carrier ] === [])
       , counterexample "aioquic's close" ([ c | Closed (ClosedByPeer c _) <- outs ] === [code])
@@ -432,7 +432,7 @@ closingEnded :: Duration -> [Dgram] -> [Output] -> Property
 closingEnded threePto ds outs = case ourCloses ds of
   c : _ -> conjoin
     [ counterexample "closing ends three PTOs after our close"
-        ([ t | ClosingUntil t <- outs ] === [addDuration (dTime c) threePto])
+        ([ t | ClosingUntil t _ <- outs ] === [addDuration (dTime c) threePto])
     , counterexample "nothing of ours after the close but the close"
         ([ B.length (dBytes d) | d <- ds, dWay d == Out, dEntry d > dEntry c, dBytes d /= dBytes c ] === []) ]
   [] -> counterexample "no close of ours" False

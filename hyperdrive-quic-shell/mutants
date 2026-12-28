@@ -103,7 +103,7 @@ why: the sealed close is kept, for every SendClose (part 4 review S1)
 + pure $! out o st'
 
 why: SendClose sends the kept close
-- Just bytes -> pure $! out o st { stOut = (path, bytes) : stOut st }
+- Just bytes -> pure $! out o st { stOut = Outgoing path bytes [] : stOut st }
 + Just _ -> pure $! out o st
 
 file: src/Hyperdrive/QUIC/Shell.hs
@@ -611,8 +611,8 @@ why: a lost MAX_STREAM_DATA is owed again (RFC 9000 Section 13.3; the lossy stre
 file: src/Hyperdrive/QUIC/Shell.hs
 
 why: what an entry sealed before it drained is not sent (RFC 9000 Section 10.2.2)
-- DrainingUntil _ -> pure $! out o st { stOut = [] }
-+ DrainingUntil _ -> pure $! out o st
+- DrainingUntil _ _ -> pure $! out o st { stOut = [] }
++ DrainingUntil _ _ -> pure $! out o st
 
 # Path MTU probes (step 4, part 4e-i)
 
@@ -949,8 +949,8 @@ why: and of the IDs retired and wanted
 file: test/InterfaceTests.hs
 
 why: an input that nothing gives is reported
-- mapM feedsOf [retried, early, updated, s, lost]
-+ mapM feedsOf [early, updated, s, lost]
+- mapM feedsOf [retried, early, updated, s, lost, refused]
++ mapM feedsOf [early, updated, s, lost, refused]
 
 # Validation and migration (step 5, part 5d-iii)
 
@@ -1045,3 +1045,54 @@ why: the timer is set again as the budget changes
 why: one ID for another too, not only the first
 - viewNumber v /= viewNumber w | v <- viewsPre
 + isNothing (viewNumber v) && isJust (viewNumber w) | v <- viewsPre
+
+# Step 6, parts 6a and 6b: what a connection tells of its end, and what
+# a stand-in answers
+
+file: src/Hyperdrive/QUIC/Shell/Endpoint.hs
+
+why: a closing connection gets its stand-in
+- ConnClosing until' path left bytes -> run es now (EConnClosing h (HandOver until' path left bytes))
++ ConnClosing until' path left bytes -> pure []
+
+why: and a draining one
+- ConnDraining until' -> run es now (EConnDraining h until')
++ ConnDraining until' -> pure []
+
+why: an answer that did not go is told
+- closeUnsent es now h = run es now (ECloseUnsent h)
++ closeUnsent es now h = pure []
+
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: the close handed over is the sealed one
+- Just bytes -> pure $! out (ToEndpoint (ConnClosing until' path left bytes)) st
++ Just bytes -> pure $! out (ToEndpoint (ConnClosing until' path left B.empty)) st
+
+why: a close sent names no packets
+- Just bytes -> pure $! out o st { stOut = Outgoing path bytes [] : stOut st }
++ Just bytes -> pure $! out o st { stOut = Outgoing path bytes [(InitialSpace, 0)] : stOut st }
+
+why: a datagram's packets are named
+- !sent = Outgoing path bytes packets
++ !sent = Outgoing path bytes (drop (length packets) packets)
+
+why: the datagram itself is no thunk
+- !sent = Outgoing path bytes packets
++ sent = Outgoing path bytes packets
+
+why: by their levels
+- let named = [ (outLevel p, outNumber p) | p <- ps ]
++ let named = [ (InitialSpace, outNumber p) | p <- ps ]
+
+why: and numbers
+- let named = [ (outLevel p, outNumber p) | p <- ps ]
++ let named = [ (outLevel p, outNumber p + 1) | p <- ps ]
+
+why: the names are evaluated: a thunk holds the unsealed packets
+- !packets = foldr (\(l, n) r -> l `seq` n `seq` r) named named
++ packets = named
+
+why: the numbers too
+- !packets = foldr (\(l, n) r -> l `seq` n `seq` r) named named
++ !packets = foldr (\(l, _) r -> l `seq` r) named named

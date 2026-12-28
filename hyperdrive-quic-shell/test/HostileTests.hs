@@ -296,6 +296,7 @@ answer w a = do
       entry w h s (pure sent)
       entry w h s (receive sh now (ncPath nc) bs)
     Reply p bs -> seen w "a reply" >> sentTo w False p bs
+    AnswerClose _ p bs -> seen w "a stand-in's close" >> sentTo w False p bs
     Ignored c -> seen w ("ignored: " ++ takeWhile (/= ' ') (show c))
     Unauthentic -> seen w "unauthentic"
   where
@@ -311,7 +312,7 @@ entry w h s act = do
   (dgrams, outs) <- act
   freed <- readIORef (sFreed s)
   -- to the only address left, asked again for ever, a challenge alone
-  forM_ dgrams $ \(p, d) -> sentTo w (pathRemote p `Set.member` fFree freed || pathRemote p `Set.member` fLost freed && B.length d < 100) p d
+  forM_ dgrams $ \(Outgoing p d _) -> sentTo w (pathRemote p `Set.member` fFree freed || pathRemote p `Set.member` fLost freed && B.length d < 100) p d
   writeIORef (sDeadline s) (case [ t | Deadline t <- outs ] of
     [] -> Nothing
     ts -> Just (last ts))
@@ -382,8 +383,8 @@ sentTo w free p d = do
 client :: World -> Client -> IO Sent -> IO ()
 client w c act = do
   (dgrams, outs) <- act
-  modifyIORef' (wSent w) (\ds -> take 40 (reverse (map snd dgrams) ++ ds))
-  modifyIORef' (wFlying w) (++ [ ToServer (cHome c) d | (_, d) <- dgrams ])
+  modifyIORef' (wSent w) (\ds -> take 40 (reverse (map outOctets dgrams) ++ ds))
+  modifyIORef' (wFlying w) (++ [ ToServer (cHome c) d | Outgoing _ d _ <- dgrams ])
   writeIORef (cDeadline c) (case [ t | Deadline t <- outs ] of
     [] -> Nothing
     ts -> Just (last ts))
@@ -500,7 +501,7 @@ sealed c lvl off pad body = do
               InitialSpace -> long Initial
               HandshakeSpace -> long Handshake
               ApplicationSpace -> shortHeader to False phase 2 pn
-        Just <$> sealWith keys (OutPacket (K.KeyId 0) pn header (B.length header - 2) payload)
+        Just <$> sealWith keys (OutPacket lvl (K.KeyId 0) pn header (B.length header - 2) payload)
 
 -- | The timers up to a time, each at its own; what is sent meanwhile is
 -- delivered only when a move says so.
@@ -547,7 +548,9 @@ finish w = do
       over <- readIORef (sOver s)
       unless over $ wrong w (show h ++ " never ends")
       feedProblems (sFeed s) >>= mapM_ (wrong w)
+    now <- readIORef (wNow w)
+    _ <- truncatedDatagram (wEndpoint w) now path
     counts <- shellCounts (wEndpoint w)
-    when (counts /= EndpointCounts 0 0 0 0 0 0 0) $ wrong w ("left in the endpoint: " ++ show counts)
+    when (counts /= EndpointCounts 0 0 0 0 0 0 0 0) $ wrong w ("left in the endpoint: " ++ show counts)
   readIORef (wServers w) >>= mapM_ (closeShell . sShell)
   closeEndpointShell (wEndpoint w)

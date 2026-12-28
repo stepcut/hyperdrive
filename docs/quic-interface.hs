@@ -109,7 +109,8 @@ data TlsEvent
 -- over the payload with the header as associated data, then header
 -- protection (RFC 9001 §5.3, §5.4).
 data OutPacket = OutPacket
-  { outKey      :: KeyId
+  { outLevel    :: Level                       -- for `SendFailed`, with the number
+  , outKey      :: KeyId
   , outNumber   :: Word64
   , outHeader   :: ByteString                  -- unprotected, up to and including the packet number
   , outPnOffset :: Int                         -- where the packet number starts in the header
@@ -246,7 +247,12 @@ data Shell                                     -- abstract
 -- `Replay` itself, stepping the core with each answer, so each
 -- packet's outputs, TLS included, are done before the next packet of
 -- its datagram is admitted.
-type Sent = ([(PathInfo, ByteString)], [Output])
+type Sent = ([Outgoing], [Output])
+
+-- | A datagram to send, with its packets for `SendFailed`; none for a
+-- CONNECTION_CLOSE.
+data Outgoing = Outgoing
+  { outPath :: PathInfo, outOctets :: ByteString, outPackets :: [(Level, Word64)] }
 
 -- | A server connection: `newConn`, our transport parameters into TLS,
 -- then its first outputs performed.
@@ -327,6 +333,8 @@ data Input
   | Sent PathInfo Int                              -- datagrams of the last Transmit written; the rest count as lost
   | SendFailed PathInfo [(Level, Word64)] Int    -- too large for the socket: the packets' numbers, and its octets
   | Shutdown ErrorCode ByteString                -- an application close (0x1d): its code and reason (part 4)
+  | RefuseHandshake                              -- the server stops: CONNECTION_REFUSED before the handshake is complete (6a)
+  | ServerFailed                                 -- the code around the connection threw: INTERNAL_ERROR (6a)
   deriving (Show)
 
 
@@ -397,8 +405,8 @@ data Output
   -- closing state is those octets again (part 4 review S1)
   | SealClose OutDatagram
   | SendClose PathInfo
-  | ClosingUntil Time                            -- we closed; the connection ends then
-  | DrainingUntil Time                           -- the peer closed; the connection ends then
+  | ClosingUntil Time CloseReason                -- we closed, and why; the connection ends then
+  | DrainingUntil Time CloseReason               -- the peer closed; what `Closed` will say, our own close if it was first
   | Closed CloseReason                           -- the end: every key gone
   deriving (Show)
 
@@ -475,6 +483,8 @@ data EInput
   | EIdsMade IdsWanted [(ConnectionId, ResetToken)]
     -- from the owners
   | EHandshakeCompleted ConnHandle                -- leaves the handshakes-in-progress count
+  | EConnClosing ConnHandle HandOver              -- we closed it: a stand-in answers for it from now on (6b)
+  | EConnDraining ConnHandle Time                 -- the peer did, or it left us no ID to send to: one that answers nothing, until then
   | EConnClosed ConnHandle                        -- routes, tokens and counts removed
   | EWantIds ConnHandle Int                       -- answered with `EGiveIds`
   | ERetireId ConnHandle ConnectionId             -- one PTO after the client retires it (Q9)
@@ -482,6 +492,15 @@ data EInput
       -- add/remove a client's reset token, hashed, for the remote address
       -- it is used with: RFC 9000 §10.3.1 forbids checking tokens of IDs
       -- not used or retired (third review CONCERN 1)
+  | ECloseUnsent ConnHandle                       -- the last `EAnswerClose` for it did not go, or the connection's own close (6b)
+
+-- | What a connection of ours that closes leaves its stand-in: the
+-- core's `ConnClosing`.
+data HandOver = HandOver
+  { hoUntil  :: Time
+  , hoPath   :: PathInfo                          -- the only address answered
+  , hoLeft   :: Int                               -- what may still go there unanswered; maxBound if validated
+  , hoOctets :: ByteString }                      -- the close, sealed; if empty, nothing is answered
 
 data EOutput
   = ERoute ConnHandle PathInfo ByteString          -- to an owner's inbox (bounded, Q3)
@@ -489,6 +508,7 @@ data EOutput
   | EGiveIds ConnHandle [(ConnectionId, ResetToken)] -- into the owner's inbox as `LocalIds` (third review ERROR 2)
   | EResetDetected ConnHandle                      -- into the owner's inbox as `PeerReset`
   | ESend PathInfo StatelessReply                  -- the endpoint shell builds and seals it
+  | EAnswerClose ConnHandle PathInfo ByteString    -- a closed connection's close, to send as it is (6b)
   | EDropped DropCause                             -- counted (CONCERN 16)
     -- questions, which carry what is needed to go on
   | EHashToken PathInfo ByteString                 -- the datagram's last 16 octets
@@ -510,6 +530,7 @@ data Answer
   | Begin ConnHandle NewConn ByteString            -- start it, then give it this datagram
   | Tell ConnHandle Input                          -- `LocalIds` or `PeerReset`
   | Reply PathInfo ByteString                      -- to send
+  | AnswerClose ConnHandle PathInfo ByteString     -- a closed connection's close; if it does not go, `closeUnsent` (6b)
   | Ignored DropCause
   | Unauthentic                                    -- an Initial to be refused that does not open: no answer
 
@@ -531,6 +552,17 @@ refuseNew = undefined
 connectionEvent :: EndpointShell -> Time -> ConnHandle -> EndpointEvent -> IO [Answer]
 connectionEvent = undefined
 
+-- | The last `AnswerClose` for this one did not go: it is owed again.
+closeUnsent :: EndpointShell -> Time -> ConnHandle -> IO [Answer]
+closeUnsent = undefined
+
+-- | Of the stand-ins, since the start.
+shellStandIns :: EndpointShell -> IO StandInTotals
+shellStandIns = undefined
+
+data StandInTotals = StandInTotals
+  { standInsMade, standInsPushedOut, standInsEnded :: Int }
+
 -- | What a connection's core tells the endpoint; the owner adds its
 -- handle and hashes the token (R5).
 data EndpointEvent
@@ -538,6 +570,10 @@ data EndpointEvent
   | RetireId ConnectionId                         -- one PTO after the client retires it (Q9)
   | PeerToken PathInfo ResetToken Bool
   | HandshakeCompleted                            -- the frame is HANDSHAKE_DONE
+  | ConnClosing Time PathInfo Int ByteString
+      -- until when, where, octets that may still go there, and the
+      -- close sealed, which the connection's shell puts there: the core leaves it empty (6a)
+  | ConnDraining Time
   | ConnClosed
   deriving (Show)
 
@@ -568,6 +604,7 @@ data EndpointSettings = EndpointSettings
   , esResets    :: BucketSettings                  -- stateless resets
   , esRefusals  :: BucketSettings                  -- CONNECTION_REFUSED and INVALID_TOKEN
   , esThrottled :: BucketSettings                  -- datagrams for no connection from throttled ports
+  , esStandIns  :: Int                             -- closed connections answered for (6b: 10,000)
   }
 data PortVerdict = PortAllow | PortThrottle | PortDrop
 data BucketSettings = BucketSettings { bucketSize :: Word32, bucketPerSecond :: Word32 }
@@ -616,6 +653,9 @@ data DropCause
       -- `Unparseable`, names the connection's `Discard` and
       -- `DropReason` now have
   | HandshakesFull
+  | ClosedQuiet | ClosedElsewhere | ClosedLimit | ClosedReset
+      -- a stand-in's (6b): none due, another address, the limit of
+      -- three, the peer's stateless reset
       -- and the driver's own (step 6): a full inbox, the buffer budget
   deriving (Eq, Show, Enum, Bounded)
 

@@ -286,7 +286,8 @@ data DropReason
 -- payload with the header as associated data, then header protection
 -- (RFC 9001 Sections 5.3, 5.4).
 data OutPacket = OutPacket
-  { outKey      :: !KeyId
+  { outLevel    :: !Level         -- ^ with its number, what 'SendFailed' names it by
+  , outKey      :: !KeyId
   , outNumber   :: !Word64
   , outHeader   :: !ByteString    -- ^ unprotected, up to and including the packet number
   , outPnOffset :: !Int           -- ^ where the packet number starts in the header
@@ -338,6 +339,11 @@ data Input
                                                       --   the path has failed: the connection closes if it has
                                                       --   no other (4e-ii, 5d-iii)
   | Shutdown !Word64 !ByteString                      -- ^ an application close (0x1d): its code and reason
+  | RefuseHandshake                                   -- ^ a server shutting down: a connection whose handshake is
+                                                      --   not complete is closed with CONNECTION_REFUSED; nothing
+                                                      --   after that (step 6, part 6a)
+  | ServerFailed                                      -- ^ the server around the connection failed: closed with
+                                                      --   INTERNAL_ERROR
   | StreamSend !StreamId ![ByteString] !Bool          -- ^ octets to send on a stream, and whether they end it:
                                                       --   answered by one 'StreamWritable', unless they end it
   | StreamConsumed !StreamId !Int                     -- ^ the application consumed this much of a stream's data:
@@ -374,8 +380,9 @@ data Output
   | SealClose !OutDatagram                           -- ^ our CONNECTION_CLOSE: sealed by the shell and kept,
                                                      --   not sent; every write key is discarded after it
   | SendClose !PathInfo                              -- ^ send the kept close (RFC 9000 Section 10.2.1)
-  | ClosingUntil !Time                               -- ^ we closed; the connection ends then
-  | DrainingUntil !Time                              -- ^ the peer closed; the connection ends then
+  | ClosingUntil !Time !CloseReason                  -- ^ we closed, and why; the connection ends then
+  | DrainingUntil !Time !CloseReason                 -- ^ the peer closed; the connection ends then. With what
+                                                     --   'Closed' will say: our own close, if that came first
   | Closed !CloseReason                              -- ^ the end: every key gone
   | StreamOpened !StreamId                           -- ^ a stream the peer opened, lowest first
   | StreamData !StreamId !ByteString !Bool           -- ^ in order, a copy (Q3); with the fin
@@ -428,6 +435,13 @@ data EndpointEvent
   | PeerToken !PathInfo !ResetToken !Bool
                          -- ^ the reset token of a peer's ID that came into use on a path (True) or
                          --   out of it: a stateless reset may come under no ID we know (part 5a)
+  | ConnClosing !Time !PathInfo !Int !ByteString
+                         -- ^ we closed, and the close is sealed: until when it is to answer, the
+                         --   peer's address, the octets that may still go there with no more from
+                         --   it, and its sealed octets, which the
+                         --   shell puts there: none from the core (step 6, parts 6a and 6b)
+  | ConnDraining !Time   -- ^ the peer closed, or we did with none of its IDs to send the close to:
+                         --   until when its packets are to be dropped
   deriving (Eq, Show)
 
 -- | Why a connection ended.

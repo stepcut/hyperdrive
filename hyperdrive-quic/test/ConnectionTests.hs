@@ -556,7 +556,7 @@ peerClose =
   in conjoin
        [ connState c === Draining
        , discarded outs === [KeyId 1, KeyId 2, KeyId 3, KeyId 4]
-       , [ t | DrainingUntil t <- outs ] === [addDuration t0 (milliseconds 2997)]
+       , [ t | DrainingUntil t _ <- outs ] === [addDuration t0 (milliseconds 2997)]
        , [ () | Closed _ <- outs ] === []
        , [ r | Closed r <- outs' ] === [ClosedByPeer (TransportCode protocolViolation 0) (B.pack [7])]
        , connState c' === Ended

@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_GHC -Wno-orphans #-}
 -- | Closing, draining and the idle timeout (step 2, part 4): the close
 -- we send and the levels it goes in, the closing state's answers,
 -- draining, each end, and 'Deadline'.
@@ -7,15 +8,22 @@ module ClosingTests (closingTests) where
 import Data.Bits (testBit)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
+import Data.Kind (Type)
+import Data.List (nub)
+import Data.Proxy (Proxy(..))
 import Data.Word (Word64, Word8)
+import GHC.Generics (C1, D1, Generic, Rep, (:+:))
 import Answered
 import Hyperdrive.QUIC.Connection
+import Hyperdrive.Priority (defaultPriority)
 import Hyperdrive.QUIC.Connection.Types
+import qualified Hyperdrive.QUIC.Connection.Types as T
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
 import Hyperdrive.QUIC.Keys (Generation(..), KeyId(..))
 import Hyperdrive.QUIC.Packet (Packet(..), PacketType(..))
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Time
+import Thunks (octetsKept, thunkPaths)
 import Hyperdrive.QUIC.TransportParameters
 import Test.QuickCheck
 import Test.Tasty (TestTree, testGroup)
@@ -72,6 +80,18 @@ closingTests = testGroup "Connection: closing, draining, idle (step 2, part 4)"
     , testProperty "a packet in the step at the deadline is not processed" (once handshakeFirst)
     , testProperty "both timers past by one Timeout: the earlier one's reason" (once handshakeEarlier)
     , testProperty "Nothing is none; 0 ends at once; one past the clock's last time is never" (once handshakeSettings)
+    ]
+  , testGroup "what is kept, and the endpoint told (step 6, part 6a)"
+    [ testProperty "with 1 MiB owed on a stream: a few KiB once closing, draining or ended, and no thunk" (once freesStreams)
+    , testProperty "during the handshake: its CRYPTO and its packets go too" (once freesHandshake)
+    , testProperty "every input given then: nothing sent but the close, nothing for the application, nothing kept" (once givenLate)
+    , testProperty "a closing connection still knows the packets it had, and the numbers to expect" (once closingNumbers)
+    , testProperty "ConnClosing: the end, the address, and what may still go there" (once toldClosing)
+    , testProperty "ConnDraining: the end, closing's own if it was closing" (once toldDraining)
+    ]
+  , testGroup "closed by the server around it (step 6, part 6a)"
+    [ testProperty "RefuseHandshake: CONNECTION_REFUSED while the handshake is not complete, nothing after" (once refusedHandshake)
+    , testProperty "ServerFailed: INTERNAL_ERROR, but once closing nothing" (once serverFailed)
     ]
   , testProperty "Deadline is the earliest timer" (once deadlines)
   , testProperty "the spin bit, disabled: the connection's random bit on every 1-RTT packet, the peer's ignored (RFC 9000 Section 17.4)" (once spinBit)
@@ -139,10 +159,17 @@ serverWith idle valid = serverSpinning idle valid False
 
 -- | The same, with the spin bit given.
 serverSpinning :: Word64 -> Bool -> Bool -> Conn
-serverSpinning idle valid spin =
+serverSpinning idle valid spin = serverMade (settings idle) valid spin
+
+-- | The same, with the settings given, the client's address validated.
+serverFrom :: ConnSettings -> Conn
+serverFrom cs = serverMade cs True False
+
+serverMade :: ConnSettings -> Bool -> Bool -> Conn
+serverMade cs valid spin =
   fst (feed [Tls [ TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)
                  , TlsKeys HandshakeSpace Write (KeyId 4), TlsKeys HandshakeSpace Read (KeyId 3) ]]
-            (fst (newConn (settings idle) t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid valid spin B.empty))))
+            (fst (newConn cs t0 (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid valid spin B.empty))))
 
 settings :: Word64 -> ConnSettings
 settings idle = defaultConnSettings { csParameters = defaultTransportParameters { tpMaxIdleTimeout = idle } }
@@ -257,7 +284,7 @@ confirmedClose =
        [ sealed outs === [(KeyId 6, [ConnectionClose 0x100 Nothing "bye"])]
        , sends outs === 1
        , connState c === Closing
-       , [ t | ClosingUntil t <- outs ] === [at threePtoConfirmed] ]
+       , [ (t, why) | ClosingUntil t why <- outs ] === [(at threePtoConfirmed, ClosedByUs (ApplicationCode 0x100) "bye")] ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.3
 -- # A CONNECTION_CLOSE of type 0x1d MUST be replaced by a
@@ -278,7 +305,7 @@ serverEarlyClose =
                          , (KeyId 6, [ConnectionClose 0x100 Nothing "bye"]) ]
          -- a server pads only ack-eliciting Initials
        , counterexample "not padded" (all (< 1200) (sealedSize outs))
-       , [ t | ClosingUntil t <- outs ] === [at threePto] ]
+       , [ t | ClosingUntil t _ <- outs ] === [at threePto] ]
 
 -- | A reason phrase is cut to 200 octets, so that the close fits in one
 -- datagram ("As built: part 4a"), whether 1-RTT alone carries it or
@@ -378,7 +405,7 @@ granularity =
   let s = fst (feed [Tls [TlsKeys InitialSpace Read (KeyId 1), TlsKeys InitialSpace Write (KeyId 2)]]
                     (fst (newConn defaultConnSettings { csInitialRtt = Duration 0 } t0
                                   (NewConn path (ours, ResetToken (B.replicate 16 0x55)) original Nothing clientScid True False B.empty))))
-  in [ t | ClosingUntil t <- snd (feed [Shutdown 0 B.empty] s) ] === [at 3]
+  in [ t | ClosingUntil t _ <- snd (feed [Shutdown 0 B.empty] s) ] === [at 3]
 
 closeOnce :: Property
 closeOnce =
@@ -458,7 +485,7 @@ closingToDraining =
        [ counterexample "the 1-RTT read key kept while closing, to read it"
            (admitPacket c path 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Unmask (KeyId 5))
        , connState c' === Draining
-       , [ t | DrainingUntil t <- outs ] === [at threePtoConfirmed]
+       , [ (t, why) | DrainingUntil t why <- outs ] === [(at threePtoConfirmed, ClosedByUs (ApplicationCode 0) B.empty)]
        , sends outs === 0
        , discarded outs === [KeyId 5]
          -- our close is what ended it
@@ -478,7 +505,7 @@ draining =
   in conjoin
        [ connState c === Draining
        , discarded outs === [KeyId 5, KeyId 105, KeyId 6, KeyId 106]
-       , [ t | DrainingUntil t <- outs ] === [at threePtoConfirmed]
+       , [ (t, why) | DrainingUntil t why <- outs ] === [(at threePtoConfirmed, ClosedByPeer (ApplicationCode 0x100) "bye")]
        , transmits (outs ++ outs') === 0
        , sends (outs ++ outs') === 0
        , sealed outs' === []
@@ -511,7 +538,7 @@ serverDrainsEarly =
       (_, alone) = feed [opened InitialSpace 0 [Crypto 0 "x"]] initialOnly
   in conjoin
        [ connState c === Draining
-       , [ t | DrainingUntil t <- outs ] === [at threePto]
+       , [ t | DrainingUntil t _ <- outs ] === [at threePto]
        , counterexample "CRYPTO given to TLS" (null [ () | TlsProvide {} <- outs ])
        , [ l | TlsProvide l _ <- alone ] === [InitialSpace]
        , transmits outs === 0 ]
@@ -521,9 +548,192 @@ drainingEarly =
   let (c, outs) = feed [opened InitialSpace 0 [ConnectionClose 0x128 (Just 6) "no"]] client
   in conjoin
        [ connState c === Draining
-       , [ t | DrainingUntil t <- outs ] === [at threePto]
+       , [ t | DrainingUntil t _ <- outs ] === [at threePto]
        , transmits outs === 0
        , discarded outs === [KeyId 1, KeyId 2] ]
+
+------------------------------------------------------------------------
+-- What is kept, and the endpoint told (step 6, part 6a)
+
+-- | A server with a request open whose response the peer lets it send
+-- 64 KiB of: 1 MiB written, some of it in flight; a second stream with a
+-- piece out of order; CRYPTO out of order; and, held back by the
+-- congestion window, a reset, a stop, a stream's credit and 100 'Probe's.
+busy :: Conn
+busy = fst (feed (
+  [ opened ApplicationSpace 0 [Stream 0 0 "GET" True, Stream 4 5000 (B.replicate 1000 0x61) False, Stream 8 0 "POST" True
+                               , Stream 12 0 (B.replicate 40000 0x64) False, Crypto 5000 (B.replicate 1000 0x62)]
+  , StreamSend (StreamId 0) [B.replicate 1048576 0x63] False
+  , StreamConsumed (StreamId 12) 40000, T.StopSending (StreamId 4) 1, StreamReset (StreamId 8) 2 ] ++ map Probe [1 .. 100])
+  (fst (feed [ opened HandshakeSpace 0 [Ping]
+             , Tls [ TlsKeys ApplicationSpace Write (KeyId 6), TlsKeys ApplicationSpace Read (KeyId 5)
+                   , TlsDone hq (encodeTransportParameters limits []) ] ] (serverFrom generous))))
+  where
+    limits = defaultTransportParameters
+      { tpInitialSourceConnectionId = Just (bytesOf clientScid), tpInitialMaxData = 65536
+      , tpInitialMaxStreamDataBidiLocal = 65536 }
+    generous = defaultConnSettings { csParameters = defaultTransportParameters
+      { tpInitialMaxData = 65536, tpInitialMaxStreamDataBidiRemote = 65536, tpInitialMaxStreamsBidi = 10 } }
+
+-- | A closing, a draining and an ended connection, from one open.
+finished :: Conn -> [(String, Conn)]
+finished c = [ ("closing", closing), ("draining", draining'), ("draining from closing", fst (feed [PeerReset] closing))
+             , ("ended", fst (feedAt (at 100000) [Timeout] closing)) ]
+  where
+    closing = fst (feed [Shutdown 0 "bye"] c)
+    draining' = fst (feed (datagram HandshakeSpace 90 [ConnectionClose 0 (Just 0) "bye"] ++ datagram ApplicationSpace 90 [ConnectionClose 0 Nothing "bye"]) c)
+
+-- | What each holds: no more than given, all of it evaluated.
+holdsLittle :: Int -> Conn -> Property
+holdsLittle most c0 = conjoin
+  [ counterexample name $ ioProperty $ do
+      kept <- c `seq` octetsKept c
+      thunks <- thunkPaths c
+      pure (counterexample (show kept) (kept <= most) .&&. take 5 thunks === [])
+  | (name, c) <- finished c0 ]
+
+freesStreams :: Property
+freesStreams = ioProperty $ do
+  before <- busy `seq` octetsKept busy
+  pure $ conjoin
+    [ counterexample ("before: " ++ show before) (before > 1048576)
+    , connState busy === Confirmed
+    , nub (concatMap (`connMentions` busy) [0, 4, 8, 12]) === ["cSends", "cStreams", "cSchedule", "cWaiting", "cStopDue", "cResetDue", "cStreamDataDue"]
+    , holdsLittle 8000 busy ]
+
+freesHandshake :: Property
+freesHandshake = ioProperty $ do
+  let c = fst (feed [ Tls [TlsSend HandshakeSpace (B.replicate 20000 1)], opened HandshakeSpace 1 [Crypto 5000 (B.replicate 1000 2)]
+                    , PacketBuffered path t0 (B.replicate 1200 3) ] serverHs)
+  before <- c `seq` octetsKept c
+  pure $ conjoin
+    [ counterexample ("before: " ++ show before) (before > 22200)
+    , holdsLittle 7500 c ]
+
+-- | How many constructors 'Input' has, from the type itself, so that one
+-- added is not missed.
+deriving instance Generic Input
+
+class Counted (f :: Type -> Type) where
+  counted :: Proxy f -> Int
+
+instance Counted f => Counted (D1 m f) where
+  counted _ = counted (Proxy :: Proxy f)
+
+instance (Counted f, Counted g) => Counted (f :+: g) where
+  counted _ = counted (Proxy :: Proxy f) + counted (Proxy :: Proxy g)
+
+instance Counted (C1 m f) where
+  counted _ = 1
+
+-- | One of each, but the datagram's that may be answered.
+everyInput :: [Input]
+everyInput =
+  [ DatagramArrived path 1200
+  , opened ApplicationSpace 200 [Stream 0 3 "more" False, MaxData 9999999, ResetStream 4 1 6000, Crypto 0 "x"]
+  , PacketOpenedAt t0 path (Opening ApplicationSpace 201 Current 0x40 clientScid 0) (encodeFrames [Stream 8 0 "new" False])
+  , PacketUndecryptable path (Opening ApplicationSpace 202 Current 0x40 clientScid 0)
+  , PacketDropped Undecryptable
+  , PacketBuffered path t0 "early"
+  , RetryReceived (cid 0x44) "token"
+  , Tls [TlsSend ApplicationSpace (B.replicate 1000 1), TlsAlert 40]
+  , KeysDerived (KeyId 5) (KeyId 205)
+  , Timeout
+  , SendFailed path [(ApplicationSpace, 0)] 1200
+  , Shutdown 9 "again"
+  , RefuseHandshake
+  , ServerFailed
+  , StreamSend (StreamId 0) [B.replicate 1000 1] False
+  , StreamConsumed (StreamId 0) 3
+  , Probe 8
+  , StreamReset (StreamId 0) 1
+  , T.StopSending (StreamId 4) 1
+  , StreamPriority (StreamId 0) defaultPriority
+  , StreamRelease (StreamId 0)
+  , LocalIds [(cid 0x77, ResetToken (B.replicate 16 7))]
+  , PeerReset ]
+
+givenLate :: Property
+givenLate = conjoin $ (length everyInput === counted (Proxy :: Proxy (Rep Input))) :
+  [ counterexample (name ++ ", " ++ takeWhile (/= ' ') (show i)) $ conjoin
+      [ counterexample (show outs) (all quiet outs)
+      , counterexample "sent though not closing" (connState c == Closing || sends outs == 0)
+      , counterexample "back" (connState c' >= connState c)
+      , connHeld c' === (0, 0)
+      , concatMap (`connMentions` c') [0, 4, 8, 12] === []
+      , ioProperty ((\kept -> counterexample (show kept) (kept <= 8300)) <$> (c' `seq` octetsKept c')) ]
+  | (name, c) <- finished busy, i <- everyInput, let (c', outs) = feedAt (addDuration (connNow c) (milliseconds 1)) [i] c ]
+  where
+    connNow c = if connState c == Ended then at 100000 else t0
+    quiet o = case o of
+      Deadline _ -> True
+      Dropped _ -> True
+      KeysDiscard _ -> True
+      SendClose _ -> True
+      DrainingUntil _ _ -> True
+      ToEndpoint (ConnDraining _) -> True
+      _ -> False
+
+-- | The numbers received outlive the close: a duplicate is still one,
+-- and the next is decoded against the largest.
+closingNumbers :: Property
+closingNumbers =
+  let c = fst (feed [opened ApplicationSpace 70000 [Ping]] serverDone)
+      closing = fst (feed [Shutdown 0 B.empty] c)
+      plan cc truncated = planOpen cc (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) 0x41 truncated 2
+  in conjoin
+       [ connState closing === Closing
+       , plan closing (70001 `mod` 65536) === plan c (70001 `mod` 65536)
+       , plan closing (70000 `mod` 65536) === plan c (70000 `mod` 65536)
+       , counterexample "decoded" ([ opNumber o | OpenWith _ o <- [plan closing (70001 `mod` 65536)] ] === [70001]) ]
+
+toldClosing :: Property
+toldClosing =
+  let told outs = [ (t, p, n) | ToEndpoint (ConnClosing t p n _) <- outs ]
+      confirmed = snd (feed [Shutdown 0 B.empty] serverDone)
+      silent = snd (feed [Shutdown 0 B.empty] (serverWith 0 False))
+      heard = fst (feed (datagram InitialSpace 0 [Ping]) (serverWith 0 False))
+      (c, some) = feed [Shutdown 0 B.empty] heard
+  in conjoin
+       [ counterexample "validated" (told confirmed === [(at threePtoConfirmed, path, maxBound)])
+       , counterexample "nothing received" (told silent === [(at threePto, path, 0)])
+       , counterexample "one datagram received" (told some === [(at threePto, path, 3600 - fromIntegral (connSent c))])
+       , counterexample "the close is counted" (connSent c > connSent heard)
+       , counterexample "none where there is no closing state" (told (snd (feed [PeerReset] serverDone)) === []) ]
+
+toldDraining :: Property
+toldDraining =
+  let told outs = [ t | ToEndpoint (ConnDraining t) <- outs ]
+      byPeer = snd (feed (datagram ApplicationSpace 0 [ConnectionClose 0 Nothing B.empty]) serverDone)
+      closing = fst (feed [Shutdown 0 B.empty] serverDone)
+      after = snd (feedAt (at 100) (datagram ApplicationSpace 1 [ConnectionClose 0 Nothing B.empty]) closing)
+  in told byPeer === [at threePtoConfirmed] .&&. told after === [at threePtoConfirmed]
+
+------------------------------------------------------------------------
+-- Closed by the server around it (step 6, part 6a)
+
+refusedHandshake :: Property
+refusedHandshake =
+  let frame = ConnectionClose 0x02 (Just 0) "the server is shutting down"
+      (c, outs) = feed [RefuseHandshake] serverHs
+      nothing cc = let (cc', o) = feed [RefuseHandshake] cc in connState cc' === connState cc .&&. sealed o === [] .&&. transmits o === 0
+  in conjoin
+       [ sealed outs === [(KeyId 2, [frame]), (KeyId 4, [frame])]
+       , connState c === Closing
+       , nothing serverDone
+       , counterexample "complete, not confirmed" (nothing clientComplete)
+       , nothing c ]
+
+serverFailed :: Property
+serverFailed =
+  let frame = ConnectionClose 0x01 (Just 0) "the server failed"
+      (c, outs) = feed [ServerFailed] serverDone
+      (_, early) = feed [ServerFailed] serverHs
+      (_, more) = feed [ServerFailed] c
+  in conjoin
+       [ sealed outs === [(KeyId 6, [frame])]
+       , sealed early === [(KeyId 2, [frame]), (KeyId 4, [frame])]
+       , sealed more === [], sends more === 0 ]
 
 ------------------------------------------------------------------------
 -- The end

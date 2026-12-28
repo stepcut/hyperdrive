@@ -59,6 +59,7 @@ module Harness
   , otherEnd
   , Link
   , lServer
+  , lEndpoint
   , lClient
   , lRecs
   , linkNow
@@ -515,7 +516,7 @@ start su = do
   (cc, cf) <- observedFrom (suInitialRtt su) =<< clientConfigFor su
   r <- newClient cc t0 (clientStartFor su)
   case r of
-    Right (client, sent@((_, d) : _, _)) -> do
+    Right (client, sent@(Outgoing _ d _ : _, _)) -> do
       server <- serverFor sc su t0 d
       l <- newLinkOver (suFaults su) t0 (suClientDcid su) server client sent
       watch l TheServer sf
@@ -554,11 +555,17 @@ record l e (dgrams, outs) = do
   feeds <- readIORef (lFeeds l)
   discardAfterSend <- or <$> mapM sealedThenDiscarded [ fd | (e', fd) <- feeds, e' == e ]
   when (e == TheServer) $ validations l c
-  forM_ dgrams $ \(to, d) -> do
-    pkts <- if Just d == sealedBytes then closeBack l e
+  forM_ dgrams $ \(Outgoing to d given) -> do
+    let isClose = Just d == sealedBytes
+    pkts <- if isClose then closeBack l e
             else do
               when closedBefore $ problem l (show e ++ " sent something other than its close after closing")
               readBack l e c d (gen /= before) seenCurrent discardAfterSend
+    -- the shell's word for its packets, a close's kept back (step 6,
+    -- part 6a); one not read back has no number to compare
+    let found = [ (pkLevel p, pkNumber p) | p <- pkts ]
+    when (if isClose then not (null given) else map fst found /= map fst given || or [ pn /= n' | ((_, Just pn), (_, n')) <- zip found given ]) $
+      problem l (show e ++ " sent " ++ show found ++ ", and said " ++ show given)
     -- none larger than the peer takes (part 4e); the path's size is
     -- judged at each step, by the model watching the side
     when (maybe False ((< fromIntegral (B.length d)) . tpMaxUdpPayloadSize) (connPeerParameters c)) $
@@ -572,7 +579,7 @@ record l e (dgrams, outs) = do
              answersIn l d rs
     refusing <- maybe False (B.length d >) . M.lookup e <$> readIORef (lSocket l)
     if refusing
-      then modifyIORef (lRefused l) ((e, to, [ (pkLevel p, pn) | p <- pkts, Just pn <- [pkNumber p] ], B.length d) :)
+      then modifyIORef (lRefused l) ((e, to, given, B.length d) :)
       else transmit l now e to d
   -- only a change is kept, forced, so no entry holds its 'Conn' (Fable's
   -- review of the 3d-i fixes, M3 and L1)
@@ -834,9 +841,14 @@ answered l as = concat <$> mapM one as
       Reply p d -> do
         now <- readIORef (lNow l)
         [] <$ transmit l now TheServer p d
+      AnswerClose h p d | ours h -> do
+        now <- readIORef (lNow l)
+        mine <- sealedClose (lServer l)
+        when (mine /= Just d) $ problem l "the server's stand-in answers with something other than its close"
+        [] <$ transmit l now TheServer p d
       Ignored _ -> do
-        ended <- connState <$> connOf l TheServer
-        [] <$ when (ended /= Ended) (problem l ("the server's endpoint: " ++ show a))
+        state <- connState <$> connOf l TheServer
+        [] <$ when (state < Closing) (problem l ("the server's endpoint: " ++ show a))
       _ -> [] <$ problem l ("the server's endpoint: " ++ take 200 (show a))
 
 -- | A datagram given to a side's shell, and its outputs.
@@ -1226,10 +1238,12 @@ shutdown l = do
   tlsLeft <- (,) <$> tlsHeld (lServer l) <*> tlsHeld (lClient l)
   when (tlsLeft /= (False, False)) $ problem l ("TLS held after the end (server, client): " ++ show tlsLeft)
   forM_ (lEndpoint l) $ \(es, _) -> do
-    -- its connection gone, the endpoint keeps nothing of it
+    -- its connection gone, and its stand-in, the endpoint keeps nothing of it
+    now <- readIORef (lNow l)
+    _ <- truncatedDatagram es (now `later` 3600000) path
     counts <- shellCounts es
     ended <- connState <$> connOf l TheServer
-    when (ended == Ended && counts /= EndpointCounts 0 0 0 0 0 0 0) $ problem l ("the endpoint, after the end: " ++ show counts)
+    when (ended == Ended && counts /= EndpointCounts 0 0 0 0 0 0 0 0) $ problem l ("the endpoint, after the end: " ++ show counts)
     closeEndpointShell es
   closeShell (lServer l)
   closeShell (lClient l)
@@ -1266,7 +1280,7 @@ handshakeTypes bs
 sealOneRtt :: PacketKeys -> Bool -> ByteString -> Word64 -> ByteString -> IO ByteString
 sealOneRtt keys phase dcid pn frames =
   let header = shortHeader dcid False phase 2 pn
-  in sealWith keys (OutPacket (K.KeyId 0) pn header (B.length header - 2) (frames <> B.replicate 20 0))
+  in sealWith keys (OutPacket ApplicationSpace (K.KeyId 0) pn header (B.length header - 2) (frames <> B.replicate 20 0))
 
 -- | One packet sealed by the shell's own sealing.
 sealWith :: PacketKeys -> OutPacket -> IO ByteString

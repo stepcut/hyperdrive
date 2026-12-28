@@ -56,7 +56,8 @@ library
 -- RFC 9002 Appendix A as the tests' oracle of loss recovery, and what
 -- is compared with the core's (step 4, part 4a): for this package's
 -- tests and hyperdrive-quic-shell's, which put it beside each shell
--- (4a-iii). Test code; nothing else should depend on it.
+-- (4a-iii). And the walk over the heap for thunks, which both use. Test
+-- code; nothing else should depend on it.
 library recovery-oracle
   import:           warnings
   visibility:       public
@@ -64,8 +65,10 @@ library recovery-oracle
   default-language: GHC2021
   exposed-modules:  RecoveryModel
                     RecoveryView
+                    Thunks
   build-depends:    base
                   , containers
+                  , ghc-heap
                   , hyperdrive-quic
 
 test-suite hyperdrive-quic-tests
@@ -92,14 +95,12 @@ test-suite hyperdrive-quic-tests
                     SendTests
                     SpaceTests
                     StreamTests
-                    Thunks
                     TransportParametersTests
                     VarintTests
   default-language: GHC2021
   build-depends:    base
                   , bytestring
                   , containers
-                  , ghc-heap
                   , hyperdrive-quic
                   , hyperdrive-quic:recovery-oracle
                   , hyperdrive-schedule

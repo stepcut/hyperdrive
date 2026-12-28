@@ -53,6 +53,7 @@ module Hyperdrive.QUIC.Space
   , lostPackets
   , maxLost
   , forgetSent
+  , receivedOnly
   , sentPackets
   , takeOldest
   , isMtuProbe
@@ -619,6 +620,12 @@ pruneLost now life sp = sp { spLost = M.filter (\(t, _) -> addDuration t life > 
 -- client's Initial space after a Retry (RFC 9002 Section 6.3).
 forgetSent :: Space -> Space
 forgetSent sp = sp { spSent = M.empty, spLost = M.empty, spForgettable = Set.empty, spInFlight = IM.empty, spElicitingInFlight = 0 }
+
+-- | What a closing connection needs of a space: the numbers received, to
+-- decode the next and know a duplicate, and our next number. Nothing it
+-- sent, skipped or holds for TLS.
+receivedOnly :: Space -> Space
+receivedOnly sp = (forgetSent sp) { spSkipped = M.empty, spCryptoPieces = M.empty }
 
 -- | The packets sent and neither acknowledged nor declared lost, oldest
 -- first.

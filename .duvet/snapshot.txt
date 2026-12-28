@@ -1339,6 +1339,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD,exception]:    deferring an idle timeout is appropriate.
 
   SECTION: [Immediate Close](#section-10.2)
+    TEXT[implementation]: A CONNECTION_CLOSE frame
+    TEXT[implementation]:    causes all streams to immediately become closed; open streams can be
+    TEXT[implementation]:    assumed to be implicitly reset.
     TEXT[implementation]:    After sending a CONNECTION_CLOSE frame, an endpoint immediately
     TEXT[implementation]:    enters the closing state; see Section 10.2.1.
     TEXT[!SHOULD,implementation]: These states SHOULD persist for at least three
@@ -1350,16 +1353,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!SHOULD]: Servers that retain an open socket for
     TEXT[!SHOULD]:    accepting new connections SHOULD NOT end the closing or draining
     TEXT[!SHOULD]:    state early.
-    TEXT[!SHOULD]:    Once its closing or draining state ends, an endpoint SHOULD discard
-    TEXT[!SHOULD]:    all connection state.
+    TEXT[!SHOULD,implementation,test]:    Once its closing or draining state ends, an endpoint SHOULD discard
+    TEXT[!SHOULD,implementation,test]:    all connection state.
     TEXT[!MAY]: The endpoint MAY send a Stateless Reset in
     TEXT[!MAY]:    response to any further incoming packets belonging to this
     TEXT[!MAY]:    connection.
 
   SECTION: [Closing Connection State](#section-10.2.1)
-    TEXT[test]:    In the closing state, an endpoint retains only enough information to
-    TEXT[test]:    generate a packet containing a CONNECTION_CLOSE frame and to identify
-    TEXT[test]:    packets as belonging to the connection.
+    TEXT[implementation,test]:    In the closing state, an endpoint retains only enough information to
+    TEXT[implementation,test]:    generate a packet containing a CONNECTION_CLOSE frame and to identify
+    TEXT[implementation,test]:    packets as belonging to the connection.
     TEXT[implementation,test]: An endpoint in the closing
     TEXT[implementation,test]:    state sends a packet containing a CONNECTION_CLOSE frame in response
     TEXT[implementation,test]:    to any incoming packet that it attributes to the connection.
@@ -1371,20 +1374,20 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY,implementation]: An
     TEXT[!MAY,implementation]:    endpoint MAY retain packet protection keys for incoming packets to
     TEXT[!MAY,implementation]:    allow it to read and process a CONNECTION_CLOSE frame.
-    TEXT[!MAY]:    An endpoint MAY drop packet protection keys when entering the closing
-    TEXT[!MAY]:    state and send a packet containing a CONNECTION_CLOSE frame in
-    TEXT[!MAY]:    response to any UDP datagram that is received.
-    TEXT[!MUST]: To avoid being used for an amplification attack,
-    TEXT[!MUST]:    such endpoints MUST limit the cumulative size of packets it sends to
-    TEXT[!MUST]:    three times the cumulative size of the packets that are received and
-    TEXT[!MUST]:    attributed to the connection.
-    TEXT[!MAY]: To minimize the state that an endpoint
-    TEXT[!MAY]:    maintains for a closing connection, endpoints MAY send the exact same
-    TEXT[!MAY]:    packet in response to any received packet.
-    TEXT[!MUST,implementation]: An endpoint in the closing state MUST either discard
-    TEXT[!MUST,implementation]:    packets received from an unvalidated address or limit the cumulative
-    TEXT[!MUST,implementation]:    size of packets it sends to an unvalidated address to three times the
-    TEXT[!MUST,implementation]:    size of packets it receives from that address.
+    TEXT[!MAY,implementation]:    An endpoint MAY drop packet protection keys when entering the closing
+    TEXT[!MAY,implementation]:    state and send a packet containing a CONNECTION_CLOSE frame in
+    TEXT[!MAY,implementation]:    response to any UDP datagram that is received.
+    TEXT[!MUST,implementation,test]: To avoid being used for an amplification attack,
+    TEXT[!MUST,implementation,test]:    such endpoints MUST limit the cumulative size of packets it sends to
+    TEXT[!MUST,implementation,test]:    three times the cumulative size of the packets that are received and
+    TEXT[!MUST,implementation,test]:    attributed to the connection.
+    TEXT[!MAY,implementation]: To minimize the state that an endpoint
+    TEXT[!MAY,implementation]:    maintains for a closing connection, endpoints MAY send the exact same
+    TEXT[!MAY,implementation]:    packet in response to any received packet.
+    TEXT[!MUST,implementation,test]: An endpoint in the closing state MUST either discard
+    TEXT[!MUST,implementation,test]:    packets received from an unvalidated address or limit the cumulative
+    TEXT[!MUST,implementation,test]:    size of packets it sends to an unvalidated address to three times the
+    TEXT[!MUST,implementation,test]:    size of packets it receives from that address.
     TEXT[test]:    An endpoint is not expected to handle key updates when it is closing
 
   SECTION: [Draining Connection State](#section-10.2.2)

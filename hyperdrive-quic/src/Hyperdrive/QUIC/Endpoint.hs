@@ -2,7 +2,8 @@
 -- (docs/quic-design.md, "Step 5: the endpoint", part 5b). It routes
 -- each datagram to its connection, admits new ones, and decides on the
 -- replies that keep no state: Version Negotiation, Retry, stateless
--- resets and refusals.
+-- resets and refusals. For a connection that has closed it answers
+-- itself, from a stand-in (step 6, part 6b).
 --
 -- Pure, and owned by one thread. What needs a key or random octets it
 -- asks of its shell with an output, and the shell answers with an input
@@ -10,7 +11,7 @@
 -- is about, so nothing is held meanwhile.
 --
 -- Every datagram has one fate: 'ERoute', 'EAccepted', 'ESend',
--- 'EResetDetected' or 'EDropped', after any questions.
+-- 'EAnswerClose', 'EResetDetected' or 'EDropped', after any questions.
 module Hyperdrive.QUIC.Endpoint
   ( -- * Settings
     EndpointSettings(..)
@@ -26,8 +27,11 @@ module Hyperdrive.QUIC.Endpoint
   , endpointStep
   , EndpointCounts(..)
   , endpointCounts
+  , StandInTotals(..)
+  , standInTotals
     -- * Steps
   , ConnHandle(..)
+  , HandOver(..)
   , EInput(..)
   , EOutput(..)
   , StatelessReply(..)
@@ -46,7 +50,8 @@ module Hyperdrive.QUIC.Endpoint
   , admit
   ) where
 
-import Data.Bits (shiftL, shiftR, testBit, (.|.))
+import Control.Monad ((<$!>))
+import Data.Bits (shiftL, shiftR, testBit, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Unsafe as BU
@@ -66,12 +71,15 @@ data EndpointSettings = EndpointSettings
   { esAdmission :: !AdmissionSettings
   , esPortRule  :: !(Word16 -> PortVerdict)  -- ^ by the source port (Q8)
   , esVersions  :: !BucketSettings   -- ^ Version Negotiation: it answers 1200 octets with fewer
-  , esRetries   :: !BucketSettings   -- ^ Retry: so does it, but a client under a flood of others' needs it
+  , esRetries   :: !BucketSettings   -- ^ Retry: so does it, but a client that comes during a flood of unknown
+                                     --   versions needs one; a flood of forged Initials does empty this
   , esResets    :: !BucketSettings   -- ^ stateless resets, apart: 22 octets draw one, so a flood of them is
                                      --   cheap, and must not starve the others
   , esRefusals  :: !BucketSettings   -- ^ CONNECTION_REFUSED and INVALID_TOKEN: they answer 1200 octets too,
                                      --   but cost the shell more than a Retry
   , esThrottled :: !BucketSettings   -- ^ datagrams for no connection from the throttled ports, together
+  , esStandIns  :: !Int              -- ^ closed connections answered for; one more, and that which ends
+                                     --   soonest goes
   }
 
 defaultEndpointSettings :: EndpointSettings
@@ -82,7 +90,8 @@ defaultEndpointSettings = EndpointSettings
   , esRetries = BucketSettings 1000 1000
   , esResets = BucketSettings 100 10
   , esRefusals = BucketSettings 100 100
-  , esThrottled = BucketSettings 10 10 }
+  , esThrottled = BucketSettings 10 10
+  , esStandIns = 10000 }
 
 -- | How many of each there may be. "Above" counts the connection being
 -- admitted: with 'retryAbove' 100, the 101st handshake draws a Retry.
@@ -145,13 +154,26 @@ data EInput
   | EIdsMade !IdsWanted ![(ConnectionId, ResetToken)] -- ^ to 'EMakeIds'
     -- From the connections: the core's 'EndpointEvent's
   | EHandshakeCompleted !ConnHandle
+  | EConnClosing !ConnHandle !HandOver              -- ^ we closed it: a stand-in answers for it from now on
+  | EConnDraining !ConnHandle !Time                 -- ^ the peer did: one that answers nothing, until then
   | EConnClosed !ConnHandle                         -- ^ its routes, tokens and counts go
   | EWantIds !ConnHandle !Int                       -- ^ answered by one 'EGiveIds' with exactly as many
   | ERetireId !ConnHandle !ConnectionId
   | EPeerToken !ConnHandle !Address !TokenHash !Bool
                                                     -- ^ a 'PeerToken', its token hashed by the shell: the
                                                     --   endpoint never has one in the clear (R5)
+  | ECloseUnsent !ConnHandle                        -- ^ the last 'EAnswerClose' for this one did not go,
+                                                    --   or, after 'EConnClosing', the connection's own close
   deriving (Eq, Show)
+
+-- | What a connection of ours that closes leaves its stand-in: the
+-- core's 'ConnClosing'.
+data HandOver = HandOver
+  { hoUntil  :: !Time
+  , hoPath   :: !PathInfo     -- ^ the address it last used: the only one answered
+  , hoLeft   :: !Int          -- ^ what may still go there unanswered; the greatest Int if it is validated
+  , hoOctets :: !ByteString   -- ^ the close, sealed; if empty, nothing is answered
+  } deriving (Eq, Show)
 
 data EOutput
   = ERoute !ConnHandle !PathInfo !ByteString
@@ -159,6 +181,7 @@ data EOutput
   | EGiveIds !ConnHandle ![(ConnectionId, ResetToken)] -- ^ 'LocalIds', already routed
   | EResetDetected !ConnHandle                      -- ^ 'PeerReset'
   | ESend !PathInfo !StatelessReply                 -- ^ the shell builds and sends it
+  | EAnswerClose !ConnHandle !PathInfo !ByteString  -- ^ a closed connection's close, to send as it is
   | EDropped !DropCause
     -- Questions
   | EHashToken !PathInfo !ByteString                -- ^ the keyed hash of the datagram's last 16 octets
@@ -189,6 +212,11 @@ data DropCause
   | ShortConnectionId        -- ^ a client's first ID under 8 octets
   | NoConnection
   | HandshakesFull
+    -- For a connection that has closed
+  | ClosedQuiet              -- ^ no answer is due, or none ever
+  | ClosedElsewhere          -- ^ from another address than it last used
+  | ClosedLimit              -- ^ an answer is due, but is more than three times what has come
+  | ClosedReset              -- ^ the peer's stateless reset: no answers from now on
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 -- | A client's Initial for no connection we have. Its IDs and token are
@@ -353,7 +381,10 @@ data Endpoint = Endpoint
   , eResets     :: !Bucket
   , eRefusals   :: !Bucket
   , eThrottled  :: !Bucket
-  , eShutdown   :: !Bool }
+  , eShutdown   :: !Bool
+  , eStandIns   :: !(IM.IntMap StandIn)              -- ^ by the handle of the connection each stands for
+  , eEnds       :: !(S.Set End)                      -- ^ theirs, the soonest first
+  , eTotals     :: !StandInTotals }
 
 -- | A prefix's handshakes in progress: without a valid token, and with.
 data InProgress = InProgress !Int !Int
@@ -364,6 +395,37 @@ data Entry = Entry
   , enFirst     :: !(Address, ByteString)       -- ^ its key in 'eFirst'
   , enHandshake :: !(Maybe Bool)                -- ^ in progress, and whether with a valid token
   , enTokens    :: !(S.Set (Address, TokenHash)) }
+
+-- | What answers for a connection that has closed (step 6, part 6b).
+-- The routes are the connection's still, the ID its first flight goes to
+-- among them: a client that has not heard repeats its Initial, which
+-- without the route would begin a second connection.
+data StandIn = StandIn
+  { siEntry  :: !Entry                -- ^ its routes and tokens; 'enHandshake' says nothing here
+  , siUntil  :: !Time
+  , siClose  :: !(Maybe Close) }     -- ^ Nothing: it answers nothing
+
+data Close = Close
+  { coPath   :: !PathInfo
+  , coOctets :: !ByteString
+  , coLeft   :: !Int                 -- ^ octets that may be sent now
+  , coHeard  :: !Int                 -- ^ datagrams from its address
+  , coOwed   :: !Bool                -- ^ one goes as soon as 'coLeft' allows
+  , coGiven  :: !Bool }              -- ^ one was given to send, and may still be said not to have gone
+
+-- | When a stand-in ends, and whose it is.
+data End = End !Time !Int
+  deriving (Eq, Ord)
+
+-- | Of the stand-ins, since the start.
+data StandInTotals = StandInTotals
+  { standInsMade      :: !Int
+  , standInsPushedOut :: !Int   -- ^ for others, before their time
+  , standInsEnded     :: !Int
+  } deriving (Eq, Show)
+
+standInTotals :: Endpoint -> StandInTotals
+standInTotals = eTotals
 
 newEndpoint :: EndpointSettings -> Time -> Endpoint
 newEndpoint s now = Endpoint
@@ -381,9 +443,13 @@ newEndpoint s now = Endpoint
   , eResets = fullBucket (esResets s) now
   , eRefusals = fullBucket (esRefusals s) now
   , eThrottled = fullBucket (esThrottled s) now
-  , eShutdown = False }
+  , eShutdown = False
+  , eStandIns = IM.empty
+  , eEnds = S.empty
+  , eTotals = StandInTotals 0 0 0 }
 
--- | What the endpoint holds: all 0 once every connection has closed.
+-- | What the endpoint holds: all 0 once every connection has closed, and
+-- the stand-ins' time is past.
 data EndpointCounts = EndpointCounts
   { countConnections :: !Int
   , countIds         :: !Int
@@ -391,7 +457,9 @@ data EndpointCounts = EndpointCounts
   , countTokens      :: !Int   -- ^ the addresses that have any
   , countHandshakes  :: !Int
   , countPrefixes    :: !Int
-  , countKept        :: !Int   -- ^ the IDs and tokens kept with the connections, to undo at their end
+  , countKept        :: !Int   -- ^ the IDs and tokens kept with the connections, to undo at their end,
+                               --   and with the stand-ins
+  , countStandIns    :: !Int
   } deriving (Eq, Show)
 
 endpointCounts :: Endpoint -> EndpointCounts
@@ -402,27 +470,34 @@ endpointCounts e = EndpointCounts
   , countTokens = M.size (eTokens e)
   , countHandshakes = eHandshakes e
   , countPrefixes = M.size (ePrefixes e)
-  , countKept = sum [ length (enIds en) + S.size (enTokens en) | en <- IM.elems (eConns e) ] }
+  , countKept = sum [ length (enIds en) + S.size (enTokens en) | en <- IM.elems (eConns e) ++ map siEntry (IM.elems (eStandIns e)) ]
+  , countStandIns = S.size (eEnds e) }
 
 endpointStep :: Time -> EInput -> Endpoint -> (Endpoint, [EOutput])
-endpointStep now input e = case input of
+endpointStep now input e0 = case input of
   EDatagram path bs -> arrived now path bs e
   ETruncated _ -> (e, [EDropped TruncatedDatagram])
   EShutdown -> (e { eShutdown = True }, [])
   ETokenHashed path bs h -> case M.lookup (pathRemote path) (eTokens e) >>= M.lookup h of
-    Just c -> (e, [EResetDetected (ConnHandle c)])
+    Just c
+      | Just s <- IM.lookup c (eStandIns e) -> (e { eStandIns = IM.insert c s { siClose = Nothing } (eStandIns e) }, [EDropped ClosedReset])
+      | otherwise -> (e, [EResetDetected (ConnHandle c)])
     Nothing -> unrouted now path bs e
   ETokenOpened inc check -> decide now inc check e
   EPrepared admitted fresh -> accept admitted fresh e
   EIdsMade wanted made -> idsArrived wanted made e
   EHandshakeCompleted h -> (onEntry h handshakeOver e, [])
+  EConnClosing h ho -> (onEntry h (replaced (hoUntil ho) (closeOf ho)) e, [])
+  EConnDraining h until' -> (onEntry h (replaced until' Nothing) e, [])
   EConnClosed h -> (onEntry h closed e, [])
   EWantIds h n
     | known h -> (e, [EMakeIds (IdsWanted h n [])])
     | otherwise -> (e, [])
   ERetireId h cid -> (onEntry h (retire cid) e, [])
   EPeerToken h addr t inUse -> (onEntry h (peerToken addr t inUse) e, [])
+  ECloseUnsent (ConnHandle c) -> (e { eStandIns = IM.adjust unsent c (eStandIns e) }, [])
   where
+    !e = swept now e0
     known (ConnHandle c) = IM.member c (eConns e)
 
 ------------------------------------------------------------------------
@@ -434,7 +509,9 @@ endpointStep now input e = case input of
 arrived :: Time -> PathInfo -> ByteString -> Endpoint -> (Endpoint, [EOutput])
 arrived now path bs e
   | esPortRule (eSettings e) (addrPort remote) == PortDrop = (e, [EDropped PortRule])
-  | Just c <- routeOf remote bs e = (e, [ERoute (ConnHandle c) path bs])
+  | Just c <- routeOf remote bs e = case IM.lookup c (eStandIns e) of
+      Nothing -> (e, [ERoute (ConnHandle c) path bs])
+      Just s -> standsIn now path (B.length bs) c s e
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1
   -- # However, the comparison MUST be performed
   -- # when the first packet in an incoming datagram either cannot be
@@ -446,7 +523,8 @@ arrived now path bs e
   -- # versions might allow the use of a long header.
   --
   -- The second case, a packet that cannot be decrypted, is the
-  -- connection's.
+  -- connection's. A stand-in has no keys, and what comes under an ID of
+  -- ours is its connection's: a reset has random octets there.
   | B.length bs >= smallestReset, M.member remote (eTokens e) = (e, [EHashToken path bs])
   | otherwise = unrouted now path bs e
   where remote = pathRemote path
@@ -671,6 +749,129 @@ refuse now path r e = case takeToken (esRefusals (eSettings e)) now (eRefusals e
   Just b -> (e { eRefusals = b }, [ESend path r])
 
 ------------------------------------------------------------------------
+-- The stand-ins
+
+-- | A datagram for a connection that has closed. The close goes after
+-- the 1st, the 2nd, the 4th, the 8th ... from its address, and one that
+-- could not go then with the first after it that lets it.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint in the closing
+-- # state sends a packet containing a CONNECTION_CLOSE frame in response
+-- # to any incoming packet that it attributes to the connection.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint SHOULD limit the rate at which it generates packets in
+-- # the closing state.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # To avoid being used for an amplification attack,
+-- # such endpoints MUST limit the cumulative size of packets it sends to
+-- # three times the cumulative size of the packets that are received and
+-- # attributed to the connection.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint in the closing state MUST either discard
+-- # packets received from an unvalidated address or limit the cumulative
+-- # size of packets it sends to an unvalidated address to three times the
+-- # size of packets it receives from that address.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
+-- # While otherwise identical to the closing state, an
+-- # endpoint in the draining state MUST NOT send any packets.
+standsIn :: Time -> PathInfo -> Int -> Int -> StandIn -> Endpoint -> (Endpoint, [EOutput])
+standsIn now path size c s e = case siClose s of
+  Just cl
+    | siUntil s <= now -> (e, [EDropped ClosedQuiet])   -- past, and not yet swept
+    | pathRemote path /= pathRemote (coPath cl) -> (e, [EDropped ClosedElsewhere])
+    | not owed -> (keeping heard, [EDropped ClosedQuiet])
+    | octets > coLeft heard -> (keeping heard, [EDropped ClosedLimit])
+    | otherwise -> ( keeping heard { coLeft = coLeft heard - octets, coOwed = False, coGiven = True }
+                   , [EAnswerClose (ConnHandle c) (coPath cl) (coOctets cl)] )
+    where
+      octets = B.length (coOctets cl)
+      n = coHeard cl + 1
+      owed = coOwed cl || n .&. (n - 1) == 0
+      heard = cl { coLeft = coLeft cl + 3 * size, coHeard = n, coOwed = owed }
+  Nothing -> (e, [EDropped ClosedQuiet])
+  where keeping cl = e { eStandIns = IM.insert c s { siClose = Just $! cl } (eStandIns e) }
+
+-- | A stand-in's start. The connection's keys go with it, and its close
+-- is what is sent each time. On a validated address the limit is counted from
+-- here, with nothing to begin with: that is stricter than over the
+-- connection's life, and needs nothing kept. Without a close's octets
+-- there is nothing to answer with, and it is silent.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # An endpoint MAY drop packet protection keys when entering the closing
+-- # state and send a packet containing a CONNECTION_CLOSE frame in
+-- # response to any UDP datagram that is received.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # To minimize the state that an endpoint
+-- # maintains for a closing connection, endpoints MAY send the exact same
+-- # packet in response to any received packet.
+closeOf :: HandOver -> Maybe Close
+closeOf ho
+  | B.null (hoOctets ho) = Nothing
+  | otherwise = Just $! Close
+      { coPath = hoPath ho
+      , coOctets = hoOctets ho
+      , coLeft = if hoLeft ho == maxBound then 0 else hoLeft ho
+      , coHeard = 0
+      , coOwed = False     -- the first datagram draws one, whether or not the connection's own went
+      , coGiven = True }   -- the connection's own
+
+-- | The socket would not take the last close given to send, an answer or
+-- the connection's own: it is owed again, and was not sent. Said a second
+-- time of the same one it changes nothing, as its octets would then be
+-- allowed twice.
+unsent :: StandIn -> StandIn
+unsent s = s { siClose = again <$!> siClose s }
+  where
+    again cl
+      | coGiven cl = cl { coLeft = coLeft cl + B.length (coOctets cl), coOwed = True, coGiven = False }
+      | otherwise = cl
+
+-- | A stand-in in a connection's place. The routes and the peer's reset
+-- tokens stay; its place among the live and the handshakes goes at once.
+-- What comes from the connection after this finds none, and changes
+-- nothing.
+replaced :: Time -> Maybe Close -> Int -> Entry -> Endpoint -> Endpoint
+replaced until' close c en e0 = pushed e
+  { eStandIns = IM.insert c (StandIn en until' close) (eStandIns e)
+  , eConns = IM.delete c (eConns e), eLive = eLive e - 1
+  , eEnds = S.insert (End until' c) (eEnds e)
+  , eTotals = (eTotals e) { standInsMade = standInsMade (eTotals e) + 1 } }
+  where
+    !e = handshakeOver c en e0
+    pushed e1 = case S.lookupMin (eEnds e1) of
+      Just soonest | S.size (eEnds e1) > esStandIns (eSettings e1) ->
+        let e2 = dismissed soonest e1
+        in e2 { eTotals = (eTotals e2) { standInsPushedOut = standInsPushedOut (eTotals e2) + 1 } }
+      _ -> e1
+
+-- | Without the stand-ins whose time is past, at most 64 at a time: no
+-- entry pays for 10,000 after a quiet spell. There is no timer for them.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2
+-- # Once its closing or draining state ends, an endpoint SHOULD discard
+-- # all connection state.
+swept :: Time -> Endpoint -> Endpoint
+swept now = go (64 :: Int)
+  where
+    go n e = case S.lookupMin (eEnds e) of
+      Just end@(End t _) | n > 0, t <= now ->
+        let e1 = dismissed end e
+        in go (n - 1) e1 { eTotals = (eTotals e1) { standInsEnded = standInsEnded (eTotals e1) + 1 } }
+      _ -> e
+
+dismissed :: End -> Endpoint -> Endpoint
+dismissed end@(End _ c) e = case IM.lookup c (eStandIns e) of
+  Nothing -> e { eEnds = S.delete end (eEnds e) }
+  Just s -> (forgotten c (siEntry s) e) { eStandIns = IM.delete c (eStandIns e), eEnds = S.delete end (eEnds e) }
+
+------------------------------------------------------------------------
 -- From the connections
 
 -- | Nothing for a connection already closed.
@@ -690,13 +891,15 @@ handshakeOver c en e = case enHandshake en of
                      | otherwise -> Just (InProgress (a - x) (b - y))
 
 closed :: Int -> Entry -> Endpoint -> Endpoint
-closed c en e0 = e
-  { eConns = IM.delete c (eConns e)
-  , eLive = eLive e - 1
-  , eOurIds = foldr IM.delete (eOurIds e) (enIds en)
+closed c en e0 = (forgotten c en e) { eConns = IM.delete c (eConns e), eLive = eLive e - 1 }
+  where e = handshakeOver c en e0
+
+-- | Without a connection's routes and its peer's reset tokens.
+forgotten :: Int -> Entry -> Endpoint -> Endpoint
+forgotten c en e = e
+  { eOurIds = foldr IM.delete (eOurIds e) (enIds en)
   , eFirst = M.delete (enFirst en) (eFirst e)
   , eTokens = foldr (forget c) (eTokens e) (S.toList (enTokens en)) }
-  where e = handshakeOver c en e0
 
 -- | Drop a token of a connection's, unless another from the same address
 -- has given the same one since.

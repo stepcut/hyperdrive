@@ -19,12 +19,14 @@ module Hyperdrive.QUIC.Shell.Endpoint
   , newEndpointShellFrom
   , closeEndpointShell
   , shellCounts
+  , shellStandIns
     -- * Entry points
   , Answer(..)
   , datagram
   , truncatedDatagram
   , refuseNew
   , connectionEvent
+  , closeUnsent
   ) where
 
 import Control.Exception (bracket, throwIO)
@@ -48,6 +50,7 @@ import Hyperdrive.QUIC.Frame (Frame(ConnectionClose), encodeFrame)
 import Hyperdrive.QUIC.Keys (KeyId(..))
 import Hyperdrive.QUIC.Packet
 import Hyperdrive.QUIC.Shell (ShellBug(..), sealPacket, unmaskInPlace)
+import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Time
 import Hyperdrive.TLS.QUIC (PacketKeys)
 import qualified Hyperdrive.TLS.QUIC as Q
@@ -85,6 +88,9 @@ closeEndpointShell es = do
 shellCounts :: EndpointShell -> IO EndpointCounts
 shellCounts es = endpointCounts <$> readIORef (esEndpoint es)
 
+shellStandIns :: EndpointShell -> IO StandInTotals
+shellStandIns es = standInTotals <$> readIORef (esEndpoint es)
+
 ------------------------------------------------------------------------
 -- Entry points
 
@@ -95,6 +101,9 @@ data Answer
   | Begin !ConnHandle !NewConn !ByteString     -- ^ start this connection, then give it this datagram
   | Tell !ConnHandle !Input                    -- ^ 'LocalIds' or 'PeerReset' for this connection
   | Reply !PathInfo !ByteString                -- ^ send this datagram
+  | AnswerClose !ConnHandle !PathInfo !ByteString
+                                               -- ^ send this one, a closed connection's: 'closeUnsent' if the
+                                               --   socket would not take it
   | Ignored !DropCause
   | Unauthentic                                -- ^ to be refused, but its Initial does not open: not answered
   deriving (Eq, Show)
@@ -122,6 +131,16 @@ connectionEvent es now h ev = case ev of
   PeerToken path (ResetToken t) inUse -> do
     hashed <- hashToken es t
     run es now (EPeerToken h (pathRemote path) hashed inUse)
+  -- a stand-in answers from now on: the connection's shell can go
+  ConnClosing until' path left bytes -> run es now (EConnClosing h (HandOver until' path left bytes))
+  ConnDraining until' -> run es now (EConnDraining h until')
+
+-- | The last 'AnswerClose' for this connection was not sent: it goes
+-- with the next datagram that allows it. An owner whose own close the
+-- socket would not take says so by this too, but after its 'ConnClosing':
+-- before that there is no stand-in, and this does nothing.
+closeUnsent :: EndpointShell -> Time -> ConnHandle -> IO [Answer]
+closeUnsent es now h = run es now (ECloseUnsent h)
 
 -- The endpoint's step, and those of the answers to its questions. If one
 -- throws, the endpoint is left as it was.
@@ -147,6 +166,7 @@ run es now input = do
       EGiveIds h ids -> give (Tell h (LocalIds ids))
       EResetDetected h -> give (Tell h PeerReset)
       ESend path r -> buildReply es now path r >>= give . maybe Unauthentic (Reply path)
+      EAnswerClose h path bs -> give (AnswerClose h path bs)
       EDropped cause -> give (Ignored cause)
       EHashToken path bs -> hashToken es (B.takeEnd 16 bs) >>= \h -> step made (ETokenHashed path bs h) e
       EOpenToken inc -> openToken es now inc >>= \check -> step made (ETokenOpened inc check) e
@@ -391,7 +411,7 @@ refusal bs (TransportError code) = case parsePacket 0 bs 0 of
           cap = B.length header + B.length payload + 16
       sealed <- allocaBytes cap $ \buf ->
         sealPacket keys buf cap OutPacket
-          { outKey = KeyId 0    -- names no key: these are not a connection's
+          { outLevel = InitialSpace, outKey = KeyId 0    -- names no key: these are not a connection's
           , outNumber = 0, outHeader = header, outPnOffset = B.length header - 1, outPayload = payload }
           >>= traverse (slice buf 0)
       maybe (throwIO (ShellBug "a refusal that did not seal")) (pure . Just) sealed

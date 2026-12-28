@@ -182,8 +182,8 @@ output o a = case o of
   Dropped _ -> (a, [])
   SealClose _ -> (a, [])
   SendClose _ -> (a, [])
-  ClosingUntil _ -> (a, [])
-  DrainingUntil _ -> (a, [])
+  ClosingUntil _ _ -> (a, [])
+  DrainingUntil _ _ -> (a, [])
   Closed _ -> (a, [])
 
 -- | A peer's bidirectional stream released once our sending part has

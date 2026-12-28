@@ -68,6 +68,13 @@ everyInput = ioProperty $ do
   tokens <- connResetTokens clientPath <$> connOf lost TheClient
   ConnectionId theirs <- connPeerId <$> connOf lost TheClient
   forM_ tokens $ \(ResetToken t) -> deliver lost TheClient (B.cons 0x41 theirs <> B.replicate 20 0x99 <> t)
-  seen <- Set.toList . Set.unions <$> (mapM (feedInputsSeen . snd) . concat =<< mapM feedsOf [retried, early, updated, s, lost])
+  -- the server around it stopping, during the handshake, and failing
+  refused <- start defaultSetup
+  _ <- untilFinished refused
+  inputAt refused TheServer RefuseHandshake
+  flush refused
+  inputAt retried TheServer ServerFailed
+  flush retried
+  seen <- Set.toList . Set.unions <$> (mapM (feedInputsSeen . snd) . concat =<< mapM feedsOf [retried, early, updated, s, lost, refused])
   pure $ counterexample "never given" (inputConstructors \\ seen === [])
     .&&. counterexample "not constructors" (seen \\ inputConstructors === [])

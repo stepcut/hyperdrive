@@ -516,9 +516,10 @@ input' now input = case input of
     modify (\c -> (if isJust (pathAt path c) then overPath path (\p -> p { pReceived = pReceived p + n }) c
                                              else c { cAside = Just (path, n) }) { cEntryDatagram = False })
     -- a server the amplification limit held: its timer again, and fired
-    -- now if it has passed (RFC 9002 A.6, step 4 F8b)
+    -- now if it has passed (RFC 9002 A.6, step 4 F8b). One from another
+    -- path leaves it held, as the path in use may send no more for it
     c0 <- get
-    when (cState c0 < Closing && path == pInfo (cPath c0)) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
+    when (cState c0 < Closing) $ recover (\ctx sps r -> R.onDatagramReceived ctx now sps r)
   PacketOpened path op payload -> packetIn now path op payload
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-13.2.5
   -- # However, endpoints SHOULD include buffering
@@ -601,6 +602,11 @@ input' now input = case input of
   -- # and not send any further packets on this connection.
   PeerReset -> enterDraining ResetByPeer
   Shutdown code phrase -> unlessClosing (withCode code (enterClosing (ApplicationCode code) phrase))
+  -- after the handshake there is a connection, which HTTP/3 ends itself
+  RefuseHandshake -> do
+    c <- get
+    when (cState c < Complete) $ closeUs connectionRefused Nothing "the server is shutting down"
+  ServerFailed -> unlessClosing (closeUs internalError Nothing "the server failed")
 
 -- | A packet opened, which arrived at the time given: the step's, or a
 -- replayed one's own (step 4, part 4a-ii; decided 2026-12-17). The
@@ -1192,15 +1198,33 @@ end :: CloseReason -> S ()
 end reason = do
   c <- get
   let (keys', actions) = K.discardAll (cKeys c)
-  -- the spaces emptied as a discarded level's are: whoever holds the
-  -- ended connection does not hold its sent packets and CRYPTO
-  -- (space-leak review L-6)
-  modify (\c' -> foldr (\lvl -> setSpace lvl (S.newSpace lvl))
-                       (onePath c') { cState = Ended, cKeys = keys', cBuffered = [], cEnd = Nothing, cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
-                       [InitialSpace, HandshakeSpace, ApplicationSpace])
+  -- whoever holds the ended connection does not hold what it had to
+  -- send (space-leak review L-6)
+  modify (\c' -> (emptied c') { cState = Ended, cKeys = keys', cEnd = Nothing, cSpaces = S.newSpaces })
   mapM_ keyAction actions   -- every key freed
   emit (Closed reason)
   emit (ToEndpoint ConnClosed)
+
+-- | One path, and nothing held to send, to send again or to give to the
+-- application: a connection that closes or drains does none of it, and
+-- does so for three PTOs (step 6, part 6a). Its spaces are its callers':
+-- closing still opens packets, by the numbers received.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2
+-- # A CONNECTION_CLOSE frame
+-- # causes all streams to immediately become closed; open streams can be
+-- # assumed to be implicitly reset.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.1
+-- # In the closing state, an endpoint retains only enough information to
+-- # generate a packet containing a CONNECTION_CLOSE frame and to identify
+-- # packets as belonging to the connection.
+emptied :: Conn -> Conn
+emptied c = (onePath c)
+  { cBuffered = [], cCrypto = M.empty, cPing = [], cPingsOut = Set.empty
+  , cStreams = M.empty, cStreamPieces = 0, cSends = M.empty
+  , cHeld = 0, cSchedule = Sch.empty, cWaiting = Set.empty
+  , cStreamDataDue = Set.empty, cResetDue = Set.empty, cStopDue = M.empty, cStreamBlockedDue = Set.empty }
 
 -- | Our CONNECTION_CLOSE, and the closing state. The close is built at
 -- every level it goes in, sealed once by the shell ('SealClose'), and
@@ -1221,14 +1245,27 @@ enterClosing code phrase0 = do
       c' <- get
       let dg = OutDatagram (map finish (pad (cRole c') built))
           until' = addDuration (cNow c') (threePto c)
+          !reason = ClosedByUs code phrase   -- held until the end: evaluated, not the connection it came from
           (keys', actions) = K.discardForClosing (cKeys c')
       emit (SealClose dg)
-      modify (\c'' -> (onePath c'') { cState = Closing, cKeys = keys', cBuffered = [], cEnd = Just until'
-                          , cEndReason = Just (ClosedByUs code phrase), cCloseSize = datagramSize dg
+      modify (\c'' -> (emptied c'') { cState = Closing, cKeys = keys', cSpaces = S.overSpaces S.receivedOnly (cSpaces c''), cEnd = Just until'
+                          , cEndReason = Just reason, cCloseSize = datagramSize dg
                           , cEntryDatagram = True, cAnswerCount = 0 })
       mapM_ keyAction actions   -- the write keys, after the close is sealed
       sendClose
-      emit (ClosingUntil until')
+      emit (ClosingUntil until' reason)
+      after <- get
+      -- the close is addressed to an ID the peer has retired, if it took
+      -- back the one in use and gave no other: nobody may send it then
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9000#section-5.1.2
+      -- # Upon receipt of an increased Retire Prior To field, the peer MUST
+      -- # stop using the corresponding connection IDs and retire them with
+      -- # RETIRE_CONNECTION_ID frames before adding the newly provided
+      -- # connection ID to the set of active connection IDs.
+      let silent = isNothing (pNumber (cPath after))
+      emit (ToEndpoint (if silent then ConnDraining until'
+                                  else ConnClosing until' (pInfo (cPath after)) (pathAllowance after (cPath after)) B.empty))
 
 -- | A reason phrase is for people; it is cut so that the close fits.
 maxPhrase :: Int
@@ -1363,11 +1400,14 @@ enterDraining reason = do
   when (cState c < Draining) $ do
     let fromClosing = cState c == Closing
         until' = if fromClosing then fromMaybe (cNow c) (cEnd c) else addDuration (cNow c) (threePto c)
+        -- our own close, if it came first, is what ended the connection
+        !why = if fromClosing then fromMaybe reason (cEndReason c) else reason
         (keys', actions) = K.discardAll (cKeys c)
-    modify (\c' -> (onePath c') { cState = Draining, cKeys = keys', cBuffered = [], cEnd = Just until'
-                      , cEndReason = if fromClosing then cEndReason c' else Just reason })
+    modify (\c' -> (emptied c') { cState = Draining, cKeys = keys', cSpaces = S.newSpaces, cEnd = Just until'
+                      , cEndReason = Just why })
     mapM_ keyAction actions   -- every key, at once
-    emit (DrainingUntil until')
+    emit (DrainingUntil until' why)
+    emit (ToEndpoint (ConnDraining until'))
 
 -- | The earliest timer: closing's or draining's end; otherwise the ACK
 -- timer, the idle timeout, the handshake's deadline, old keys' end, a
@@ -3309,7 +3349,7 @@ builtSize b = B.length (bHeader b (B.length (bPayload b) + tagLength)) + B.lengt
 finish :: Built -> OutPacket
 finish b =
   let header = bHeader b (B.length (bPayload b) + tagLength)
-  in OutPacket (bKey b) (bNumber b) header (B.length header - bPnLen b) (bPayload b)
+  in OutPacket (bLevel b) (bKey b) (bNumber b) header (B.length header - bPnLen b) (bPayload b)
 
 -- | Padding to 1200 octets for a datagram with an Initial a client
 -- sends, or an ack-eliciting one a server sends, added as PADDING to

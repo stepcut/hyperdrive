@@ -721,11 +721,16 @@ withoutId =
       -- another
       lost = until' 3500 (hearNew 10 b [Ping] (serverWith 1 settingsHere))
       unnamed = hearTo 2 1200 3501 c [bared] lost
+      handed r = [ n | ToEndpoint n <- rOuts (inputs 3003 [Shutdown 0 B.empty] r), closes n ]
+      closes n = case n of { ConnClosing {} -> True; ConnDraining _ -> True; _ -> False }
   in conjoin
        [ counterexample "one ID" (retiredOf oneId === [1] .&&. map viewNumber (views oneId) === [Just 0])
        , map viewNumber (views bare) === [Nothing], sent bare === [], sent more === [], sent idle === []
        , map viewNumber (views comes) === [Just 2]
        , counterexample "a PTO" (streamed (until' 5000 comes) =/= [])
+       -- closed there, no stand-in sends the close to the retired ID either
+       , counterexample "closed" (case handed bare of { [ConnDraining _] -> property True; other -> counterexample (show other) False })
+       , counterexample "closed with one" (case handed oneId of { [ConnClosing _ p _ _] -> p === a; other -> counterexample (show other) False })
        , counterexample "nor a challenge" (fmap PV.isLost (viewValidation (view a unnamed)) === Just True .&&. viewNumber (view a unnamed) === Nothing
                                            .&&. sent (until' 25000 unnamed) === []) ]
   where retiredOf r = [ n | n <- [0, 1], isNothing (I.peerId n (connPeerIds (rConn r))) ]
@@ -1289,7 +1294,7 @@ closedInMakePath =
       updated info = inputs 8 (map underNext (packet info 1 (rNext p3) 1200 [Ping])) (inputs 8 derived p3)
       after = hearTo 1 1200 9 e [Ping] r
   in counterexample (show (map connState (map rConn [r1, r2, p1, p2, p3, r]), I.peerCounts (connPeerIds (rConn p3)), views p3))
-       $ counterexample (show (events r, [ x | x@(SendClose _) <- rOuts r ], [ x | x@(ClosingUntil _) <- rOuts r ], views r))
+       $ counterexample (show (events r, [ x | x@(SendClose _) <- rOuts r ], [ x | x@(ClosingUntil _ _) <- rOuts r ], views r))
        $ counterexample (show (rOuts after))
        $ conjoin
        [ connState (rConn p3) === Confirmed, length (views p3) === 4
@@ -1298,7 +1303,7 @@ closedInMakePath =
        , counterexample "keys asked for" ((length (asked (updated b)), asked (updated e)) === (2, []))
        , counterexample "paths" (infos r === [a])
        , counterexample "events after the close" ([ o | o <- dropWhile (not . closing) (rOuts r), o `elem` events r ] === []) ]
-  where closing o = case o of { ClosingUntil _ -> True; _ -> False }
+  where closing o = case o of { ClosingUntil _ _ -> True; _ -> False }
         asked k = [ x | DeriveNextKeys x <- rOuts k ]
         underNext i = case i of
           PacketOpened info op payload -> PacketOpened info op { opGeneration = Next } payload

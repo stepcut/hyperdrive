@@ -392,8 +392,8 @@ perform a o w = case o of
     _ -> wrong "a close not sealed, or sent while draining" w
   Replay ps -> w { wReplays = wReplays w ++ ps }
   Deadline t -> w { wDeadline = Just t }
-  DrainingUntil _ -> w { wDraining = True }
-  ClosingUntil _ -> w
+  DrainingUntil _ _ -> w { wDraining = True }
+  ClosingUntil _ _ -> w
   Closed r -> must "closed once, every key gone" (isNothing (wClosed w) && Set.null (wLive w)) w { wClosed = Just r }
   Dropped r -> length (show r) `seq` w
   ToEndpoint e -> case e of
@@ -563,13 +563,17 @@ holds w = foldl' (\x (s, ok) -> must s ok x) w
   , ( "the timer " ++ show (wDeadline w) ++ " is after loss detection's " ++ show (R.lossTimer (connRecovery c))
     , or [ connState c >= Closing, isNothing (R.lossTimer (connRecovery c)), (wDeadline w >>= \d -> (d <=) . max (wNow w) . fst <$> R.lossTimer (connRecovery c)) == Just True ] )
   , ("every 1-RTT key has its next", connState c >= Closing || not (K.derivesDue (connKeys c)))
+  , ("nothing to send kept once closing", connState c < Closing || connHeld c == (0, 0) && all isNothing [ connCrypto l c | l <- levels ]
+      && and [ S.packetsInFlight sp == 0 && null (S.lostPackets sp) && S.cryptoHeld sp == 0 | l <- levels, let sp = connSpace l c ]
+      && null (concatMap (`connMentions` c) (M.keys (wApp w))))
   , ("a timer is set, or it has ended", isJust (wClosed w) || isJust (wDeadline w))
   , ("packets remembered", and [ S.packetsInFlight sp <= 20003 && length (S.lostPackets sp) <= S.maxLost && length (S.receivedRanges sp) <= S.maxAckRanges
                                   && fromIntegral (S.cryptoHeld sp) <= S.maxCryptoBuffer
-                               | l <- [InitialSpace, HandshakeSpace, ApplicationSpace], let sp = connSpace l c ]) ]
+                               | l <- levels, let sp = connSpace l c ]) ]
   where
     c = wConn w
     vs = connPaths c
+    levels = [InitialSpace, HandshakeSpace, ApplicationSpace]
 
 ------------------------------------------------------------------------
 -- The application, which keeps its rules

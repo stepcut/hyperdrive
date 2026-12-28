@@ -6,11 +6,15 @@
 -- 25 ms added). Each test checks the link's invariants ('linkOk').
 module ClosingShellTests (closingShellTests) where
 
+import Control.Monad (forM)
 import qualified Data.ByteString as B
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Connection.Types
+import Hyperdrive.QUIC.Endpoint (DropCause(..), StandInTotals(..))
 import Hyperdrive.QUIC.Error (TransportError(..), applicationError)
 import Hyperdrive.QUIC.Frame (Frame(..))
+import Hyperdrive.QUIC.Shell (Outgoing(..), receive)
+import Hyperdrive.QUIC.Shell.Endpoint
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 import Hyperdrive.QUIC.Time
 import Harness
@@ -24,7 +28,11 @@ closingShellTests = testGroup "Closing between two shells (step 2, part 4b)"
   , testProperty "a datagram after the peer's close: its phrase reported as it was sent" (once phraseKept)
   , testProperty "the client's close read as the server's ACK is due: the ACK, sealed before it, is not sent" (once closeAsAckDue)
   , testProperty "the server closes after its first flight: Initial, Handshake and 1-RTT; the client drains on the Initial" (once serverClosesEarly)
-  , testProperty "both close at once: each drains on the other's close, keeping its end" (once bothClose)
+  , testProperty "both close at once: the client drains on the server's close, keeping its end; the server's stand-in answers" (once bothClose)
+  , testProperty "the server's close lost: its stand-in answers the client's next packet, and the client drains (step 6, part 6b)" (once closeLost)
+  , testProperty "lost with the whole first flight: it answers the client's repeated Initial, and no second connection begins" (once closeLostEarly)
+  , testProperty "the stand-in answers as the closing connection would, and again when an answer did not go" (once standInBesideCore)
+  , testProperty "the client closes: a stand-in that answers nothing, and no second connection for a late Initial" (once standInDraining)
   , testProperty "silence: both end with the idle timeout, sending nothing" (once idle)
   ]
 
@@ -60,15 +68,15 @@ clientCloses = ioProperty $ do
         (closesSent co === [(ApplicationSpace, ConnectionClose 0x100 Nothing "bye")])
     , counterexample "sent once" (length fromClient === 1)
     , counterexample "the server sends nothing after it" (map rBytes fromServer === [])
-    , [ u | ClosingUntil u <- co ] === [later t threePtoConfirmed]
-    , [ u | DrainingUntil u <- so ] === [later t threePtoConfirmed]
+    , [ (u, why) | ClosingUntil u why <- co ] === [(later t threePtoConfirmed, ClosedByUs (ApplicationCode 0x100) "bye")]
+    , [ (u, why) | DrainingUntil u why <- so ] === [(later t threePtoConfirmed, ClosedByPeer (ApplicationCode 0x100) "bye")]
     , closedWith co === [ClosedByUs (ApplicationCode 0x100) "bye"]
     , closedWith so === [ClosedByPeer (ApplicationCode 0x100) "bye"]
     , ok ]
 
 -- | The peer's phrase is a slice of its packet's plaintext, reported when
--- draining ends: a datagram that arrives before then, into the same
--- receive buffer, leaves it as it was.
+-- draining begins and when it ends: a datagram that arrives in between,
+-- into the same receive buffer, leaves both as they were.
 phraseKept :: Property
 phraseKept = ioProperty $ do
   l <- start defaultSetup
@@ -80,7 +88,8 @@ phraseKept = ioProperty $ do
   flush l
   so <- outputsOf l TheServer
   pure $ conjoin
-    [ counterexample "the server drains, its end not yet reported" (length [ () | DrainingUntil _ <- before ] === 1 .&&. closedWith before === [])
+    [ counterexample "the server drains, its end not yet reported" (length [ () | DrainingUntil _ _ <- before ] === 1 .&&. closedWith before === [])
+    , [ why | DrainingUntil _ why <- before ] === [ClosedByPeer (ApplicationCode 0x100) "bye"]
     , closedWith so === [ClosedByPeer (ApplicationCode 0x100) "bye"] ]
 
 -- | The server owes an ACK whose delay has passed when the client's
@@ -112,7 +121,7 @@ closeAsAckDue = ioProperty $ do
   pure $ conjoin
     [ counterexample "the ACK waits for its delay" (owed === [])
     , counterexample "due within the 25 ms" (maybe False (\t -> t > now && t <= later now 25) before)
-    , counterexample "the server drains" (length [ () | DrainingUntil _ <- so ] === 1)
+    , counterexample "the server drains" (length [ () | DrainingUntil _ _ <- so ] === 1)
     , counterexample "and sends nothing" (map rPkts fromServer === [])
     , ok ]
 
@@ -141,11 +150,14 @@ serverClosesEarly = ioProperty $ do
       -- the Initial opens; the Handshake and 1-RTT packets after it are
       -- refused, the client draining
     , counterexample "the rest of the datagram dropped" (dropsOf co === [AfterClose, AfterClose])
-    , counterexample "the client drains" (length [ () | DrainingUntil _ <- co ] === 1)
+    , counterexample "the client drains" (length [ () | DrainingUntil _ _ <- co ] === 1)
     , closedWith co' === [ClosedByPeer (TransportCode applicationError 0) B.empty]
     , closedWith so === [ClosedByUs (ApplicationCode 0x100) "bye"]
     , ok ]
 
+-- | The server has a stand-in from its close on, which does not read the
+-- client's (step 6, part 6b): both ends are the core's to test.
+--
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.2.2
 -- # In this case, the draining state ends
 -- # when the closing state would have ended.
@@ -163,14 +175,95 @@ bothClose = ioProperty $ do
   fromServer <- sentSince l TheServer n
   fromClient <- sentSince l TheClient n
   ok <- linkOk l
-  let ends outs = ([ u | ClosingUntil u <- outs ], [ u | DrainingUntil u <- outs ])
+  let ends outs = ([ u | ClosingUntil u _ <- outs ], [ u | DrainingUntil u _ <- outs ])
       end = later t threePtoConfirmed
   pure $ conjoin
-    [ ends so === ([end], [end]), ends co === ([end], [end])
+    [ ends so === ([end], []), ends co === ([end], [end])
     , counterexample "each close sent once" ((length fromServer, length fromClient) === (1, 1))
     , closedWith so === [ClosedByUs (ApplicationCode 1) "s"]
     , closedWith co === [ClosedByUs (ApplicationCode 2) "c"]
     , ok ]
+
+closeLost :: Property
+closeLost = ioProperty $ do
+  l <- start defaultSetup
+  flush l
+  inputAt l TheServer (Shutdown 0x100 "bye")
+  closes <- held l TheClient
+  inputAt l TheClient (Probe 1)
+  deliverAll l TheServer
+  again <- held l TheClient
+  mapM_ (deliver l TheClient) again
+  flush l
+  co <- outputsOf l TheClient
+  ok <- linkOk l
+  pure $ conjoin
+    [ length closes === 1, again === closes
+    , closedWith co === [ClosedByPeer (ApplicationCode 0x100) "bye"], ok ]
+
+closeLostEarly :: Property
+closeLostEarly = ioProperty $ do
+  l <- start defaultSetup
+  deliverAll l TheServer
+  inputAt l TheServer (Shutdown 0x100 "bye")
+  lost <- held l TheClient   -- the flight, and the close last
+  _ <- fireTimer l TheClient
+  deliverAll l TheServer
+  again <- held l TheClient
+  mapM_ (deliver l TheClient) again
+  flush l
+  co <- outputsOf l TheClient
+  ok <- linkOk l
+  pure $ conjoin
+    [ counterexample "the close, as it was, for each of the two probes" (again === concat (replicate 2 (drop (length lost - 1) lost)))
+    , closedWith co === [ClosedByPeer (TransportCode applicationError 0) B.empty], ok ]
+
+standInBesideCore :: Property
+standInBesideCore = ioProperty $ do
+  l <- start defaultSetup
+  flush l
+  inputAt l TheServer (Shutdown 0x100 "bye")
+  _ <- held l TheClient
+  _ <- held l TheServer
+  mapM_ (\_ -> inputAt l TheClient (Probe 1)) [1 :: Int .. 40]
+  ds <- take 40 <$> held l TheServer
+  now <- linkNow l
+  case lEndpoint l of
+    Nothing -> pure (counterexample "no endpoint" False)
+    Just (es, h) -> do
+      both <- forM ds $ \d -> do
+        (own, _) <- receive (lServer l) now path (B.copy d)
+        as <- datagram es now path (B.copy d)
+        pure (map outOctets own, [ bs | AnswerClose _ _ bs <- as ])
+      let one = take 1 ds
+      quietly <- concat <$> mapM (datagram es now path) one
+      none <- closeUnsent es now h
+      after <- concat <$> mapM (datagram es now path) one
+      ok <- linkOk l
+      pure $ conjoin
+        [ length ds === 40, map fst both === map snd both
+        , [ n | (n, (_, [_])) <- zip [1 :: Int ..] both ] === [1, 2, 4, 8, 16, 32]
+        , length [ () | AnswerClose {} <- quietly ] === 0, none === [], length [ () | AnswerClose {} <- after ] === 1, ok ]
+
+standInDraining :: Property
+standInDraining = ioProperty $ do
+  l <- start defaultSetup
+  hello <- held l TheServer
+  mapM_ (deliver l TheServer) hello
+  flush l
+  inputAt l TheClient (Shutdown 0x100 "bye")
+  deliverAll l TheServer
+  now <- linkNow l
+  case lEndpoint l of
+    Nothing -> pure (counterexample "no endpoint" False)
+    Just (es, _) -> do
+      made <- shellStandIns es
+      as <- concat <$> mapM (datagram es now path . B.copy) (hello ++ hello)
+      flush l
+      ok <- linkOk l
+      pure $ conjoin
+        [ made === StandInTotals 1 0 0, hello =/= []
+        , as === replicate (2 * length hello) (Ignored ClosedQuiet), ok ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.1
 -- # If a max_idle_timeout is specified by either endpoint in its
