@@ -2814,8 +2814,8 @@ pathPackets now = do
   where
     -- a challenge is held by neither the window nor the pacer: there are
     -- three at most in a validation. One without entropy waits for a step
-    -- that has some. To an address that has stopped answering they are
-    -- small, and outside the budget, which is spent.
+    -- that has some. An address that has stopped answering is asked
+    -- though its budget is spent, in a small one that is not counted.
     --
     -- = https://www.rfc-editor.org/rfc/rfc9000#section-8.2.1
     -- # The endpoint MUST use unpredictable data in every PATH_CHALLENGE
@@ -2829,12 +2829,13 @@ pathPackets now = do
               frames = encodeFrame (F.PathChallenge bytes)
               lost = PV.isLost v
               room = pathAllowance c p
-              size = if not lost && room >= minDatagram then minDatagram else aloneSize c p frames
+              full = room >= minDatagram
+              size = if full then minDatagram else aloneSize c p frames
               context = if info == pInfo (cPath c) then Just (R.contextInUse (cRecovery c)) else Nothing
           when (lost || size <= room) $ do
             modify (\c' -> c' { cEntropy = rest })
             went <- transmitted info $ alone now p context False [S.CarriedChallenge] size frames $ \_ q ->
-              q { pValidation = PV.sent now (validationWait c) bytes (size >= minDatagram) <$!> pValidation q, pSent = if lost then pSent q else pSent q + size }
+              q { pValidation = PV.sent now (validationWait c) bytes full <$!> pValidation q, pSent = if size <= room then pSent q + size else pSent q }
             when went (challenges info)
         _ -> pure ()
     -- on the path in use, with a PING, so that the packet is not a

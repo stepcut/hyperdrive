@@ -5655,12 +5655,12 @@ why: and used once
 + pure ()
 
 why: 1200 octets when the budget has them
-- size = if not lost && room >= minDatagram then
-+ size = if lost && room >= minDatagram then
+- size = if full then
++ size = if False then
 
 why: and no more than the budget has
-- if not lost && room >= minDatagram then minDatagram
-+ if not lost then minDatagram
+- size = if full then
++ size = if True then
 
 why: a challenge on the path in use is in its flight, no other is
 - context = if info == pInfo (cPath c) then Just (R.contextInUse (cRecovery c)) else Nothing
@@ -5674,16 +5674,24 @@ why: no other
 - when (lost || size <= room) $ do
 + when True $ do
 
-why: a lost path's challenges leave the budget to what comes after
-- pSent = if lost then pSent q else pSent q + size }
+why: what goes past a lost path's budget leaves the next to what comes after
+- pSent = if size <= room then pSent q + size else pSent q }
 + pSent = pSent q + size }
 
+why: and what is within it counts
+- pSent = if size <= room then pSent q + size else pSent q }
++ pSent = if lost then pSent q else pSent q + size }
+
+why: an address given up is asked in 1200 octets when the budget has them
+- size = if full then
++ size = if not lost && full then
+
 why: any other's are counted
-- pSent = if lost then pSent q else pSent q + size }
+- pSent = if size <= room then pSent q + size else pSent q }
 + pSent = pSent q }
 
 why: a challenge that went in fewer than 1200 octets proves no size
-- bytes (size >= minDatagram) <$!> pValidation q
+- bytes full <$!> pValidation q
 + bytes (size > 0) <$!> pValidation q
 
 why: all that are due go

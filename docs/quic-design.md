@@ -13239,15 +13239,17 @@ few, all in the comparison or the judge but for the tenth fault. Even
 then, the next run of the check itself met one more of the judge's (an answer
 to a validation given up, after the client had called again). It was
 mended. The surveys after P15's change (below) went the same way: none to
-three schedules in each. The fault of ours under "Small things" accounts
+three schedules in each. A fault of ours, since fixed ("An address given up", below), accounts
 for some, and the judge was taught most of the others. Three that it does not know were left:
 the client moves while a full window holds back our RETIRE_CONNECTION_ID,
 so it cannot know to give another ID; the client's new address is given
 up when each of the others had been asked again without an answer, and we go
 back to the last that had answered while the client was there; and the address to go
 back to fails when it is asked again, its count of octets begins again,
-and it is then asked in a small challenge. Ours is right in all three. So
-another may still find one: the check's own random schedules are the same
+and it is then asked in a small challenge. Ours is right in all three.
+The survey after that fix met three more, ours right again: twice the
+second kind, and once an address left while its validation was under way,
+whose challenges had all gone. So another may still find one: the check's own random schedules are the same
 kind, and a rare failure there is to be traced with `NGTCP2_PATHS` before
 it is believed or allowed.
 
@@ -13339,9 +13341,14 @@ was validated in full already; of several that answered in few octets we
 go back to them in the order the client left them; a client that answers
 a small and a large challenge in one packet, the small one first, is
 asked once more; so is one whose answer comes in the packet whose octets
-let three newer challenges go; and an address given up, with no other to go
-back to, is asked in small challenges even when enough has come from there
-for one of 1200 octets.
+let three newer challenges go.
+
+**An address given up, with no other to go back to,** was asked in small
+challenges even when enough had come from there for one of 1200 octets,
+which Section 8.2.1 asks for ("MUST"). The surveys found it: a probe from
+the address, after it had failed and before the client's own did. It is
+now asked in 1200 octets while there is room, and what is within the
+budget is counted; only what goes past it is not, as before.
 
 **The stream comparison,** older than this part, had five gaps in how it
 knows its differences, which the surveys met. Two are of difference 4

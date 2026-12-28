@@ -455,8 +455,8 @@ why: and so is the one left
 + cOthers = from {
 
 why: in 1200 octets if they may be sent
-- size = if not lost && room >= minDatagram then minDatagram else
-+ size = if not lost && room >= minDatagram then 1199 else
+- size = if full then minDatagram else
++ size = if full then 1199 else
 
 why: and so is a challenge answered
 - size = if room >= minDatagram then minDatagram else

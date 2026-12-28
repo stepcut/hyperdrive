@@ -77,6 +77,7 @@ migrationTests = testGroup "validation and migration (step 5, part 5d-iii)"
     , testProperty "a PTO at the same moment sends no probe to the address gone back to" (once failsLate)
     , testProperty "a second move before the first is validated: still back to the last validated" (once twice)
     , testProperty "neither answers: challenges alone, at the address in use, until one is answered" (once neither)
+    , testProperty "neither answers, but the first sent something since: asked in 1200 octets when there is room" (once neitherQuiet)
     , testProperty "the connection gone from there, the last of them may still be answered" (once lostThenLeft)
     , testProperty "one that answers after the peer has left it is gone back to" (once answersLate)
     , testProperty "but not if the peer had left it for an address validated before" (once answersLater)
@@ -1048,6 +1049,24 @@ neither =
        , counterexample "found" (viewValidated (view a found) .&&. map fst (streamed found) =/= [])
        , counterexample "a sign" (viewValidated (view a sign) === False .&&. fmap PV.isLost (viewValidation (view a sign)) === Just False)
        , counterexample "within its budget" (sum [ sSize s | s <- sent sign ] <= 900) ]
+
+-- | Found by the comparison with ngtcp2 (test-ngtcp2/PathDiff.hs): the
+-- first address has failed, and sends a probe, before the client's own
+-- fails too.
+neitherQuiet :: Property
+neitherQuiet =
+  let r1 = until' 2000 (hearNew 10 b [Ping] server)
+      r2 = until' 3199 (hearTo 2 1200 2010 c [Ping] r1)
+      probe = hearTo 0 1200 3200 a [PathChallenge "12345678"] r2
+      lost = until' 60000 probe
+      sizes = [ n | (to, n, _) <- challenges lost, to == a ]
+  in conjoin
+       [ infos lost === [a], viewValidated (view a lost) === False
+       , counterexample "failed before" (viewValidated (view a r2) === False .&&. viewReceived (view a r2) === 0)
+       , counterexample "the answer first" ([ n | (_, n, _) <- responses probe ] === [1200])
+       , counterexample "then one of 1200 octets, for which there is room" (take 1 sizes === [1200])
+       , counterexample "then small, an ACK having had some" (length sizes > 2 .&&. all (< 100) (drop 1 sizes) === True)
+       , counterexample "each counted" (viewSent (view a lost) === sum [ sSize s | s <- sent probe ++ sent lost, sTo s == a ]) ]
 
 -- | Found by the comparison with ngtcp2 (test-ngtcp2/PathDiff.hs).
 lostThenLeft :: Property
