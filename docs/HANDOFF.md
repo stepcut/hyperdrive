@@ -60,7 +60,9 @@ connection IDs, which address a failed move goes back to, and when a
 validation is given up, fixed
 first, in a commit of their own. Reviewed three times by
 Fable (`fable-step5e2-build-review.md`, `fable-step5e2-rereview.md`,
-`fable-step5e2-review3.md`).
+`fable-step5e2-review3.md`). A PATH_RESPONSE then came to go before
+our own challenges (P15, the user's decision), which showed two more
+faults, fixed with it.
 
 Step 3, in docs/quic-design.md from "Step 3: streams and flow control"
 (decisions R1-R15 there; each part has a plan, an "As built" and

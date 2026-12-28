@@ -100,6 +100,7 @@ data Path = Path
   { pInfo          :: !PathInfo
   , pPeerId        :: !ConnectionId          -- ^ the Destination Connection ID we send to: of 'cPeerIds', the one of 'pNumber'
   , pNumber        :: !(Maybe Word64)        -- ^ its sequence number; without one nothing is sent here (part 5d-iii)
+  , pTaken         :: !Bool                  -- ^ whether that was a failed path's before ('pathFailed')
   , pContext       :: !S.ContextId           -- ^ the recovery context; none until the path is first in use
   , pOurSeq        :: !Word64                -- ^ the ID of ours that the last packet from here came to
   , pUsedAt        :: !Time                  -- ^ when that was
@@ -264,7 +265,7 @@ blank role settings now path ours peer original spin entropy = drawSkip $ Conn
 -- ours it sent to, and when.
 newPath :: PathInfo -> ConnectionId -> Word64 -> Time -> Path
 newPath info peer cameTo now = Path
-  { pInfo = info, pPeerId = peer, pNumber = Nothing, pContext = S.noContext, pOurSeq = cameTo, pUsedAt = now
+  { pInfo = info, pPeerId = peer, pNumber = Nothing, pTaken = False, pContext = S.noContext, pOurSeq = cameTo, pUsedAt = now
   , pReceived = 0, pSent = 0, pValidated = False, pSpin = False, pMtu = PM.newPathMtu
   , pValidation = Nothing, pOwes = Nothing, pActiveFrom = 0, pHome = False }
 
@@ -448,7 +449,7 @@ step now input c
         -- in the same datagram). Everything waits with them, or what else
         -- is owed would take the room the probes need first. Other inputs
         -- send them at once.
-        when (cState c1 < Closing && not (any asksTls outs) && (not (receiving input) || cProbes c1 == 0)) (send now)
+        when (cState c1 < Closing && not (any asksTls outs) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
         -- after the Transmit, whose packets were sealed with the keys
         -- the close discards (part 6, review 5)
         c2 <- get
@@ -458,6 +459,13 @@ step now input c
     isPacket i = case i of
       PacketOpened {} -> True
       PacketOpenedAt {} -> True
+      _ -> False
+    -- a datagram whose packets are yet to come, from an address being
+    -- validated: a PATH_CHALLENGE in it is answered out of the octets it
+    -- brought, so nothing else takes them first. Each packet is a step,
+    -- one dropped too, so what is owed waits for no more than the first
+    unread c = case input of
+      DatagramArrived path _ -> maybe False (\p -> not (pValidated p) && isJust (pValidation p)) (pathAt path c)
       _ -> False
     -- the inputs of a datagram taken in, and the answers they ask for
     receiving i = case i of
@@ -2532,7 +2540,9 @@ makePath info op = do
 
 -- | The paths with something to send and none of the peer's IDs each take
 -- one, while there are any. A path at which our same ID is used as at
--- another shares the other's: the peer did not move, its NAT did. Any
+-- another shares the other's: the peer did not move, its NAT did; but not
+-- one taken over from a failed path ('pathFailed'), unless the peer moves
+-- there. Any
 -- other needs an ID not used yet, and without one waits for the peer to
 -- issue it. The address the peer has moved to comes first: a packet that
 -- moves may also retire the ID in use and bring one new, and given to the
@@ -2564,7 +2574,7 @@ claims = do
     let followed = isJust (pNumber =<< (`pathAt` c) =<< cMoving c)
         inUse = pInfo p == pInfo (cPath c) && not followed
     when (isNothing (pNumber p) && (inUse || isJust (pOwes p) || maybe False (asks c p) (pValidation p) || cMoving c == Just (pInfo p))) $ do
-      let shared = listToMaybe [ n | q <- paths c, pOurSeq q == pOurSeq p, pathLocal (pInfo q) == pathLocal (pInfo p), Just n <- [pNumber q] ]
+      let shared = listToMaybe [ n | q <- paths c, pOurSeq q == pOurSeq p, not (pTaken q) || cMoving c == Just (pInfo p), pathLocal (pInfo q) == pathLocal (pInfo p), Just n <- [pNumber q] ]
           number = shared <|> I.spare (mapMaybe pNumber (paths c)) (cPeerIds c)
       forM_ number (takes (pInfo p))
   where
@@ -2578,7 +2588,7 @@ takes info n = do
     -- a spin bit of the ID's own (Section 17.4: "chosen independently
     -- for each connection ID"); the old one's without entropy
     let (spin, rest) = maybe (pSpin (cPath c), cEntropy c) (\(w, bs) -> (odd w, bs)) (B.uncons (cEntropy c))
-    modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pPeerId = i, pSpin = spin }) c') { cEntropy = rest })
+    modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pTaken = False, pPeerId = i, pSpin = spin }) c') { cEntropy = rest })
     forM_ token $ \t -> emit (ToEndpoint (PeerToken info t True))
     when (info == pInfo (cPath c)) rearmed
 
@@ -2706,7 +2716,8 @@ settled info c
 -- send anything to, not even the RETIRE_CONNECTION_ID that gets us
 -- another. Section 9.5's one ID for one address gives way, as the failed
 -- one is sent nothing more; a third that shared the ID, its NAT having
--- moved, waits for one of its own.
+-- moved, waits for one of its own, and so does one that would share it
+-- with the address gone back to, unless the peer moves there.
 pathFailed :: PathInfo -> S ()
 pathFailed info = do
   c <- get
@@ -2728,6 +2739,7 @@ pathFailed info = do
                untold (cPeerIds back) q
                modify (overPath (pInfo q) (\q' -> q' { pNumber = Nothing }))
              takes (pInfo home) n
+             modify (onPath (\h -> h { pTaken = True }))
            dropPath info
        | otherwise -> do
            modify (onPath (unproven lost))
@@ -2777,9 +2789,11 @@ pathTimers = do
   forM_ [ pInfo p | p <- cOthers c1, Just t <- [unusedAt c1 p], now >= t ] $ unlessClosing . dropPath
   unlessClosing claims
 
--- | What the paths themselves owe: challenges, then a response, each in a
+-- | What the paths themselves owe: a response, then challenges, each in a
 -- datagram of its own, on its path. 1200 octets if the path's budget has
--- them, else as few as it takes.
+-- them, else as few as it takes. The response comes first, as it may not
+-- wait for anything but the budget: a challenge that finds none left goes
+-- when the peer has sent more.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-8.2.1
 -- # An endpoint MUST expand datagrams that contain a PATH_CHALLENGE frame
@@ -2796,7 +2810,7 @@ pathPackets now = do
   -- a forgotten path's context goes with the last of its packets
   modify (\c -> if R.anyAway (cRecovery c) then keepContexts c else c)
   c0 <- get
-  forM_ (map pInfo (paths c0)) $ \info -> challenges info >> respond info
+  forM_ (map pInfo (paths c0)) $ \info -> respond info >> challenges info
   where
     -- a challenge is held by neither the window nor the pacer: there are
     -- three at most in a validation. One without entropy waits for a step
@@ -2845,7 +2859,7 @@ pathPackets now = do
         Just p | Just bytes <- pOwes p, isJust (pNumber p) -> do
           let active = info == pInfo (cPath c)
               frames = encodeFrame (F.PathResponse bytes) <> (if active then encodeFrame F.Ping else B.empty)
-              room = spared p (pathAllowance c p)
+              room = pathAllowance c p
               size = if room >= minDatagram then minDatagram else aloneSize c p frames
               -- one validated has a context, having been in use; were
               -- it gone, the window in use would hold the response
@@ -2926,13 +2940,11 @@ send now = do
 -- the validation's timer will add, or data would take the budget and the
 -- address could never be validated (part 5d-iii).
 allowance :: Conn -> Int
-allowance c = spared (cPath c) (pathAllowance c (cPath c))
-
--- | A budget, less a path's challenges to come.
-spared :: Path -> Int -> Int
-spared p room
+allowance c
   | pValidated p = room
   | otherwise = room - maybe 0 ((challengeRoom *) . PV.toCome) (pValidation p)
+  where p = cPath c
+        room = pathAllowance c p
 
 -- | A PATH_CHALLENGE in a packet of its own: a header of at most 25
 -- octets, the frame's 9 and the tag's 16, rounded up.

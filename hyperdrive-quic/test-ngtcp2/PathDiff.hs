@@ -764,13 +764,16 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
       , [ (P17, stays)
         | moves, p /= hIn bT, maybe True (any gone . heId) (at bT p), not usedBefore, spare <= 0, hIn aO == p, hIn aT /= p || isNothing (at bT p) ]
       , [ (P16, [])
-        | moves, p /= hIn bT, hIn aT == p, not (keeps bT aT), hWaits aO == Just p, null (unusedBy (wOurs w) 0 dO), spare > 0 ]
+        | moves, p /= hIn bT, hIn aT == p, not (keeps bT aT), hWaits aO == Just p, null (unusedBy (wOurs w) 0 dO), Just n <- [idIn aT], n `elem` unusedBy (wTheirs w) 0 dT ]
       , [ (P7, say "ngtcp2 took another ID" (hIn aT == p && (keeps bT aT || sharedIn aT p || idIn aT == (heId =<< at bT p))))
         | moves, hWaits aO == Just p, p /= hIn bT, hIn aT == p ]
       , [ (P6, say "ngtcp2 validated it" (hIn aT == p && not (validIn aT)))
         | moves, maybe False heValidated (at bO p), validIn aO, hIn aO == p, p `notElem` hList bT, p /= hIn bT, not (maybe False heValidated (at bT p)) ]
-      , [ (P14, say "ngtcp2 not there, validated" (hIn aT == p && validIn aT) ++ say "ours validated" (hIn aO == p && not (validIn aO) && askedTo p sO))
+      , [ (P14, say "ngtcp2 not there, validated" (hIn aT == p && validIn aT) ++ say "ours validated" (hIn aO == p && not (validIn aO) && (askedTo p sO || answeredAt p sO)))
         | moves, Just x <- [at bO p], not (heValidated x), hBack bO == Just p, hWaits aO /= Just p, maybe (p `elem` hList bT) heValidated (at bT p) ]
+      -- it may hold both by one ID, where ours takes one anew
+      , [ (P14, say "ngtcp2 not there by the same ID" (hIn aT == p && keeps bT aT) ++ follows p)
+        | moves, hBack bT == Just p, isNothing (at bO p), (heId =<< at bT p) == idIn bT ]
       , [ (P10, say "ngtcp2 not validated, unasked" (validIn aT && not (askedTo p sT)) ++ follows p ++ say "ours validated" (hIn aO /= p || not (validIn aO)))
         | moves, not (maybe False heValidated (at bO p) && maybe False heValidated (at aO p)), p `elem` hList bT, p /= hIn bT, hIn aT == p ]
       , [ (P13, say "ngtcp2 took another ID" (keeps bT aT) ++ follows p ++ say "ours not its own" (idIn aO == (heId =<< at bO p) || any gone (heId =<< at bO p)))
@@ -778,8 +781,12 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
       , [ (P7, say "ngtcp2 took another ID" (hIn aT == p && (keeps bT aT || idIn aT `elem` map heId (M.elems (hAll bT)))) ++ follows p)
         | moves, isNothing (at bT p), usedBefore, isNothing (heId =<< at bO p)
         , hIn aO /= p || idIn aO /= idIn bO ]
+      -- the octets are not enough for an answer and a challenge in 1200 each
+      , [ (P15, say "ngtcp2 asked first" (askedTo p sT))
+        | moves, hIn aO == p, or [ sSize s >= 1200 | s <- sO, sTo s == p, PathResponse _ <- sFrames s ], firstTo p sO /= Just True, leftO < 1200
+        , firstTo p sO /= firstTo p sT || not (answeredAt p sT) ]
       , [ (P11, say "ngtcp2 asked in 1200" (firstTo p sT == Just False) ++ say "ours in fewer" (firstTo p sO == Just True))
-        | moves, hIn aO == p, p `notElem` hList bT, not (maybe False heAsking (at bO p)), 3 * countedT < 1200, 3 * countedO - maybe 0 heGave (at bO p) >= 1200 ]
+        | moves, hIn aO == p, p `notElem` hList bT, not (maybe False heAsking (at bO p)), 3 * countedT < 1200, leftO >= 1200 ]
       , [ (P11, say "ngtcp2 answered" (left >= 36 || not (answeredAt p sT)))
         | moves, answeredAt p sO, not (null asksHere), countedO > countedT, Just x <- [at aT p], not (heValidated x)
         , let left = 3 * heGot x - heGave x + sum [ sSize s | s <- sT, sTo s == p, PathResponse _ <- sFrames s ], left < 45 ]
@@ -791,6 +798,10 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
       -- it replaces the one it went on with, or one it had here, as it moves
       , [ (P8, follows p)
         | moves || hIn aO == p, hIn aT == p, p /= hIn bT, or [ i < wPrior w && idIn aT /= Just i | Just i <- [idIn bT, heId =<< at bT p] ] ]
+      -- nor does it look at the validation's IDs, having none for the one in
+      -- use, which comes first
+      , [ (P8, say "ngtcp2 replaced it" (idIn aT == idIn bT && maybe False heAsking (at aT (hIn aT))))
+        | hIn aT /= p || not moves, keepsRetired ]
       , [ (P12, say "ngtcp2 goes on" (not (maybe False heAsking (at aT (hIn aT))) && validIn aT == validIn bT) ++ say "ours stopped" (maybe False heAsking (at aO (hIn aO)) || validIn aO))
         | hIn aT /= p || not moves, Just prior <- [priorOf dT], Just back <- [hBack bT], Just n <- [heId =<< at bT back], n < prior, idIn bT /= Just n
         , let needs = length (nub [ i | q <- [hIn bT, back], Just i <- [heId =<< at bT q], i < prior ])
@@ -819,25 +830,21 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
         , or [ True | PathResponse x <- dgFrames dO, Went { rePort = q, reAt = t, reFrames = fs } <- sdRecords (wOurs w), q == hIn bO, PathChallenge x `elem` fs, t < sinceIn spOurs q ] ]
       , [ (P18, say "ngtcp2 not there by another ID" (hIn aT == p && idIn aT /= idIn bT) ++ say "ours not there by its own" (hIn aO == p && (idIn aO == (heId =<< at bO p) || any gone (heId =<< at bO p))))
         | moves, p /= hIn bT, isNothing (at bT p) || doneWith, not usedBefore, spare > 0, isJust (idIn bO), (heId =<< at bO p) == idIn bO ]
-      , [ (P9, say "ours holds it" (p `notElem` hOwes bO || answeredAt p sO || keptBack))
+      , [ (P9, say "ours holds it" (p `notElem` hOwes bO || answeredAt p sO))
         | s <- sT, sTo s == p, PathResponse x <- sFrames s, x `notElem` asksHere, x `notElem` concat [ [ y | PathResponse y <- sFrames o ] | o <- sO ] ]
       , [ (P11, [])
         | answeredAt p sT, not (answeredAt p sO), not (null asksHere), Just x <- [at aO p], not (heValidated x), 3 * heGot x - heGave x < 36 ]
       -- its own challenges took what the limit left
       , [ (P11, [])
         | answeredAt p sO, not (answeredAt p sT), not (null asksHere), Just x <- [at aT p], not (heValidated x), 3 * heGot x - heGave x < 45 ]
-      , [ (P15, []) | answeredAt p sT, keptBack ]
       ]
       where
-        -- ours owes an answer, and what is left is for its own challenges
-        keptBack = p `elem` hOwes aO && or
-          [ left >= 36 && left < 36 + 3 * 64
-          | Just x <- [at aO p], isJust (heId x), not (heValidated x), heAsking x, let left = 3 * heGot x - heGave x ]
         p = haFrom h
         asksHere = [ x | PathChallenge x <- dgFrames dO ]
         answeredAt q sents = or [ True | s <- sents, sTo s == q, PathResponse _ <- sFrames s ]
         sharedIn x q = isJust (heId =<< at x q) && or [ True | (o, y) <- M.toList (hAll x), o /= q, heId y == (heId =<< at x q) ]
         -- by this or before: one ngtcp2 went on with, having no other (P8)
+        keepsRetired = or [ hIn aT == hIn bT && maybe False heAsking (at bT (hIn bT)) && n < max prior (wPrior w) && null (unusedBy (wTheirs w) prior dT) | Just prior <- [priorOf dT], Just n <- [idIn bT] ]
         gone n = retiredBy arrival n || n < wPrior w
         keeps b a = idIn a == idIn b || any gone (idIn b)
         -- ngtcp2's IDs for a new path, once the packet's own are counted and
@@ -853,6 +860,8 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
         moves = haMoves h && pn > top && p /= hIn bO
         usedBefore = haTo h == 0 || haTo h `elem` map haTo before
         countedO = maybe (haSize h) ((+ haSize h) . heGot) (at bO p)
+        -- what is left for a challenge once ours has answered
+        leftO = 3 * countedO - maybe 0 heGave (at bO p) - sum [ sSize s | s <- sO, sTo s == p, PathResponse _ <- sFrames s ]
         countedT = maybe (haSize h) ((+ haSize h) . heGot) (at bT p)
     priorOf d = listToMaybe [ prior | NewConnectionId _ prior _ _ <- dgFrames d, prior > 0 ]
     unusedBy sd prior d = [ n | n <- nub (Set.toList (wGiven w) ++ [ n | NewConnectionId n _ _ _ <- dgFrames d ]), n >= max prior (wPrior w), not (Set.member n (sdTook sd)) ]
@@ -866,7 +875,7 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
       here -> spAt (last here)
 
     -- ours answers one that waited, and ngtcp2 has no such address by now, or
-    -- no octets there, or cannot get to it
+    -- no octets there
     waited new =
       [ (row, [])
       | (q, x) <- [ (sTo s, x) | s <- sO, PathResponse x <- sFrames s ], x `notElem` new, q `elem` hOwes bO
@@ -875,14 +884,7 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
           (Nothing, _) -> [P16]
           (_, Nothing) -> [P16]
           (_, Just y) | not (heValidated y), 3 * heGot y - heGave y < 45 -> [P11]
-          _ | blocked q x -> [P16]
           _ -> [] ]
-    -- behind a later one from an address it has no ID for, or an ID since and
-    -- no octets, which stays first
-    blocked q x = case break (elem (PathChallenge x) . reFrames) [ r | r@Came {} <- sdRecords (wTheirs w) ] of
-      (later, _ : _) -> or [ rePort r /= q && maybe True cannot (at bT (rePort r)) | r <- later, PathChallenge _ <- reFrames r ]
-      _ -> False
-    cannot y = isNothing (heId y) || not (heValidated y) && 3 * heGot y - heGave y < 45
 
     timer = concat
       [ waited []
@@ -970,8 +972,8 @@ calm = do
       [] -> pure (sq, [])
     moving to sq = do
       size <- elements [60, 100, 399, 400, 1200]
-      -- a challenge in a smaller one is P15
-      extra <- sublistOf ([ Ask | size == 1200 ] ++ [Acks, Give 0])
+      -- with octets for one datagram of 1200 and not two, a challenge is P15
+      extra <- sublistOf ([ Ask | size `notElem` [399, 400] ] ++ [Acks, Give 0])
       pure [Hear to sq size (Say : extra)]
     answers new sq old = do
       pauses <- vectorOf 4 (elements [[], [], [Wait 1], [Wait 5]])

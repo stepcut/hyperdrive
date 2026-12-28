@@ -873,8 +873,8 @@ why: datagram octets are counted for the amplification limit (RFC 9000 Section 8
 file: src/Hyperdrive/QUIC/Connection.hs
 
 why: a step that asks TLS sends nothing (review E4)
-- when (cState c1 < Closing && not (any asksTls outs) && (not (receiving input) || cProbes c1 == 0)) (send now)
-+ when (cState c1 < Closing && (not (receiving input) || cProbes c1 == 0)) (send now)
+- when (cState c1 < Closing && not (any asksTls outs) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
++ when (cState c1 < Closing && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
 
 why: the 1-RTT ACK timer is announced
 - S.AckAt t | t > now, ApplicationSpace `notElem` cDiscarded c -> Just t
@@ -2956,12 +2956,12 @@ why: an ACK's RTT sample is from when it arrived (F16)
 + in case R.onAckReceived (recoveryContext c0) (cNow c0) lvl largest
 
 why: while a datagram is taken in, probes owed wait for the Timeout (found by the interop runs)
-- when (cState c1 < Closing && not (any asksTls outs) && (not (receiving input) || cProbes c1 == 0)) (send now)
-+ when (cState c1 < Closing && not (any asksTls outs)) (send now)
+- when (cState c1 < Closing && not (any asksTls outs) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
++ when (cState c1 < Closing && not (any asksTls outs) && not (unread c1)) (send now)
 
 why: other inputs send the probes owed at once
-- when (cState c1 < Closing && not (any asksTls outs) && (not (receiving input) || cProbes c1 == 0)) (send now)
-+ when (cState c1 < Closing && not (any asksTls outs) && cProbes c1 == 0) (send now)
+- when (cState c1 < Closing && not (any asksTls outs) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
++ when (cState c1 < Closing && not (any asksTls outs) && not (unread c1) && cProbes c1 == 0) (send now)
 
 why: probes owed make the Deadline now
 - probesAt = if cProbes c > 0 then Just now else Nothing
@@ -4467,12 +4467,16 @@ why: a retired ID is replaced
 + Right (c { cOurIds = ours }, [])
 
 why: packets go to the ID now in use
-- modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pPeerId = i, pSpin = spin }) c')
-+ modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pSpin = spin }) c')
+- pNumber = Just n, pTaken = False, pPeerId = i, pSpin = spin }
++ pNumber = Just n, pTaken = False, pSpin = spin }
 
 why: a new ID has a spin bit of its own
-- modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pPeerId = i, pSpin = spin }) c')
-+ modify (\c' -> (overPath info (\q -> q { pNumber = Just n, pPeerId = i }) c')
+- pNumber = Just n, pTaken = False, pPeerId = i, pSpin = spin }
++ pNumber = Just n, pTaken = False, pPeerId = i }
+
+why: an ID of a path's own may be shared, though the one before was a failed path's
+- pNumber = Just n, pTaken = False, pPeerId
++ pNumber = Just n, pPeerId
 
 why: the entropy is used once
 - pSpin = spin }) c') { cEntropy = rest })
@@ -5403,8 +5407,8 @@ why: a NAT's new address keeps the peer's ID: the client sees no other
 + number = I.spare
 
 why: a client that moved uses a new ID of ours, and gets a new one of its own
-- q <- paths c, pOurSeq q == pOurSeq p, pathLocal
-+ q <- paths c, pathLocal
+- q <- paths c, pOurSeq q == pOurSeq p, not
++ q <- paths c, not
 
 why: the ID the path in use gets lets a PTO go that had waited
 - forM_ token $ \t -> emit (ToEndpoint (PeerToken info t True))
@@ -5618,6 +5622,14 @@ why: an address that shared the ID gone back with has it no more
 - modify (overPath (pInfo q) (\q' -> q' { pNumber = Nothing }))
 + pure ()
 
+why: nor does another come to share it
+- , not (pTaken q) || cMoving c == Just (pInfo p), pathLocal
++ , pathLocal
+
+why: but the one the client moves to
+- , not (pTaken q) || cMoving c == Just (pInfo p), pathLocal
++ , not (pTaken q), pathLocal
+
 why: nor is its token looked for there
 - untold (cPeerIds back) q
 + pure ()
@@ -5686,9 +5698,17 @@ why: on another it is
 - (if active then encodeFrame F.Ping else B.empty)
 + encodeFrame F.Ping
 
-why: a response leaves the challenges their room
-- room = spared p (pathAllowance c p)
-+ room = pathAllowance c p
+why: a response goes before the challenges, which may take all that its address allows
+- forM_ (map pInfo (paths c0)) $ \info -> respond info >> challenges info
++ forM_ (map pInfo (paths c0)) $ \info -> challenges info >> respond info
+
+why: nor when a datagram's octets have come and its packets have not
+- (any asksTls outs) && not (unread c1) &&
++ (any asksTls outs) &&
+
+why: it leaves no room for those to come
+- when (size <= room && maybe True admitted context) $
++ when (size + 128 <= room && maybe True admitted context) $
 
 why: a response is of 1200 octets when it may be
 - size = if room >= minDatagram then minDatagram else aloneSize c p frames

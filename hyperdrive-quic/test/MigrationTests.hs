@@ -68,7 +68,7 @@ migrationTests = testGroup "validation and migration (step 5, part 5d-iii)"
     ]
   , testGroup "validating"
     [ testProperty "answered by whichever path; anything else answers nothing" (once answeredAnywhere)
-    , testProperty "three times what was received: a challenge of 1200 for 400 octets, a small one for 399, asked again with 1200" (once budget)
+    , testProperty "three times what was received: a challenge of 1200 for 400 octets, a small one for 399, asked again with 1200; a response before either" (once budget)
     , testProperty "data leaves the challenges their room" (once reserve)
     , testProperty "not answered: back to the last address validated, the other forgotten and its ID retired" (once fails)
     , testProperty "back to one that has no ID: it takes the failed one's" (once takesOver)
@@ -876,8 +876,15 @@ budget =
       byOther = hear 20 a [PathResponse (challengeTo a' moved)] moved
       -- a client whose ID is empty: the shortest header
       nameless = hearTo 1 30 10 b [Ping] (hear 0 a [Ping] (serverOf (ConnectionId B.empty) settingsHere))
-      -- 180 octets, of which 128 are for the challenges to come
-      owing = hearTo 1 60 10 b [Ping, PathChallenge "12345678"] server
+      -- 180 octets, for a response and a challenge
+      asking = hearTo 1 60 10 b [Ping, PathChallenge "12345678"] server
+      -- 1200, all of them for the response
+      filled = hearTo 1 400 10 b [Ping, PathChallenge "12345678"] server
+      later = hearTo 1 400 20 b [Ping] filled
+      -- the octets come with a packet that brings nothing, and only then
+      arrived = inputs 20 [DatagramArrived b 400] nothing'
+      dropped = [ inputs 20 [i] arrived | i <- [PacketDropped DuplicatePacket, PacketUndecryptable b (Opening ApplicationSpace 99 Current 0x40 (ConnectionId B.empty) 1), Timeout] ]
+      newer = hearTo 1 400 20 b [Ping, PathChallenge "87654321"] filled
   in conjoin
        [ toB (move 400) === [1200]
        , counterexample "399" (all (\n -> n >= 30 && n < 100) (toB small) .&&. length (toB small) === 1)
@@ -886,8 +893,11 @@ budget =
        , toB larger' === [1200]
        , counterexample "a PTO may go" (map (maybe False (<= at 500) . deadlineOf) [moved, byOther] === [False, True])
        , counterexample "30 octets at least" (map sSize [ s | s <- sent nameless, sTo s == b ] === [30])
-       , counterexample "a response leaves the challenges their room" (responses owing === [] .&&. viewOwes (view b owing) === True)
-       , counterexample "and goes when there is more" (map (\(to, _, x) -> (to, x)) (responses (hearTo 1 200 20 b [Ping] owing)) === [(b, "12345678")])
+       , counterexample "a response waits for no challenge to come" ([ (to, x) | (to, _, x) <- responses asking ] === [(b, "12345678")] .&&. length (toB asking) === 1)
+       , counterexample "nor for one due, which has what it leaves" (responses filled === [(b, 1200, "12345678")] .&&. toB filled === [])
+       , counterexample "and goes when there is more" (toB later === [1200] .&&. responses later === [])
+       , counterexample "but not before the packets with them are read" (responses newer === [(b, 1200, "87654321")] .&&. toB newer === [])
+       , counterexample "one dropped too" (toB arrived === [] .&&. isJust (deadlineOf arrived) .&&. map toB dropped === [[1200], [1200], [1200]])
        , events done === [PathValidated b], isNothing (viewValidation (view b done)) === True
        , counterexample "90 octets" (sum (toB tiny) <= 90 .&&. toB tiny =/= [])
        , counterexample "27 octets: none" (toB nothing' === [])
@@ -949,6 +959,11 @@ sharedTaken =
       gone = until' 3500 both
       asks = hearTo 2 1200 3510 c [PathChallenge "87654321"] gone
       given = hear 3520 a [new 3] asks
+      -- d comes to the ID of ours that a last did
+      probing = hearTo 0 1200 3510 d [PathChallenge "87654321"] gone
+      moved = hearTo 0 1200 3511 d [Ping] probing
+      -- a has an ID of its own again
+      own = hearTo 0 1200 3512 d [PathChallenge "87654321"] (hear 3511 a [newPrior 3 3] gone)
       numbers r = sort (map (\v -> (viewInfo v, viewNumber v)) (views r))
       told r = [ (i, t, u) | ToEndpoint (PeerToken i t u) <- rOuts r ]
   in conjoin
@@ -956,6 +971,9 @@ sharedTaken =
        , numbers gone === sort [(a, Just 2), (c, Nothing)]
        , counterexample "its token is a's alone" (sort (told gone) === sort [(a, peerTokenOf 2, True), (b, peerTokenOf 2, False), (c, peerTokenOf 2, False)])
        , counterexample "nothing to c" ([ s | s <- sent asks, sTo s == c ] === [])
+       , counterexample "nor does one that would share it with a" (lookup d (numbers probing) === Just Nothing .&&. [ s | s <- sent probing, sTo s == d ] === [])
+       , counterexample "unless the client moves there" (lookup d (numbers moved) === Just (Just 2) .&&. take 1 (infos moved) === [d])
+       , counterexample "or a has another" (map (`lookup` numbers own) [a, d] === [Just (Just 3), Just (Just 3)])
        , counterexample "until it has one" (numbers given === sort [(a, Just 2), (c, Just 3)] .&&. responses given === [(c, 1200, "87654321")]) ]
 
 -- | The client moves to another address of ours, keeping its own, and it
@@ -1225,7 +1243,7 @@ noEntropy =
 data Event
   = Heard Int Int Bool Bool Int   -- ^ from an address, to our ID, probing or not, all acknowledged or not, the datagram's octets
   | Answer Int Int                -- ^ from an address, the nth newest challenge
-  | Challenged Int
+  | Challenged Int Int            -- ^ from an address, the datagram's octets
   | Issue
   | Data Int
   | Wait Word64
@@ -1235,7 +1253,7 @@ instance Arbitrary Event where
   arbitrary = frequency
     [ (6, Heard <$> choose (0, 5) <*> choose (0, 1) <*> arbitrary <*> arbitrary <*> elements [30, 60, 399, 400, 1200])
     , (4, Answer <$> choose (0, 5) <*> choose (0, 5))
-    , (2, Challenged <$> choose (0, 5))
+    , (2, Challenged <$> choose (0, 5) <*> elements [60, 399, 400, 1200])
     , (2, pure Issue)
     , (3, Data <$> choose (1, 20000))
     , (4, Wait <$> elements [1, 10, 100, 1000, 5000]) ]
@@ -1243,7 +1261,8 @@ instance Arbitrary Event where
 -- | After any events: at most four paths of different addresses, each
 -- with a live ID or none; an address not validated is sent no more than
 -- three times what came from it, but for a lost one's challenges; the
--- contexts are the paths'; every datagram at least 30 octets. Then, the
+-- contexts are the paths'; a response waits only for an ID, octets or, on
+-- the path in use, its window; every datagram at least 30 octets. Then, the
 -- client answering all from where it is, one path is left, validated,
 -- with nothing running.
 anything :: [Event] -> Property
@@ -1261,7 +1280,7 @@ anything es =
       Heard p sq probing acks size -> (ms, issued, hearTo (fromIntegral sq) size ms (place p) (if probing then [Padding 4] else Ping : [ allOf r | acks ]) r)
       Answer p n | x : _ <- drop n asked -> (ms, issued, hearTo 0 1200 ms (place p) [PathResponse x] r)
                  | otherwise -> (ms, issued, r { rOuts = [] })
-      Challenged p -> (ms, issued, hearTo 0 1200 ms (place p) [PathChallenge "12345678"] r)
+      Challenged p size -> (ms, issued, hearTo 0 size ms (place p) [PathChallenge "12345678"] r)
       Issue | live r < 4 -> (ms, issued + 1, hear ms (viewInfo (firstOf r)) [new (issued + 1)] r)
             | otherwise -> (ms, issued, r { rOuts = [] })
       Data n -> (ms, issued, inputs ms [data' n] r)
@@ -1280,6 +1299,8 @@ anything es =
            , counterexample "one home at most" (length (filter viewHome vs) <= 1)
            , counterexample "live IDs" (and [ isJust (I.peerId n (connPeerIds (rConn r))) | v <- vs, Just n <- [viewNumber v] ])
            , counterexample "three times" (and [ viewSent v <= 3 * viewReceived v | v <- vs, not (viewValidated v), not (lost v) ])
+           , counterexample "a response where the connection is not waits for an ID and octets, nothing else"
+               (and [ isNothing (viewNumber v) || 3 * viewReceived v - viewSent v < 64 | v <- drop 1 vs, viewOwes v, not (viewValidated v) ])
            , counterexample "contexts" (all (`elem` map viewContext vs) [ k | k <- R.contexts (connRecovery (rConn r)), flying k r == 0 ])
            , counterexample "lost: the one in use alone" (not (any lost (drop 1 vs)))
            , counterexample "one awaited at most, not in use, without an ID"

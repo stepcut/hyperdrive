@@ -13202,7 +13202,7 @@ the comment of its scenario:
 
 | | the event | ngtcp2 1.23.0 | ours | RFC 9000 |
 |---|---|---|---|---|
-| P15 | a challenge in the packet that moves, or later, while the address is not validated and has few octets left | answers with what is left | holds the answer, or makes it smaller, to keep room for its own challenges | 8.2.2 "MUST NOT delay": **ours** departs, see below |
+| P15 | a challenge in the packet that moves, or later, while the address is not validated and has octets for one datagram of 1200 and not two | asks with it, and answers with what is left, or when more has come | answers with it, and asks when more has come | 8.2.1 and 8.2.2 want 1200 octets of both, if the limit allows: both allowed |
 | P16 | a challenge from a new address while the client has no unused ID | drops it, or holds it before those that came earlier, which then get no answer either (mended later) | answers with the ID in use if the client kept ours, or when an ID comes | 8.2.2 "MUST respond": ngtcp2 departs |
 | P17 | a move in the packet that retires all but one of the client's IDs | gives the one left to the address left, and follows at the next packet | followed at once | 9.3 "MUST send subsequent packets to the new peer address": ngtcp2 departs |
 | P18 | a return to an address ours still holds, by an ID of ours not used before | takes an unused ID | uses the one it had there | 9.5: open |
@@ -13218,15 +13218,16 @@ plan's table says, all of the same cause (P6 also when a move fails, as
 ngtcp2 then goes back past the address whose late answer it ignored; P24 also when
 ours goes to an address it waited for an ID to follow the client to; P8
 also later, when the retired ID it went on with is replaced as the client
-moves; P11 also at a timer, when an answer waited for octets); the
-conditions are in `met`. Two more endings are no difference in what a
+moves; P11
+also when an answer waited for an ID, and P14 when ngtcp2 has the
+address returned to under the ID in use); the conditions are in `met`. Two more endings are no difference in what a
 server does. The clocks of the two may give an address up a few
 milliseconds apart: they have 20 ms to agree, and if a packet of the
 client's comes from there in between, the schedule ends (`Between`). And a
 full window, which stops ngtcp2's challenges, ends it as well. Together they may end two schedules in a hundred at most.
 
-**What runs in the check:** 193 lists of records for the judge, made up or
-cut down from the surveys; 55 scenarios, with what each server did at the event and by the end written
+**What runs in the check:** 258 lists of records for the judge, made up or
+cut down from the surveys; 56 scenarios, with what each server did at the event and by the end written
 out; eleven schedules in which ngtcp2 breaks a rule in each of its known
 ways, and one in which it takes a retired ID's token; 2000 calm schedules, which all agree to the end; 4000 of anything
 and at least 4000 made of a scenario with up to three events put in, each with the
@@ -13237,7 +13238,15 @@ until one found nothing more to explain; each of those before it had found a
 few, all in the comparison or the judge but for the tenth fault. Even
 then, the next run of the check itself met one more of the judge's (an answer
 to a validation given up, after the client had called again). It was
-mended, and the last survey, with the judge as it is now, found nothing. So
+mended. The surveys after P15's change (below) went the same way: none to
+three schedules in each. The fault of ours under "Small things" accounts
+for some, and the judge was taught most of the others. Three that it does not know were left:
+the client moves while a full window holds back our RETIRE_CONNECTION_ID,
+so it cannot know to give another ID; the client's new address is given
+up when each of the others had been asked again without an answer, and we go
+back to the last that had answered while the client was there; and the address to go
+back to fails when it is asked again, its count of octets begins again,
+and it is then asked in a small challenge. Ours is right in all three. So
 another may still find one: the check's own random schedules are the same
 kind, and a rare failure there is to be traced with `NGTCP2_PATHS` before
 it is believed or allowed.
@@ -13249,7 +13258,7 @@ retirement sent again after its acknowledgement; and it goes on taking a
 retired ID's token for a reset while an address it may go back to has
 that ID. **Of ours:** an ID at two addresses, only from one that was
 given up (P12, recorded in 5d-iii); a challenge in few octets to an
-address that was given up; the small answers of P15; and, when no
+address that was given up; and, when no
 address answers, the small challenges beyond three times what came that
 question 5 of "Step 5: the endpoint" decided on, in few octets until a
 packet from there is opened. The judge names those
@@ -13285,18 +13294,44 @@ made-up records.
 (Section 9.3.3), unless the new one is validated by then; data to any
 address the client has left while the server has no ID for the one it is
 at (a server stays where it was, which may be two moves back, and the
-datagrams do not say which); and, while P15
-is open, a challenge that came in fewer than 1200 octets and is never
-answered. Most of the rows check ours only as far as the last column of
-the table goes; P9's owed answer may go before its packet is opened, as
-the datagram's octets count first.
+datagrams do not say which); and a challenge that came in fewer than 1200
+octets and is never answered. Most of the rows check ours only as far as the last column of
+the table goes.
 
-**P15 is for the user.** 5d-iii keeps 64 octets for each challenge that
-is still to go to an address not yet validated, and holds a response back
-for them, though the three times limit would let it go. The recorded
-departure from Section 8.2.2 covers only the limit itself and a want of
-IDs, so either the response goes at once with what the limit allows, or
-the record is widened. The core has not been changed.
+**P15, decided by the user (2026-12-27): a response goes at once,** as
+large as the three times limit allows. 5d-iii kept 64 octets for each
+challenge still to go to an address not yet validated, and held a
+response back for them, which Section 8.2.2 does not allow ("MUST NOT
+delay"). Now the response goes first, and a challenge that finds no
+octets left waits for the client's next datagram; if none comes, that
+address could tell us nothing. Data still leaves the challenges their
+room. In a commit of its own, with `budget` and three mutants. It has a
+price: a client whose every datagram from a new address is small and
+carries a PATH_CHALLENGE is never asked there. That address is given up
+every three waits and made again, and takes an ID of the client's each
+time.
+
+The comparison, held to that, found two more faults:
+11. A datagram's octets are counted before its packets are opened, and a
+   challenge of ours that waited for octets went at that moment, and took
+   all of them: a PATH_CHALLENGE in the datagram was then not answered.
+   Nothing is sent now between the two, if the datagram came from an
+   address being validated (`unread` in `step`; also in `budget`).
+12. The address gone back to takes over the failed one's ID when there is
+   no other (fault 9). A third address, at which the client used the
+   same ID of ours as at the one gone back to, then shared it, though it
+   had been the failed one's too. The third now waits for an ID of its
+   own, unless the client moves there (`sharedTaken`). Section 9.5 would
+   let it share; we are the stricter, at the cost of a late answer to a
+   probe when the client has given no ID to spare.
+
+Fourteen more allowances of the judge's came with it, one more of the
+comparison's under P8 and one under P14, and a wider one under P16, from the surveys and from Fable's search
+(`fable-p15-review.md`): the packets are not wrong, but come at moments
+the judge had not seen. One condition of the comparison went, for an answer
+that ours held back while another stood before it in ngtcp2: nothing
+meets it now, in 370,000 schedules that looked for it. One of the judge's
+went likewise (the last address to answer in 1200 octets).
 
 **Small things of ours, left:** an address that answers in 1200 octets
 after the client has left it is forgotten when quiet, if the present one
@@ -13304,7 +13339,9 @@ was validated in full already; of several that answered in few octets we
 go back to them in the order the client left them; a client that answers
 a small and a large challenge in one packet, the small one first, is
 asked once more; so is one whose answer comes in the packet whose octets
-let three newer challenges go.
+let three newer challenges go; and an address given up, with no other to go
+back to, is asked in small challenges even when enough has come from there
+for one of 1200 octets.
 
 **The stream comparison,** older than this part, had five gaps in how it
 knows its differences, which the surveys met. Two are of difference 4
@@ -13327,7 +13364,7 @@ taken from the address in use, and none of an ID that was never used
 there; ours takes none of a retired ID. Six tests give a reset itself to
 both, ngtcp2's and ours.
 
-**Mutants:** 214 in `mutants-ngtcp2` for this part (and seven for the stream
+**Mutants:** 260 in `mutants-ngtcp2` for this part (and seven for the stream
 comparison's five gaps, and one for the codecs' new row), besides those of
 the ten faults. Each was caught, though not all in one run: those of the
 judge were run again after its last change, and the six that then survived
