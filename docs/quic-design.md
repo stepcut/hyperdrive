@@ -605,7 +605,8 @@ and randomness given to it.**
     2026-12-24: refusals have their own, 100 at most, 100 a second.)
   - **Version Negotiation and Retry:** their own bucket, 1000 at most,
     refilled at 1000 a second. They answer only datagrams of at least
-    1200 octets, with something smaller, so they can't amplify.
+    1200 octets, with something smaller, so they can't amplify. (Parted on
+    2026-12-28: each has its own, of 1000 at most, 1000 a second.)
   - Separate buckets stop floods of reset triggers from starving Retry,
     which is the defence that admits real clients under load.
   - When a bucket is empty, datagrams are dropped, never answered, and
@@ -12529,8 +12530,9 @@ and the sketch did not say, or said otherwise:
 - **Throttled ports limit only datagrams for no connection,** one bucket
   for all of them (10, 10 a second): a client behind such a port keeps
   its connection.
-- **Three reply buckets:** Version Negotiation and Retry (1000, 1000 a
-  second), resets (100, 10 a second) and refusals (100, 100 a second).
+- **Four reply buckets:** Version Negotiation and Retry (each 1000, 1000 a
+  second; one for both until 2026-12-28), resets (100, 10 a second) and
+  refusals (100, 100 a second).
   There is no tick; a bucket is worked out from the step's time.
 - **`Drop`, shutdown and the most connections are decided before a token
   is opened,** so a full server spends nothing on tokens.
@@ -13552,7 +13554,11 @@ datagram's other packets; and loss recovery's timer is set again when an
 address at its limit is proved by an answer from another address, though
 nothing is sent then.
 
-**Left as it is:** Version Negotiation and Retry share one allowance of 1000
-a second, so a flood of forged Initials can keep honest clients from their
-Retry; and a Retry token can be used again within its 10 seconds, bounded by
-the limit for each address prefix.
+**Version Negotiation and Retry** shared one allowance of 1000 a second, so
+a flood of either could empty it for the other. Each has its own now. What
+that ends is the flood of unknown versions that kept clients from a Retry; a
+flood of forged Initials, enough to have the server ask for Retry, still
+empties Retry's own.
+
+**Left as it is:** a Retry token can be used again within its 10 seconds,
+bounded by the limit for each address prefix.

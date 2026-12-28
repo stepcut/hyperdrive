@@ -199,7 +199,7 @@ data Model = Model
   { mNext   :: Int
   , mConns  :: [MConn]
   , mTokens :: [((Address, ByteString), Int)]
-  , mReplies, mResets, mRefusals, mThrottled :: (Rational, Rational)   -- ^ what is in it, and since when, in seconds
+  , mVersions, mRetries, mResets, mRefusals, mThrottled :: (Rational, Rational)   -- ^ what is in it, and since when, in seconds
   , mShut   :: Bool }
 
 testSettings :: EndpointSettings
@@ -207,13 +207,14 @@ testSettings = defaultEndpointSettings
   { esAdmission = AdmissionSettings
       { maxConnections = 7, retryAbove = 4, retryAbovePerPrefix = 2
       , validatedAbovePerPrefix = 2, dropAbove = 6, alwaysRetry = False }
-  , esReplies = BucketSettings 4 5
+  , esVersions = BucketSettings 3 4
+  , esRetries = BucketSettings 4 5
   , esResets = BucketSettings 3 3
   , esRefusals = BucketSettings 3 2
   , esThrottled = BucketSettings 2 1 }
 
 newModel :: Model
-newModel = Model 0 [] [] (4, 0) (3, 0) (3, 0) (2, 0) False
+newModel = Model 0 [] [] (3, 0) (4, 0) (3, 0) (3, 0) (2, 0) False
 
 seconds :: Time -> Rational
 seconds (Time t) = fromIntegral t / 1000000000
@@ -261,7 +262,7 @@ fate now addr shape sh m
       Reset _ size -> resetFor size (B.take 8 (B.drop 1 bs))
       OtherVersionTo d size
         | size < 1200 -> gone ShortUnknownVersion
-        | otherwise -> answered (ReplyVersions 0x0a0a0a0a d clientScid)
+        | otherwise -> negotiated (ReplyVersions 0x0a0a0a0a d clientScid)
       LongTo _ _ -> gone NoConnection
       Init d k size
         | size < 1200 -> gone ShortInitial
@@ -273,14 +274,17 @@ fate now addr shape sh m
                    | otherwise -> start [Opened] d (Just o)
             Bad -> refused [Opened] (ReplyRefuse bs invalidToken)
             _ | inProgress >= 4 || ofPrefix False >= 2 ->
-                  also [ Opened | k == Foreign ] (answered (ReplyRetry (ConnectionId d) (ConnectionId clientScid)))
+                  also [ Opened | k == Foreign ] (retried (ReplyRetry (ConnectionId d) (ConnectionId clientScid)))
               | otherwise -> start [ Opened | k == Foreign ] d Nothing
       where
         gone cause = (m1, (asked, [EDropped cause]))
         also qs (m', (q, o)) = (m', (q ++ qs, o))
-        answered r = case draw 4 5 now (mReplies m1) of
+        negotiated r = case draw 3 4 now (mVersions m1) of
           Nothing -> gone BucketEmpty
-          Just b -> (m1 { mReplies = b }, (asked, [ESend path r]))
+          Just b -> (m1 { mVersions = b }, (asked, [ESend path r]))
+        retried r = case draw 4 5 now (mRetries m1) of
+          Nothing -> gone BucketEmpty
+          Just b -> (m1 { mRetries = b }, (asked, [ESend path r]))
         refused qs r = also qs $ case draw 3 2 now (mRefusals m1) of
           Nothing -> gone BucketEmpty
           Just b -> (m1 { mRefusals = b }, (asked, [ESend path r]))
@@ -826,19 +830,26 @@ apart = conjoin
   , counterexample "refusals after resets" $ map kindOf (snd (crowd False [1] (tell EShutdown flooded))) === ["refused"]
   , counterexample "resets and Version Negotiation after refusals" $
       [ () | s <- [ShortTo "nobody's" 100, OtherVersionTo "client-1" 1200], [ESend _ _] <- [outcome (Time 0) (from 50000) s refused] ] === [(), ()]
-  , map length [ [ () | [ESend _ _] <- replies ], [ () | [EDropped BucketEmpty] <- replies ] ] === [1000, 10] ]
+  , map length [ [ () | [ESend _ _] <- replies ], [ () | [EDropped BucketEmpty] <- replies ] ] === [1000, 10]
+  , counterexample "Retry after Version Negotiation" $ outcome (Time 0) (from 50000) (hello "client-1") negotiated === [ESend (from 50000) (ReplyRetry (ConnectionId "client-1") (ConnectionId clientScid))]
+  , counterexample "Version Negotiation after Retry" $
+      outcome (Time 0) (from 50000) (OtherVersionTo "client-1" 1200) retried === [ESend (from 50000) (ReplyVersions 0x0a0a0a0a "client-1" clientScid)] ]
   where
     (flooded, floods) = mapAccumL (\w _ -> sendTo (Time 0) (from 50000) (ShortTo "nobody's" 100) w) connected [1 :: Int .. 120]
     refused = fst (crowd False [1 .. 101] (tell EShutdown connected))
-    (_, replies) = mapAccumL (\w _ -> sendTo (Time 0) (from 50000) (OtherVersionTo "client-1" 1200) w) connected [1 :: Int .. 1010]
+    (_, replies) = times 1010 (OtherVersionTo "client-1" 1200) connected
+    (negotiated, _) = times 1010 (OtherVersionTo "client-1" 1200) retrying
+    (retried, _) = times 1010 (hello "client-1") retrying
+    times n shape w0 = mapAccumL (\w _ -> sendTo (Time 0) (from 50000) shape w) w0 [1 :: Int .. n]
 
 defaultRates :: Property
 defaultRates = conjoin
-  [ counterexample name (sentAfter shape port (if name == "refusals" then tell EShutdown w0 else w0) === (size, more))
+  [ counterexample name (sentAfter shape port (case name of { "refusals" -> tell EShutdown w0; "retries" -> retrying; _ -> w0 }) === (size, more))
   | (name, shape, port, size, more) <-
       [ ("resets", ShortTo "nobody's" 100, 50000, 100, 1)
       , ("refusals", hello "client-1", 50000, 100, 10)
-      , ("replies", OtherVersionTo "client-1" 1200, 50000, 1000, 100)
+      , ("versions", OtherVersionTo "client-1" 1200, 50000, 1000, 100)
+      , ("retries", hello "client-1", 50000, 1000, 100)
       , ("throttled", OtherVersionTo "client-1" 1200, 5353, 10, 1) ] ]
   where
     -- how many are answered at once, and how many more a tenth of a second later:
@@ -849,6 +860,10 @@ defaultRates = conjoin
           (w1, n1) = burst (Time 0) start
       in (n1, snd (burst (Time 100000000) w1))
     isSent outs = case outs of { [ESend _ _] -> True; _ -> False }
+
+-- | A server that answers every new client with a Retry.
+retrying :: World
+retrying = world defaultEndpointSettings { esAdmission = defaultAdmissionSettings { alwaysRetry = True } }
 
 bucketWorld :: BucketSettings -> World
 bucketWorld b = world defaultEndpointSettings { esResets = b }

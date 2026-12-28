@@ -563,7 +563,8 @@ data IdsWanted = IdsWanted { idsFor :: ConnHandle, idsMissing :: Int, idsMade ::
 data EndpointSettings = EndpointSettings
   { esAdmission :: AdmissionSettings
   , esPortRule  :: Word16 -> PortVerdict           -- Q8
-  , esReplies   :: BucketSettings                  -- Version Negotiation and Retry
+  , esVersions  :: BucketSettings                  -- Version Negotiation
+  , esRetries   :: BucketSettings                  -- Retry
   , esResets    :: BucketSettings                  -- stateless resets
   , esRefusals  :: BucketSettings                  -- CONNECTION_REFUSED and INVALID_TOKEN
   , esThrottled :: BucketSettings                  -- datagrams for no connection from throttled ports

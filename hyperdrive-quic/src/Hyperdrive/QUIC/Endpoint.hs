@@ -65,7 +65,8 @@ import Hyperdrive.QUIC.Time
 data EndpointSettings = EndpointSettings
   { esAdmission :: !AdmissionSettings
   , esPortRule  :: !(Word16 -> PortVerdict)  -- ^ by the source port (Q8)
-  , esReplies   :: !BucketSettings   -- ^ Version Negotiation and Retry: they answer 1200 octets with fewer
+  , esVersions  :: !BucketSettings   -- ^ Version Negotiation: it answers 1200 octets with fewer
+  , esRetries   :: !BucketSettings   -- ^ Retry: so does it, but a client under a flood of others' needs it
   , esResets    :: !BucketSettings   -- ^ stateless resets, apart: 22 octets draw one, so a flood of them is
                                      --   cheap, and must not starve the others
   , esRefusals  :: !BucketSettings   -- ^ CONNECTION_REFUSED and INVALID_TOKEN: they answer 1200 octets too,
@@ -77,7 +78,8 @@ defaultEndpointSettings :: EndpointSettings
 defaultEndpointSettings = EndpointSettings
   { esAdmission = defaultAdmissionSettings
   , esPortRule = defaultPortRule
-  , esReplies = BucketSettings 1000 1000
+  , esVersions = BucketSettings 1000 1000
+  , esRetries = BucketSettings 1000 1000
   , esResets = BucketSettings 100 10
   , esRefusals = BucketSettings 100 100
   , esThrottled = BucketSettings 10 10 }
@@ -346,7 +348,8 @@ data Endpoint = Endpoint
       -- toward; no address without any
   , eHandshakes :: !Int
   , ePrefixes   :: !(M.Map Prefix InProgress)        -- ^ no prefix without any
-  , eReplies    :: !Bucket
+  , eVersions   :: !Bucket
+  , eRetries    :: !Bucket
   , eResets     :: !Bucket
   , eRefusals   :: !Bucket
   , eThrottled  :: !Bucket
@@ -373,7 +376,8 @@ newEndpoint s now = Endpoint
   , eTokens = M.empty
   , eHandshakes = 0
   , ePrefixes = M.empty
-  , eReplies = fullBucket (esReplies s) now
+  , eVersions = fullBucket (esVersions s) now
+  , eRetries = fullBucket (esRetries s) now
   , eResets = fullBucket (esResets s) now
   , eRefusals = fullBucket (esRefusals s) now
   , eThrottled = fullBucket (esThrottled s) now
@@ -494,7 +498,7 @@ answer now path bs e
         -- # and if the packet is large enough to initiate a new connection for
         -- # any supported version, the server SHOULD send a Version Negotiation
         -- # packet as described in Section 6.1.
-        | otherwise -> reply now path (ReplyVersions version dcid scid) e
+        | otherwise -> negotiate now path (ReplyVersions version dcid scid) e
       Discarded _ -> dropped NotQuic
       Parsed p
         -- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
@@ -584,7 +588,7 @@ decide now inc check e = verdictOn now inc original (admit (esAdmission (eSettin
 verdictOn :: Time -> Incoming -> Maybe ConnectionId -> Admission -> Endpoint -> (Endpoint, [EOutput])
 verdictOn now inc original verdict e = case verdict of
   Accept -> (e, [EPrepare (Admitted inc original)])
-  SendRetry -> reply now (inPath inc) (ReplyRetry (inDcid inc) (inScid inc)) e
+  SendRetry -> retry now (inPath inc) (ReplyRetry (inDcid inc) (inScid inc)) e
   Reject -> refuse now (inPath inc) (ReplyRefuse (inDatagram inc) connectionRefused) e
   CloseInvalidToken -> refuse now (inPath inc) (ReplyRefuse (inDatagram inc) invalidToken) e
   Drop -> (e, [EDropped HandshakesFull])
@@ -638,15 +642,21 @@ one validated = if validated then InProgress 0 1 else InProgress 1 0
 ------------------------------------------------------------------------
 -- Replies
 
--- | Version Negotiation and Retry, within their bucket.
+-- | Version Negotiation, within its bucket.
 --
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-6.1
 -- # A server MAY limit the number of Version Negotiation packets it
 -- # sends.
-reply :: Time -> PathInfo -> StatelessReply -> Endpoint -> (Endpoint, [EOutput])
-reply now path r e = case takeToken (esReplies (eSettings e)) now (eReplies e) of
+negotiate :: Time -> PathInfo -> StatelessReply -> Endpoint -> (Endpoint, [EOutput])
+negotiate now path r e = case takeToken (esVersions (eSettings e)) now (eVersions e) of
   Nothing -> (e, [EDropped BucketEmpty])
-  Just b -> (e { eReplies = b }, [ESend path r])
+  Just b -> (e { eVersions = b }, [ESend path r])
+
+-- | Retry, within its own.
+retry :: Time -> PathInfo -> StatelessReply -> Endpoint -> (Endpoint, [EOutput])
+retry now path r e = case takeToken (esRetries (eSettings e)) now (eRetries e) of
+  Nothing -> (e, [EDropped BucketEmpty])
+  Just b -> (e { eRetries = b }, [ESend path r])
 
 -- | Stateless resets, within theirs.
 reset :: Time -> PathInfo -> StatelessReply -> Endpoint -> (Endpoint, [EOutput])

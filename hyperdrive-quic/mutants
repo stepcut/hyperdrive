@@ -4598,7 +4598,7 @@ why: the other ports are not held to it
 
 why: Version Negotiation is never answered
 - VersionNegotiationReceived -> dropped StrayVersionNegotiation
-+ VersionNegotiationReceived -> reply now path (ReplyVersions 0 B.empty B.empty) e
++ VersionNegotiationReceived -> negotiate now path (ReplyVersions 0 B.empty B.empty) e
 
 why: Version Negotiation is not larger than what it answers
 - | size < smallestInitial -> dropped ShortUnknownVersion
@@ -4745,8 +4745,12 @@ why: the rate counts
 + | otherwise = held + elapsed
 
 why: buckets begin full
-- , eReplies = fullBucket (esReplies s) now
-+ , eReplies = Bucket 0 now
+- , eVersions = fullBucket (esVersions s) now
++ , eVersions = Bucket 0 now
+
+why: buckets begin full
+- , eRetries = fullBucket (esRetries s) now
++ , eRetries = Bucket 0 now
 
 why: buckets begin full
 - , eRefusals = fullBucket (esRefusals s) now
@@ -4756,9 +4760,21 @@ why: buckets begin full
 - , eThrottled = fullBucket (esThrottled s) now
 + , eThrottled = Bucket 0 now
 
-why: replies have a bucket
-- Just b -> (e { eReplies = b }, [ESend path r])
+why: Version Negotiation has a bucket
+- Just b -> (e { eVersions = b }, [ESend path r])
 + Just _ -> (e, [ESend path r])
+
+why: Retry has one
+- Just b -> (e { eRetries = b }, [ESend path r])
++ Just _ -> (e, [ESend path r])
+
+why: a flood of unknown versions leaves Retry its own
+- Just b -> (e { eVersions = b }, [ESend path r])
++ Just b -> (e { eVersions = b, eRetries = b }, [ESend path r])
+
+why: and one of Initials leaves Version Negotiation its
+- Just b -> (e { eRetries = b }, [ESend path r])
++ Just b -> (e { eRetries = b, eVersions = b }, [ESend path r])
 
 why: refusals have one
 - Just b -> (e { eRefusals = b }, [ESend path r])
@@ -4766,15 +4782,15 @@ why: refusals have one
 
 why: a flood of resets leaves Retry its own
 - Just b -> (e { eResets = b }, [ESend path r])
-+ Just b -> (e { eResets = b, eReplies = b }, [ESend path r])
++ Just b -> (e { eResets = b, eRetries = b }, [ESend path r])
 
 why: a refusal is taken from the refusals' bucket
 - Reject -> refuse now (inPath inc) (ReplyRefuse (inDatagram inc) connectionRefused) e
-+ Reject -> reply now (inPath inc) (ReplyRefuse (inDatagram inc) connectionRefused) e
++ Reject -> retry now (inPath inc) (ReplyRefuse (inDatagram inc) connectionRefused) e
 
 why: and INVALID_TOKEN too
 - CloseInvalidToken -> refuse now (inPath inc) (ReplyRefuse (inDatagram inc) invalidToken) e
-+ CloseInvalidToken -> reply now (inPath inc) (ReplyRefuse (inDatagram inc) invalidToken) e
++ CloseInvalidToken -> retry now (inPath inc) (ReplyRefuse (inDatagram inc) invalidToken) e
 
 why: a client learns that its token was the reason
 - CloseInvalidToken -> refuse now (inPath inc) (ReplyRefuse (inDatagram inc) invalidToken) e
@@ -4984,9 +5000,13 @@ why: and is not the refusals'
 - | otherwise = reset now path (ReplyReset (ConnectionId (shortDcid bs)) (min 42 (size - 1))) e
 + | otherwise = refuse now path (ReplyReset (ConnectionId (shortDcid bs)) (min 42 (size - 1))) e
 
-why: of Version Negotiation and Retry
-- , esReplies = BucketSettings 1000 1000
-+ , esReplies = BucketSettings 1000 1
+why: of Version Negotiation
+- , esVersions = BucketSettings 1000 1000
++ , esVersions = BucketSettings 1000 1
+
+why: of Retry
+- , esRetries = BucketSettings 1000 1000
++ , esRetries = BucketSettings 1000 1
 
 why: of the throttled ports
 - , esThrottled = BucketSettings 10 10
