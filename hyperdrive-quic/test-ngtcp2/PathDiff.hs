@@ -771,9 +771,12 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
         | moves, maybe False heValidated (at bO p), validIn aO, hIn aO == p, p `notElem` hList bT, p /= hIn bT, not (maybe False heValidated (at bT p)) ]
       , [ (P14, say "ngtcp2 not there, validated" (hIn aT == p && validIn aT) ++ say "ours validated" (hIn aO == p && not (validIn aO) && (askedTo p sO || answeredAt p sO)))
         | moves, Just x <- [at bO p], not (heValidated x), hBack bO == Just p, hWaits aO /= Just p, maybe (p `elem` hList bT) heValidated (at bT p) ]
-      -- it may hold both by one ID, where ours takes one anew
-      , [ (P14, say "ngtcp2 not there by the same ID" (hIn aT == p && keeps bT aT) ++ follows p)
-        | moves, hBack bT == Just p, isNothing (at bO p), (heId =<< at bT p) == idIn bT ]
+      -- it goes back by the ID it held there, and asks nothing, where ours
+      -- has forgotten the address, though it may have sent something since;
+      -- that ID retired by the packet itself, and no other to be had, it stays;
+      -- one that was never validated there it asks, as ours does
+      , [ (P14, say "ngtcp2 not there by the ID it had" (hIn aT == p && (idIn aT == (heId =<< at bT p) || any gone (heId =<< at bT p)) || hIn aT /= p && any gone (heId =<< at bT p) && spare <= 0) ++ say "ngtcp2 asked" (not (askedTo p sT)) ++ follows p)
+        | moves, hBack bT == Just p, not (maybe False heAsking (at bT p)), maybe False heValidated (at bT p) || not (askedTo p sT), maybe True (\x -> not (heValidated x || heAsking x)) (at bO p) ]
       , [ (P10, say "ngtcp2 not validated, unasked" (validIn aT && not (askedTo p sT)) ++ follows p ++ say "ours validated" (hIn aO /= p || not (validIn aO)))
         | moves, not (maybe False heValidated (at bO p) && maybe False heValidated (at aO p)), p `elem` hList bT, p /= hIn bT, hIn aT == p ]
       , [ (P13, say "ngtcp2 took another ID" (keeps bT aT) ++ follows p ++ say "ours not its own" (idIn aO == (heId =<< at bO p) || any gone (heId =<< at bO p)))
@@ -783,7 +786,7 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
         , hIn aO /= p || idIn aO /= idIn bO ]
       -- the octets are not enough for an answer and a challenge in 1200 each
       , [ (P15, say "ngtcp2 asked first" (askedTo p sT))
-        | moves, hIn aO == p, or [ sSize s >= 1200 | s <- sO, sTo s == p, PathResponse _ <- sFrames s ], firstTo p sO /= Just True, leftO < 1200
+        | moves, hIn aO == p, or [ sSize s >= 1200 | s <- sO, sTo s == p, PathResponse _ <- sFrames s ], leftO < 1200, p `notElem` hList bT
         , firstTo p sO /= firstTo p sT || not (answeredAt p sT) ]
       , [ (P11, say "ngtcp2 asked in 1200" (firstTo p sT == Just False) ++ say "ours in fewer" (firstTo p sO == Just True))
         | moves, hIn aO == p, p `notElem` hList bT, not (maybe False heAsking (at bO p)), 3 * countedT < 1200, leftO >= 1200 ]
@@ -875,7 +878,7 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
       here -> spAt (last here)
 
     -- ours answers one that waited, and ngtcp2 has no such address by now, or
-    -- no octets there
+    -- no octets there before this packet, and gave it up then
     waited new =
       [ (row, [])
       | (q, x) <- [ (sTo s, x) | s <- sO, PathResponse x <- sFrames s ], x `notElem` new, q `elem` hOwes bO
@@ -883,8 +886,9 @@ met w heard arrival (sT, aT) (sO, aO) = case (heard, arrival) of
       , row <- case (at bT q, at aT q) of
           (Nothing, _) -> [P16]
           (_, Nothing) -> [P16]
-          (_, Just y) | not (heValidated y), 3 * heGot y - heGave y < 45 -> [P11]
+          (Just y, _) | dry y -> [P11]
           _ -> [] ]
+      where dry y = not (heValidated y) && 3 * heGot y - heGave y < 45
 
     timer = concat
       [ waited []

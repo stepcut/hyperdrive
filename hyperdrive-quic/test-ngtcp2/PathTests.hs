@@ -170,6 +170,9 @@ judged =
   , ("and challenged, before the new one answers", [spare, came 0 0 1 100 [Ping], went 0 0 100 [Ping], came 1 0 2 1200 [Ping], went 1 1 1200 [ask 9], went 0 0 1200 [ask 8], came 1 0 3 40 [answer 9], at 101 (went 1 1 100 [Ping])], [])
   , ("or within a wait after", [spare, came 0 0 1 100 [Ping], went 0 0 100 [Ping], came 1 0 2 1200 [Ping], went 1 1 1200 [ask 9], came 1 0 3 40 [answer 9], at 100 (went 0 0 1200 [ask 8]), at 101 (went 1 1 100 [Ping])], [])
 
+  , ("nor to one left without an ID for three waits", leftWithout 1 300, [])
+  , ("but not so long", leftWithout 1 299, [(Whereto, 6, False)])
+  , ("or with the one it had", leftWithout 0 300, [(Whereto, 6, False)])
   , ("nor to one forgotten, whose octets an answer took", answerTook 411, [])
   , ("but if it left some", answerTook 412, [(Whereto, 10, False)])
   , ("nor where one begun anew goes on as the client leaves", begunAnew 699 Nothing [ask 6] [], [])
@@ -330,6 +333,11 @@ judged =
     , [ came 0 0 0 1200 [new 1 0, new 2 0], came 1 1 1 1200 [Ping], went 1 1 1200 [ask 9], at 300 (came 1 1 2 40 [Ping]), at 350 (came 1 1 3 40 [answer 9])
       , at 360 (came 1 1 4 40 [Ping, new 3 1]), at 361 (went 1 1 40 [Ping]), at 362 (went 1 1 40 [Ping]) ], [])
   , ("a small challenge where none ever came from, another asked in vain", [spare, came 1 0 1 1200 [Ping], went 1 1 1200 [ask 9], at 300 (went 2 0 50 [ask 8])], [(ThreeTimes, 3, False)])
+  , ("a challenge not answered where a validation given up was begun again", begunAgain, [(Challenges, 7, False)])
+  , ("nor where none was ever given up", askedOnce, [(Challenges, 7, False)])
+  , ("a small challenge to the client's, answers having taken its octets and it never asked", lastAsked 1 300, [(ThreeTimes, 3, True)])
+  , ("and not sooner", lastAsked 1 299, [(ThreeTimes, 3, False)])
+  , ("nor to another", lastAsked 2 300, [(ThreeTimes, 3, False), (OneAddress, 3, False)])
   , ("an ID at three addresses, one asked in vain", [spare, came 1 0 1 1200 [Ping], went 1 1 1200 [ask 9], at 300 (went 2 1 1200 [ask 8]), at 300 (went 3 1 1200 [ask 7])]
     , [(ThreeTimes, 3, False), (OneAddress, 3, False), (ThreeTimes, 4, False), (OneAddress, 4, False)])
   , ("a small challenge where 1200 are allowed, another asked in vain"
@@ -337,6 +345,12 @@ judged =
 
   -- and those below are traces of the surveys, or random ones, made as short as
   -- still tell the judge from one changed so
+  , ("not to one that answered in 1200 octets, the last to do so having answered in few since"
+    , [ went 1 1 1200 [ask 9], went 2 2 1200 [ask 8], went 2 0 35 [ask 7], came 1 1 5 40 [answer 9], came 2 2 6 40 [answer 8], came 4 4 7 1200 [Ping]
+      , at 1 (came 0 1 8 100 [answer 7]), at 1 (went 1 1 100 [Ping]) ], [(ThreeTimes, 0, False), (ThreeTimes, 1, False), (ThreeTimes, 2, False), (Whereto, 7, False)])
+  , ("to one that did before the last, that one's octets having perhaps been forgotten"
+    , [ went 3 1 1200 [ask 9], went 0 0 1200 [ask 10], went 0 0 1200 [ask 8], came 0 0 2 1200 [answer 9, answer 8], came 0 6 5 100 [Ping, answer 10], came 2 5 6 400 [Ping]
+      , went 3 7 100 [Ping] ], [(ThreeTimes, 0, False)])
   , ("an answer to a challenge of a validation given up, another begun since"
     , [ at 146 (went 0 0 1200 [ask 2]), at 761 (went 0 0 1200 [ask 23]), at 961 (came 0 1 30 1200 [Ping]), at 964 (came 1 3 32 1200 [answer 23]), at 964 (went 0 3 100 [ask 26]) ], [(Challenges, 4, True)])
   , ("found for: an ID goes with an address asked in vain since the client left it"
@@ -509,6 +523,16 @@ judged =
       , at 500 (came 0 0 3 1200 more), at (fromMaybe t last') (came 0 0 4 1200 [Ping]), at (fromMaybe t last') (went 0 0 100 [Ping]), at t (came 1 1 5 1200 [Ping]), at t (went 1 1 1200 [ask 5]), at t (came 1 1 6 40 [answer 5]), at (t + 101) (went 1 1 100 [Ping]) ]
     -- the client goes to 1 with so many octets, all or most of them taken by
     -- an answer
+    -- the client goes to 1, giving an ID and having those before p retired,
+    -- and at t gives another and answers
+    leftWithout p t =
+      [ came 0 0 0 1200 [Ping, new 1 0], went 0 0 100 [Ping], came 1 1 1 1200 [Ping, new 2 p], at 10 (went 1 1 1200 (ask 9 : [ RetireConnectionId 0 | p > 0 ]))
+      , at t (came 1 1 2 1200 [new 3 p, answer 9]), at t (went 1 1 100 [Ping]), at (t + 101) (went 1 1 100 [Ping]) ]
+    -- 1 is given up, and asked again as the client calls on; then it asks
+    begunAgain = [ spare, went 0 0 100 [Ping], came 1 1 1 1200 [Ping], went 1 1 1200 [ask 9], at 301 (came 1 1 2 1200 [Ping]), at 301 (went 1 1 1200 [ask 8]), at 302 (came 1 1 3 1200 [ask 1]), at 303 (went 1 1 100 [Ping]) ]
+    -- 1 answers, is asked once more, and asks
+    askedOnce = [ spare, went 0 0 100 [Ping], came 1 1 1 1200 [Ping], went 1 1 1200 [ask 9], at 1 (came 1 1 2 40 [answer 9]), at 90 (went 1 1 1200 [ask 8]), at 300 (came 1 1 3 1200 [ask 1]), at 301 (went 1 1 100 [Ping]) ]
+    lastAsked port t = [spare, came 1 1 1 400 [Ping, ask 1], went 1 1 1200 [answer 1], at t (went port 1 35 [ask 9])]
     starved size more t = [spare, went 0 0 100 [Ping], came 1 1 1 size [Ping, ask 1], went 1 1 1200 [answer 1]] ++ more ++ [at t (went 0 0 100 [Ping])]
     -- the client goes to 3, 1, 2 and 3, only 3 having an ID from then on,
     -- and 1 answers as it is at 2
@@ -801,6 +825,13 @@ scenarios =
       [Hear 3 0 60 [Acks], Wait 1024, Hear 2 0 400 [Say], Wait 1100, Hear 2 3 60 [Answers 2], Hear 3 0 40 [Say], Wait 1100] (Just (Known P5))
       ["at 3 by ID 0, asking", "at 3 by ID 0, asking; 3: challenge-in-few"]
       ["at 2 by ID 0, validated, asking", "at 2 by ID 0, validated, asking, wants to go to 3; 2: challenge"]
+    -- Ours went back to 0 with none of the octets that came before, and what
+    -- 60 more allow is kept for the challenges still to go: the retirement
+    -- that the client asked for waits. The judge counted the 1200 of [Ask].
+  , Scenario "P5 and back to the old, what it had sent forgotten, a retirement owed"
+      [Hear 0 0 100 [Give 0, Give 0], Hear 2 3 200 [Acks], Wait 3100, Hear 3 1 400 [Say], Wait 1100, Queue 2217, Hear 1 1 1200 [Say, Again 1 3], Hear 0 1 1200 [Ask], Hear 1 2 100 [], Wait 3100, Hear 0 3 60 []] (Just (Known P5))
+      ["at 0 by ID 0, validated; 0: retires-1", "at 1 by ID 2, asking; 2: challenge-in-few; 3: challenge challenge-in-few retires-0; 1: challenge retires-0 challenge-in-few"]
+      ["at 0 by ID 0, asking; 0: challenge-in-few", "at 0 by ID 2, asking, wants to go to 1; 2: challenge-in-few retires-1; 0: challenge-in-few answer-in-few"]
   , Scenario "P5 neither the new address nor the old answers"
       [given 3, Silent 1 True, Silent 0 True, Hear 1 1 1200 [Say], Wait 3100] (Just (Known P5))
       ["at 0 by ID 0, validated; 0: retires-1"]
@@ -936,14 +967,75 @@ scenarios =
       [Hear 0 0 100 [Give 0, Give 0], Hear 1 0 60 [Say], Hear 2 1 1200 [Ask], Hear 0 0 60 [Say], Wait 100, Hear 2 3 1200 [Say], Hear 0 1 400 [Say, Again 1 5]] (Just (Known P16))
       ["at 0 by ID 2, validated; 0: retires-1 retires-0", "at 0 by ID 2, validated"]
       ["at 2 by ID 2, asking, wants to go to 0; 2: retires-0", "at 2 by ID 2, asking, wants to go to 0"]
+  , Scenario "P16 a probe answered as the client goes back, the address in ngtcp2's list"
+      [Hear 1 2 1200 [Say, Give 0], Hear 1 3 400 [Answers 1], Hear 1 2 1200 [Give 5], Hear 0 1 60 [Ask], Hear 1 0 40 [], Hear 3 2 40 [Ask], Hear 0 0 100 [Say]] (Just (Known P16))
+      ["at 0 by ID 2, validated", "at 0 by ID 2, validated"]
+      ["at 0 by ID 2, validated, asking; 0: answer; 1: challenge", "at 0 by ID 2, validated, asking"]
+  , Scenario "P6 and back to the last that answered in 1200 octets, though in fewer since"
+      [Hear 0 0 100 [Give 0, Give 0], Hear 3 2 400 [Say], Hear 2 2 1200 [Say], Hold 3 1 40 [Say], Hear 3 1 1200 [Answers 3], Late, Hear 2 3 40 [Say, Give 0], Wait 3100, Hear 3 3 200 [Say], Hear 1 0 1200 [Answers 3], Hear 0 1 60 [Say], Hear 2 1 1200 [Give 0], Hear 0 0 100 [Answers 0], Hear 2 1 200 [Say], Wait 1024, Wait 2100] (Just (Known P6))
+      ["at 2 by ID 1, asking", "at 2 by ID 0, asking; 2: challenge-in-few retires-1 challenge; 3: challenge-in-few challenge; 0: retires-2"]
+      ["at 2 by ID 1, asking", "at 2 by ID 4, asking; 3: challenge challenge-in-few retires-2; 2: challenge retires-0 challenge-in-few retires-3; 0: challenge challenge-in-few"]
+  , Scenario "P6 the same, another having done so later, but been forgotten since"
+      [Hear 0 0 100 [Give 0, Give 0], Hear 3 2 400 [Say], Hear 2 2 1200 [Say], Hold 3 1 40 [Say], Hear 3 1 1200 [Answers 3], Hear 0 2 60 [Answers 0], Late, Hear 2 3 40 [Say, Give 0], Wait 3100, Hear 3 3 200 [Say], Hear 1 0 1200 [Answers 3], Hear 0 1 60 [Say], Hear 2 1 1200 [Give 0], Hear 0 0 100 [Answers 0], Hear 2 1 200 [Say], Wait 1024, Wait 2100] (Just (Known P6))
+      ["at 2 by ID 1, asking", "at 2 by ID 0, asking; 2: challenge-in-few retires-1 challenge; 3: challenge-in-few challenge; 0: retires-2"]
+      ["at 2 by ID 1, asking", "at 2 by ID 4, asking; 3: challenge challenge-in-few retires-2; 2: retires-0 challenge challenge-in-few retires-3; 0: challenge-in-few challenge"]
+  , Scenario "P6 the same, that other having been left before"
+      [Hear 0 0 100 [Give 0, Give 0], Hear 3 2 400 [Say], Hear 2 2 1200 [Say], Hold 3 1 40 [Say], Hear 3 1 1200 [Answers 3], Late, Hear 2 3 40 [Say, Give 0], Wait 3100, Hear 1 3 1200 [Say], Hear 3 3 200 [Say], Hear 1 0 1200 [Answers 3], Hear 0 1 60 [Say], Hear 2 1 1200 [Give 0], Hear 0 0 100 [Answers 0], Hear 2 1 200 [Say], Wait 1024, Hear 3 2 100 [Answers 1], Wait 2100] (Just (Known P6))
+      ["at 2 by ID 1, asking", "at 2 by ID 0, asking; 2: challenge-in-few retires-1 challenge; 3: challenge-in-few challenge; 0: retires-2; 1: challenge"]
+      ["at 2 by ID 1, asking", "at 2 by ID 4, asking; 3: challenge challenge-in-few retires-2; 2: challenge retires-0 challenge-in-few retires-3; 0: challenge challenge-in-few; 1: challenge"]
+  , Scenario "P14 but the packet has that ID retired, and there is no other"
+      [Hear 0 0 200 [Give 0], Wait 100, Hear 2 0 400 [Say], Hear 3 1 100 [Answers 0], Hear 2 1 60 [Answers 2], Hear 3 2 400 [Acks], Hear 0 3 40 [Say, Again 1 4]] (Just (Known P14))
+      ["at 3 by ID 1; 3: retires-0", "at 0 by ID 1, validated"]
+      ["at 3 by ID 1, asking, wants to go to 0; 3: retires-0", "at 3 by ID 1, asking, wants to go to 0"]
   , Scenario "P11 the same once an ID comes, ngtcp2 having counted nothing from there"
       [Hear 0 2 40 [], Hear 2 2 1200 [Say], Hear 2 1 200 [Give 8], Hear 1 2 40 [Ask], Hear 0 0 100 [Acks, Give 0], Hear 0 2 1200 []] (Just (Known P11))
       ["at 0 by ID 1, validated", "at 0 by ID 1, validated"]
       ["at 0 by ID 2, validated, asking; 1: answer-in-few", "at 0 by ID 2, validated, asking"]
+  , Scenario "P11 and a packet from there with octets, ngtcp2 having given the answer up"
+      [Hear 0 2 40 [], Hear 2 2 1200 [Say], Hear 2 1 200 [Give 8], Hear 1 2 40 [Ask], Hear 0 0 100 [Acks, Give 0], Hear 3 3 200 [Ask], Hear 1 2 40 [Say, Give 7]] (Just (Known P11))
+      ["at 1 by ID 3, asking; 1: challenge-in-few retires-1 retires-2", "at 1 by ID 3, asking"]
+      ["at 1 by ID 3, asking; 1: answer-in-few challenge-in-few retires-1 retires-2", "at 1 by ID 3, asking"]
   , Scenario "P14 and a return to one that ngtcp2 holds by the ID in use, ours having forgotten it"
       [Hear 0 0 100 [Give 0, Give 0], Hear 1 1 200 [Say], Wait 2100, Hear 2 0 1200 [Ask], Hear 3 1 400 [Say, Again 1 3], Wait 1100, Hear 1 2 100 [Acks]] (Just (Known P14))
       ["at 1 by ID 1", "at 1 by ID 1"]
       ["at 1 by ID 2, asking; 1: challenge-in-few", "at 1 by ID 2, asking"]
+  , Scenario "P14 the same, that one having sent something since"
+      [Hear 0 0 100 [Give 0, Give 0], Hear 1 1 200 [Say], Wait 2100, Hear 2 0 1200 [Ask], Hear 3 1 400 [Say, Again 1 3], Wait 1100, Hear 1 3 100 [], Hear 1 3 400 [Say, Ask]] (Just (Known P14))
+      ["at 1 by ID 1; 1: answer", "at 1 by ID 1"]
+      ["at 1 by ID 2, asking; 1: answer challenge-in-few", "at 1 by ID 2, asking"]
+  , Scenario "a return to one that both hold as validated: no difference (not P14)"
+      [Hear 0 0 100 [Give 0], Hear 2 1 200 [Acks], Hear 0 0 40 [Answers 0], Hear 0 0 60 [Say]] Nothing
+      ["at 0 by ID 0, validated; 0: retires-1"]
+      ["at 0 by ID 0, validated, asking; 0: challenge"]
+  -- the ID it had went with the validation given up, and the client's one
+  -- address has no octets to say so: ours cannot answer the last challenge
+  , Scenario "P13 asked again from an address given up, whose ID is gone"
+      [Hear 0 0 100 [Give 0, Give 0], Hear 1 2 100 [Ask], Hear 2 1 60 [Say], Hear 1 1 40 [Say, Give 0], Hear 2 1 40 [Acks], Wait 3100, Hold 0 3 40 [Answers 2], Wait 2100, Late, Wait 2100, Hear 2 2 1200 [Say], Hold 2 0 1200 [Ask], Wait 1100, Late] (Just (Known P13))
+      ["at 2 by ID 1, asking; 2: challenge-in-few", "at 2 by ID 0, asking; 2: challenge-in-few challenge answer; 0: retires-1"]
+      ["at 2 by ID 2, asking", "at 0 by ID 0, asking, wants to go to 2; 2: challenge-in-few retires-1 retires-2 challenge; 0: challenge challenge-in-few; 1: challenge-in-few"]
+  -- ours went back there, and asked, just before the client came; the answer
+  -- is to a later challenge, but the validation was over
+  , Scenario "P17 an answer late for a validation begun before the client was back"
+      [Hear 0 0 100 [Give 0], Hear 3 1 60 [Say], Hear 2 2 400 [Say, Give 8], Hear 2 3 40 [Answers 3], Hear 0 2 1200 [], Wait 3100, Hear 3 1 200 [Say], Wait 3100, Hear 3 2 100 [Answers 3]] (Just (Known P17))
+      ["at 3 by ID 2; 3: retires-0 retires-1", "at 3 by ID 2; 2: challenge-in-few"]
+      ["at 2 by ID 2, asking; 2: challenge", "at 3 by ID 2, asking; 2: retires-0 retires-1 challenge-in-few; 3: challenge challenge-in-few; 0: challenge-in-few"]
+  -- ngtcp2 would go back to 1, which never answered it
+  , Scenario "a return to one that ngtcp2 holds, but not as validated (not P14)"
+      [Hear 0 0 100 [Give 0, Give 0], Hear 1 1 200 [Say], Wait 2100, Hear 2 0 1200 [Ask], Hear 3 1 400 [Say, Again 1 3], Hear 2 3 40 [Say], Wait 1100, Hear 1 3 100 [Acks, Give 6]] (Just (Known P18))
+      ["at 1 by ID 3, asking; 1: challenge-in-few retires-1 retires-2", "at 1 by ID 3, asking"]
+      ["at 1 by ID 3, asking; 1: challenge-in-few retires-1 retires-2", "at 1 by ID 3, asking"]
+  -- the first answer may have come too late or not, and so may the second,
+  -- if a validation began with the first
+  , Scenario "P13 an answer to a validation that one perhaps too late began"
+      [Hear 0 0 100 [Give 0, Give 0], Hear 1 2 100 [Ask], Hear 2 1 60 [Say], Hear 1 1 40 [Say, Give 0], Hear 2 1 40 [Acks], Wait 3100, Hold 0 3 40 [Answers 2], Wait 2100, Hear 0 3 100 [], Late, Wait 2100, Wait 1100, Hear 2 3 40 [Answers 2]] (Just (Known P13))
+      ["at 2 by ID 1, asking; 2: challenge-in-few", "at 2 by ID 0, validated, asking; 2: challenge-in-few challenge; 0: retires-1"]
+      ["at 2 by ID 2, asking", "at 2 by ID 0, asking; 2: challenge-in-few retires-1 retires-2 challenge retires-3; 0: challenge challenge-in-few; 1: challenge-in-few"]
+  -- the last to answer is 2, but ours goes back to 1, which answered after
+  -- the client had left it, and was left after 2 was
+  , Scenario "P7 back to the last left of those that answered"
+      [Hear 0 0 100 [Give 0, Give 0], Hear 3 0 1200 [], Hear 2 1 400 [], Hear 3 1 100 [Say], Hear 3 0 100 [Answers 3], Hear 1 0 400 [], Hear 1 3 200 [Say], Hear 2 3 100 [Say], Hear 1 3 400 [Answers 1], Hear 1 2 100 [Say], Hear 3 1 100 [Acks], Hear 2 2 400 [Answers 2], Hear 0 3 60 [Say, Give 0], Wait 3100] (Just (Known P7))
+      ["at 3 by ID 0, asking; 3: challenge-in-few", "at 0 by ID 2, validated; 3: challenge retires-0; 1: challenge-in-few retires-0 retires-1; 2: challenge-in-few"]
+      ["at 3 by ID 1, asking; 3: challenge; 0: challenge", "at 0 by ID 3, asking; 1: challenge retires-0; 3: challenge; 2: challenge; 0: challenge challenge-in-few retires-1"]
   , Scenario "P16 a challenge from a new address to the ID of ours in use, none unused"
       [given 0, Hear 1 0 1200 [Ask], Hear 0 0 100 [Give 0]] (Just (Known P16))
       ["at 0 by ID 0, validated", "at 0 by ID 0, validated"]

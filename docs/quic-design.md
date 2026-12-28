@@ -13402,7 +13402,7 @@ taken from the address in use, and none of an ID that was never used
 there; ours takes none of a retired ID. Six tests give a reset itself to
 both, ngtcp2's and ours.
 
-**Mutants:** 260 in `mutants-ngtcp2` for this part (and nine for the stream
+**Mutants:** 279 in `mutants-ngtcp2` for this part (and nine for the stream
 comparison's seven gaps, and one for the codecs' new row), besides those of
 the ten faults. Each was caught, though not all in one run: those of the
 judge were run again after its last change, and the six that then survived
@@ -13526,6 +13526,22 @@ very step that closed the connection and forgot it. It now looks after every
 step. A wider run found one more, in the model of RFC 9002 beside the shell:
 the path's ID retired and another taken in one step sets the timer again, in
 the core and now in the model.
+
+**The paths' comparison** was changed for what longer surveys met, always in
+the judge or in how a difference is known, never the server: P11 where
+ngtcp2 still waits; P14 where the address is held by the ID in use, or where
+the packet itself retires that ID; P15 not at an address of ngtcp2's list;
+and the judge now remembers an address that answered in 1200 octets after it
+answers in fewer, and that a second validation given up takes the address's
+ID with it as the first did. Five conditions of the judge and of the known
+differences were not needed by any schedule, their mutants surviving; they
+are gone, which makes both stricter. The last three gaps were in what the judge
+remembers: an address that answered in 1200 octets once the client had left
+it is the one to go back to, if it was left later than the one before it; an
+answer that may have come too late may still have begun a validation; and P14
+is not a return to an address that ngtcp2 holds unvalidated and has asked.
+5,600,000 schedules after that met nothing unexplained. The key-update
+comparison knows that both end idle, in silence, after 30 s.
 
 **Mutants of the shell that survived.** Run again whole, five of its mutants
 were not caught, three of them in what was pushed before. Each was a gap in

@@ -76,8 +76,9 @@ data Seen = Seen
   , left      :: !(M.Map Int Word64)                  -- ^ when the client left an address, no answer to a challenge
                                                       --   sent there having come since
   , home      :: !Int                                 -- ^ the last address of the client's that was validated
-  , firm      :: !Int                                 -- ^ and the last that was in 1200 octets: the one to go back to
-                                                      --   until the client's is too
+  , firm      :: !Int                                 -- ^ and the last that was in 1200 octets, or that was once left, if
+                                                      --   later than this one was: the one to go back to until the
+                                                      --   client's is too
   , latest    :: !(M.Map Int (Word64, Maybe Word64))        -- ^ the newest packet from an address: its number, which of our IDs
   , joined    :: !(Set.Set (Int, Int))                -- ^ addresses a packet joined, either first: it came from one to
                                                       --   the ID that the client last used at the other, by
@@ -101,6 +102,9 @@ data Seen = Seen
   , confirmed :: !(Set.Set Word64)                    -- ^ the IDs whose retirement the client acknowledged
   , late      :: ![(Int, Octets)]                     -- ^ the addresses validated, wherever the client was, the last
                                                       --   first, and in how many octets
+  , full      :: ![(Int, Bool)]                       -- ^ those that answered in 1200 octets, the last first, though they
+                                                      --   may have answered in fewer since; whether that is surely known
+                                                      --   yet, the address not having been forgotten in between
   , kept      :: !Int                                 -- ^ where the client was at the last answer, if that was
                                                       --   validated by then, and else the address that answered,
                                                       --   unless the server may have gone back before
@@ -117,6 +121,8 @@ data Seen = Seen
   , begun     :: !(M.Map Int Word64)                  -- ^ when a packet came from one that had not answered in time,
                                                       --   and that may be asked anew for it: the first in three
                                                       --   waits
+  , doubtful  :: !(M.Map Int Word64)                  -- ^ when one last gave an answer that may have come too late: the
+                                                      --   next validation may have begun with it
   , stale     :: !(Set.Set ByteString)                -- ^ the challenges that were out when their address answered another
   , taken     :: !(Set.Set ByteString)                -- ^ the challenges answered: the same answer again says nothing
   , dues      :: ![Due]                               -- ^ what the server must do yet
@@ -154,7 +160,7 @@ judge first wait records = concat (reverse (snd (foldl' one (start first, []) (z
         still s' = filter (\d -> not (duVoid d s'))
 
     gaveUp rule r s = case rule of
-      ThreeTimes -> asked' port
+      ThreeTimes -> asked' port || here s == Just port && starved first wait now s port
       Challenges -> asked' port || M.lookup port (ended s) > M.lookup port (answered s)
         -- the address left is asked again from when the client left it, though
         -- there may have been no ID to ask it with
@@ -178,7 +184,7 @@ start :: Int -> Seen
 start first = Seen
   { got = M.empty, gave = M.empty, shook = first, lately = M.empty, asked = M.empty, nth = M.empty, answered = M.empty, owned = M.empty, proven = False, waiting = M.empty, ended = M.empty, owed = M.empty
   , highest = Nothing, top = Nothing, since = 0, arrived = 0, cameAt = 0, before = Nothing, active = False, wasActive = False, left = M.empty, home = first, firm = first, latest = M.singleton first (0, Just 0)
-  , joined = Set.empty, newly = M.singleton first (Just 0), wants = M.empty, bare = M.empty, done = Set.empty, forgot = Set.empty, given = Set.singleton 0, prior = 0, usedAt = M.empty, retiring = M.empty, confirmed = Set.empty, late = [], kept = first, gone = False, quit = M.empty, lastIn = first, stayed = M.empty, behind = Set.empty, unmet = Set.empty, begun = M.empty, stale = Set.empty, taken = Set.empty, dues = [] }
+  , joined = Set.empty, newly = M.singleton first (Just 0), wants = M.empty, bare = M.empty, done = Set.empty, forgot = Set.empty, given = Set.singleton 0, prior = 0, usedAt = M.empty, retiring = M.empty, confirmed = Set.empty, late = [], full = [], kept = first, gone = False, quit = M.empty, lastIn = first, stayed = M.empty, behind = Set.empty, unmet = Set.empty, begun = M.empty, doubtful = M.empty, stale = Set.empty, taken = Set.empty, dues = [] }
 
 came :: Word64 -> Record -> Seen -> Seen
 came wait r s0 = wanting . keeping . homeward $ (foldl' frame moved (reFrames r))
@@ -242,13 +248,15 @@ came wait r s0 = wanting . keeping . homeward $ (foldl' frame moved (reFrames r)
     validating x s = case M.lookup x (asked s) of
       Just (to, size, sent) | Set.notMember x (taken s), reAt r < sent + 3 * wait, length [ () | (c, (y, _, _)) <- M.toList (asked s), y == to, M.lookup c (nth s) > M.lookup x (nth s) ] < 3, maybe True (\t -> reAt r < t + 3 * wait || sent >= t + 3 * wait) (M.lookup to (waiting s)), maybe True (sent >=) (M.lookup to (ended s)) ->
         -- the validation begun as the client left there may have been given up,
-        -- and so may one begun as it came, whatever went there before, or as it
+        -- and so may one begun as it came, whatever went there before, or
+        -- before that, by a server that had gone back there, or as it
         -- called on after three waits, or before the one begun as it last
-        -- called on
+        -- called on; or the one begun with an answer of which that is so
         if lapsed wait (reAt r) s to && fmap (+ 3 * wait) (M.lookup to (left s)) > Just sent
           || Just to == here s0 && sinceCame wait (reAt r) s0 to && sent < arrived s0 + 3 * wait
-          || Just to == here s0 && maybe False (\t -> sent < t + 3 * wait && reAt r >= t + 3 * wait) (listToMaybe (sort [ t | (y, _, t) <- M.elems (asked s), y == to, t >= cameAt s0 ]))
-          || Just to == here s0 && Just sent < M.lookup to (begun s0) then s { late = later to size } else
+          || Just to == here s0 && any (\t -> sent < t + 3 * wait && reAt r >= t + 3 * wait) (concat [ take 1 (sort [ t | (y, _, t) <- M.elems (asked s), y == to, since' t ]) | since' <- [(>= cameAt s0), (> M.lookup to (answered s)) . Just] ])
+          || Just to == here s0 && maybe False (\t -> sent < t + 3 * wait && reAt r >= t + 3 * wait) (M.lookup to (doubtful s0))
+          || Just to == here s0 && Just sent < M.lookup to (begun s0) then s { late = later to size, full = fuller to size, doubtful = M.insert to (reAt r) (doubtful s) } else
         s { answered = M.insert to (reAt r) (answered s)
           , taken = Set.insert x (taken s)
           , stale = Set.union (stale s) (Set.fromList [ y | (y, (q, _, _)) <- M.toList (asked s), q == to ])
@@ -257,12 +265,16 @@ came wait r s0 = wanting . keeping . homeward $ (foldl' frame moved (reFrames r)
           , forgot = Set.delete to (forgot s)
           , done = if Just to == here s then done s else Set.insert to (done s)
           , proven = proven s || Just to == here s && sent >= since s
-          , firm = if octets to size == Full && Just to == here s then to else firm s
+          , firm = if octets to size == Full && (Just to == here s || Just (firm s) /= here s && M.lookup to (quit s) > M.lookup (firm s) (quit s)) then to else firm s
           , late = later to size
+          , full = fuller to size
           -- an answer to an earlier validation's says nothing of this one
           , waiting = M.update (\began -> if sent > began || sent == began && Set.notMember x (stale s) then (case octets to size of { Full -> Nothing; Either -> Just began; Few -> Just (reAt r) }) else Just began) to (waiting s) }
       _ -> s
       where later to size = (to, octets to size) : filter ((/= to) . fst) (late s)
+            fuller to size
+              | octets to size == Full = (to, True) : filter ((/= to) . fst) (full s)
+              | otherwise = [ (y, sure && not (y == to && lost to)) | (y, sure) <- full s ]
             -- an answer in few octets, coming beside, takes nothing back
             octets to size
               | size >= 1200 = if Set.notMember x (stale s) || was == Just Full then Full else Either
@@ -270,8 +282,9 @@ came wait r s0 = wanting . keeping . homeward $ (foldl' frame moved (reFrames r)
               | otherwise = if maybe True (== Few) was then Few else Either
               where -- given up since, or left and come to again, it may have
                     -- been forgotten with its octets
-                    was | Set.member to (forgot s) || M.lookup to (ended s) > M.lookup to (answered s) = Nothing
+                    was | lost to = Nothing
                         | otherwise = lookup to (late s)
+            lost to = Set.member to (forgot s) || M.lookup to (ended s) > M.lookup to (answered s)
     keeping s = case late s of
       (to, _) : _ | taken s /= taken s0 -> if maybe False (`M.member` answered s) (here s) then s { kept = home s } else if strays s || gone s then s else s { kept = to }
       _ -> s
@@ -370,6 +383,12 @@ lapsed :: Word64 -> Word64 -> Seen -> Int -> Bool
 lapsed wait now s x = any (\t -> now >= t + 3 * wait && (maybe True (<= t) (M.lookup x (answered s)) || Set.member x (behind s))
   && (or [ True | (y, _, sent) <- M.elems (asked s), y == x, sent >= t ] || null (liveAt x s) || M.findWithDefault 0 x (lately s) < 300 && x /= shook s && M.notMember x (answered s))) (catMaybes [M.lookup x (left s), M.lookup x (stayed s)])
 
+-- | Whether three waits have passed since the client came to an address
+-- that was never asked, as answers took all the octets there were.
+starved :: Int -> Word64 -> Word64 -> Seen -> Int -> Bool
+starved first wait now s x = now >= arrived s + 3 * wait && not (unlimited first wait now s x) && M.findWithDefault 0 x (lately s) < 35
+  && null [ () | (y, _, t) <- M.elems (asked s), y == x, t >= arrived s ]
+
 breaches :: Int -> Word64 -> Record -> Seen -> [(Rule, String)]
 breaches first wait r s = threeTimes ++ concatMap challenge frames ++ whereto ++ oneAddress ++ retired
   where
@@ -424,7 +443,7 @@ breaches first wait r s = threeTimes ++ concatMap challenge frames ++ whereto ++
         -- with no ID for where the client is, a server stays where it was, and
         -- if that has gone on for two moves, that is an address left, not the
         -- one before; which of them, the datagrams do not say
-        | (port `elem` back x || M.member port (left s)) && (noneFor (reId r) x told || spent x && noneUnused (reId r) x told) || (port `elem` kept s : back x || home s == x && port `elem` (first : map fst (late s)) || port `elem` (first : map fst (late s)) && all over (filter (/= x) (back x))) && (Just n < highest s || waited wait now s || overdue wait now s x || lapsed wait now s x || starved x) -> []
+        | (port `elem` back x || M.member port (left s)) && (noneFor (reId r) x told || spent x && noneUnused (reId r) x told) || (port `elem` kept s : back x || home s == x && port `elem` (first : map fst (late s)) || port `elem` (first : map fst (late s)) && all over (filter (/= x) (back x))) && (Just n < highest s || waited wait now s || overdue wait now s x || lapsed wait now s x || starved first wait now s x) -> []
         | otherwise -> [(Whereto, "to " ++ show port ++ " while the client is at " ++ show x)]
       Nothing -> []
     -- the packet itself may be the first with room to say that an ID is gone
@@ -434,9 +453,6 @@ breaches first wait r s = threeTimes ++ concatMap challenge frames ++ whereto ++
     spent x = null [ () | (q, _, _) <- M.elems (asked s), q == x ] && not known && M.findWithDefault 0 port (lately s) < 300
     -- given up, or, with nothing asked since it answered, forgotten
     over y = waitedAt wait now s y || Set.member y (done s) && now >= M.findWithDefault 0 y (answered s) + 3 * wait
-    -- answers took all the octets there were, and it was never asked
-    starved x = now >= arrived s + 3 * wait && not (unlimited first wait now s x) && M.findWithDefault 0 x (lately s) < 35
-      && null [ () | (y, _, t) <- M.elems (asked s), y == x, t >= arrived s ]
     -- where to go back to; if each was asked again since and three waits have
     -- passed, any that was ever validated; and the same if the client's own
     -- address was the last validated, and failed when it was asked again
@@ -444,17 +460,18 @@ breaches first wait r s = threeTimes ++ concatMap challenge frames ++ whereto ++
     -- the last address validated, but for the client's: the last to answer, or
     -- the last it left, of those that have an ID yet, one given up with the
     -- client's address being gone, or one done with, or forgotten;
-    -- and the last that was in 1200 octets
+    -- and the last that was in 1200 octets, to answer or to be left, with any
+    -- later one that may be forgotten or that was never sent to
     others x = take 1 able ++ concat [ lastLeft ys ++ lastLeft (filter (not . waitedAt wait now s) ys)
         ++ lastLeft (filter (\y -> Set.notMember y (done s) && not (waitedAt wait now s y)) ys) | ys <- [able, filter (`Set.notMember` forgot s) able] ]
-        ++ firstSure (sortOn (\y -> Down (M.lookup y (quit s))) (filter (\y -> lookup y (late s) /= Just Few) able))
-        ++ take 1 [ y | (y, Full) <- rest ]
-      where rest = filter ((/= x) . fst) (late s)
-            -- the last that the client was at, and those before one that may be
-            -- forgotten, or was never sent to, or in fewer than 1200 octets
-            firstSure ys = let (unsure, sure) = span (\y -> Set.member y (forgot s) || Set.member y (unmet s) || lookup y (late s) == Just Either) ys in unsure ++ take 1 sure
+        ++ firstSure (filter (\y -> lookup y (late s) /= Just Few) able)
+        ++ inFull (full s) ++ inFull (sortOn (\(y, _) -> Down (M.lookup y (quit s))) (full s))
+      where
+            -- the last to answer, and those before one that was never sent to
+            firstSure ys = let (unsure, sure) = span (`Set.member` unmet s) ys in unsure ++ take 1 sure
+            inFull ys = let (unsure, sure) = span (\(y, known') -> not known' || Set.member y (forgot s)) (filter ((/= x) . fst) ys) in map fst (unsure ++ take 1 sure)
             lastLeft ys = take 1 (sortOn (\y -> Down (M.lookup y (quit s))) (filter (`M.member` quit s) ys))
-            able = [ y | (y, _) <- rest, y == port || or [ True | n <- liveAt y s, maybe False (Set.notMember x) (M.lookup n (usedAt s)) ] ]
+            able = [ y | (y, _) <- late s, y /= x, y == port || or [ True | n <- liveAt y s, maybe False (Set.notMember x) (M.lookup n (usedAt s)) ] ]
 
     -- = https://www.rfc-editor.org/rfc/rfc9000#section-9.5
     -- # Similarly, an endpoint MUST NOT reuse a connection ID when sending to
@@ -512,7 +529,7 @@ owing first wait r s0 s =
   -- # echoing the data contained in the PATH_CHALLENGE frame in a
   -- # PATH_RESPONSE frame.
   [ Due Challenges "a challenge not answered" (\q -> to port q && PathResponse x `elem` reFrames q) (Just now) (\_ _ -> False) (const False)
-  | [x] <- [[ x | PathChallenge x <- reFrames r ]], reSize r >= 1200, ownFor Nothing port s || not (noneUnused Nothing port s), here s0 == Just port && active s0 || canSay port, not (waitedAt wait now s0 port) ]
+  | [x] <- [[ x | PathChallenge x <- reFrames r ]], reSize r >= 1200, ownFor Nothing port s && not (letGo port) || not (noneUnused Nothing port s), here s0 == Just port && active s0 || canSay port, not (waitedAt wait now s0 port) ]
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3
   -- # If the recipient permits the migration, it MUST send subsequent
   -- # packets to the new peer address and MUST initiate path validation
@@ -533,10 +550,12 @@ owing first wait r s0 s =
   -- client left, and answered since, will do; and an address that nothing
   -- went to while the client was there, for want of an ID, was never active;
   -- and one that may be forgotten may have no octets left for a challenge;
-  -- nor is another begun beside one that was begun anew as it called on
+  -- nor is another begun beside one that was begun anew as it called on;
+  -- and with no ID to ask it with for three waits, that is over
   ++ [ asking "no challenge to the address left" x
      | proven s, not (proven s0), wasActive s, Just x <- [before s], not (unknown x), M.notMember x (waiting s), Just gone <- [M.lookup x (left s)]
-     , M.lookup x (owned s) < Just gone, not (underWay x gone), unlimited first wait now s x || M.findWithDefault 0 x (lately s) >= 35 ]
+     , M.lookup x (owned s) < Just gone, not (underWay x gone), unlimited first wait now s x || M.findWithDefault 0 x (lately s) >= 35
+     , now < gone + 3 * wait || not (null (liveAt x s)) ]
   -- = https://www.rfc-editor.org/rfc/rfc9000#section-5.1.2
   -- # Upon receipt of an increased Retire Prior To field, the peer MUST
   -- # stop using the corresponding connection IDs and retire them with
@@ -545,10 +564,11 @@ owing first wait r s0 s =
   --
   -- when a non-probing packet is next sent and there is room, in it or
   -- beside it, by what last came from there: a server may have forgotten
-  -- the address since, and what came before; and two challenges may be
-  -- waiting for an answer to go first
+  -- the address since, and what came before, or have given it up, with no
+  -- answer to three waits; and two challenges may be waiting for an answer
+  -- to go first
   ++ [ Due Retired ("ID " ++ show n ++ " not retired") (\q -> wentOut q && RetireConnectionId n `elem` reFrames q)
-         Nothing (\was q -> wentOut q && reAt q > now && not (probing (reFrames q)) && (unlimited first wait (reAt q) was (rePort q) || M.findWithDefault 0 (rePort q) (lately was) >= reSize q + (if or [ True | PathResponse _ <- reFrames q ] then 2700 else 300))) (const False)
+         Nothing (\was q -> wentOut q && reAt q > now && not (probing (reFrames q)) && (unlimited first wait (reAt q) was (rePort q) || not (waitedAt wait (reAt q) was (rePort q)) && M.findWithDefault 0 (rePort q) (lately was) >= reSize q + (if or [ True | PathResponse _ <- reFrames q ] then 2700 else 300))) (const False)
      | or [ True | NewConnectionId {} <- reFrames r ], n <- Set.toList (given s), n < prior s, M.notMember n (retiring s), n >= prior s0 || Set.notMember n (given s0) ]
   where
     port = rePort r
@@ -561,6 +581,10 @@ owing first wait r s0 s =
     kept x = [ y | y <- fromMaybe (home s) (before s) : maybe [] pure (here s), y /= x
                  , unlimited first wait now s y || not (waitedAt wait now s y) && M.findWithDefault 0 y (lately s) >= 300 ]
     unknown = unknownAt first now s
+    -- its validation, given up before, may have been given up again since the
+    -- last challenge there, whichever it began with, and its ID with it
+    letGo x = M.member x (ended s) && or [ True | t <- sent, let over = t + 3 * wait, over <= now, over >= maximum sent ]
+      where sent = [ t | (y, _, t) <- M.elems (asked s), y == x ]
     underWay x gone = or [ gone < t + 3 * wait && M.lookup x (answered s) < Just t && or [ True | (y, _, sent) <- M.elems (asked s), y == x, sent >= t ] | Just t <- [M.lookup x (begun s)] ]
     asking what x = Due Whereto what (\q -> to x q && or ([ True | PathChallenge _ <- reFrames q ] ++ [ M.findWithDefault 0 x (lately s) - reSize q < 35 | PathResponse _ <- reFrames q, unknown x ])) (Just (now + wait)) (\_ _ -> False)
       (\s' -> here s' /= here s || since s' /= since s || noneFor Nothing x s')

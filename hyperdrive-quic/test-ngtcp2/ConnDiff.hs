@@ -21,7 +21,7 @@ module ConnDiff
 
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Connection
-import Hyperdrive.QUIC.Connection.Types (Input(..))
+import Hyperdrive.QUIC.Connection.Types (CloseReason(..), Input(..), Output(..))
 import Hyperdrive.QUIC.Frame (Frame)
 import qualified Hyperdrive.QUIC.Keys as K
 import qualified Hyperdrive.QUIC.Space as S
@@ -89,8 +89,12 @@ runScenario events = do
       Wait ms -> do
         let now' = now + ms * 1000000
             (c', o) = feed (Time now') Timeout c
+            idle = or [ True | Closed IdleTimeout <- o ]
         w <- writeTheirs h now'
         case w of
+          -- neither has opened a packet in the 30 s idle timeout of both
+          Left 0 | idle -> pure (reverse acc)
+          Right _ | idle -> pure (reverse (Step (pNext p) (-1) False (Nothing, Closes 0 Nothing) (Nothing, NotTaken) (-1) Nothing : acc))
           -- an error from ngtcp2's timers or sending: a step of its own
           Left code -> pure (reverse (Step (pNext p) (-1) False (Nothing, outcome Nothing o) (Nothing, Closes code Nothing)
                                            (fromIntegral (K.readGeneration (connKeys c'))) Nothing : acc))

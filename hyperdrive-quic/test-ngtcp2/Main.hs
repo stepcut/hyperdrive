@@ -103,6 +103,8 @@ main = do
           (once (ioProperty (olderThanPrevious <$> runScenario
             [ Send False, Send True, Hold, Hold, Wait 30, Send False, Send False, Wait 1, Wait 1, Send True, Wait 1, Update, Send False
             , Send True, Wait 3500, Update, Wait 30, Send True, Wait 1, Wait 400, Update, Wait 30, Send False, Wait 1100, Release ])))
+      , testProperty "key update at the connection (part 6): no packet opened in 30 s: both end, silently"
+          (once (ioProperty (idleEnds <$> runScenario [Update, Update, Send False, Wait 29999, Send False, Wait 1, Send False])))
       , testGroup "a packet held until after later ones: both take it (docs/quic-design.md, step 5, question 2)"
           [ testProperty name
               (once (ioProperty ((\steps -> counterexample (show steps) (map (\s -> (stPn s, stOurs s, stTheirs s)) steps === [ (n, (Just 0, Taken), (Just 0, Taken)) | n <- [1, 2, 3, 0] ]))
@@ -518,6 +520,11 @@ olderThanPrevious steps = counterexample (show steps) $ conjoin
   , case compareScenario steps of
       ConnKnown _ -> property True
       v -> counterexample (show v) False ]
+
+-- | Two updates at once leave ngtcp2 and us no key to open a packet with.
+idleEnds :: [Step] -> Property
+idleEnds steps = counterexample (show steps) $
+  ([ (stOurs s, stTheirs s) | s <- steps ], compareScenario steps) === (replicate 2 ((Just 0, NotTaken), (Just 0, NotTaken)), ConnAgree)
 
 connAgrees :: [Event] -> [Step] -> Property
 connAgrees es steps = counterexample (show es) $ case compareScenario steps of
