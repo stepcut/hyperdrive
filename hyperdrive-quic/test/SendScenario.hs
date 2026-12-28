@@ -23,6 +23,7 @@ import Data.List (foldl')
 import qualified Data.Map.Strict as M
 import qualified Data.Set as Set
 import Data.Word (Word64, Word8)
+import Answered
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), encodeFrames)
@@ -146,7 +147,7 @@ packetAt lvl pn fs = PacketOpened path (Opening lvl pn Current (firstOf lvl) (if
 
 feed :: Run -> Input -> Run
 feed r i =
-  let (c', outs) = step (runTime r) i (runConn r)
+  let (c', outs) = stepAnswered (runTime r) i (runConn r)
   in r { runConn = c', runRecord = Recorded i (runConn r) c' outs : runRecord r
        , runSent = foldl' noteSent (runSent r) [ s | Transmit _ ds <- outs, d <- ds, s <- packetsOf d ]
        , runApp = foldl' told (runApp r) outs }

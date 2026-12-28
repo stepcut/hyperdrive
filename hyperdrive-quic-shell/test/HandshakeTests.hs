@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TupleSections #-}
 -- | Whole handshakes between two shells (docs/quic-design.md, step 2
@@ -5,7 +6,8 @@
 -- well as its own claim.
 module HandshakeTests
   ( handshakeTests
-    -- * For LossCaseTests and InterfaceTests
+    -- * For LossCaseTests, InterfaceTests and MigrationShellTests
+  , clientOneRtt
   , completes
   , hasCryptoAt
   , levels
@@ -18,6 +20,7 @@ import Control.Monad (forM, forM_)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.Bits (xor)
+import Data.IORef
 import Data.List (partition)
 import Data.Maybe (fromMaybe, isJust)
 import Hyperdrive.QUIC.Connection (connBuffered, connCrypto, connDiscarded, connKeys, connOurId, connPeerId, connPeerParameters, connReceived, connSent, connSpace, connState, connValidated, ourTransportParameters)
@@ -49,9 +52,11 @@ handshakeTests = testGroup "Handshakes between two shells (step 2, part 3.3c)"
   , testProperty "the client's two replies reordered: a late Initial ACK dropped" (once repliesReordered)
   , testProperty "early 1-RTT through Probe: buffered, replayed, acknowledged" (once earlyProbe)
   , testProperty "early 1-RTT at the server alone: ten buffered, the eleventh dropped" (once elevenPings)
+  , testProperty "early 1-RTT replayed once the datagram is read: a packet behind the Finished opened too" (once replayedAfter)
   , testProperty "a corrupted Handshake packet: undecryptable, counted, the rest goes on" (once corrupted)
   , testProperty "a bogus packet in front: the packets after it still processed" (once bogusInFront)
   , testProperty "reordered within a level: the out-of-order CRYPTO kept intact" (once reordered)
+  , testProperty "what the core was given of a packet stays as it was when the next datagrams come" (once givenStays)
   , testProperty "Retry: a new Initial with the token, the whole ClientHello, the IDs checked" (once retried)
   , testProperty "after a Retry, the server naming the wrong original ID: closed" (once wrongOriginal)
   , testProperty "HelloRetryRequest: two ClientHellos, completed" (once helloRetry)
@@ -60,6 +65,8 @@ handshakeTests = testGroup "Handshakes between two shells (step 2, part 3.3c)"
   , testProperty "no ALPN in common: the server closes with 0x0178" (once noAlpn)
   , testProperty "a KeyUpdate in 1-RTT CRYPTO: the client closes with 0x010a" (once keyUpdateRefused)
   , testProperty "CRYPTO TLS refuses to be given: the server closes, no shell bug (coverage audit SH-1)" (once provideRefused)
+  , testProperty "CRYPTO behind the client's Finished in its packet: no shell bug (step 5, the hostile client)" (once behindFinished)
+  , testProperty "a datagram full of junk packets: each counted, only the first a step of the core (Fable's review of step 5, L2)" (once junkOneStep)
   , testProperty "TLS's verdict on a packet before the next packet's error in the datagram (part 5)" (once verdictFirst)
   , testProperty "a client that stops after its first flight: ended at the handshake's deadline, TLS freed (part 5)" (once stoppedClient)
     -- the keys are counted for the process: alone, after every other test
@@ -321,10 +328,33 @@ elevenPings = ioProperty $ do
     .&&. dropsOf so === [BufferedKeysFull]
     .&&. connState s2 === Confirmed
     .&&. counterexample "the ten opened" (map (\(a, b) -> (min a b, max a b)) (S.receivedRanges (connSpace ApplicationSpace s2)) === [(0, 9)])
-    -- HANDSHAKE_DONE first, then the replays' ACKs (part 3.3 review C1)
-    .&&. counterexample "the server's 1-RTT numbers in order" (take 1 numbers === [0] .&&. length numbers > 1)
+    -- HANDSHAKE_DONE first, then the replays' ACKs (part 3.3 review C1);
+    -- the server's connection IDs went before the client's Finished
+    .&&. counterexample "the server's 1-RTT numbers in order" (and (zipWith (<) numbers (drop 1 numbers)) .&&. length numbers > 2)
     .&&. counterexample (unlines ps) (null ps)
     .&&. live === (0, 0)
+
+-- | A long 1-RTT packet, buffered, and then the client's Finished with
+-- another 1-RTT packet in its datagram. The Finished sets the first free,
+-- which goes through the receive buffer again, but only once the second
+-- has been read out of it.
+replayedAfter :: Property
+replayedAfter = ioProperty $ do
+  l <- start defaultSetup
+  fin <- untilFinished l
+  (keys, phase) <- clientOneRtt l
+  ConnectionId sid <- connOurId <$> connOf l TheServer
+  sealOneRtt keys phase sid 1 (encodeFrames [Ping, Padding 1100]) >>= deliver l TheServer
+  s1 <- connOf l TheServer
+  behind <- sealOneRtt keys phase sid 2 (encodeFrames [Ping])
+  deliver l TheServer (fin <> behind)
+  s2 <- connOf l TheServer
+  so <- outputsOf l TheServer
+  _ <- shutdown l
+  pure $ connBuffered s1 === 2   -- the client's connection IDs before it
+    .&&. counterexample "long headers alone before it" ([ () | (_, Parsed p) <- parseDatagram 8 fin, packetType p == OneRtt ] === [])
+    .&&. dropsOf so === []
+    .&&. counterexample "all three opened" (map (\(a, b) -> (min a b, max a b)) (S.receivedRanges (connSpace ApplicationSpace s2)) === [(0, 2)])
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-12.2
 -- # Every QUIC packet that is coalesced into a single UDP datagram is
@@ -373,9 +403,7 @@ bogusInFront = ioProperty $ do
     [] -> pure (counterexample "nothing from the server" False)
 
 -- | The server's third datagram before its second: the third's
--- Handshake CRYPTO waits in the core, out of order. The only test that
--- sees a plaintext the shell failed to copy out of its reused receive
--- buffer (part 3.3 review C2): the second datagram overwrites it.
+-- Handshake CRYPTO waits in the core, out of order.
 reordered :: Property
 reordered = ioProperty $ do
   l <- start defaultSetup { suCert = "rsa5-2048" }
@@ -387,6 +415,31 @@ reordered = ioProperty $ do
       p <- completes l
       pure p
     _ -> pure (counterexample ("the server's flight: " ++ show (map B.length ds)) False)
+
+-- | Each packet's plaintext and source ID, copied as the core's step is
+-- given them and compared once the datagrams after it have come: they are
+-- the shell's own copies, not slices of its reused receive buffer (part
+-- 3.3 review C2). The core copies what it keeps, so nothing it does would
+-- show it.
+givenStays :: Property
+givenStays = ioProperty $ do
+  let su = defaultSetup { suCert = "rsa5-2048" }
+  given <- newIORef []
+  let keep _ i _ _ = forM_ (octets i) $ \bs -> let !was = B.copy bs in modifyIORef' given ((bs, was) :)
+  sc <- serverConfigFor su
+  cc <- withStepObserver keep <$> clientConfigFor su
+  Right (client, sent@((_, d) : _, _)) <- newClient cc t0 (clientStartFor su)
+  server <- serverFor sc su t0 d
+  l <- newLink t0 (suClientDcid su) server client sent
+  flush l
+  gave <- readIORef given
+  _ <- shutdown l
+  pure $ counterexample "packets" (length gave > 6) .&&. [ was | (now, was) <- gave, now /= was ] === []
+  where
+    octets i = case i of
+      PacketOpened _ op plain -> [plain, idOf (opScid op)]
+      _ -> []
+    idOf (ConnectionId i) = i
 
 -- | A Retry for the client's first Initial, as a server would make it.
 retryFor :: Setup -> ByteString -> ByteString -> IO ByteString
@@ -609,6 +662,52 @@ provideRefused = ioProperty $ do
   pure $ endedBy so === [cryptoError 40]
     .&&. counterexample "its keys freed" (live === 0)
     .&&. counterexample (unlines ps) (null ps)
+
+-- | The client's Finished, and more CRYPTO in the same packet, in a
+-- frame of its own: a server frees TLS as it completes, so TLS has it
+-- all in one piece, and refuses it (AWS-LC: unexpected_message).
+behindFinished :: Property
+behindFinished = ioProperty $ conjoin <$> mapM one [[B.singleton 0], [B.pack [24, 0, 0, 1, 0]], [B.replicate 1000 20], [B.empty, "x", "y"]]
+  where
+    one more = do
+      l <- start defaultSetup
+      fin <- untilFinished l
+      c <- connOf l TheClient
+      Just (k, _) <- pure (K.writeKey HandshakeSpace (connKeys c))
+      Just keys <- keyFor (lClient l) k
+      Just r <- recordOf l fin
+      let finished = cryptoStream TheClient HandshakeSpace [r]
+          offsets = scanl (+) (B.length finished) (map B.length more)
+          payload = encodeFrames (Crypto 0 finished : [ Crypto (fromIntegral o) d | (o, d) <- zip offsets more ])
+          header = longHeader Handshake (suServerId defaultSetup) (suClientScid defaultSetup) B.empty 2 100 (B.length payload + 16)
+      sealWith keys (OutPacket (K.KeyId 0) 100 header (B.length header - 2) payload) >>= deliver l TheServer
+      flush l
+      so <- outputsOf l TheServer
+      s <- connOf l TheServer
+      ps <- linkProblems l
+      _ <- shutdown l
+      live <- liveKeys (lServer l)
+      pure $ counterexample (show (more, connState s, closesSent so)) $
+        (connState s, endedBy so) === (Ended, [cryptoError 10])
+        .&&. counterexample "its keys freed" (live === 0)
+        .&&. counterexample (unlines ps) (null ps)
+
+-- | With something in flight, every step of the core gives the timer's
+-- deadline, so those tell the steps: the datagram's arrival, and the
+-- first packet's drop.
+junkOneStep :: Property
+junkOneStep = ioProperty $ do
+  l <- start defaultSetup
+  -- its HANDSHAKE_DONE then waits for an ACK
+  untilFinished l >>= deliver l TheServer
+  before <- length <$> outputsOf l TheServer
+  let one = longHeader Initial (suServerId defaultSetup) (suClientScid defaultSetup) B.empty 1 0 20 <> B.replicate 20 0
+      count = 1472 `div` B.length one
+  deliver l TheServer (B.concat (replicate count one))
+  so <- drop before <$> outputsOf l TheServer
+  _ <- shutdown l
+  pure $ counterexample (show so) $
+    count >= 30 .&&. length [ () | Dropped _ <- so ] === count .&&. length [ () | Deadline _ <- so ] === 2
 
 -- | One datagram of two Handshake packets: the first completes the
 -- flight TLS refuses (as 'provideRefused'), the second carries

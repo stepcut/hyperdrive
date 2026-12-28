@@ -1500,7 +1500,8 @@ first.
    network (Q18). Path MTU probing (Q12) on top of it.
 5. **The endpoint:** routing, Version Negotiation, Retry, stateless
    reset, limits (Q5-Q10); NAT rebinding and address changes (Q14).
-   From the CVE audit (docs/advisories.md):
+   From the CVE audit (docs/advisories.md), each built, and read again
+   on 2026-12-28:
    - a NEW_CONNECTION_ID repeated for a sequence number already retired
      queues no further RETIRE_CONNECTION_ID (OpenSSL CVE-2026-107494,
      quinn GHSA-hmxj-32vh-65vr);
@@ -1518,7 +1519,30 @@ first.
    - socket options keep the kernel from acting on forged ICMP (Q12;
      quic-go CVE-2024-53259);
    - the driver's own map of streams is freed as the core's is (OpenSSL
-     CVE-2026-124709).
+     CVE-2026-124709);
+   - the receive buffer is released in a `finally` (Netty
+     CVE-2026-147412);
+   - a connection may end while it waits to be accepted, or before the
+     application's object for it exists (HAProxy CVE-2026-158572, mqvpn
+     CVE-2026-84988);
+   - path events are not queued without bound (quiche CVE-2026-12707);
+   - `contextPeer` comes only from a validated path (nginx
+     CVE-2026-40460);
+   - the core is given a monotonic clock (Unbound CVE-2026-14586);
+   - a closed connection leaves the scheduler's list.
+
+   From Fable's review of the whole of step 5 (2026-12-28), what the
+   driver owes the shells:
+   - after an exception from a connection's shell, the driver gives the
+     endpoint `ConnClosed` itself and drops the shell; a `ShellBug` or an
+     `IOError` from the endpoint's shell is fatal;
+   - one monotonic `now` for an entry; the last `Deadline` of an entry
+     counts, and none means there is no timer;
+   - `ToEndpoint` events are taken in before the next datagram;
+   - a datagram's size is bounded before it is read (the shell's buffer
+     never shrinks), and empty ones are dropped;
+   - drops are counted; a datagram leaves from its `pathLocal`;
+   - the deployment notes say that source ports below 1024 are dropped.
 7. **HTTP/3:** QPACK (static) and HTTP/3 frames, then HTTP/3's `step`
    and the driver with handlers; h3spec. From the CVE audit:
    - the box for content not yet read joins small pieces, as HTTP/2's
@@ -3938,9 +3962,12 @@ connection keep reaching it.
 - Idle runs only before closing and draining, which have their own end.
 
 **`Deadline`.** Every step whose connection isn't `Ended` ends with one
-`Deadline`: the earliest of the ACK timer, `cIdleAt` and `cEnd`. A
-step's `Deadline` replaces the one before it. `Timeout` acts on
-whichever timers have passed.
+`Deadline`: the earliest of the ACK timer, `cIdleAt` and `cEnd`. (Since
+step 5, not a step that asks for something the shell answers in place,
+`TlsProvide`, `DeriveNextKeys` or, at a client's Retry, `InitialKeys`, nor
+the first of two `KeysDerived`: the last answer's step gives it. See "A
+client that keeps no rule".) A step's `Deadline` replaces the one before
+it. `Timeout` acts on whichever timers have passed.
 
 ### The shell
 
@@ -4350,8 +4377,9 @@ aioquic.
     nothing.
 - **Timers:** `expire` runs at the start of every step, so a timer that
   has passed ends the connection before the input is looked at. Every
-  step of a connection that hasn't ended gives one `Deadline`, the
-  earliest timer: closing's or draining's end alone once closing.
+  step of a connection that hasn't ended gives one `Deadline` (but for
+  one that asks the shell for something, since step 5), the earliest
+  timer: closing's or draining's end alone once closing.
 - **CRYPTO-triggered closes give frame type 6** (E2): a TLS alert, TLS
   failing, the ALPN check and the transport-parameter check.
 - **The State comparisons** were changed as C7 lists.
@@ -13396,3 +13424,119 @@ machine's memory (now the shortest of each kind); and `generate` draws at
 size 30, so that the first surveys, which found nothing more, had looked
 at short schedules only, while the tests, which grow to 100, still failed
 now and then. A survey now goes through the tests' sizes.
+
+### A client that keeps no rule (2026-12-28)
+
+The other tests ask what the server does with this or that. These ask only
+that its own rules hold, whatever comes. There are two, both `HostileTests`.
+
+**The core's** is a client that holds the keys: packets that open, with any
+frames, at any level, in any order, from any of several addresses, before
+the handshake is complete, after it, and while the server closes. TLS, the
+endpoint and the application are played by the test, and keep to their side
+of the interface. What must hold: every step ends, with no exception; the
+timers come to rest, and a client gone silent is forgotten; no key is used
+that is gone, or left when all is over; what is held is bounded and counted
+right; an address not validated is sent at most three times what came from
+it; the application is never blamed.
+
+**The shell's** is the server whole but for the socket, with real TLS and
+several clients, before a network that delivers, loses, alters, cuts, joins
+and repeats, from any address. Packets are also sealed with a client's own
+keys around frames it would never send, or around no frames. The same must
+hold, and: loss recovery is what RFC 9002 Appendix A says; the endpoint
+names no connection that has ended; and once all are silent nothing is left,
+no TLS, no key, nothing in the endpoint.
+
+**What is kept** has a property for each of 14 habits (challenges, requests
+reset, moves never answered, ACKs with holes, no ACKs at all, and so on):
+after 6000 turns no more octets are reachable from the connection than after
+3000, within a tenth, and there is no thunk in it. Octets are counted with a
+`ByteString`'s whole buffer.
+
+**Found, and mended.** The first four came of one thing: the shell answers
+`TlsProvide` and `DeriveNextKeys` in place, before it performs the rest of
+the step's outputs.
+
+- A `Deadline` in a step that asks for keys was performed after the
+  answer's, and so was the timer: 10 s, where loss detection's was 26 ms.
+- Packets of that step left after the answer's, behind them in number; and a
+  path moved to was told of after the connection had closed.
+- Of two keys asked for, the first's answer could send, reach the key's
+  limit and close; the second then named a key already freed. The real shell
+  would have derived from it.
+- A Finished with one more CRYPTO frame behind it in the packet gave two
+  `TlsProvide`: the shell freed TLS at the first, and raised `ShellBug` at
+  the second. **A client could do this at will**, and once the driver is
+  there a `ShellBug` is fatal.
+- Keys that TLS gave as the connection closed were never discarded.
+- What a sent packet carried was kept unevaluated, and with it the
+  connection it was made from.
+
+So: what asks comes last of a step's outputs; a step that asks sends nothing
+and gives no `Deadline`, and nor does the first of two answers; CRYPTO of one
+packet goes to TLS in one piece; and a step that closes asks for nothing.
+
+The audit of step 5 against the published advisories (docs/advisories.md,
+rows D1 to D6) found one more, the shape of msquic CVE-2026-62815: a path
+dropped to make room could close the connection, and the new path was made
+all the same.
+
+**How far they went:** 1,400,000 attacks on the core and 1,280,000 on the shell
+without a failure, after the last change to either. The tests run 100 of each every
+time. What code the core's whole suite never runs is derived instances, error
+strings, unused selectors and guards that cannot be reached. One line that
+could be was found so, a Handshake CRYPTO duplicate at a server, and has its
+test now.
+
+**Fable's review of the whole of step 5** then found four small things,
+none a hole:
+
+- the shell's test fed loss recovery's model nothing when a path was given
+  up in silence (the test's gap; mended, with the case);
+- 31 packets that cannot be opened fit a datagram, and each was a step of
+  the core, about nine times the work of an honest datagram. Now only the
+  first is a step, which may set free what waited for it; the later ones
+  are counted;
+- the hostile clients' own rules were loose in places. They are tighter: at
+  most three times what came, whatever closes, but for an address that the
+  closing step's packet validated; every 1-RTT key has its next;
+  a connection has a timer or has ended; and five more habits;
+- `InitialKeys`, which a client asks for at a Retry, is now among what is
+  asked for last.
+
+The tighter rules were at first too tight: a datagram left after another was
+dropped may be a probe of the path MTU, a loss probe already due, what the
+burst limit held back, or a path response that now goes small. Each was
+looked at, does no harm, and is allowed by name.
+
+One of them says something of the server: a send that the burst limit or the
+pacer stops, with less than a datagram left of what the address may be sent,
+is put down to the address (`Allowance` is judged first), and sets no timer
+to go on. The few octets go with the next packet to come or the next timer.
+After the burst limit there is one of the two, for a burst has just gone.
+The pacer may be short from an earlier send, with nothing in flight; but an
+address with a limit is not validated, so the wait ends with its
+validation's timer, or before confirmation with the client's probes. Left so.
+
+Wide runs of both tests (2,000,000 attacks on the core, 800,000 on the
+shell) found that send, and one gap in the shell's judge: it looked at the
+paths before and after a call, so it did not see an address validated in the
+very step that closed the connection and forgot it. It now looks after every
+step. A wider run found one more, in the model of RFC 9002 beside the shell:
+the path's ID retired and another taken in one step sets the timer again, in
+the core and now in the model.
+
+**Mutants of the shell that survived.** Run again whole, five of its mutants
+were not caught, three of them in what was pushed before. Each was a gap in
+the tests, and has its test now: a packet's plaintext is copied out of the
+receive buffer before the next datagram comes; a 1-RTT packet read early is
+kept until the datagram is done with, for the buffer still holds the
+datagram's other packets; and loss recovery's timer is set again when an
+address at its limit is proved by an answer from another address, though
+nothing is sent then.
+
+**Left as it is:** Version Negotiation and Retry share one allowance of 1000
+a second, so a flood of forged Initials can keep honest clients from their
+Retry; and a Retry token can be used again within its 10 seconds, bounded by
+the limit for each address prefix.

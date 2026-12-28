@@ -10,6 +10,7 @@ import Data.ByteString (ByteString)
 import Data.List (sort, unfoldr)
 import Data.Word (Word64, Word8)
 import qualified Hyperdrive.QUIC.Congestion as CC
+import Answered
 import Hyperdrive.QUIC.Congestion (SendStop(..))
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types hiding (StopSending)
@@ -213,7 +214,7 @@ path :: PathInfo
 path = PathInfo (Address v4 4433) (Address v4 50000)
 
 feedAt :: Time -> [Input] -> Conn -> (Conn, [Output])
-feedAt t ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t i c in (c', outs ++ o)) (c0, []) ins
+feedAt = feedAnswered
 
 feed :: [Input] -> Conn -> (Conn, [Output])
 feed = feedAt t0

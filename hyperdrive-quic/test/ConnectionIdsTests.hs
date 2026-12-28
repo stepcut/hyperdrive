@@ -10,6 +10,7 @@ import Data.ByteString (ByteString)
 import Data.List (sort)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Word (Word64, Word8)
+import Answered
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import qualified Hyperdrive.QUIC.ConnectionIds as I
@@ -88,7 +89,7 @@ hq :: ByteString
 hq = "hq-interop"
 
 feedAt :: Time -> [Input] -> Conn -> (Conn, [Output])
-feedAt t ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t i c in (c', outs ++ o)) (c0, []) ins
+feedAt = feedAnswered
 
 feed :: [Input] -> Conn -> (Conn, [Output])
 feed = feedAt t0

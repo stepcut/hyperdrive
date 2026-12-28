@@ -76,12 +76,14 @@ module Harness
   , start
   , rebind
   , alsoReaches
+  , answersIn
   , spoof
   , outside
   , throughNat
   , shellOf
   , deliver
   , deliverAll
+  , deliverOuts
   , held
   , queued
   , reorderQueue
@@ -433,6 +435,11 @@ rebind l a = modifyIORef' (lNat l) (\n -> n { natNow = a })
 alsoReaches :: Link -> Address -> IO ()
 alsoReaches l a = modifyIORef' (lNat l) (\n -> n { natAlso = a : natAlso n })
 
+-- | The answers to the server's challenges in a datagram a test sealed by
+-- hand; those in the client's own are noted as it sends them.
+answersIn :: Link -> ByteString -> [ByteString] -> IO ()
+answersIn l d bs = modifyIORef' (lNat l) (\n -> n { natAnswer = M.insert d bs (natAnswer n) })
+
 -- | A datagram given to the server now, as if from this address, its
 -- application answering.
 spoof :: Flush -> Link -> Address -> ByteString -> IO ()
@@ -562,7 +569,7 @@ record l e (dgrams, outs) = do
     modifyIORef (lRecs l) (Rec e now n d pkts to :)
     if e == TheServer then serverSent l c to d pkts
       else forM_ [ rs | rs@(_ : _) <- [[ b | p <- pkts, PathResponse b <- fromMaybe [] (pkFrames p) ]] ] $ \rs ->
-             modifyIORef' (lNat l) (\nat -> nat { natAnswer = M.insert d rs (natAnswer nat) })
+             answersIn l d rs
     refusing <- maybe False (B.length d >) . M.lookup e <$> readIORef (lSocket l)
     if refusing
       then modifyIORef (lRefused l) ((e, to, [ (pkLevel p, pn) | p <- pkts, Just pn <- [pkNumber p] ], B.length d) :)

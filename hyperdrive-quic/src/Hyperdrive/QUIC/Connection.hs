@@ -278,7 +278,7 @@ onPath f c = c { cPath = f (cPath c) }
 -- Source Connection ID (RFC 9001 Section 5.2).
 newConn :: ConnSettings -> Time -> NewConn -> (Conn, [Output])
 newConn settings now nc =
-  let (ours, token) = ncOurId nc
+  let (ours, !token) = ncOurId nc
       c = (onPath (\p -> p { pValidated = ncValidated nc })
             (blank Server settings now (ncPath nc) ours (ncClientScid nc) (ncOriginalDcid nc) (ncSpin nc) (ncEntropy nc)))
             { cRetryScid = ncRetryScid nc, cResetToken = Just token
@@ -436,7 +436,7 @@ step now input c
       ended <- (== Ended) . cState <$> get
       if ended then when (isPacket input) (emit (Dropped AfterClose)) else do
         ((), outs) <- held (input' now input)
-        mapM_ emit outs
+        mapM_ emit (filter (not . asks) outs)
         c1 <- get
         -- closing sends only its close, from the packet path (part 4
         -- review E4); draining sends nothing
@@ -449,21 +449,27 @@ step now input c
         -- in the same datagram). Everything waits with them, or what else
         -- is owed would take the room the probes need first. Other inputs
         -- send them at once.
-        when (cState c1 < Closing && not (any asksTls outs) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
-        -- after the Transmit, whose packets were sealed with the keys
-        -- the close discards (part 6, review 5)
-        c2 <- get
-        when (cLimitClose c2 && cState c2 < Closing) (closeUs aeadLimitReached Nothing "confidentiality limit")
+        ((), sent) <- held $ do
+          when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
+          -- after the Transmit, whose packets were sealed with the keys
+          -- the close discards (part 6, review 5)
+          c2 <- get
+          when (cLimitClose c2 && cState c2 < Closing) (closeUs aeadLimitReached Nothing "confidentiality limit")
+        mapM_ emit (filter (not . asks) sent)
         c3 <- get
-        unless (cState c3 == Ended) (deadline now)
+        -- one that closes asks for nothing: the keys to derive from are
+        -- gone, and TLS has no more to say
+        let asked = if cState c3 < Closing then filter asks (outs ++ sent) else []
+        unless (cState c3 == Ended || not (null asked) || another c3) (deadline now)
+        mapM_ emit asked
     isPacket i = case i of
       PacketOpened {} -> True
       PacketOpenedAt {} -> True
       _ -> False
     -- a datagram whose packets are yet to come, from an address being
     -- validated: a PATH_CHALLENGE in it is answered out of the octets it
-    -- brought, so nothing else takes them first. Each packet is a step,
-    -- one dropped too, so what is owed waits for no more than the first
+    -- brought, so nothing else takes them first. The first packet is a
+    -- step, dropped or not, so what is owed waits for no more than that
     unread c = case input of
       DatagramArrived path _ -> maybe False (\p -> not (pValidated p) && isJust (pValidation p)) (pathAt path c)
       _ -> False
@@ -479,12 +485,28 @@ step now input c
       Tls {} -> True
       KeysDerived {} -> True
       _ -> False
-    -- the step that takes TLS's answer sends instead: keys are installed
-    -- and discarded there, so no packet is sealed with a key that goes
-    -- (review E4); the shell answers every 'TlsProvide' with a 'Tls'
-    -- step, events or none
-    asksTls o = case o of
+    -- the step that takes the shell's answer sends instead: keys are
+    -- installed and discarded there, so no packet is sealed with a key
+    -- that goes (review E4). The shell answers every 'TlsProvide' with a
+    -- 'Tls' step, events or none, and every 'DeriveNextKeys' with a
+    -- 'KeysDerived' step, before it performs the rest of these outputs.
+    -- So what asks comes last of all: a Transmit after it would leave
+    -- after that step's, its packet numbers behind theirs, and a path
+    -- moved to would be told of after that step's close. A Deadline
+    -- here, older than that step's, would be the last of the entry and
+    -- so the timer (all three found by the hostile client; the timer was
+    -- 10 s, the handshake's, where loss detection's was 26 ms). Of two
+    -- keys asked for, the first's answer sends nothing either
+    -- ('another'): it might close, freeing the key the second is to be
+    -- derived from.
+    asks o = case o of
       TlsProvide {} -> True
+      DeriveNextKeys {} -> True
+      -- a client's, for a Retry's ID
+      InitialKeys {} -> True
+      _ -> False
+    another c = case input of
+      KeysDerived {} -> cState c < Closing && K.derivesDue (cKeys c)
       _ -> False
 
 input' :: Time -> Input -> S ()
@@ -1509,8 +1531,19 @@ received now arrival op payload c = do
       let (c2, outs0) = c1
           c3 = setSpace lvl sp (firstServerInitial lvl c2)
       (c4, outs) <- foldFrames arrival lvl carrying (opOurSequence op) frames c3
-      Right (Just (c4, outs0 ++ outs, frames))
+      Right (Just (c4, outs0 ++ provideOnce outs, frames))
   where
+    -- CRYPTO of several frames in one piece, after all else the packet
+    -- asks for: the first piece may be the one that completes the
+    -- handshake, and the shell then frees TLS, or closes, before it
+    -- comes to a second (found by the hostile client: a Finished, and
+    -- one more CRYPTO frame behind it in the packet)
+    provideOnce outs = case [ (l, d) | TlsProvide l d <- outs ] of
+      pieces@((l, _) : _ : _) -> filter (not . provides) outs ++ [TlsProvide l (B.concat (map snd pieces))]
+      _ -> outs
+    provides o = case o of
+      TlsProvide {} -> True
+      _ -> False
     toOutput a = case a of
       DeriveNext k -> DeriveNextKeys k
       Discard k -> KeysDiscard k
@@ -2238,7 +2271,13 @@ confirmIfDone = do
 tlsEvent :: TlsEvent -> S ()
 tlsEvent ev = do
   c <- get
-  when (cState c < Closing) $ case ev of
+  if cState c >= Closing then case ev of
+    -- keys that came with what closed the connection, or after it, are
+    -- not wanted, and no one else would give them back (found by the
+    -- hostile client)
+    TlsKeys _ _ k -> emit (KeysDiscard k)
+    _ -> pure ()
+   else case ev of
     TlsSend lvl d -> modify $ \c' -> c' { cCrypto = M.adjust (St.sendAppend [d] False) lvl (cCrypto c') }
     TlsKeys lvl dir k -> do
       let (keys', actions) = (if dir == Read then K.installRead else K.installWrite) lvl k (cKeys c)
@@ -2483,29 +2522,30 @@ packetOn :: PathInfo -> Opening -> [Frame] -> S ()
 packetOn info op frames = do
   c0 <- get
   when (cRole c0 == Server && isNothing (pathAt info c0)) $ makePath info op
-  -- all in one change: nearly every 1-RTT packet comes this way
-  --
-  -- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3
-  -- # An endpoint only changes the address to which it sends packets in
-  -- # response to the highest-numbered non-probing packet.
-  modify $ \c ->
-    let (active, others) = pathsOver info (\p -> p { pOurSeq = opOurSequence op, pUsedAt = cNow c, pOwes = owes p }) c
-        newest = cRole c == Server && maybe True (< opNumber op) (cNonProbing c) && not (all probing frames)
-    in c { cPath = active, cOthers = others
-         , cNonProbing = if newest then Just (opNumber op) else cNonProbing c
-         , cMoving = if | not newest -> cMoving c
-                        | info == pInfo active -> Nothing
-                        | otherwise -> Just info }
-  forM_ [ d | F.PathResponse d <- frames ] answered
-  -- an address that had stopped answering is heard from: its challenges
-  -- come out of its budget again
-  heard <- get
-  forM_ (pValidation =<< pathAt info heard) $ \v -> when (PV.isLost v) $ do
-    modify (overPath info (\p -> p { pValidation = Just $! PV.again (cNow heard) (validationWait heard) v }))
-    when (info == pInfo (cPath heard)) rearmed
-  claims
-  c2 <- get
-  forM_ (cMoving c2) $ \to -> when (isJust (pNumber =<< pathAt to c2)) $ switchTo to >> claims
+  unlessClosing $ do -- as 'makePath' may have
+    -- all in one change: nearly every 1-RTT packet comes this way
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9000#section-9.3
+    -- # An endpoint only changes the address to which it sends packets in
+    -- # response to the highest-numbered non-probing packet.
+    modify $ \c ->
+      let (active, others) = pathsOver info (\p -> p { pOurSeq = opOurSequence op, pUsedAt = cNow c, pOwes = owes p }) c
+          newest = cRole c == Server && maybe True (< opNumber op) (cNonProbing c) && not (all probing frames)
+      in c { cPath = active, cOthers = others
+           , cNonProbing = if newest then Just (opNumber op) else cNonProbing c
+           , cMoving = if | not newest -> cMoving c
+                          | info == pInfo active -> Nothing
+                          | otherwise -> Just info }
+    forM_ [ d | F.PathResponse d <- frames ] answered
+    -- an address that had stopped answering is heard from: its challenges
+    -- come out of its budget again
+    heard <- get
+    forM_ (pValidation =<< pathAt info heard) $ \v -> when (PV.isLost v) $ do
+      modify (overPath info (\p -> p { pValidation = Just $! PV.again (cNow heard) (validationWait heard) v }))
+      when (info == pInfo (cPath heard)) rearmed
+    claims
+    c2 <- get
+    forM_ (cMoving c2) $ \to -> when (isJust (pNumber =<< pathAt to c2)) $ switchTo to >> claims
   where
     -- the newest challenge alone: a peer that sends more has given up the
     -- others, or will ask again. Copied now: it may wait long, and is a
@@ -2532,11 +2572,12 @@ makePath info op = do
     case [ p | p <- cOthers c, not (pHome p), Just (pInfo p) /= cMoving c ] of
       [] -> pure ()
       ps -> dropPath (pInfo (minimumBy (comparing (\p -> (isJust (pValidation p) || isJust (pOwes p), pUsedAt p))) ps))
-  modify $ \c' -> c'
-    { cOthers = (newPath info (pPeerId (cPath c')) (opOurSequence op) (cNow c'))
-                  { pReceived = maybe 0 (\(from, n) -> if from == info then n else 0) (cAside c') } : cOthers c'
-    , cAside = Nothing }
-  emit (PathNew info)
+  unlessClosing $ do -- giving a path up may close the connection ('dropPath')
+    modify $ \c' -> c'
+      { cOthers = (newPath info (pPeerId (cPath c')) (opOurSequence op) (cNow c'))
+                    { pReceived = maybe 0 (\(from, n) -> if from == info then n else 0) (cAside c') } : cOthers c'
+      , cAside = Nothing }
+    emit (PathNew info)
 
 -- | The paths with something to send and none of the peer's IDs each take
 -- one, while there are any. A path at which our same ID is used as at

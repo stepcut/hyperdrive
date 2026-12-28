@@ -16,14 +16,15 @@ import Data.IORef
 import Data.Maybe (fromMaybe)
 import Data.Word (Word16, Word32, Word64)
 import App
+import HandshakeTests (clientOneRtt)
 import Harness
 import LinkFaults
 import LossyLinkTests (firstFailure, fixedSeeds)
 import StreamCheck
 import StreamShellTests (Run(..), allEnded, appOf, clientBidi, cmd, running, settle)
-import Hyperdrive.QUIC.Connection (PathView(..), connPaths, connRecovery, connState)
+import Hyperdrive.QUIC.Connection (PathView(..), connPaths, connPeerId, connRecovery, connState)
 import Hyperdrive.QUIC.Connection.Types
-import Hyperdrive.QUIC.Frame (Frame(..))
+import Hyperdrive.QUIC.Frame (Frame(..), encodeFrames)
 import qualified Hyperdrive.QUIC.Recovery as R
 import Hyperdrive.QUIC.Time (milliseconds)
 import Test.QuickCheck
@@ -42,6 +43,7 @@ migrationShellTests = testGroup "A client whose address changes (step 5, part 5d
   , testProperty "the same, the attacker answering nothing and the client idle: back at the client's address" (once (attacker True))
   , testProperty "an attacker who passes on what it is sent, and copies one datagram in ten: the transfer ends at the client's address" (once passedOn)
   , testProperty "the first answer to the challenges lost: asked again, and validated" (once answerLost)
+  , testProperty "at an address's limit, proved by an answer from another: loss recovery's timer is set again" (once provedElsewhere)
   , testProperty "copies from many addresses just before the client's changes" (once crowd)
   , testProperty "the client gone: small challenges alone, further and further apart, and a late return is taken" (once goneAndBack)
   ]
@@ -243,6 +245,44 @@ answerLost = ioProperty $ do
   asked <- sentBy TheServer isChallenge
   ok <- finished r [(0, kib 60)] (ip 1)
   pure (counterexample ("lost, challenges " ++ show (lost, asked)) (lost > 0 .&&. asked > 1) .&&. ok)
+
+-- | A packet of 400 octets from a new address: the challenge of 1200 that
+-- answers it takes all that may be sent there, so there is no PTO to wait
+-- for. The answer comes from the old address, and the new one is proved:
+-- a PTO again, or a challenge lost on its way would never be missed. With
+-- no larger size to look for, nothing is sent in that step that would set
+-- the timer by itself. The model beside the server is asked the same.
+provedElsewhere :: Property
+provedElsewhere = ioProperty $ do
+  l <- start defaultSetup { suMaxDatagram = 1200 }
+  flush l
+  (keys, phase) <- clientOneRtt l
+  ConnectionId sid <- connPeerId <$> connOf l TheClient
+  -- nothing the server sends after is delivered: it acknowledges packets
+  -- the client never sent, which would close, and free the key used here
+  let sealed pn fs = sealOneRtt keys phase sid pn (encodeFrames fs)
+      from a pn fs = do
+        d <- sealed pn fs
+        answersIn l d [ b | PathResponse b <- fs ]
+        (,) (B.length d) <$> deliverOuts l TheServer (a, d)
+      timer = R.lossTimer . connRecovery <$> connOf l TheServer
+  empty <- B.length <$> sealed 101 [Ping]
+  (size, _) <- from (ip 1) 101 [Ping, Padding (400 - empty)]
+  asked <- timer
+  recs <- records l
+  let challenges = [ (B.length (rBytes rec'), b) | rec' <- recs, rFrom rec' == TheServer, pathRemote (rPath rec') == ip 1
+                                                 , p <- rPkts rec', PathChallenge b <- fromMaybe [] (pkFrames p) ]
+  outs <- concat <$> mapM (\(pn, (_, b)) -> snd <$> from (ip 0) pn [PathResponse b]) (zip [102 ..] challenges)
+  proved <- timer
+  ps <- linkProblems l
+  _ <- shutdown l
+  pure $ conjoin
+    [ size === 400
+    , counterexample "one challenge, in all there is" (map fst challenges === [1200])
+    , counterexample "no timer at the limit" (asked === Nothing)
+    , counterexample "proved" ([ pathRemote p | PathValidated p <- outs ] === [ip 1])
+    , counterexample "a timer once proved" (proved =/= Nothing)
+    , counterexample (unlines ps) (null ps) ]
 
 -- | Copies from six addresses, then the client's own change.
 crowd :: Property

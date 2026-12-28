@@ -437,6 +437,12 @@ intoBuffer bs st = do
 -- end is compared as it came, not as the buffer has it, unmasked. One
 -- that is ends the walk.
 --
+-- A packet dropped before it is opened is a step of the core only as the
+-- first of its datagram, which may set free what waited for one. After
+-- another it has nothing to do there, and is only counted: 31 of them fit
+-- a datagram, and a step looks for what to send (Fable's review of step
+-- 5, L2).
+--
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1
 -- # However, the comparison MUST be performed
 -- # when the first packet in an incoming datagram either cannot be
@@ -445,18 +451,19 @@ walk :: Time -> PathInfo -> Ptr Word8 -> ByteString -> ByteString -> ByteString 
 walk now path buf bs dgram firstDcid packets st0 = case packets of
   [] -> pure st0
   first : rest -> do
-    (fate, st) <- packet first st0
-    if fate == Unopened && isReset st then stepCore now PeerReset st else foldIO (\s p -> snd <$> packet p s) st rest
+    (fate, st) <- packet (stepCore now . PacketDropped) first st0
+    if fate == Unopened && isReset st then stepCore now PeerReset st else foldIO (\s p -> snd <$> packet counted p s) st rest
   where
     isReset st = B.length dgram >= leastReset && resetMatches (B.takeEnd 16 dgram) (C.connResetTokens path (stConn st))
-    packet (i, parsed) st = case parsed of
-      Discarded P.TooShortToSample -> notOpened (stepCore now (PacketDropped TooShortToSample) st)
-      Discarded d -> notOpened (stepCore now (PacketDropped (Unparseable d)) st)
-      OtherVersion {} -> notOpened (stepCore now (PacketDropped UnknownVersion) st)
-      VersionNegotiationReceived -> notOpened (stepCore now (PacketDropped UnknownVersion) st)
+    counted r st = pure st { stOutputs = Dropped r : stOutputs st }
+    packet dropped (i, parsed) st = case parsed of
+      Discarded P.TooShortToSample -> notOpened (dropped TooShortToSample st)
+      Discarded d -> notOpened (dropped (Unparseable d) st)
+      OtherVersion {} -> notOpened (dropped UnknownVersion st)
+      VersionNegotiationReceived -> notOpened (dropped UnknownVersion st)
       Parsed p
         | packetType p == Retry -> notOpened (retryPacket now buf bs i p st)
-        | otherwise -> admitted now Nothing path buf (B.length bs) i firstDcid p st
+        | otherwise -> admitted dropped now Nothing path buf (B.length bs) i firstDcid p st
 
 -- | The least a stateless reset has: five octets that look like a short
 -- header's packet, and the token.
@@ -478,11 +485,12 @@ notOpened = fmap ((,) Unopened)
 openedOrKept = fmap ((,) OpenedOrKept)
 
 -- | One packet, admitted by the core or not, then opened; a buffered
--- one replayed with its arrival time (step 4, part 4a-ii).
-admitted :: Time -> Maybe Time -> PathInfo -> Ptr Word8 -> Int -> Int -> ByteString -> Packet -> St -> IO (Fate, St)
-admitted now arrival path buf size i firstDcid p st =
+-- one replayed with its arrival time (step 4, part 4a-ii). What is done
+-- with one dropped before it is opened is given.
+admitted :: (DropReason -> St -> IO St) -> Time -> Maybe Time -> PathInfo -> Ptr Word8 -> Int -> Int -> ByteString -> Packet -> St -> IO (Fate, St)
+admitted dropped now arrival path buf size i firstDcid p st =
   case C.admitPacket (stConn st) path size firstDcid p of
-    Refuse r -> notOpened (stepCore now (PacketDropped r) st)
+    Refuse r -> notOpened (dropped r st)
     -- a copy, still protected, taken before anything is unmasked
     Buffer -> do
       copy <- B.packCStringLen (castPtr (buf `plusPtr` i), packetEnd p - i)
@@ -494,9 +502,9 @@ admitted now arrival path buf size i firstDcid p st =
       unmasked <- unmaskInPlace maskKeys (buf `plusPtr` i) len pnAt
       case unmasked of
         -- the parser already refused packets too short to sample
-        Nothing -> notOpened (stepCore now (PacketDropped TooShortToSample) st)
+        Nothing -> notOpened (dropped TooShortToSample st)
         Just (first, truncated, pnLen) -> case C.planOpen (stConn st) p first truncated pnLen of
-          DropPacket r -> notOpened (stepCore now (PacketDropped r) st)
+          DropPacket r -> notOpened (dropped r st)
           OpenWith k' op -> do
             keys <- keyOf k' st
             let hdrLen = pnAt + pnLen
@@ -544,7 +552,7 @@ drainReplays now st = case stReplays st of
       view <- BU.unsafePackCStringLen (castPtr buf, B.length bs)
       let shortLen = let ConnectionId ours = C.connOurId (stConn st1) in B.length ours
       case parsePacket shortLen view 0 of
-        Parsed p -> snd <$> admitted now (Just t) path buf (B.length bs) 0 (packetDcid p) p st1
+        Parsed p -> snd <$> admitted (stepCore now . PacketDropped) now (Just t) path buf (B.length bs) 0 (packetDcid p) p st1
         _ -> bug "a buffered packet no longer parses"
     drainReplays now st2
 

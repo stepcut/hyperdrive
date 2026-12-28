@@ -12,6 +12,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word64, Word8)
 import Data.Maybe (isJust, isNothing)
+import Answered
 import Hyperdrive.QUIC.Congestion (SendStop(..))
 import qualified Hyperdrive.QUIC.Congestion as CC
 import Hyperdrive.QUIC.Connection
@@ -450,7 +451,7 @@ original = cid 0x22
 clientScid = cid 0x33
 
 feedAt :: Time -> [Input] -> Conn -> (Conn, [Output])
-feedAt t ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t i c in (c', outs ++ o)) (c0, []) ins
+feedAt = feedAnswered
 
 settings :: ConnSettings
 settings = defaultConnSettings { csHandshakeTimeout = Nothing }

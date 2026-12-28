@@ -736,7 +736,7 @@ why: an Initial with an error is dropped, not closed on (review C3)
 
 why: a duplicate is dropped before its frames act (RFC 9000 Section 12.3)
 - Duplicate -> Right Nothing
-+ Duplicate -> Right (Just (c, []))
++ Duplicate -> Right (Just (c, [], frames))
 
 why: a key update error in 1-RTT closes (RFC 9001 Sections 6.2, 6.4)
 - Left _ -> Left (Fail keyUpdateError Nothing "key update")
@@ -872,8 +872,12 @@ why: datagram octets are counted for the amplification limit (RFC 9000 Section 8
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
+why: a client's Retry asks for keys too, and its step neither sends nor sets the timer (Fable's review of step 5, L4)
+- InitialKeys {} -> True
++ InitialKeys {} -> False
+
 why: a step that asks TLS sends nothing (review E4)
-- when (cState c1 < Closing && not (any asksTls outs) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
+- when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
 + when (cState c1 < Closing && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
 
 why: the 1-RTT ACK timer is announced
@@ -1091,8 +1095,12 @@ why: the end is once: the connection is then Ended
 + (onePath c') { cKeys = keys', cBuffered = [], cCrypto = M.empty, cPing = [], cPingsOut = Set.empty }
 
 why: TLS is not acted on while closing
-- when (cState c < Closing) $ case ev of
-+ when (cState c /= Ended) $ case ev of
+- if cState c >= Closing then case ev of
++ if cState c == Ended then case ev of
+
+why: keys TLS gives while closing are given back (step 5, the hostile client)
+- TlsKeys _ _ k -> emit (KeysDiscard k)
++ TlsKeys _ _ _ -> pure ()
 
 why: a next generation derived while closing is freed (part 4 review G3)
 - if st >= Closing then emit (KeysDiscard new)
@@ -1177,8 +1185,8 @@ why: the limit is 1000 (Q9)
 + maxForgettable = 2000
 
 why: a packet in flight is never forgotten, or its bytes leave flight by no event (step 4, R C4)
-- in pn `seq` forgettable (if eliciting then Nothing else Just pn) counted { spNext = pn + 1, spSent = sent }
-+ in pn `seq` forgettable (Just pn) counted { spNext = pn + 1, spSent = sent }
+- forgettable (if eliciting then Nothing else Just pn) counted { spNext = pn + 1, spSent = sent }
++ forgettable (Just pn) counted { spNext = pn + 1, spSent = sent }
 
 file: src/Hyperdrive/QUIC/Connection.hs
 
@@ -2956,12 +2964,12 @@ why: an ACK's RTT sample is from when it arrived (F16)
 + in case R.onAckReceived (recoveryContext c0) (cNow c0) lvl largest
 
 why: while a datagram is taken in, probes owed wait for the Timeout (found by the interop runs)
-- when (cState c1 < Closing && not (any asksTls outs) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
-+ when (cState c1 < Closing && not (any asksTls outs) && not (unread c1)) (send now)
+- when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
++ when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1)) (send now)
 
 why: other inputs send the probes owed at once
-- when (cState c1 < Closing && not (any asksTls outs) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
-+ when (cState c1 < Closing && not (any asksTls outs) && not (unread c1) && cProbes c1 == 0) (send now)
+- when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
++ when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && cProbes c1 == 0) (send now)
 
 why: probes owed make the Deadline now
 - probesAt = if cProbes c > 0 then Just now else Nothing
@@ -3214,6 +3222,10 @@ why: the early resend once a connection (RFC 9002 Section 6.2.3; F15)
 why: the early resend is a server's, on a client's duplicate Initial
 - | B.null new, lvl == InitialSpace, cRole c == Server, not (cEarlyResent c), not (B.null d)
 + | B.null new, lvl == InitialSpace, not (cEarlyResent c), not (B.null d)
+
+why: nor on a duplicate of its Handshake CRYPTO
+- | B.null new, lvl == InitialSpace, cRole c == Server, not (cEarlyResent c), not (B.null d)
++ | B.null new, cRole c == Server, not (cEarlyResent c), not (B.null d)
 
 why: an empty CRYPTO frame duplicates nothing
 - | B.null new, lvl == InitialSpace, cRole c == Server, not (cEarlyResent c), not (B.null d)
@@ -5711,8 +5723,8 @@ why: a response goes before the challenges, which may take all that its address 
 + forM_ (map pInfo (paths c0)) $ \info -> challenges info >> respond info
 
 why: nor when a datagram's octets have come and its packets have not
-- (any asksTls outs) && not (unread c1) &&
-+ (any asksTls outs) &&
+- another c1) && not (unread c1) &&
++ another c1) &&
 
 why: it leaves no room for those to come
 - when (size <= room && maybe True admitted context) $
@@ -5813,3 +5825,71 @@ why: a server alone has paths to validate
 why: a datagram from another path says nothing of the one in use
 - cState c0 < Closing && path == pInfo (cPath c0)) $ recover
 + cState c0 < Closing) $ recover
+
+why: a packet's CRYPTO goes to TLS in one piece, for the first may free it (step 5, the hostile client)
+- outs0 ++ provideOnce outs, frames
++ outs0 ++ outs, frames
+
+why: and in order
+- [TlsProvide l (B.concat (map snd pieces))]
++ [TlsProvide l (B.concat (reverse (map snd pieces)))]
+
+why: a step that asks for keys sends nothing, for the answer's step sends first (step 5, the hostile client)
+- DeriveNextKeys {} -> True
++ DeriveNextKeys {} -> False
+
+why: a step that asks sets no timer, for it would be older than the answer's and come after it
+- unless (cState c3 == Ended || not (null asked) || another c3) (deadline now)
++ unless (cState c3 == Ended) (deadline now)
+
+why: nor does one that has the first of two keys, the second still to come
+- || another c3) (deadline now)
++ ) (deadline now)
+
+why: and it sends nothing: it might close, and free the key the second comes from
+- not (any asks outs || another c1) &&
++ not (any asks outs) &&
+
+why: what asks comes last, after a path moved to is told of
+- mapM_ emit (filter (not . asks) outs)
++ mapM_ emit outs
+
+why: and after every packet
+- mapM_ emit (filter (not . asks) sent)
++ mapM_ emit sent
+
+why: a step that closes asks for nothing
+- if cState c3 < Closing then filter asks (outs ++ sent) else []
++ filter asks (outs ++ sent)
+
+file: src/Hyperdrive/QUIC/Keys.hs
+
+why: a write key without its next is waited for
+- due (rCurrent o) (rNext o) || due (wCurrent o) (wNext o)
++ due (rCurrent o) (rNext o)
+
+file: src/Hyperdrive/QUIC/Endpoint.hs
+
+why: a connection ID the peer retired leads to its connection no more
+- ERetireId h cid -> (onEntry h (retire cid) e, [])
++ ERetireId _ _ -> (e, [])
+
+file: src/Hyperdrive/QUIC/Space.hs
+
+why: a packet's record keeps nothing not yet made, which would keep the connection it is made from for as long as the peer acknowledges nothing
+- in pn `seq` foldr seq () carried `seq` forgettable
++ in pn `seq` forgettable
+
+file: src/Hyperdrive/QUIC/Connection.hs
+
+why: nor does the reset token keep what the endpoint gave it in
+- let (ours, !token) = ncOurId nc
++ let (ours, token) = ncOurId nc
+
+why: a path dropped for another may close the connection, and the other is not made then (step 5, the audit of advisories: the shape of msquic CVE-2026-62815)
+- unlessClosing $ do -- giving a path up may close the connection ('dropPath')
++ do
+
+why: a retirement of our own that is one too many closes
+- Left (I.Fault code why) -> closeUs code Nothing why
++ Left (I.Fault _ _) -> pure ()

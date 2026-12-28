@@ -14,6 +14,7 @@ module Hyperdrive.QUIC.Keys
   , installRead
   , installWrite
   , keysDerived
+  , derivesDue
   , discardLevel
   , discardPrevious
   , discardAll
@@ -43,7 +44,7 @@ module Hyperdrive.QUIC.Keys
   , writePhase
   ) where
 
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Space (SpaceKind(..))
 
@@ -157,6 +158,13 @@ keysDerived old !new ks
   | wCurrent o == Just old = ks { kOneRtt = o { wNext = Just new } }
   | otherwise = ks
   where o = kOneRtt ks
+
+-- | Whether an answer to a 'DeriveNext' is still to come: a 1-RTT key
+-- without its next. A peer's update asks for two.
+derivesDue :: Keys -> Bool
+derivesDue ks = due (rCurrent o) (rNext o) || due (wCurrent o) (wNext o)
+  where o = kOneRtt ks
+        due current next = isJust current && isNothing next
 
 -- | Initial or Handshake keys, both directions (RFC 9001 Section 4.9).
 discardLevel :: SpaceKind -> Keys -> (Keys, [KeyAction])

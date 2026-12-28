@@ -10,6 +10,7 @@ import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Data.List (nub)
 import Data.Word (Word64, Word8)
+import Answered
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Error
@@ -29,6 +30,8 @@ keyUpdateTests :: TestTree
 keyUpdateTests = testGroup "key update (part 6)"
   [ testGroup "ours"
     [ testProperty "at three quarters of the limit, once the wait is over: the seventh of 8 under new keys" (once startsAtThreeQuarters)
+    , testProperty "the step that starts it sends, then asks for keys, and sets no timer: the answer's does (step 5, the hostile client)" (once startingWaits)
+    , testProperty "started by a packet to one address, the others' go before keys are asked for (step 5, the hostile client)" (once askedLast)
     , testProperty "a path MTU probe counts toward the limit, and starts the update when it is the seventh (step 4, part 4e)" (once probeInUpdate)
     , testProperty "at seven eighths a path MTU probe that may go does not: the close is the key's eighth packet (step 4, part 4e)" (once probeAtLimit)
     , testProperty "inside the three PTOs: one more under the old keys, then at seven eighths the update, not a close (review 1)" (once waitSkipped)
@@ -44,6 +47,9 @@ keyUpdateTests = testGroup "key update (part 6)"
     ]
   , testGroup "the peer's, both roles"
     [ testProperty "both phases advance, keys asked for and freed, the ACK under the new key" (once peerUpdates)
+    , testProperty "the step that asks for keys sends nothing and sets no timer: the answer's does (step 5, the hostile client)" (once askingWaits)
+    , testProperty "from a new address: told of the move, then asked for keys (step 5, the hostile client)" (once movedThenAsked)
+    , testProperty "in a packet that closes: no keys are asked for" (once closedAsksNothing)
     , testProperty "a second update before our ACK in the phase: KEY_UPDATE_ERROR" (once peerConsecutive)
     , testProperty "a second update re-arms the previous keys' timer" (once peerTwice)
     , testProperty "a forged phase flip fails with the next keys, which stay for the real update" (once forgedKeepsNext)
@@ -99,18 +105,11 @@ peerScid = cid 0x33
 hq :: ByteString
 hq = "hq-interop"
 
--- | A step, with each 'DeriveNextKeys' answered as the shell answers it,
--- in place: the next generation's key is the old one's number plus 100,
--- so 1-RTT read keys are 5, 105, 205 and write keys 6, 106, 206.
-go :: Time -> Input -> Conn -> (Conn, [Output])
-go t i c0 = let (c, outs) = step t i c0 in foldl' answer (c, []) outs
-  where
-    answer (c, acc) o = case o of
-      DeriveNextKeys (KeyId k) -> let (c', o') = go t (KeysDerived (KeyId k) (KeyId (k + 100))) c in (c', acc ++ [o] ++ o')
-      _ -> (c, acc ++ [o])
+-- The next generation's keys, as 'Answered' numbers them: 1-RTT read
+-- keys are 5, 105, 205 and write keys 6, 106, 206.
 
 feedAt :: Time -> [Input] -> Conn -> (Conn, [Output])
-feedAt t ins c0 = foldl' (\(c, outs) i -> let (c', o) = go t i c in (c', outs ++ o)) (c0, []) ins
+feedAt = feedAnswered
 
 settings :: Word64 -> Word64 -> ConnSettings
 settings conf integ = defaultConnSettings
@@ -247,6 +246,20 @@ startsAtThreeQuarters =
        , derived outs === [KeyId 106]
        , closeOf outs === Nothing ]
 
+-- | The step of 'startsAtThreeQuarters' that starts the update: what it
+-- sends is before what it asks for, and its timer would be older than
+-- the answer's, which the shell performs first.
+startingWaits :: Property
+startingWaits = case dropWhile (null . derived . snd) (scanl next (acked 8, []) (probes 8)) of
+  (c, outs) : _ -> conjoin
+    [ counterexample "sent, then asked" (null (sent1Rtt (dropWhile (null . derived . (: [])) outs)) && not (null (sent1Rtt outs)))
+    , lastDeadline outs === Nothing
+    , counterexample "the answer's timer" (lastDeadline (snd (step now (KeysDerived (KeyId 106) (KeyId 206)) c)) =/= Nothing) ]
+  [] -> counterexample "no update" False
+  where
+    now = at (10 + threePto)
+    next (c, _) i = step now i c
+
 -- | 'startsAtThreeQuarters' with a path MTU probe as the last packet
 -- under key 6, and as the first under 106.
 probeInUpdate :: Property
@@ -375,8 +388,8 @@ oursCompleted =
       (k, i) = keyed s 5 True [Ping]
       (s1, o1) = feedAt (at t1) [i] s
       Time due' = at (t1 + threePto)
-      (_, early) = go (Time (due' - 1)) Timeout s1
-      (_, due) = go (at (t1 + threePto)) Timeout s1
+      (_, early) = stepAnswered (Time (due' - 1)) Timeout s1
+      (_, due) = stepAnswered (at (t1 + threePto)) Timeout s1
   in conjoin
        [ k === KeyId 105
        , K.readPhase (connKeys s1) === True
@@ -430,8 +443,8 @@ timerByUpdate =
       (_, i2) = keyed s1 11 True [Ping]
       (s2, _) = feedAt (at 1124) [i2] s1
       Time due = at (100 + threePtoUnsampled)
-      (_, early) = go (Time (due - 1)) Timeout s2
-      (_, onTime) = go (Time due) Timeout s2
+      (_, early) = stepAnswered (Time (due - 1)) Timeout s2
+      (_, onTime) = stepAnswered (Time due) Timeout s2
   in conjoin [ discarded early === [], discarded onTime === [KeyId 5] ]
 
 -- | The peer sends a PING every 150 ms and acknowledges what of ours
@@ -533,6 +546,75 @@ peerUpdates = conjoin [ counterexample (show role) (check role c) | (role, c) <-
            , property (not (null (keysOf (outs ++ acks))))
            , nub (keysOf (outs ++ acks)) === [KeyId 106] ]
 
+-- | The parts of an update apart: see 'asks' in the core.
+askingWaits :: Property
+askingWaits =
+  let (c0, _) = feedAt t0 [peer 9 Current [Ping]] (server 1000)   -- so that the next is acknowledged at once
+      (_, i) = keyed c0 10 True [Ping]
+      (c, asked) = step t0 i c0
+      (c', first) = step t0 (KeysDerived (KeyId 105) (KeyId 205)) c
+      (_, answered) = step t0 (KeysDerived (KeyId 106) (KeyId 206)) c'
+  in conjoin
+       [ derived asked === [KeyId 105, KeyId 106]
+       , sent1Rtt asked === []
+       , lastDeadline asked === Nothing
+       , counterexample "one of the two answered" (first === [])
+       , counterexample "the ACK" (keysOf answered === [KeyId 106])
+       , counterexample "the answer's timer" (lastDeadline answered =/= Nothing) ]
+
+-- | The shell answers what asks for keys before it performs what is after
+-- it, so nothing may be.
+nothingAfterAsking :: [Output] -> Property
+nothingAfterAsking outs = counterexample (show outs) (null (dropWhile (null . derived . (: [])) outs `without` derived))
+  where without os f = filter (null . f . (: [])) os
+
+elsewhere :: PathInfo
+elsewhere = path { pathRemote = Address (IPv4 0x7f000001) 50001 }
+
+-- | A packet from 'elsewhere', with an ID for the way there.
+fromElsewhere :: Word64 -> [Frame] -> Conn -> (Conn, [Output])
+fromElsewhere ms fs c0 =
+  let (c1, _) = feedAt (at ms) [peer 20 Current [NewConnectionId 1 0 (bytesOf (cid 0x44)) (B.replicate 16 0x66)], DatagramArrived elsewhere 1200]
+                  (addEntropy (B.pack [0 .. 63]) c0)
+      (_, i) = keyed c1 21 True fs
+  in step (at ms) (away i) c1
+
+away :: Input -> Input
+away i = case i of
+  PacketOpened _ op bs -> PacketOpened elsewhere op bs
+  _ -> i
+
+movedThenAsked :: Property
+movedThenAsked =
+  let (_, outs) = fromElsewhere 100 [Ping] (server 1000)
+  in conjoin
+       [ derived outs === [KeyId 105, KeyId 106]
+       , [ p | PathActive p <- outs ] === [elsewhere]
+       , nothingAfterAsking outs ]
+
+closedAsksNothing :: Property
+closedAsksNothing =
+  let c0 = server 1000
+      (_, i) = keyed c0 10 True [HandshakeDone]
+      (_, outs) = step t0 i c0
+  in conjoin [ counterexample "closed" (closeOf outs =/= Nothing), derived outs === [], counterexample "closing's timer" (lastDeadline outs =/= Nothing) ]
+
+-- | However many packets were sealed before the client came from
+-- elsewhere, and so whichever of those that go at once starts the update.
+askedLast :: Property
+askedLast = conjoin (counterexample "some sent more after it" (any (> 0) (map afterUpdate runs)) : map nothingAfterAsking runs)
+  where
+    runs = [ outs | n <- [0 .. 6]
+                  , let (c, _) = feedAt (at (10 + threePto)) (probes n) (acked 8)
+                        (c1, _) = feedAt (at (10 + threePto)) [peer 20 Current [NewConnectionId 1 0 (bytesOf (cid 0x44)) (B.replicate 16 0x66)], DatagramArrived elsewhere 1200]
+                                    (addEntropy (B.pack [0 .. 63]) c)
+                        phase = K.readPhase (connKeys c1)
+                        (_, i) = keyed c1 21 phase [Ping, PathChallenge "12345678"]
+                        (_, outs) = step (at (10 + threePto)) (away i) c1
+                  , not (null (derived outs)) ]
+    -- Transmits after the one with the new key's first packet
+    afterUpdate outs = length [ () | Transmit _ _ <- drop 1 (dropWhile (\o -> KeyId 106 `notElem` keysOf [o]) outs) ]
+
 -- = https://www.rfc-editor.org/rfc/rfc9001#section-6.3
 -- # Once generated, the next set of packet protection keys SHOULD be
 -- # retained, even if the packet that was received was subsequently
@@ -572,8 +654,8 @@ peerTwice =
       (s2, _) = feedAt (at 200) [Timeout] s1     -- our ACK under 106
       (k2, i2) = keyed s2 11 False [Ping]
       (s3, o3) = feedAt (at 1000) [i2] s2
-      (_, early) = go (at (100 + threePtoUnsampled)) Timeout s3
-      (_, due) = go (at (1000 + threePtoUnsampled)) Timeout s3
+      (_, early) = stepAnswered (at (100 + threePtoUnsampled)) Timeout s3
+      (_, due) = stepAnswered (at (1000 + threePtoUnsampled)) Timeout s3
   in conjoin
        [ k2 === KeyId 205
        , discarded o3 === [KeyId 5, KeyId 106]
@@ -760,7 +842,7 @@ model events =
       (s0, setup) = serverWith (settings limit 1000)
       start = foldl' arrive (Peer 0 0 0 [] False []) (arrivals setup)
       run' (cn, p, now, acc, seen, lost) ev = case ev of
-        Wait ms -> let now' = now + ms; (c', o) = go (at now') Timeout cn in (c', p, now', acc ++ o, seen, lost)
+        Wait ms -> let now' = now + ms; (c', o) = stepAnswered (at now') Timeout cn in (c', p, now', acc ++ o, seen, lost)
         Send n -> let (c', o) = feedAt (at now) (probes n) cn
                       p' = if lost then p else foldl' arrive p (arrivals o)
                   in (c', p', now, acc ++ o, seen, False)
@@ -792,7 +874,7 @@ model events =
                    let i' = case i of
                          PacketOpened pth op _ | readGen k /= g -> PacketUndecryptable pth op
                          _ -> i
-                       (c', o) = go (at now) i' cn
+                       (c', o) = stepAnswered (at now) i' cn
                    in (c', o, [(g, current, Just (readGen k))])
       arrive p (pn, g, largest) =
         let p' = if g > pGen p then p { pGen = g, pFirst = pNext p, pAnswered = False } else p

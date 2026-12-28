@@ -9,6 +9,7 @@ import Data.ByteString (ByteString)
 import Data.Word (Word64, Word8)
 import Data.List (foldl', sortOn)
 import Data.Maybe (isJust)
+import Answered
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
@@ -120,7 +121,7 @@ clientScid = cid 0x33
 retryId = cid 0x44
 
 feedAt :: Time -> [Input] -> Conn -> (Conn, [Output])
-feedAt t ins c0 = foldl (\(c, outs) i -> let (c', o) = step t i c in (c', outs ++ o)) (c0, []) ins
+feedAt = feedAnswered
 
 feed :: [Input] -> Conn -> (Conn, [Output])
 feed = feedAt t0

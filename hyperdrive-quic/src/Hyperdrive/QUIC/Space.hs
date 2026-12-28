@@ -421,13 +421,15 @@ packetSentCarrying :: ContextId -> Time -> Bool -> Maybe Word64 -> Int -> [Carri
 packetSentCarrying = packetSentAcking Nothing
 
 -- | 'packetSentCarrying', with the Largest Acknowledged of the ACK
--- frame the packet carried, if any.
+-- frame the packet carried, if any. The list is made whole now: a record
+-- may stay for as long as the peer acknowledges nothing, and what of it
+-- was not yet made would keep the connection it is made from.
 packetSentAcking :: Maybe Word64 -> ContextId -> Time -> Bool -> Maybe Word64 -> Int -> [Carried] -> Space -> Space
 packetSentAcking acking on now eliciting gen size carried sp =
   let pn = spNext sp
       sent = M.insert pn (SentPacket pn now eliciting gen carried size eliciting False acking on) (spSent sp)
       counted = if eliciting then sp { spInFlight = flown on size (spInFlight sp), spElicitingInFlight = spElicitingInFlight sp + 1 } else sp
-  in pn `seq` forgettable (if eliciting then Nothing else Just pn) counted { spNext = pn + 1, spSent = sent }
+  in pn `seq` foldr seq () carried `seq` forgettable (if eliciting then Nothing else Just pn) counted { spNext = pn + 1, spSent = sent }
 
 -- | A packet of a PATH_CHALLENGE or PATH_RESPONSE alone, sent on a path
 -- that is not in use (step 5, part 5d-iii): ack-eliciting, and in no

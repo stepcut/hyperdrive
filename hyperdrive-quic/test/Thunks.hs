@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 -- | The thunks reachable from a value, for the space-leak review's
 -- tests: a field left lazy keeps what its thunk refers to alive.
 --
@@ -5,7 +6,7 @@
 -- optimisation: GHC may evaluate a cheap expression where the source
 -- leaves it lazy. The fixes these tests guard are written so that they
 -- hold at any level, and the tests pass at -O0 as well.
-module Thunks (thunkPaths, thunkPathsForcing) where
+module Thunks (thunkPaths, thunkPathsForcing, octetsKept) where
 
 import Control.Exception (evaluate)
 import GHC.Exts.Heap (Box(..), GenClosure(..), asBox, getClosureData)
@@ -43,3 +44,23 @@ thunkPathsForcing force = go (0 :: Int) [] . asBox
             ConstrClosure{ptrArgs = bs, name = n} ->
               concat <$> mapM (\(i, b) -> go (depth + 1) ((n ++ "#" ++ show i) : path) b) (zip [0 :: Int ..] bs)
             _                 -> pure []
+
+-- | The octets of heap reachable from the value through constructors and
+-- arrays: a 'Data.ByteString.ByteString''s whole buffer, however short a
+-- slice of it is kept. What is shared is counted each time it is met.
+octetsKept :: a -> IO Int
+octetsKept = go (0 :: Int) (0 :: Int) . (: []) . asBox
+  where
+    go n !total boxes = case boxes of
+      [] -> pure total
+      _ | n > 20000000 -> pure maxBound
+      Box a : rest -> do
+        c <- getClosureData a
+        case c of
+          IndClosure{indirectee = b}       -> go (n + 1) total (b : rest)
+          BlackholeClosure{indirectee = b} -> go (n + 1) total (b : rest)
+          ConstrClosure{ptrArgs = bs, dataArgs = ws} -> go (n + 1) (total + 8 * (1 + length bs + length ws)) (bs ++ rest)
+          ArrWordsClosure{bytes = k}       -> go (n + 1) (total + 16 + fromIntegral k) rest
+          MutArrClosure{mccPayload = bs}   -> go (n + 1) (total + 24 + 8 * length bs) (bs ++ rest)
+          SmallMutArrClosure{mccPayload = bs} -> go (n + 1) (total + 16 + 8 * length bs) (bs ++ rest)
+          _                                -> go (n + 1) (total + 16) rest

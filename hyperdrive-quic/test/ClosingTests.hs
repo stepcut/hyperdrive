@@ -8,6 +8,7 @@ import Data.Bits (testBit)
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
 import Data.Word (Word64, Word8)
+import Answered
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames, encodeFrames)
@@ -129,7 +130,7 @@ feed :: [Input] -> Conn -> (Conn, [Output])
 feed = feedAt t0
 
 feedAt :: Time -> [Input] -> Conn -> (Conn, [Output])
-feedAt t ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t i c in (c', outs ++ o)) (c0, []) ins
+feedAt = feedAnswered
 
 -- | A server with its idle timeout, and whether the client's address is
 -- validated; Initial keys 1 (read) and 2 (write), Handshake 3 and 4.
@@ -439,7 +440,8 @@ ignored =
   in conjoin
        [ connState c' === Closing
        , counterexample "buffered packets dropped on closing" (connBuffered c === 0)
-       , discarded outs === [KeyId 7]
+         -- keys TLS gives then are given back (step 5, the hostile client)
+       , discarded outs === [KeyId 5, KeyId 7]
        , transmits outs === 0
          -- no 1-RTT read key: refused, not buffered
        , admitPacket c' path 1200 (bytesOf ours) (Packet OneRtt (bytesOf ours) B.empty B.empty 0 0) === Refuse NoKeysYet ]
@@ -475,7 +477,7 @@ draining =
       (_, end') = feedAt (at threePtoConfirmed) [Timeout] c'
   in conjoin
        [ connState c === Draining
-       , discarded outs === [KeyId 5, KeyId 6]
+       , discarded outs === [KeyId 5, KeyId 105, KeyId 6, KeyId 106]
        , [ t | DrainingUntil t <- outs ] === [at threePtoConfirmed]
        , transmits (outs ++ outs') === 0
        , sends (outs ++ outs') === 0
@@ -642,7 +644,7 @@ idleExpiry =
        , closed outs === [IdleTimeout]
        , [ () | ToEndpoint ConnClosed <- outs ] === [()]
        , sealed outs === [], transmits outs === 0, sends outs === 0
-       , discarded outs === [KeyId 5, KeyId 6]
+       , discarded outs === [KeyId 5, KeyId 105, KeyId 6, KeyId 106]
        , connState c === Ended ]
 
 -- | Closing or draining at 4 s ends three PTOs later; the idle timer,

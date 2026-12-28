@@ -16,7 +16,8 @@
 --   its arrival if replayed (RFC 9000 Section 13.2.5), the ACK Delay at
 --   the peer's ack_delay_exponent. A duplicate's ACKs are given too: they
 --   change nothing in A, so a fresh packet the core wrongly took for a
---   duplicate shows as a difference;
+--   duplicate shows as a difference. Not those of a number used again
+--   for other ACKs, which is no duplicate;
 -- * a Retry the core took (it asks for new Initial keys): A.4 again,
 --   with the round trip from the first Initial, floored at 10 ms;
 -- * the levels the step discarded: after the input, before the step's
@@ -44,8 +45,8 @@
 --   sent. A datagram on a path not in use is in none of them, but for an
 --   answer on one validated, in its own;
 -- * what may be sent on the path in use changed: it was validated or
---   given up, had an answer after it was given up, or got an ID: the
---   timer is set again.
+--   given up, had an answer after it was given up, or got an ID, lost
+--   it or changed it: the timer is set again.
 --
 -- What A asks of the endpoint is the connection's, never its loss
 -- recovery's: 'connState' (confirmation, and half of
@@ -100,7 +101,7 @@ import Data.List (find, (\\))
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Maybe (fromMaybe, isJust, isNothing)
-import Data.Word (Word8)
+import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Frame (Frame(..), decodeFrames)
@@ -144,6 +145,7 @@ data F = F
   , fSent     :: !Bool               -- ^ a 'Transmit' since the harness last asked ('sealedThenDiscarded')
   , fSealedThenDiscarded :: !Bool    -- ^ and a 'KeysDiscard' after it
   , fContexts :: !(Map.Map PathInfo Int)   -- ^ the paths that have been in use, each with the model's context for it
+  , fAcks     :: !(Map.Map (SpaceKind, Word64) [Frame])   -- ^ the ACKs of each packet opened, as they first came
   , fInputs   :: !(Set.Set String)   -- ^ the constructors of the inputs the core was given ('InterfaceTests')
   }
 
@@ -152,7 +154,7 @@ newFeed :: Duration -> IO Feed
 newFeed rtt = Feed <$> newIORef F
   { fModel = M.initialize (dur rtt) windowDatagram, fPrev = Nothing, fInitial = dur rtt, fOwed = [], fDone = False
   , fProblems = [], fCounts = Counts 0 0 0 0, fLost = [], fMtuProbes = [], fSent = False, fSealedThenDiscarded = False
-  , fContexts = Map.empty, fInputs = Set.empty }
+  , fContexts = Map.empty, fAcks = Map.empty, fInputs = Set.empty }
 
 -- | The datagram size the core reckons its window in at first.
 windowDatagram :: Integer
@@ -265,7 +267,9 @@ observe f0 now i post outs
           m3r = if limitChanged then M.onLimitChanged (postEnv (allowanceAfter spentTotal)) now m3m else m3m
           -- the contexts of no path, as anything is to be sent
           named = [ k | (p, k) <- Map.toList contexts2, isJust (viewOf p) ]
-          m3 = if sending then M.onContextsForgotten named m3r else m3r
+          -- the core forgets them at a move and with a path too, whether or
+          -- not the step sends (Fable's review of step 5, L1)
+          m3 = if sending || not (null moved) || or [ True | PathAbandoned _ <- outs ] then M.onContextsForgotten named m3r else m3r
           (m4, _) = foldl send (m3, spentTotal) (zip [0 :: Int ..] datagrams)
           m5 = if lateInitial && not (any hasHandshake packets) then discard m4 InitialSpace else m4
           seen' = seen { sLost = [ (s, pns) | (M.LostOnTimer s pns, _) <- sFired seen ] ++ sLost seen }
@@ -277,6 +281,7 @@ observe f0 now i post outs
           owed = if not (null moved) || lostNow && not (wasLost activePre) then [] else fOwed f0 ++ concatMap snd (sFired seen)
           f1 = f0 { fModel = m5, fPrev = Just post, fCounts = counts, fLost = [ (s, pn) | (s, pns) <- sLost seen', pn <- pns ] ++ fLost f0, fOwed = if null onActive then owed else []
                   , fContexts = Map.filterWithKey (\p _ -> isJust (viewOf p)) contexts2
+                  , fAcks = maybe id (\(k, fs) -> Map.insertWith (\_ old -> old) k fs) acksNow (fAcks f0)
                   , fMtuProbes = [ (oNumber o, oSize o) | [o] <- packets, isMtuProbe o ] ++ fMtuProbes f0 }
       in if connState post >= Closing then f1 { fDone = True }
          else check f1 (promises owed ++ unproven (map fst (sFired seen)) (sLost seen'))
@@ -336,13 +341,27 @@ observe f0 now i post outs
     activeThen = if byPacket then activePre else activePost
 
     -- what may be sent on the path in use changed, but for octets received
-    limitChanged = lostNow /= wasLost activePost || gotId || answers
-    gotId = or [ isNothing (viewNumber v) | v <- viewsPre, viewInfo v == activePost ]
-      && or [ isJust (viewNumber v) | Just v <- [viewOf activePost] ]
+    limitChanged = lostNow /= wasLost activePost || otherId || answers
+    -- got, lost, or another for one retired, whose length may differ
+    otherId = or [ viewNumber v /= viewNumber w | v <- viewsPre, viewInfo v == activePost, Just w <- [viewOf activePost] ]
     answers = byPacket && not (null [ () | v <- viewsPre, viewInfo v == activePost, isJust (viewValidation v)
                                          , Just w <- [viewOf activePost], viewValidation w /= viewValidation v, viewValidated w ])
-    -- the core sends in every step but these ('step')
-    sending = not (receiving i && connProbesOwed post > 0) && null [ () | TlsProvide {} <- outs ]
+    -- the core sends in every step but these ('step'): not one
+    -- whose input asks for something. An update of ours is no such: it
+    -- asks as it sends, or finds that nothing is to go
+    -- Nor the first answer of two, as a peer's update asks for both keys
+    sending = not (receiving i && connProbesOwed post > 0) && not (any asks outs) && not another
+    another = case i of
+      KeysDerived {} -> K.derivesDue (connKeys post)
+      _ -> False
+    asks o = case o of
+      TlsProvide {} -> True
+      DeriveNextKeys {} -> case i of
+        Tls {} -> True
+        PacketOpened _ op _ -> opGeneration op == K.Next
+        PacketOpenedAt _ _ op _ -> opGeneration op == K.Next
+        _ -> False
+      _ -> False
 
     -- the timer, before the input
     expire m
@@ -353,12 +372,21 @@ observe f0 now i post outs
     -- a packet the core opened and then refused whole: its ACKs are not
     -- acted on (an Initial with an error, a level discarded earlier in
     -- the datagram)
-    refused = or [ r `elem` [ForgeableInitial, KeysDiscarded] | Dropped r <- outs ]
+    refused = or [ r `elem` [ForgeableInitial, KeysDiscarded] | Dropped r <- outs ] || otherAcks
+
+    -- a number used again for other ACKs, by a peer that keeps no rule
+    -- ("HostileTests"): A has no such packet, and it is no duplicate
+    otherAcks = or [ True | Dropped DuplicatePacket <- outs, Just (k, fs) <- [acksNow], Just old <- [Map.lookup k (fAcks f0)], old /= fs ]
+    acksNow = case i of
+      PacketOpened _ op payload -> Just (acksOf op payload)
+      PacketOpenedAt _ _ op payload -> Just (acksOf op payload)
+      _ -> Nothing
+    acksOf op payload = ((opLevel op, opNumber op), [ fr | Right fs <- [decodeFrames (typeOf (opLevel op)) payload], fr@Ack {} <- fs ])
 
     input' m seen = case i of
       DatagramArrived from _ | from == activePost ->
         let (fired6, m') = M.onDatagramReceived (bEnv b (allowanceAfter spentTotal)) now m
-        in (m', seen { sFired = (fired6, probeLevels (bEnv b 0) fired6 m) : sFired seen })
+        in (fallAtTimer fired6 m', seen { sFired = (fired6, probeLevels (bEnv b 0) fired6 m) : sFired seen })
       PacketOpened _ op payload | not refused -> resized (opened now op payload m seen)
       PacketOpenedAt arrival _ op payload | not refused -> resized (opened (time arrival) op payload m seen)
       RetryReceived _ _ | any isInitialKeys outs ->
@@ -395,8 +423,9 @@ observe f0 now i post outs
       where size = sizeOf activeThen (M.max_datagram_size m)
     sizeAfter = toInteger (pmSize (connPathMtu post))
 
-    -- 1200 again before the input: at the third PTO in a row, whatever
-    -- the core did; at a loss of a large packet, if the core did
+    -- 1200 again before the input, or as a datagram's octets let a timer
+    -- held by the limit fire: at the third PTO in a row, whatever the core
+    -- did; at a loss of a large packet, if the core did
     fallAtTimer fired m = case fired of
       M.Probed _ | M.pto_count m >= 3, M.max_datagram_size m > windowDatagram -> M.onMtuChanged windowDatagram m
       M.LostOnTimer s pns | sizeOf activePre (M.max_datagram_size m) < M.max_datagram_size m, anyLarge s pns -> M.onMtuChanged windowDatagram m

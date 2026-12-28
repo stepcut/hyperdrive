@@ -261,7 +261,8 @@ newClient' = undefined
 
 -- | A datagram on the connection's path: `DatagramArrived`, then each
 -- packet in turn. Parser discards and the core's refusals become
--- `PacketDropped`; a 1-RTT packet before its keys `PacketBuffered` (a
+-- `PacketDropped` if the datagram's first packet, and are only counted
+-- (`Dropped`) if a later one; a 1-RTT packet before its keys `PacketBuffered` (a
 -- copy, still protected); a Retry with a good integrity tag (RFC 9001
 -- §5.8) `RetryReceived`; the rest `PacketOpened` or
 -- `PacketUndecryptable`. The walk goes on past a packet it cannot use
@@ -290,7 +291,7 @@ data Input
       -- where the walk gives this, `PacketDropped TooShortToSample`, or
       -- `PacketDropped WrongConnectionId`, as ngtcp2, quinn, quiche and
       -- picoquic check it; a match becomes `PeerReset`
-  | PacketDropped DropReason                     -- a parser discard, or `admitPacket`'s or `planOpen`'s refusal: counted
+  | PacketDropped DropReason                     -- a parser discard, or `admitPacket`'s or `planOpen`'s refusal, of a datagram's first packet: counted
   | PacketBuffered PathInfo Time ByteString      -- a 1-RTT packet's octets, still protected, and when it arrived
   | RetryReceived ConnectionId ByteString        -- a Retry whose tag the shell checked: its Source Connection ID, its token
   | PeerReset                                    -- the client's reset token matched (Q6)
@@ -359,9 +360,9 @@ data Output
   | InitialKeys ConnectionId
       -- answered with `Tls` and both Initial keys for the role: at
       -- `newConn`, and at a client after a Retry, from its Source
-      -- Connection ID (RFC 9001 §5.2)
-  | TlsProvide Level ByteString                  -- CRYPTO octets for TLS, in order
-  | DeriveNextKeys KeyId                         -- answered with `KeysDerived` (Q4)
+      -- Connection ID (RFC 9001 §5.2), then the step's last output
+  | TlsProvide Level ByteString                  -- CRYPTO octets for TLS, in order: one at most a packet, its last output
+  | DeriveNextKeys KeyId                         -- answered with `KeysDerived` (Q4); last too
   | KeysDiscard KeyId                            -- Initial, Handshake, old 1-RTT (RFC 9001 §4.9, §6.5)
   | HandshakeConfirmed                           -- at a server, the shell frees TLS (Q4)
   | Replay [(PathInfo, Time, ByteString)]

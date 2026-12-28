@@ -11,6 +11,7 @@ import Data.List (nub, sort, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (isJust)
 import Data.Word (Word64, Word8)
+import Answered
 import Hyperdrive.Priority (Priority, mkPriority)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types hiding (StopSending)
@@ -52,6 +53,7 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "reserved bits: an Initial dropped, a Handshake packet closes" (once reservedBits)
     , testProperty "a duplicate is dropped before its frames' meaning, not their decoding" (once duplicate)
     , testProperty "CRYPTO goes to TLS in order, once" (once crypto)
+    , testProperty "a packet's CRYPTO goes to TLS once, last, and the timer waits for the answer (step 5, the hostile client)" (once cryptoOnce)
     , testProperty "an ACK of a packet never sent: an Initial dropped whole, a Handshake packet closes" (once ackUnsent)
     , testProperty "frames a server refuses, and NEW_TOKEN at a client" (once refused)
     , testProperty "the peer's CONNECTION_CLOSE ends the connection, every key freed" (once peerClose)
@@ -231,7 +233,7 @@ newConnInfo :: NewConn
 newConnInfo = NewConn path (ours, token) original Nothing clientScid False False B.empty
 
 feed :: [Input] -> Conn -> (Conn, [Output])
-feed ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t0 i c in (c', outs ++ o)) (c0, []) ins
+feed = feedAnswered t0
 
 -- | A server with Initial keys 1 (read) and 2 (write).
 server :: Conn
@@ -296,6 +298,17 @@ hq = B.pack (map (fromIntegral . fromEnum) "hq-interop")
 
 ------------------------------------------------------------------------
 -- Starting
+
+-- | The shell answers in place, and may have freed TLS by the time it
+-- came to a second 'TlsProvide'; and what the asking step says of the
+-- timer would come after what the answer's step says.
+cryptoOnce :: Property
+cryptoOnce =
+  let (_, outs) = feed [opened InitialSpace 0 [Crypto 0 "a", Ping, Crypto 1 "bc", Crypto 3 "d"]] server
+  in conjoin
+       [ provided outs === [(InitialSpace, "abcd")]
+       , counterexample (show outs) (case reverse outs of { TlsProvide {} : _ -> True; _ -> False })
+       , counterexample "no timer" (null [ () | Deadline _ <- outs ]) ]
 
 serverStart :: Property
 serverStart = conjoin
@@ -830,6 +843,10 @@ retryActed =
   in conjoin
        [ discarded outs === [KeyId 1, KeyId 2]
        , [ i | InitialKeys i <- outs ] === [retryId]
+       -- the keys' step sends, and sets the timer (Fable's review of step
+       -- 5, L4)
+       , counterexample "asked for last, and nothing sent or timed before" $
+           ([ i | InitialKeys i <- take 1 (reverse outs) ], [ () | Transmit {} <- outs ], [ () | Deadline {} <- outs ]) === ([retryId], [], [])
        , connPeerId c === retryId
        , connOriginalDcid c === original
        , connOurId c === clientScid
@@ -2555,7 +2572,7 @@ atMs :: Word64 -> Time
 atMs ms = addDuration t0 (milliseconds ms)
 
 feedAt :: Time -> [Input] -> Conn -> (Conn, [Output])
-feedAt t ins c0 = foldl' (\(c, outs) i -> let (c', o) = step t i c in (c', outs ++ o)) (c0, []) ins
+feedAt = feedAnswered
 
 -- | Every 1-RTT packet sent so far declared lost: a PING at 1 s, and at
 -- 1.01 s an ACK of it alone, a 10 ms sample, so everything sent at 't0'
@@ -2997,7 +3014,7 @@ probeNew =
   in counterexample (show probes) $ probes === [[(4, "new")], [(0, "abc")]]
 
 -- | No early resend: a client's duplicate of the server's Initial
--- CRYPTO; a server's Initial with an empty CRYPTO frame; CRYPTO past a
+-- CRYPTO; a client's duplicate of its Handshake CRYPTO, to a server; a server's Initial with an empty CRYPTO frame; CRYPTO past a
 -- gap, out of order, which does not use up the once: a duplicate after
 -- it draws the resend.
 earlyResendNot :: Property
@@ -3023,12 +3040,16 @@ earlyResendNot =
       i0 = fst (feed [DatagramArrived path 1200, opened InitialSpace 0 [Crypto 0 "hello"]] server)
       (i1, _) = feed [Tls [TlsSend InitialSpace "sh"]] i0
       (_, iGap) = feedAt (atMs 50) [DatagramArrived path 1200, opened InitialSpace 1 [Crypto 10 "x"]] i1
+      (h1, hNew) = feedAt (atMs 40) [DatagramArrived path 1200, opened HandshakeSpace 0 [Crypto 0 "fi"], Tls []] s1
+      (_, hDup) = feedAt (atMs 50) [DatagramArrived path 1200, opened HandshakeSpace 1 [Crypto 0 "fi"]] h1
   in conjoin
        [ counterexample "a client: nothing early" (cryptoIn (KeyId 2) kDup === [])
        , counterexample "an empty CRYPTO frame: nothing early" (cryptoIn (KeyId 2) sEmpty ++ cryptoIn (KeyId 4) sEmpty === [])
        , counterexample "the ClientHello whole" ([ d | TlsProvide InitialSpace d <- gGap ] === ["hello"])
        , counterexample "past a gap, no duplicate: the once kept" (cryptoIn (KeyId 2) gDup === [0])
-       , counterexample "past a gap with the flight in flight: nothing early" (cryptoIn (KeyId 2) iGap === []) ]
+       , counterexample "past a gap with the flight in flight: nothing early" (cryptoIn (KeyId 2) iGap === [])
+       , counterexample "a Handshake duplicate: nothing early"
+           ([ d | TlsProvide HandshakeSpace d <- hNew ] === ["fi"] .&&. cryptoIn (KeyId 4) hDup === []) ]
 
 -- | Probe 7 at 't0' and at 5 ms: two PINGs carrying 7. The second's ACK
 -- at 6 ms answers 7 and declares the first lost (by time, 9/8 of the

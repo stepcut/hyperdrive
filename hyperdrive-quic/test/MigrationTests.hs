@@ -44,6 +44,8 @@ migrationTests = testGroup "validation and migration (step 5, part 5d-iii)"
     [ testProperty "no other host is at a loopback, unspecified, multicast or broadcast address" (once ruledPaths)
     , testProperty "none before the handshake is confirmed, nor in closing; at a client, the server's alone" (once elsewhere)
     , testProperty "a packet copied from another address takes no slot" (once copied)
+    , testProperty "a response waits for the budget" (once responseWaits)
+    , testProperty "the address to go back to keeps its place once it has answered too" (once homeKept)
     , testProperty "four at most: the one longest unused goes, never the one in use, the one to go back to, nor the one moved to; one being validated last" (once slots)
     ]
   , testGroup "moving"
@@ -94,6 +96,7 @@ migrationTests = testGroup "validation and migration (step 5, part 5d-iii)"
     , testProperty "at a client as well" (once clientAnswers)
     ]
   , testProperty "a close goes to the address in use, and the others are forgotten" (once closes)
+  , testProperty "closed as a path is dropped for another: nothing of the new one" (once closedInMakePath)
   , testProperty "without entropy a challenge waits" (once noEntropy)
   , testProperty "any addresses, any answers: the bounds hold, and nothing is left over" anything
   ]
@@ -451,6 +454,30 @@ copied =
        [ infos copy === [a], [ x | Dropped x <- rOuts copy ] === [DuplicatePacket], events copy === []
        , infos undecryptable === [a]
        , viewReceived (view b then') === 100 ]
+
+-- | A short packet with a PATH_CHALLENGE: its response would be more than
+-- three times what came, so it waits for more.
+responseWaits :: Property
+responseWaits =
+  let short = hearTo 1 9 10 b [Ping, PathChallenge "12345678"] server
+      more = hearTo 1 400 20 b [Ping] short
+      toB r = [ x | (to, _, x) <- responses r, to == b ]
+  in conjoin [ toB short === [], viewOwes (view b short) === True, toB more === ["12345678"] ]
+
+-- | The address left answers, so nothing of it is being validated; the new
+-- one has not, and may yet fail. Three more then ask for a slot.
+homeKept :: Property
+homeKept =
+  let probe ms info = hearTo 1 1200 ms info [PathChallenge "12345678"]
+      e = address 5 50000
+      left = hearNew 10 b [Ping] server
+      -- the address left answers its own challenge; b has not
+      said = hearTo 0 1200 11 a [PathResponse (challengeTo a left)] left
+      r = probe 14 e (probe 13 d (probe 12 c said))
+  in conjoin
+       [ (take 1 (infos said), viewHome (view a said), viewValidation (view a said)) === ([b], True, Nothing)
+       , events r === [PathAbandoned c, PathNew e]
+       , sort (infos r) === sort [a, b, d, e] ]
 
 -- | Probed from b, c and d, one at a time, then from a fifth.
 slots :: Property
@@ -1243,6 +1270,39 @@ closes =
        , viewValidation (view b r) === Nothing, challenges more === [], responses more === []
        , [ () | Closed _ <- rOuts more ] === [()]
        , infos drained === [b], viewValidation (view b drained) === Nothing ]
+
+-- | Shape of msquic CVE-2026-62815: eight retirements of ours not
+-- acknowledged, four paths each with its own ID, and a packet from a
+-- fifth address: the path dropped for it retires a ninth. Nor
+-- is the shell asked for keys, if that packet starts a key update, as it
+-- is where nothing closes.
+closedInMakePath :: Property
+closedInMakePath =
+  let e = address 5 50000
+      r1 = hear 3 a [newPrior n 4 | n <- [4 .. 7]] server
+      r2 = hear 4 a [newPrior n 8 | n <- [8 .. 11]] r1
+      p1 = hearTo 1 1200 5 b [PathChallenge "11111111"] r2
+      p2 = hearTo 2 1200 6 c [PathChallenge "22222222"] p1
+      p3 = hearTo 3 1200 7 d [PathChallenge "33333333"] p2
+      r = hearTo 1 1200 8 e [Ping] p3
+      derived = [KeysDerived (KeyId 5) (KeyId 105), KeysDerived (KeyId 6) (KeyId 106)]
+      updated info = inputs 8 (map underNext (packet info 1 (rNext p3) 1200 [Ping])) (inputs 8 derived p3)
+      after = hearTo 1 1200 9 e [Ping] r
+  in counterexample (show (map connState (map rConn [r1, r2, p1, p2, p3, r]), I.peerCounts (connPeerIds (rConn p3)), views p3))
+       $ counterexample (show (events r, [ x | x@(SendClose _) <- rOuts r ], [ x | x@(ClosingUntil _) <- rOuts r ], views r))
+       $ counterexample (show (rOuts after))
+       $ conjoin
+       [ connState (rConn p3) === Confirmed, length (views p3) === 4
+       , connState (rConn r) === Closing
+       , connState (rConn (updated b)) === Confirmed, connState (rConn (updated e)) === Closing
+       , counterexample "keys asked for" ((length (asked (updated b)), asked (updated e)) === (2, []))
+       , counterexample "paths" (infos r === [a])
+       , counterexample "events after the close" ([ o | o <- dropWhile (not . closing) (rOuts r), o `elem` events r ] === []) ]
+  where closing o = case o of { ClosingUntil _ -> True; _ -> False }
+        asked k = [ x | DeriveNextKeys x <- rOuts k ]
+        underNext i = case i of
+          PacketOpened info op payload -> PacketOpened info op { opGeneration = Next } payload
+          _ -> i
 
 noEntropy :: Property
 noEntropy =

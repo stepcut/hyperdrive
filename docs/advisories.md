@@ -8,8 +8,9 @@ answers it.
 The two classes it found not defended, and the one it found defended but not
 tested, were dealt with the same day (5c82ba1, 381b8f3), and their statuses
 here are of after that. The rest is as it was at bc54935, line numbers
-included. What it asks of steps not yet built is under "Obligations by step",
-and in quic-design.md's "Order of work".
+included, but for rows D1 to D6: those are of 2026-12-28, after step 5 (the
+endpoint) was built. What the audit asks of steps not yet built is under
+"Obligations by step", and in quic-design.md's "Order of work".
 
 960 advisory IDs are listed, in classes by root cause. An advisory
 known by both a GHSA and a CVE is listed once, by its CVE, and linked to the
@@ -30,13 +31,15 @@ of bc54935. The status is that of the class, not of each advisory tried in turn.
 
 | Status | Classes (rows) | Advisory IDs |
 |---|---|---|
-| defended and tested | 54 | 428 |
-| to be built: step 5 (endpoint) | 6 | 43 |
-| to be built: step 6 (UDP driver) | 3 | 10 |
+| defended and tested | 59 | 461 |
+| to be built: step 6 (UDP driver) | 4 | 20 |
 | to be built: step 7 (HTTP/3) | 4 | 39 |
 | to be built: later (0-RTT) | 1 | 2 |
 | not applicable | 17 | 438 |
 | total | 85 | 960 |
+
+The advisories found by the second reading, of 2026-12-28, are not counted here:
+they are under "Published since".
 
 ## Found and fixed
 
@@ -148,16 +151,20 @@ are kept where the root cause could have been ours.
 | C15 | Retry or Version Negotiation packets mishandled by the receiver | defended and tested | A server connection ignores both; the client role used in tests checks the tag first (`retry`, Connection.hs:2162; tests ConnectionTests:83, HandshakeTests:52-53). | msquic: [CVE-2023-38171](https://github.com/microsoft/msquic/security/advisories/GHSA-xh5m-8qqp-c5x7) 2023-10-10, [CVE-2026-88236](https://github.com/microsoft/msquic/security/advisories/GHSA-x27h-8xvw-8cvx) 2026-11-10; neqo: [GHSA-hvhj-4r52-8568](https://github.com/mozilla/neqo/security/advisories/GHSA-hvhj-4r52-8568) 2024-04-17; quinn: [GHSA-wppq-2f6r-wfvm](https://github.com/quinn-rs/quinn/security/advisories/GHSA-wppq-2f6r-wfvm) 2026-09-30; quicly: [GHSA-jqmp-q8gx-hpvr](https://github.com/h2o/quicly/security/advisories/GHSA-jqmp-q8gx-hpvr) 2026-12-08 |
 | C16 | A premature HANDSHAKE_DONE crashes a client | defended and tested | HandshakeTests; the client role exists for tests only. | quic-go: [CVE-2025-59530](https://github.com/quic-go/quic-go/security/advisories/GHSA-47m2-4cr7-mhcw) 2025-10-10 |
 
-### D. QUIC, parts not yet built
+### D. QUIC: the endpoint, and parts not yet built
+
+D1 to D6 were read again on 2026-12-28, at commit 40df3c2, when the endpoint had
+been built, one advisory at a time; line numbers there, of the mutants too, are
+of that commit.
 
 | Row | Root cause | Our status | Where, and how it is tested | Advisories |
 |---|---|---|---|---|
-| D1 | NEW_CONNECTION_ID and RETIRE_CONNECTION_ID floods: IDs kept, or RETIRE frames queued, without limit; also RETIRE sent again for a retransmitted ID | to be built: step 5 (endpoint) | The frames are decoded and ignored today (Connection.hs:1528). Design: Q5 says 4 peer IDs, 8 RETIRE waiting. **Not said:** that a repeated NEW_CONNECTION_ID for a sequence number already retired must not queue another RETIRE (107494, hmxj). Add it. | quiche: [CVE-2024-1410](https://github.com/cloudflare/quiche/security/advisories/GHSA-xhg9-xwch-vr7x) 2024-03-12, [CVE-2025-7054](https://github.com/cloudflare/quiche/security/advisories/GHSA-m3hh-f9gh-74c2) 2025-08-07, [CVE-2026-12707](https://github.com/cloudflare/quiche/security/advisories/GHSA-4q5x-gp38-rfp4) 2026-07-14; quic-go: [CVE-2024-22189](https://github.com/quic-go/quic-go/security/advisories/GHSA-c33x-xqrf-c478) 2024-04-04; quinn: [GHSA-hmxj-32vh-65vr](https://github.com/quinn-rs/quinn/security/advisories/GHSA-hmxj-32vh-65vr) 2026-08-17; OpenSSL: [CVE-2026-84784](https://nvd.nist.gov/vuln/detail/CVE-2026-84784) 2026-09-29, [CVE-2026-107494](https://nvd.nist.gov/vuln/detail/CVE-2026-107494) 2026-11-18; aioquic: [GHSA-3rvc-8xp6-h4gm](https://github.com/aiortc/aioquic/security/advisories/GHSA-3rvc-8xp6-h4gm) 2026-10-12; msquic: [CVE-2026-85790](https://github.com/microsoft/msquic/security/advisories/GHSA-35mq-qrr7-625q) 2026-10-13, [GHSA-67g9-c3p9-jmv7](https://github.com/microsoft/msquic/security/advisories/GHSA-67g9-c3p9-jmv7) 2026-11-10, [CVE-2026-135352](https://github.com/microsoft/msquic/security/advisories/GHSA-4jrm-58g5-fxfv) 2026-12-08 |
-| D2 | PATH_CHALLENGE flood: answers queued, or kept until acknowledged, without limit | to be built: step 5 (endpoint) | Design: Q9, one PATH_RESPONSE a path. **Say also** that a PATH_RESPONSE is not kept for retransmission (34183). | h2o: [CVE-2023-50247](https://github.com/h2o/h2o/security/advisories/GHSA-2ch5-p59c-7mv6) 2023-12-12; quiche: [CVE-2023-6193](https://github.com/cloudflare/quiche/security/advisories/GHSA-w3vp-jw9m-f9pm) 2023-12-12; quic-go: [CVE-2023-49295](https://github.com/quic-go/quic-go/security/advisories/GHSA-ppxx-5m9h-6vxf) 2024-01-10; OpenSSL: [CVE-2026-34183](https://nvd.nist.gov/vuln/detail/CVE-2026-34183) 2026-06-09 |
-| D3 | Path validation and migration: limits wrong for a new path, a datagram that cannot be decrypted takes a path, slots reused, paths without limit, probes amplified | to be built: step 5 (endpoint) | Design: Q10 (3x a path; nothing changes for an undecryptable datagram; validation only by matching data), Q14 (4 slots with stable identifiers). | s2n-quic: [GHSA-rfhg-rjfp-9q8q](https://github.com/aws/s2n-quic/security/advisories/GHSA-rfhg-rjfp-9q8q) 2023-07-24; quic-go: [CVE-2025-29785](https://github.com/quic-go/quic-go/security/advisories/GHSA-j972-j939-p2v3) 2025-06-02; msquic: [CVE-2026-62815](https://github.com/microsoft/msquic/security/advisories/GHSA-92f5-vc22-8j33) 2026-08-11, [CVE-2026-103577](https://github.com/microsoft/msquic/security/advisories/GHSA-2wmx-wr58-c2hg) 2026-10-13, [CVE-2026-105512](https://github.com/microsoft/msquic/security/advisories/GHSA-379g-q9g2-9mx6) 2026-11-10, [CVE-2026-139922](https://github.com/microsoft/msquic/security/advisories/GHSA-cq3q-3qc2-2cpx) 2026-12-08; aioquic: [GHSA-9226-6xjc-x3m7](https://github.com/aiortc/aioquic/security/advisories/GHSA-9226-6xjc-x3m7) 2026-10-16; lsquic: [GHSA-fg6p-g89q-65wr](https://github.com/litespeedtech/lsquic/security/advisories/GHSA-fg6p-g89q-65wr) 2026-11-16; quicly: [GHSA-cj7w-j33x-6vhg](https://github.com/h2o/quicly/security/advisories/GHSA-cj7w-j33x-6vhg) 2026-12-08 |
-| D4 | Retry and address tokens: a bad token panics, is accepted, or costs a private-key operation | to be built: step 5 (endpoint) | Design: Q7, AES-128-GCM tokens bound to address, original ID and time; a bad one closes with INVALID_TOKEN. | quinn: [CVE-2024-45311](https://github.com/quinn-rs/quinn/security/advisories/GHSA-vr26-jcq5-fjj8) 2024-09-02; OpenSSL: [CVE-2026-42764](https://nvd.nist.gov/vuln/detail/CVE-2026-42764) 2026-06-09; s2n-quic: [CVE-2026-94450](https://github.com/aws/s2n-quic/security/advisories/GHSA-5rw2-6x5m-v22x) 2026-09-22; aioquic: [GHSA-vcj8-2mvf-58m8](https://github.com/aiortc/aioquic/security/advisories/GHSA-vcj8-2mvf-58m8) 2026-11-01 |
-| D5 | Version Negotiation or stateless reset sent or accepted wrongly; reset tokens exposed; long connection IDs of other versions | partly built: the endpoint (5b, 5c) | Design: Q6, Q8 (tokens by HMAC with a key per process, never the connection ID; resets smaller than their trigger; no answer to source ports below 1024). An ID of up to 255 octets must be echoed in Version Negotiation: built and tested. A short packet to a live ID never draws a reset, which would expose its token (Endpoint.hs, `routeOf`). | s2n-quic: [GHSA-gj4j-vp5f-86cf](https://github.com/aws/s2n-quic/security/advisories/GHSA-gj4j-vp5f-86cf) 2022-05-05; Netty: [CVE-2026-50009](https://nvd.nist.gov/vuln/detail/CVE-2026-50009) 2026-06-12; quicly: [CVE-2026-44434](https://github.com/h2o/quicly/security/advisories/GHSA-899f-49jq-pfh8) 2026-07-16, [CVE-2026-44436](https://github.com/h2o/quicly/security/advisories/GHSA-v55w-59qx-2v78) 2026-07-16; HAProxy: [CVE-2026-158614](https://nvd.nist.gov/vuln/detail/CVE-2026-158614) 2026-12-23 |
-| D6 | Connection table: hash collisions on client-chosen IDs, IDs used before they are routed, entries never evicted | partly built: the table (5b) and random IDs (5c); the `finally` and the deadline step 6's | Design: Q3, built as an ordered map keyed by address and ID, not a hashed one, so there are no collisions to choose, Operations (the owner posts `ConnClosed` in a `finally`), Q9 (10 s handshake deadline, 10,000 connections). | lsquic: [CVE-2024-25678](https://nvd.nist.gov/vuln/detail/CVE-2024-25678) 2024-02-09, [CVE-2025-24947](https://nvd.nist.gov/vuln/detail/CVE-2025-24947) 2025-02-20, [CVE-2025-54939](https://nvd.nist.gov/vuln/detail/CVE-2025-54939) 2025-08-01; picoquic: [CVE-2025-24946](https://nvd.nist.gov/vuln/detail/CVE-2025-24946) 2025-02-20; Netty: [CVE-2025-29908](https://nvd.nist.gov/vuln/detail/CVE-2025-29908) 2025-03-31, [CVE-2026-147412](https://nvd.nist.gov/vuln/detail/CVE-2026-147412) 2026-12-10; mqvpn: [CVE-2026-84988](https://nvd.nist.gov/vuln/detail/CVE-2026-84988) 2026-12-10; Knot: [CVE-2026-156851](https://nvd.nist.gov/vuln/detail/CVE-2026-156851) 2026-12-21; HAProxy: [CVE-2026-158572](https://nvd.nist.gov/vuln/detail/CVE-2026-158572) 2026-12-23, [CVE-2026-158573](https://nvd.nist.gov/vuln/detail/CVE-2026-158573) 2026-12-23 |
+| D1 | NEW_CONNECTION_ID and RETIRE_CONNECTION_ID floods: IDs kept, or RETIRE frames queued, without limit; also RETIRE sent again for a retransmitted ID | defended and tested | At most 4 of the peer's IDs, 8 retirements owed or not acknowledged, and 16 ranges of retired numbers, else CONNECTION_ID_LIMIT_ERROR (`peerIssued`, `retire`, QUIC/ConnectionIds.hs:286-364). One already retired that comes again queues no RETIRE (:336). An ACK of a RETIRE frees no ID. We keep at most 4 of ours routed and 8 waiting out their PTO (:90, :96). Path events are outputs, not a queue; the driver must keep it so. Tests ConnectionIdsTests "a ninth retirement not acknowledged closes", "17 ranges of retired numbers close", "one that comes below an earlier Retire Prior To is retired, once", "any peer's: the tables stay bounded, and the ID in use is a live one". Mutants quic 689, 4227, 4231, 4287, 4311, 4315, 4319, 4327, 4343, 4347, 4355, 4359, 5265, 5585, 5589, 5645 (CAUGHT). | quiche: [CVE-2024-1410](https://github.com/cloudflare/quiche/security/advisories/GHSA-xhg9-xwch-vr7x) 2024-03-12, [CVE-2025-7054](https://github.com/cloudflare/quiche/security/advisories/GHSA-m3hh-f9gh-74c2) 2025-08-07, [CVE-2026-12707](https://github.com/cloudflare/quiche/security/advisories/GHSA-4q5x-gp38-rfp4) 2026-07-14; quic-go: [CVE-2024-22189](https://github.com/quic-go/quic-go/security/advisories/GHSA-c33x-xqrf-c478) 2024-04-04; quinn: [GHSA-hmxj-32vh-65vr](https://github.com/quinn-rs/quinn/security/advisories/GHSA-hmxj-32vh-65vr) 2026-08-17; OpenSSL: [CVE-2026-84784](https://nvd.nist.gov/vuln/detail/CVE-2026-84784) 2026-09-29, [CVE-2026-107494](https://nvd.nist.gov/vuln/detail/CVE-2026-107494) 2026-11-18; aioquic: [GHSA-3rvc-8xp6-h4gm](https://github.com/aiortc/aioquic/security/advisories/GHSA-3rvc-8xp6-h4gm) 2026-10-12; msquic: [CVE-2026-85790](https://github.com/microsoft/msquic/security/advisories/GHSA-35mq-qrr7-625q) 2026-10-13, [GHSA-67g9-c3p9-jmv7](https://github.com/microsoft/msquic/security/advisories/GHSA-67g9-c3p9-jmv7) 2026-11-10, [CVE-2026-135352](https://github.com/microsoft/msquic/security/advisories/GHSA-4jrm-58g5-fxfv) 2026-12-08 |
+| D2 | PATH_CHALLENGE flood: answers queued, or kept until acknowledged, without limit | defended and tested | One slot a path, for the newest challenge (`packetOn`, QUIC/Connection.hs:2482), 4 paths, within the path's budget and window (`pathPackets`, :2808). A response leaves no record, so it is not kept until acknowledged: the type has no constructor for it. Tests MigrationTests "on the path in use, with a PING; the newest challenge alone", "a flood on a validated path not in use is held by its window". Mutants quic 5325, 5729, 5749 (CAUGHT). | h2o: [CVE-2023-50247](https://github.com/h2o/h2o/security/advisories/GHSA-2ch5-p59c-7mv6) 2023-12-12; quiche: [CVE-2023-6193](https://github.com/cloudflare/quiche/security/advisories/GHSA-w3vp-jw9m-f9pm) 2023-12-12; quic-go: [CVE-2023-49295](https://github.com/quic-go/quic-go/security/advisories/GHSA-ppxx-5m9h-6vxf) 2024-01-10; OpenSSL: [CVE-2026-34183](https://nvd.nist.gov/vuln/detail/CVE-2026-34183) 2026-06-09 |
+| D3 | Path validation and migration: limits wrong for a new path, a datagram that cannot be decrypted takes a path, slots reused, paths without limit, probes amplified | defended and tested | A path is made only by a packet that opened and is no duplicate (`opened`, QUIC/Connection.hs:1456); 4 paths, records found by address and not slots (:2422); three times what came, a path (`budget`, :2970); validation only by the octets of a challenge sent (`answered`, :2678). Tests MigrationTests "a packet copied from another address takes no slot", "four at most: the one longest unused goes, ...", "the address to go back to keeps its place once it has answered too", "a response waits for the budget", "answered by whichever path; anything else answers nothing", "three times what was received: ...", "any addresses, any answers: the bounds hold, and nothing is left over". Mutants quic 415, 869, 887, 5041, 5057, 5101, 5173, 5261, 5265, 5465, 5469, 5473, 5645, 5649, 5709 (CAUGHT). A close inside `makePath` ends the step's work on paths (62815; not so until 2026-12-28): test MigrationTests "closed as a path is dropped for another: nothing of the new one". | s2n-quic: [GHSA-rfhg-rjfp-9q8q](https://github.com/aws/s2n-quic/security/advisories/GHSA-rfhg-rjfp-9q8q) 2023-07-24; quic-go: [CVE-2025-29785](https://github.com/quic-go/quic-go/security/advisories/GHSA-j972-j939-p2v3) 2025-06-02; msquic: [CVE-2026-62815](https://github.com/microsoft/msquic/security/advisories/GHSA-92f5-vc22-8j33) 2026-08-11, [CVE-2026-103577](https://github.com/microsoft/msquic/security/advisories/GHSA-2wmx-wr58-c2hg) 2026-10-13, [CVE-2026-105512](https://github.com/microsoft/msquic/security/advisories/GHSA-379g-q9g2-9mx6) 2026-11-10, [CVE-2026-139922](https://github.com/microsoft/msquic/security/advisories/GHSA-cq3q-3qc2-2cpx) 2026-12-08; aioquic: [GHSA-9226-6xjc-x3m7](https://github.com/aiortc/aioquic/security/advisories/GHSA-9226-6xjc-x3m7) 2026-10-16; lsquic: [GHSA-fg6p-g89q-65wr](https://github.com/litespeedtech/lsquic/security/advisories/GHSA-fg6p-g89q-65wr) 2026-11-16; quicly: [GHSA-cj7w-j33x-6vhg](https://github.com/h2o/quicly/security/advisories/GHSA-cj7w-j33x-6vhg) 2026-12-08 |
+| D4 | Retry and address tokens: a bad token panics, is accepted, or costs a private-key operation | defended and tested | AES-128-GCM tokens, good for 10 s, bound to address, IDs and version (quic-shell Shell/Endpoint.hs:204-313); one without our mark counts as none, a bad one closes with INVALID_TOKEN; an ID under 8 octets is dropped first (QUIC/Endpoint.hs:518). No public-key operation. Tests EndpointTests "the policy, by a table", "a client's first ID has 8 octets or more, with a token too", "after a Retry the first flight's route is the Retry's ID; ..."; EndpointShellTests "a token bound to anything else, or altered anywhere, is invalid", "a token without our mark is as none". Mutants quic 4611, 4639, 4663, 4775, 4795 (CAUGHT); quic-shell 811, 851, 855 (CAUGHT). | quinn: [CVE-2024-45311](https://github.com/quinn-rs/quinn/security/advisories/GHSA-vr26-jcq5-fjj8) 2024-09-02; OpenSSL: [CVE-2026-42764](https://nvd.nist.gov/vuln/detail/CVE-2026-42764) 2026-06-09; s2n-quic: [CVE-2026-94450](https://github.com/aws/s2n-quic/security/advisories/GHSA-5rw2-6x5m-v22x) 2026-09-22; aioquic: [GHSA-vcj8-2mvf-58m8](https://github.com/aiortc/aioquic/security/advisories/GHSA-vcj8-2mvf-58m8) 2026-11-01 |
+| D5 | Version Negotiation or stateless reset sent or accepted wrongly; reset tokens exposed; long connection IDs of other versions | defended and tested | IDs are random and only the token is an HMAC, with a key of its own for each process (Shell/Endpoint.hs:55-66, 176-196); a reset is smaller than its trigger (QUIC/Endpoint.hs:545-551); a short packet to a live ID draws none (`routeOf`, :459); Version Negotiation is never answered and echoes IDs of up to 255 octets; version 1 IDs over 20 are dropped (QUIC/Packet.hs:143); a client's reset must match all 16 octets of a token in use (`resetMatches`, ConnectionIds.hs:441). Tests EndpointTests "Version Negotiation echoes IDs of 255 octets, ...", "a stateless reset's size, for every trigger", "a short header to an ID of ours is routed at any size, never answered with a reset"; ConnectionIdsTests "a match is all 16 octets of any token"; EndpointShellTests "8 octets, the first 0xe7; the token is the HMAC of the ID, cut to 16". Mutants quic 79, 83, 4367, 4371, 4489, 4587, 4591, 4623, 4631 (CAUGHT); quic-shell 731, 735, 775, 811, 919 (CAUGHT). | s2n-quic: [GHSA-gj4j-vp5f-86cf](https://github.com/aws/s2n-quic/security/advisories/GHSA-gj4j-vp5f-86cf) 2022-05-05; Netty: [CVE-2026-50009](https://nvd.nist.gov/vuln/detail/CVE-2026-50009) 2026-06-12; quicly: [CVE-2026-44434](https://github.com/h2o/quicly/security/advisories/GHSA-899f-49jq-pfh8) 2026-07-16, [CVE-2026-44436](https://github.com/h2o/quicly/security/advisories/GHSA-v55w-59qx-2v78) 2026-07-16; HAProxy: [CVE-2026-158614](https://nvd.nist.gov/vuln/detail/CVE-2026-158614) 2026-12-23 |
+| D6 | Connection table: hash collisions on client-chosen IDs, IDs used before they are routed, entries never evicted | to be built: step 6 (UDP driver) | The core is defended and tested: first IDs in an ordered map keyed by address and ID, ours apart (QUIC/Endpoint.hs:334-343); all of a connection's keys taken out when it ends (`closed`, :682), which it does also when no close can be built (`enterClosing`, QUIC/Connection.hs:1192), and at 10 s without a handshake. Tests EndpointTests "random datagrams and events: as the model, and nothing left at the end", "its original ID routes Initials only, from its address only"; ClosingTests "at three PTOs: Closed and ConnClosed once, every key gone", "expiry closes silently". Mutants quic 673, 689, 865, 1129, 1137, 1367, 4563, 4567, 4831, 4847, 4851, 4855, 4859, 4863, 4935 (CAUGHT). **Left for step 6:** the receive buffer released in a `finally` (147412); a connection that ends while it waits to be accepted (158572) or before the application's object exists (84988). | lsquic: [CVE-2024-25678](https://nvd.nist.gov/vuln/detail/CVE-2024-25678) 2024-02-09, [CVE-2025-24947](https://nvd.nist.gov/vuln/detail/CVE-2025-24947) 2025-02-20, [CVE-2025-54939](https://nvd.nist.gov/vuln/detail/CVE-2025-54939) 2025-08-01; picoquic: [CVE-2025-24946](https://nvd.nist.gov/vuln/detail/CVE-2025-24946) 2025-02-20; Netty: [CVE-2025-29908](https://nvd.nist.gov/vuln/detail/CVE-2025-29908) 2025-03-31, [CVE-2026-147412](https://nvd.nist.gov/vuln/detail/CVE-2026-147412) 2026-12-10; mqvpn: [CVE-2026-84988](https://nvd.nist.gov/vuln/detail/CVE-2026-84988) 2026-12-10; Knot: [CVE-2026-156851](https://nvd.nist.gov/vuln/detail/CVE-2026-156851) 2026-12-21; HAProxy: [CVE-2026-158572](https://nvd.nist.gov/vuln/detail/CVE-2026-158572) 2026-12-23, [CVE-2026-158573](https://nvd.nist.gov/vuln/detail/CVE-2026-158573) 2026-12-23 |
 | D7 | Empty, truncated or oversized datagrams stop or spin the receive loop; the peer address is read uninitialised | to be built: step 6 (UDP driver) | Design: Q16 (MSG_TRUNC, IP_PKTINFO). **Not said:** a zero-length datagram is legal UDP and must be dropped without ending the loop; add a test at the socket. | s2n-quic: [GHSA-hxq4-mx37-fqvg](https://github.com/aws/s2n-quic/security/advisories/GHSA-hxq4-mx37-fqvg) 2023-06-30; curl: [CVE-2026-11352](https://nvd.nist.gov/vuln/detail/CVE-2026-11352) 2026-07-03; quinn: [GHSA-6pp4-4cxf-xf88](https://github.com/quinn-rs/quinn/security/advisories/GHSA-6pp4-4cxf-xf88) 2026-09-30; OpenSSL: [CVE-2026-88822](https://nvd.nist.gov/vuln/detail/CVE-2026-88822) 2026-11-10; msquic: [CVE-2026-145708](https://github.com/microsoft/msquic/security/advisories/GHSA-4m4m-6h69-x3g6) 2026-12-08 |
 | D8 | Forged ICMP Packet Too Big shrinks the path MTU | to be built: step 6 (UDP driver) | Design: Q12. Today the search takes no ICMP input at all (PathMtu.hs; PathMtuShellTests:32-35); the driver must set the socket options so that the kernel does not act on it either. | quic-go: [CVE-2024-53259](https://github.com/quic-go/quic-go/security/advisories/GHSA-px8v-pp82-rcvr) 2024-12-02 |
 | D9 | No time limit on a request that never ends, or a stream slot starved in the send order | to be built: step 6 (UDP driver) | Design: Q13 (idle timeout and a minimum rate a stream) for the responder and for HTTP/3. | CoreDNS: [CVE-2025-47950](https://nvd.nist.gov/vuln/detail/CVE-2025-47950) 2025-06-06, [CVE-2026-32934](https://nvd.nist.gov/vuln/detail/CVE-2026-32934) 2026-05-05; Hickory: [CVE-2026-123589](https://nvd.nist.gov/vuln/detail/CVE-2026-123589) 2026-11-08; HAProxy: [CVE-2026-155439](https://nvd.nist.gov/vuln/detail/CVE-2026-155439) 2026-12-18 |
@@ -199,14 +206,10 @@ limits), Q6 (reset tokens), Q7 (Retry tokens), Q8 (Version Negotiation), Q9
 (migration), Q16 (socket options), Q17 (QPACK and HTTP/3 sizes). **Added to
 the order of work from this audit:**
 
-- **Step 5, endpoint.**
-  - A NEW_CONNECTION_ID repeated for a sequence number already retired must not
-    queue another RETIRE_CONNECTION_ID (OpenSSL CVE-2026-107494, quinn
-    GHSA-hmxj-32vh-65vr).
-  - A PATH_RESPONSE is not kept until acknowledged (OpenSSL CVE-2026-34183).
-    One a path nearly covers it.
-  - Version Negotiation echoes connection IDs of up to 255 octets (quicly
-    CVE-2026-44436).
+- **Step 5, endpoint:** its three are met. A NEW_CONNECTION_ID repeated for a
+  number already retired queues no other RETIRE_CONNECTION_ID; a PATH_RESPONSE is
+  not kept until acknowledged; Version Negotiation echoes connection IDs of up to
+  255 octets (rows D1, D2 and D5).
 - **Step 6, UDP driver.**
   - A UDP datagram of no octets is legal, and must be dropped without ending
     the receive loop, with a test at the socket (s2n-quic GHSA-hxq4-mx37-fqvg).
@@ -214,6 +217,18 @@ the order of work from this audit:**
     CVE-2024-53259).
   - The driver's own map of streams is freed as the core's is (OpenSSL
     CVE-2026-124709).
+  - The receive buffer is released in a `finally`, whatever the datagram does
+    (Netty CVE-2026-147412).
+  - A connection may end while it waits to be accepted, or before the
+    application's object for it exists (HAProxy CVE-2026-158572, mqvpn
+    CVE-2026-84988).
+  - Path events (`PathNew`, `PathAbandoned` and the rest) are not queued without
+    bound (quiche CVE-2026-12707).
+  - `contextPeer` comes only from a validated path, with a test (nginx
+    CVE-2026-40460).
+  - The clock given to the core is monotonic (Unbound CVE-2026-14586).
+  - A closed connection leaves the scheduler's list, so that many of them do not
+    starve the live ones (draft-chen-quic-logical-vuln-mitigations-00).
 - **Step 7, HTTP/3.**
   - Stream data that comes in order is handed to the application at once, one
     `StreamData` a frame (QUIC/Connection.hs:1656), so the cap on pieces does not
@@ -222,7 +237,8 @@ the order of work from this audit:**
     same `addPiece`.
   - The driver's stream map, as in step 6.
 - **0-RTT, if it is taken up**: HAProxy CVE-2024-49214 and h2o CVE-2024-45397
-  (early data trusted before the address is validated).
+  (early data trusted before the address is validated); and a list of the frames
+  allowed there (msquic GHSA-67g9-c3p9-jmv7).
 
 ## Our dependencies
 
@@ -285,11 +301,11 @@ Weaknesses:
 | 2026-12-02 | [CVE-2026-142450](https://nvd.nist.gov/vuln/detail/CVE-2026-142450) | Netty | A19 | defended and tested |
 | 2026-12-02 | [CVE-2026-142453](https://nvd.nist.gov/vuln/detail/CVE-2026-142453) | Netty | D11 | to be built: step 7 (HTTP/3) |
 | 2026-12-02 | [CVE-2026-142454](https://nvd.nist.gov/vuln/detail/CVE-2026-142454) | Netty | B10 | defended and tested |
-| 2026-12-08 | [CVE-2026-135352](https://github.com/microsoft/msquic/security/advisories/GHSA-4jrm-58g5-fxfv) | msquic | D1 | to be built: step 5 (endpoint) |
-| 2026-12-08 | [CVE-2026-139922](https://github.com/microsoft/msquic/security/advisories/GHSA-cq3q-3qc2-2cpx) | msquic | D3 | to be built: step 5 (endpoint) |
+| 2026-12-08 | [CVE-2026-135352](https://github.com/microsoft/msquic/security/advisories/GHSA-4jrm-58g5-fxfv) | msquic | D1 | defended and tested |
+| 2026-12-08 | [CVE-2026-139922](https://github.com/microsoft/msquic/security/advisories/GHSA-cq3q-3qc2-2cpx) | msquic | D3 | defended and tested |
 | 2026-12-08 | [CVE-2026-145708](https://github.com/microsoft/msquic/security/advisories/GHSA-4m4m-6h69-x3g6) | msquic | D7 | to be built: step 6 (UDP driver) |
 | 2026-12-08 | [CVE-2026-64979](https://nvd.nist.gov/vuln/detail/CVE-2026-64979) | a device not named | B13 | defended and tested |
-| 2026-12-08 | [GHSA-cj7w-j33x-6vhg](https://github.com/h2o/quicly/security/advisories/GHSA-cj7w-j33x-6vhg) | quicly | D3 | to be built: step 5 (endpoint) |
+| 2026-12-08 | [GHSA-cj7w-j33x-6vhg](https://github.com/h2o/quicly/security/advisories/GHSA-cj7w-j33x-6vhg) | quicly | D3 | defended and tested |
 | 2026-12-08 | [GHSA-jqmp-q8gx-hpvr](https://github.com/h2o/quicly/security/advisories/GHSA-jqmp-q8gx-hpvr) | quicly | C15 | defended and tested |
 | 2026-12-09 | [CVE-2026-131913](https://nvd.nist.gov/vuln/detail/CVE-2026-131913) | Unbound | C14 | defended and tested |
 | 2026-12-09 | [CVE-2026-143884](https://nvd.nist.gov/vuln/detail/CVE-2026-143884) | Node.js | A12 | defended and tested |
@@ -300,9 +316,9 @@ Weaknesses:
 | 2026-12-09 | [CVE-2026-147430](https://nvd.nist.gov/vuln/detail/CVE-2026-147430) | Netty | D12 | to be built: step 7 (HTTP/3) |
 | 2026-12-09 | [CVE-2026-147431](https://nvd.nist.gov/vuln/detail/CVE-2026-147431) | Netty | A16 | defended and tested |
 | 2026-12-10 | [CVE-2026-147408](https://nvd.nist.gov/vuln/detail/CVE-2026-147408) | Netty | D11 | to be built: step 7 (HTTP/3) |
-| 2026-12-10 | [CVE-2026-147412](https://nvd.nist.gov/vuln/detail/CVE-2026-147412) | Netty | D6 | to be built: step 5 (endpoint) |
+| 2026-12-10 | [CVE-2026-147412](https://nvd.nist.gov/vuln/detail/CVE-2026-147412) | Netty | D6 | to be built: step 6 (UDP driver) |
 | 2026-12-10 | [CVE-2026-147418](https://nvd.nist.gov/vuln/detail/CVE-2026-147418) | Netty | A5 | defended and tested |
-| 2026-12-10 | [CVE-2026-84988](https://nvd.nist.gov/vuln/detail/CVE-2026-84988) | mqvpn | D6 | to be built: step 5 (endpoint) |
+| 2026-12-10 | [CVE-2026-84988](https://nvd.nist.gov/vuln/detail/CVE-2026-84988) | mqvpn | D6 | to be built: step 6 (UDP driver) |
 | 2026-12-10 | [CVE-2026-85727](https://nvd.nist.gov/vuln/detail/CVE-2026-85727) | TinyWeb | B4 | defended and tested |
 | 2026-12-11 | [CVE-2026-129527](https://nvd.nist.gov/vuln/detail/CVE-2026-129527) | hpax | A21 | not applicable |
 | 2026-12-11 | [CVE-2026-139970](https://nvd.nist.gov/vuln/detail/CVE-2026-139970) | hpax | A19 | defended and tested |
@@ -331,11 +347,63 @@ Weaknesses:
 | 2026-12-18 | [CVE-2026-155897](https://nvd.nist.gov/vuln/detail/CVE-2026-155897) | Grav | B2 | defended and tested |
 | 2026-12-18 | [CVE-2026-155898](https://nvd.nist.gov/vuln/detail/CVE-2026-155898) | Grav | B2 | defended and tested |
 | 2026-12-18 | [CVE-2026-155899](https://nvd.nist.gov/vuln/detail/CVE-2026-155899) | Grav | B2 | defended and tested |
-| 2026-12-21 | [CVE-2026-156851](https://nvd.nist.gov/vuln/detail/CVE-2026-156851) | Knot | D6 | to be built: step 5 (endpoint) |
-| 2026-12-23 | [CVE-2026-158572](https://nvd.nist.gov/vuln/detail/CVE-2026-158572) | HAProxy | D6 | to be built: step 5 (endpoint) |
-| 2026-12-23 | [CVE-2026-158573](https://nvd.nist.gov/vuln/detail/CVE-2026-158573) | HAProxy | D6 | to be built: step 5 (endpoint) |
-| 2026-12-23 | [CVE-2026-158614](https://nvd.nist.gov/vuln/detail/CVE-2026-158614) | HAProxy | D5 | to be built: step 5 (endpoint) |
+| 2026-12-21 | [CVE-2026-156851](https://nvd.nist.gov/vuln/detail/CVE-2026-156851) | Knot | D6 | defended and tested |
+| 2026-12-23 | [CVE-2026-158572](https://nvd.nist.gov/vuln/detail/CVE-2026-158572) | HAProxy | D6 | to be built: step 6 (UDP driver) |
+| 2026-12-23 | [CVE-2026-158573](https://nvd.nist.gov/vuln/detail/CVE-2026-158573) | HAProxy | D6 | defended and tested |
+| 2026-12-23 | [CVE-2026-158614](https://nvd.nist.gov/vuln/detail/CVE-2026-158614) | HAProxy | D5 | defended and tested |
 | 2026-12-23 | [GHSA-52cx-m73j-92f5](https://github.com/envoyproxy/envoy/security/advisories/GHSA-52cx-m73j-92f5) | envoy | A20 | defended and tested |
+
+### Found by the second reading, 2026-12-28
+
+Since the first audit:
+
+| Published | Advisory | Implementation | Row | Status |
+|---|---|---|---|---|
+| 2026-12-27 | [CVE-2026-145734](https://nvd.nist.gov/vuln/detail/CVE-2026-145734) | HAProxy | D12 | to be built: step 7 (HTTP/3) |
+| 2026-12-27 | [CVE-2026-145756](https://nvd.nist.gov/vuln/detail/CVE-2026-145756) | HAProxy | D13 | to be built: step 7 (HTTP/3) |
+| 2026-12-27 | [CVE-2026-145758](https://nvd.nist.gov/vuln/detail/CVE-2026-145758) | HAProxy | A17 | defended and tested |
+| 2026-12-27 | [CVE-2026-145759](https://nvd.nist.gov/vuln/detail/CVE-2026-145759) | HAProxy | A4 | defended and tested |
+| 2026-12-28 | [CVE-2026-160653](https://nvd.nist.gov/vuln/detail/CVE-2026-160653) | go-libp2p | F6 | not applicable |
+
+Their causes, in order: a DATA frame left incomplete at the end of an HTTP/3
+stream (assertion); HTTP/3 trailers that do not fit the buffer; HTTP/2 trailers
+that fill the receive buffer; an over-strict assertion on CONTINUATION frames;
+WebTransport resources not released when a request fails.
+For A17 and A4 the status is the class's: no test was run for these two.
+
+Published earlier, and in neither the first audit's index nor its table:
+
+| Published | Advisory | Implementation | Row | Status |
+|---|---|---|---|---|
+| 2022-07-06 | [CVE-2022-30591](https://nvd.nist.gov/vuln/detail/CVE-2022-30591) | quic-go | D9 | to be built: step 7 (HTTP/3) |
+| 2026-05-13 | [CVE-2026-40460](https://nvd.nist.gov/vuln/detail/CVE-2026-40460) | nginx | D3 | to be built: step 6 (UDP driver) |
+| 2026-06-12 | [CVE-2026-44894](https://nvd.nist.gov/vuln/detail/CVE-2026-44894) | Netty | D4 | defended and tested |
+| 2026-07-21 | [CVE-2026-16317](https://nvd.nist.gov/vuln/detail/CVE-2026-16317) | s2n-tls | none fits: TLS library | defended by AWS-LC |
+| 2026-07-22 | [CVE-2026-14586](https://nvd.nist.gov/vuln/detail/CVE-2026-14586) | Unbound | none fits: clock | to be built: step 6 (UDP driver) |
+| 2026-07-22 | [CVE-2026-55991](https://nvd.nist.gov/vuln/detail/CVE-2026-55991) | Unbound | none fits: close code over 2^62 - 1 | defended (`CodeTooLarge`) |
+| 2026-09-15 | [CVE-2026-61544](https://nvd.nist.gov/vuln/detail/CVE-2026-61544) | rust-libp2p | F6 | not applicable |
+| 2026-09-16 | [CVE-2026-78227](https://nvd.nist.gov/vuln/detail/CVE-2026-78227) | Unbound | F1 | not applicable |
+| 2026-09-26 | [CVE-2026-100662](https://nvd.nist.gov/vuln/detail/CVE-2026-100662) | Netty | D10 | to be built: step 7 (HTTP/3) |
+| 2026-12-02 | [CVE-2026-142232](https://nvd.nist.gov/vuln/detail/CVE-2026-142232) | quinn | C2 | defended and tested |
+| 2026-12-09 | [CVE-2026-133569](https://nvd.nist.gov/vuln/detail/CVE-2026-133569) | Unbound | F1 | not applicable |
+| 2026-12-10 | [CVE-2026-147414](https://nvd.nist.gov/vuln/detail/CVE-2026-147414) | Netty | D11 | to be built: step 7 (HTTP/3) |
+| 2026-12-10 | [CVE-2026-147415](https://nvd.nist.gov/vuln/detail/CVE-2026-147415) | Netty | D11 | to be built: step 7 (HTTP/3) |
+| 2026-12-15 | [CVE-2026-147405](https://nvd.nist.gov/vuln/detail/CVE-2026-147405) | Netty | none fits: TLS library | defended by AWS-LC |
+| 2026-12-17 | [CVE-2026-150545](https://nvd.nist.gov/vuln/detail/CVE-2026-150545) | Apache Traffic Server | A10 | defended |
+| 2026-12-23 | [CVE-2026-47776](https://nvd.nist.gov/vuln/detail/CVE-2026-47776) | Envoy | F5 | not applicable |
+
+nginx: CVE-2026-95101 (body injected into an HTTP/3 request) is D12, step 7.
+CVE-2024-24989, 24990, 31079, 32760, 34161, 35200 and CVE-2026-42530, 90439,
+121810, 141135 are memory safety in C, by their one-line descriptions: not
+applicable.
+
+These rows are outside "Counts".
+
+The IETF draft draft-chen-quic-logical-vuln-mitigations-00 (March 2026) and the
+NDSS 2026 paper behind it name six classes. Floods of CRYPTO, PATH_CHALLENGE and
+NEW_CONNECTION_ID are rows C3, D2 and D1; a double removal of an ID changes nothing
+in ours; overlapping ACK ranges are C7; closed connections that starve live ones
+are the step 6 obligation above.
 
 ## Defences removed, to see a test fail
 
@@ -358,9 +426,15 @@ pieces a connection. All 16 were caught.
 - **Depth.** Section F and the long tail of sections B and E were classified from
   the first lines of the advisory. Vendor bulletins with no cause named (row F3)
   could not be checked against anything.
-- **Our code.** Not read for this audit: QUIC/Recovery.hs, QUIC/Congestion.hs, QUIC/TLS.hs
-  and part of QUIC/Stream.hs. The work that a peer can cause per octet was
+- **Our code.** Part of QUIC/Stream.hs was not read. (QUIC/Recovery.hs,
+  QUIC/Congestion.hs and QUIC/TLS.hs were, on 2026-12-28.) The work that a peer can cause per octet was
   judged by reading, not measured.
+- **The second reading, 2026-12-28:** the fixes of msquic CVE-2026-135352,
+  CVE-2026-105512 and CVE-2026-139922 are not identified, so the cause is as the
+  advisory tells it, or inferred. Causes not checked: nginx CVE-2026-118899,
+  141128, 132779 and 97629. Listed and not studied: Envoy CVE-2023-27491,
+  CVE-2024-32975 and CVE-2024-34362; webtransport-go CVE-2026-21438 and 21434;
+  Traefik CVE-2025-68121 and CVE-2026-48491; NanoMQ CVE-2026-45151.
 - **Not looked at:** the kernel, the C library, and denial of service by the volume of
   handshakes.
 

@@ -6,6 +6,7 @@ import ConnectionIdsTests (connectionIdsTests)
 import ConnectionTests (connectionTests)
 import EndpointTests (endpointTests)
 import FrameTests (frameTests)
+import HostileTests (hostileTests)
 import KeysTests (keysTests)
 import KeyUpdateTests (keyUpdateTests)
 import MigrationTests (migrationTests)
@@ -24,4 +25,4 @@ main :: IO ()
 main = do
   rfc9000 <- readFile "test/data/rfc9000.txt"
   rfc9001 <- readFile "test/data/rfc9001.txt"
-  defaultMain $ testGroup "hyperdrive-quic" [ varintTests rfc9000, packetTests rfc9000 rfc9001, frameTests rfc9000, transportParametersTests rfc9000, spaceTests, streamTests, keysTests, connectionTests, connectionIdsTests, endpointTests, closingTests, keyUpdateTests, sendTests, recoveryTests, congestionTests, pathMtuTests, pathTests, migrationTests ]
+  defaultMain $ testGroup "hyperdrive-quic" [ varintTests rfc9000, packetTests rfc9000 rfc9001, frameTests rfc9000, transportParametersTests rfc9000, spaceTests, streamTests, keysTests, connectionTests, connectionIdsTests, endpointTests, closingTests, keyUpdateTests, sendTests, recoveryTests, congestionTests, pathMtuTests, pathTests, migrationTests, hostileTests ]

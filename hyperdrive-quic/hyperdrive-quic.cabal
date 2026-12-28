@@ -73,12 +73,14 @@ test-suite hyperdrive-quic-tests
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Main.hs
-  other-modules:    ClosingTests
+  other-modules:    Answered
+                    ClosingTests
                     CongestionTests
                     ConnectionIdsTests
                     ConnectionTests
                     EndpointTests
                     FrameTests
+                    HostileTests
                     KeysTests
                     KeyUpdateTests
                     MigrationTests
@@ -110,7 +112,8 @@ test-suite hyperdrive-quic-ngtcp2
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test-ngtcp2 test
   main-is:          Main.hs
-  other-modules:    ConnDiff
+  other-modules:    Answered
+                    ConnDiff
                     PathDiff
                     PathJudge
                     PathTests
