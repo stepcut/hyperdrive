@@ -42,7 +42,10 @@
           (_: { HPACK_TEST_CASE = "${hpack-test-case}"; });
         hyperdrive-quic = final.callCabal2nix "hyperdrive-quic" ./hyperdrive-quic { };
         hyperdrive-quic-shell = final.callCabal2nix "hyperdrive-quic-shell" ./hyperdrive-quic-shell { };
-        hyperdrive-server = final.callCabal2nix "hyperdrive-server" ./hyperdrive-server { };
+        # the UDP socket's tests make a network namespace, with unshare and ip
+        hyperdrive-server = pkgs.haskell.lib.addTestToolDepends
+          (final.callCabal2nix "hyperdrive-server" ./hyperdrive-server { })
+          (pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.util-linux pkgs.iproute2 ]);
         # AWS-LC's libraries as nixpkgs names them (D3)
         hyperdrive-tls = final.callCabal2nix "hyperdrive-tls" ./hyperdrive-tls {
           libssl-awslc = pkgs.aws-lc; libcrypto-awslc = pkgs.aws-lc; };
@@ -193,6 +196,8 @@
             pkgs.cabal-install
             pkgs.python3 # for scripts/mutation-test
             self.packages.${pkgs.stdenv.hostPlatform.system}.duvet
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.util-linux pkgs.iproute2 # for hyperdrive-server's UDP tests
           ];
           HPACK_TEST_CASE = "${hpack-test-case}";
           SF_TESTS = "${structured-field-tests}";

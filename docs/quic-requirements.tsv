@@ -224,8 +224,8 @@ rfc9000	section-9.6.3	4	MUST	EXCLUDED-FEATURE	preferred_address
 rfc9000	section-9.6.3	5	SHOULD	EXCLUDED-FEATURE	preferred_address (but see 9.2#1 for the general probe case)
 rfc9000	section-9.6.3	6	SHOULD	CLIENT	
 rfc9000	section-9.6.3	7	MAY	CLIENT	
-rfc9000	section-9.7	1	SHOULD	GAP	see below (unsure): IPv6 flow labels not mentioned
-rfc9000	section-9.7	2	MUST	GAP	same decision as 9.7#1
+rfc9000	section-9.7	1	SHOULD	COVERED 6c	Linux sets the label, a keyed hash of addresses and ports, as `IPV6_AUTOFLOWLABEL` asks; with `net.ipv6.auto_flowlabels` 0 the API does not allow it, and that is logged
+rfc9000	section-9.7	2	MUST	COVERED 6c	as #1
 rfc9000	section-10	1	MAY	COVERED Q14	not taken: the last address is asked until the idle timeout (step 5, question 5)
 rfc9000	section-10.1	1	MUST	COVERED Q13a	"at least three PTOs (§10.1)"
 rfc9000	section-10.1.2	1	SHOULD	REGISTRATION	binds application-protocol spec authors
@@ -496,8 +496,8 @@ rfc9000	section-21.4	1	MAY	COVERED Q11	"Packet numbers are skipped at random, ex
 rfc9000	section-21.5	1	SHOULD	GAP	deployment advice (ingress filtering); no deployment guidance in the note (see below)
 rfc9000	section-21.5	2	MUST	REGISTRATION	binds future extension authors
 rfc9000	section-21.5.3	1	MUST	CLIENT	preferred address (also EXCLUDED)
-rfc9000	section-21.5.6	1	MAY	GAP	Q14 silent on refusing migration to loopback/special addresses (see below)
-rfc9000	section-21.5.6	2	SHOULD	GAP	as 21.5.6#1 (see below)
+rfc9000	section-21.5.6	1	MAY	COVERED 6c	`defaultPathRule` for a move (5d-iii); `Hyperdrive.Server.UDP.answerable` for every datagram
+rfc9000	section-21.5.6	2	SHOULD	COVERED 6c	as #1
 rfc9000	section-21.5.6	3	SHOULD	CONFLICT	Q8 drops every source port below 1024 "before any work", not only known reflectors (see below)
 rfc9000	section-21.5.6	4	MAY	CLIENT	NEW_TOKEN values in Initials are the client's; Q14's sending on an unvalidated path within 3× is allowed
 rfc9000	section-21.5.6	5	MAY	COVERED Q8	reflection ports dropped / throttled

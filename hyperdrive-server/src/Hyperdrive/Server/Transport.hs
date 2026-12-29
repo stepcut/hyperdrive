@@ -3,6 +3,7 @@
 module Hyperdrive.Server.Transport
   ( Transport(..)
   , socketTransport
+  , onReady
   ) where
 
 import Control.Exception (IOException, catch)

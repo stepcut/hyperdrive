@@ -42,7 +42,11 @@ reason already. **Parts 6a (freeing at closing, `Outgoing`,
 the hand-over, `RefuseHandshake`, `ServerFailed`) and 6b (the endpoint's
 stand-ins for closed connections) are built** (2026-12-28) and reviewed by
 Fable (`fable-step6ab-build-review.md`; its six findings are fixed).
-**Next: part 6c, the socket.** The aioquic runs go all at once, and on a
+**Part 6c, the socket, is built** (2026-12-28; `Hyperdrive.Server.UDP` over
+`hyperdrive-server/cbits/hd_udp.c`; "As built" in the plan). Its tests make
+a network namespace, and fail where the system lets them make none:
+`ci.yml` lifts Ubuntu's restriction, and `weekly.yml` on `master` must too.
+Fable reviewed it twice (`fable-step6c-build-review.md`, `-2.md`). The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
 

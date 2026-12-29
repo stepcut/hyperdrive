@@ -456,3 +456,300 @@ why: a wait that overran is charged all it took
 why: a shutdown while a handler waits for a body does not end the body
 - [] | not closed, waiting -> waitInput env >> answer
 + [] | not closed, waiting -> failed
+
+# Several of these are caught only by the tests in a network namespace.
+file: src/Hyperdrive/Server/UDP.hs
+
+why: without IPv6, the wildcard address is served over IPv4
+- Left e | e == eAFNOSUPPORT, addrIP address == IPv6 0 0 -> do
++ Left e | False, e == eAFNOSUPPORT, addrIP address == IPv6 0 0 -> do
+
+why: an IPv6 address is not served by listening on every IPv4 one
+- Left e | e == eAFNOSUPPORT, addrIP address == IPv6 0 0 -> do
++ Left e | e == eAFNOSUPPORT -> do
+
+why: only the want of IPv6 is a reason to listen on IPv4 alone
+- Left e | e == eAFNOSUPPORT, addrIP address == IPv6 0 0 -> do
++ Left _ | addrIP address == IPv6 0 0 -> do
+
+why: a socket that cannot be used is closed
+- settle address s0 = bracketOnError (pure s0) S.close $ \s -> do
++ settle address s0 = bracketOnError (pure s0) (const (pure ())) $ \s -> do
+
+why: an option that is needed and refused fails the opening
+- unless (e == eOK) (failed (show option) e)
++ unless True (failed (show option) e)
+
+why: a refused option is said
+- unless (e == eOK) (say ("UDP: " ++ show (errnoToIOError (show option) e Nothing Nothing)))
++ unless True (say ("UDP: " ++ show (errnoToIOError (show option) e Nothing Nothing)))
+
+why: the wildcard address serves IPv4 too
+- when dual (must DualStack)
++ when False (must DualStack)
+
+why: IPv4's packet information is asked for on the wildcard address
+- [PacketInfo4 | isAny address, serves4]
++ [PacketInfo4 | False]
+
+why: it is of no use when bound to one address
+- [PacketInfo4 | isAny address, serves4]
++ [PacketInfo4 | serves4]
+
+why: IPv6's packet information is asked for on the wildcard address
+- [PacketInfo6 | dual]
++ [PacketInfo6 | False]
+
+why: IPv4 datagrams are not fragmented (RFC 9000 Section 14)
+- [DontFragment4 | serves4]
++ [DontFragment4 | not v6]
+
+why: IPv6 datagrams are not fragmented (RFC 9000 Section 14)
+- [DontFragment6 | v6]
++ [DontFragment6 | False]
+
+why: both families must have it for probes to be sent
+- udpDontFragment = and dontFragment
++ udpDontFragment = or dontFragment
+
+why: probes only where nothing is fragmented
+- if udpDontFragment facts then 1472 else 1200
++ if True then 1472 else 1200
+
+why: a buffer that cannot be had past the limit is asked for within it
+- unless (e == eOK) (() <$ sysSet sys s plain size)
++ unless True (() <$ sysSet sys s plain size)
+
+why: a small buffer is said
+- when (granted < size) $
++ when False $
+
+why: the kernel's drops are asked for
+- _ <- may DropCount
++ _ <- pure DropCount
+
+why: an address that cannot be bound fails the opening
+- unless (e == eOK) (failed "bind" e)
++ unless True (failed "bind" e)
+
+why: nothing there is not a failure
+- in pure (if e == eAGAIN || e == eWOULDBLOCK then NothingNow else RecvFailed e)
++ in pure (RecvFailed e)
+
+why: a failure is not nothing there
+- in pure (if e == eAGAIN || e == eWOULDBLOCK then NothingNow else RecvFailed e)
++ in pure (if n < 0 then NothingNow else RecvFailed e)
+
+why: a count of drops is only taken when there is one
+- when (total /= maxBound) $ modifyIORef' drops $ \was ->
++ when True $ modifyIORef' drops $ \was ->
+
+why: the kernel's count is a total, not what is new
+- was + fromIntegral (fromIntegral total - fromIntegral was :: Word32)
++ was + fromIntegral (fromIntegral total :: Word32)
+
+why: what the C refuses is refused
+- if refused /= 0 then Refused
++ if refused == maxBound then Refused
+
+why: the local address is the one written to
+- let to = if anywhere then local { addrIP = unmapped toHi toLo } else local
++ let to = local
+
+why: bound to one address, that is the local one
+- let to = if anywhere then local { addrIP = unmapped toHi toLo } else local
++ let to = local { addrIP = unmapped toHi toLo }
+
+why: a full socket is not a failure
+- else if e == eAGAIN || e == eWOULDBLOCK then WouldBlock
++ else if False then WouldBlock
+
+why: a datagram too large is told from other failures
+- else if e == eMSGSIZE then TooLarge
++ else if False then TooLarge
+
+why: a waiter to receive waits for input
+- onReadable = onReady evtRead s
++ onReadable = onReady evtWrite s
+
+why: a waiter to send waits for room
+- onWritable = onReady evtWrite s
++ onWritable = onReady evtRead s
+
+why: closing closes
+- , closeUdp = S.close s
++ , closeUdp = pure ()
+
+why: a mapped address is unmapped
+- unmapped 0 lo | lo `shiftR` 32 == 0xffff = IPv4 (fromIntegral lo)
++ unmapped 0 lo | lo `shiftR` 32 == 0xfffe = IPv4 (fromIntegral lo)
+
+why: a link-local address has room for its scope or is refused
+- if hi .&. scopeBits /= 0 then Nothing else
++ if False then Nothing else
+
+why: a link-local address keeps its scope
+- Just (IPv6 (hi .|. fromIntegral scope) lo)
++ Just (IPv6 hi lo)
+
+why: no other address has a scope in it
+- linkLocal hi = hi `shiftR` 54 == 0x3fa
++ linkLocal hi = hi `shiftR` 55 == 0x1fd
+
+why: all of fe80::/10 is link-local
+- linkLocal hi = hi `shiftR` 54 == 0x3fa
++ linkLocal hi = hi `shiftR` 48 == 0xfe80
+
+why: a flow label is asked for (RFC 9000 Section 9.7)
+- _ <- may AutoFlowLabel
++ _ <- pure AutoFlowLabel
+
+why: flow labels turned off are said
+- when (labels == Just 0) $
++ when False $
+
+why: a datagram from no other host is refused
+- | not (answerable to from) -> Refused NoSuchPeer
++ | False -> Refused NoSuchPeer
+
+why: an address that names no host, or loopback, is not answered
+- answerable to from = allowed to from && not ourselves && familyOf from == familyOf to && not compatible
++ answerable to from = not ourselves && familyOf from == familyOf to && not compatible
+
+why: we do not answer ourselves
+- answerable to from = allowed to from && not ourselves && familyOf from == familyOf to && not compatible
++ answerable to from = allowed to from && familyOf from == familyOf to && not compatible
+
+why: nor, by IPv6, another port of our address
+- ourselves = from == to || (familyOf from == V6 && addrIP from /= IPv6 0 1 && host from == host to)
++ ourselves = from == to
+
+why: but a client on this host has loopback
+- ourselves = from == to || (familyOf from == V6 && addrIP from /= IPv6 0 1 && host from == host to)
++ ourselves = from == to || (familyOf from == V6 && host from == host to)
+
+why: and IPv4, where the kernel drops the forged
+- ourselves = from == to || (familyOf from == V6 && addrIP from /= IPv6 0 1 && host from == host to)
++ ourselves = from == to || (addrIP from /= IPv6 0 1 && host from == host to)
+
+why: our link-local address is ours with its scope too
+- ourselves = from == to || (familyOf from == V6 && addrIP from /= IPv6 0 1 && host from == host to)
++ ourselves = from == to || (familyOf from == V6 && addrIP from /= IPv6 0 1 && addrIP from == addrIP to)
+
+why: ourselves at loopback too, on the same port
+- ourselves = from == to || (familyOf from == V6 && addrIP from /= IPv6 0 1 && host from == host to)
++ ourselves = familyOf from == V6 && addrIP from /= IPv6 0 1 && host from == host to
+
+why: an IPv4 address in an IPv6 datagram is a forgery
+- answerable to from = allowed to from && not ourselves && familyOf from == familyOf to && not compatible
++ answerable to from = allowed to from && not ourselves && not compatible
+
+why: and in the compatible form
+- answerable to from = allowed to from && not ourselves && familyOf from == familyOf to && not compatible
++ answerable to from = allowed to from && not ourselves && familyOf from == familyOf to
+
+why: loopback is not of the compatible form
+- IPv6 0 lo -> lo /= 1
++ IPv6 0 _ -> True
+
+why: a send that failed is not gone
+- pure $! if rc >= 0 then Gone
++ pure $! if True then Gone
+
+why: the kernel is given a link-local address without its scope
+- | linkLocal hi -> (hi .&. complement scopeBits, lo, fromIntegral (hi .&. scopeBits))
++ | linkLocal hi -> (hi, lo, fromIntegral (hi .&. scopeBits))
+
+file: cbits/hd_udp.c
+
+why: a link-local peer's scope is read
+- out[HD_FROM_SCOPE] = s->sin6_scope_id;
++ out[HD_FROM_SCOPE] = 0;
+
+why: the scope is given to the kernel
+- s->sin6_scope_id = scope;
++ s->sin6_scope_id = 0;
+
+why: the socket does not block
+- int fd = socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++ int fd = socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+why: a program started later does not have the socket
+- int fd = socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++ int fd = socket(family, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+
+why: dual-stack is IPV6_V6ONLY off
+- if (option == HD_DUAL_STACK) value = !value;
++ if (option == HD_DUAL_STACK) value = !!value;
+
+why: IPv4: the don't-fragment bit, and ICMP not believed
+- value = value ? IP_PMTUDISC_PROBE : IP_PMTUDISC_DONT;
++ value = value ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
+
+why: IPv6: no fragments, and ICMP not believed
+- value = value ? IPV6_PMTUDISC_PROBE : IPV6_PMTUDISC_DONT;
++ value = value ? IPV6_PMTUDISC_DO : IPV6_PMTUDISC_DONT;
+
+why: Linux's doubling is taken out
+- if (option == HD_RECEIVE_BUFFER || option == HD_SEND_BUFFER) *value /= 2;
++ if (option == HD_RECEIVE_BUFFER || option == HD_SEND_BUFFER) *value /= 1;
+
+why: IPv4's own packet information is the one that is read
+- if (from4 && h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_PKTINFO
++ if (0 && h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_PKTINFO
+
+why: IPv6's packet information does not stand in for IPv4's
+- if (!from4 && h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_PKTINFO
++ if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == IPV6_PKTINFO
+
+why: an IPv4 datagram to many hosts is told from one to us
+- to_one = p.ipi_spec_dst.s_addr == p.ipi_addr.s_addr;
++ to_one = 1;
+
+why: an IPv6 datagram to many hosts is told from one to us
+- to_one = p.ipi6_addr.s6_addr[0] != 0xff;
++ to_one = 1;
+
+why: the kernel's drops are read
+- out[HD_DROPS] = drops;
++ out[HD_DROPS] = 0;
+
+why: a cut datagram is refused
+- m.msg_flags & MSG_TRUNC ? HD_TOO_LONG :
++ 0 ? HD_TOO_LONG :
+
+why: cut control messages are refused
+- m.msg_flags & MSG_CTRUNC ? HD_CONTROL_CUT :
++ 0 ? HD_CONTROL_CUT :
+
+why: an empty datagram is refused
+- n == 0 ? HD_EMPTY :
++ 0 ? HD_EMPTY :
+
+why: port 0 is refused
+- out[HD_FROM_PORT] == 0 ? HD_NO_SOURCE_PORT :
++ 0 ? HD_NO_SOURCE_PORT :
+
+why: a datagram to no known address of ours is refused
+- any && !told ? HD_NO_DESTINATION :
++ 0 ? HD_NO_DESTINATION :
+
+why: bound to one address, the destination is known
+- any && !told ? HD_NO_DESTINATION :
++ !told ? HD_NO_DESTINATION :
+
+why: a datagram to many hosts is refused
+- any && !to_one ? HD_NOT_TO_ONE_HOST : 0;
++ 0 ? HD_NOT_TO_ONE_HOST : 0;
+
+why: an answer leaves from the path's address
+- if (any) {
++ if (0) {
+
+why: from IPv4's
+- p.ipi_spec_dst.s_addr = htonl((uint32_t)from_lo);
++ p.ipi_spec_dst.s_addr = 0;
+
+why: and from IPv6's
+- put64(p.ipi6_addr.s6_addr + 8, from_lo);
++ (void)from_lo;

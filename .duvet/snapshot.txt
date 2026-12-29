@@ -1303,12 +1303,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY,exception]:    on any path.
 
   SECTION: [Use of IPv6 Flow Label and Migration](#section-9.7)
-    TEXT[!SHOULD]:    Endpoints that send data using IPv6 SHOULD apply an IPv6 flow label
-    TEXT[!SHOULD]:    in compliance with [RFC6437], unless the local API does not allow
-    TEXT[!SHOULD]:    setting IPv6 flow labels.
-    TEXT[!MUST]:    The flow label generation MUST be designed to minimize the chances of
-    TEXT[!MUST]:    linkability with a previously used flow label, as a stable flow label
-    TEXT[!MUST]:    would enable correlating activity on multiple paths; see Section 9.5.
+    TEXT[!SHOULD,implementation]:    Endpoints that send data using IPv6 SHOULD apply an IPv6 flow label
+    TEXT[!SHOULD,implementation]:    in compliance with [RFC6437], unless the local API does not allow
+    TEXT[!SHOULD,implementation]:    setting IPv6 flow labels.
+    TEXT[!MUST,implementation]:    The flow label generation MUST be designed to minimize the chances of
+    TEXT[!MUST,implementation]:    linkability with a previously used flow label, as a stable flow label
+    TEXT[!MUST,implementation]:    would enable correlating activity on multiple paths; see Section 9.5.
 
   SECTION: [Connection Termination](#section-10)
     TEXT[!MAY]:    An endpoint MAY discard connection state if it does not have a
@@ -1826,10 +1826,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
   SECTION: [Datagram Size](#section-14)
     TEXT[!MUST]: QUIC MUST NOT be used if the network path cannot support a
     TEXT[!MUST]:    maximum datagram size of at least 1200 bytes.
-    TEXT[!MUST]:    UDP datagrams MUST NOT be fragmented at the IP layer.
-    TEXT[!MUST]: In IPv4
-    TEXT[!MUST]:    [IPv4], the Don't Fragment (DF) bit MUST be set if possible, to
-    TEXT[!MUST]:    prevent fragmentation on the path.
+    TEXT[!MUST,implementation,test]:    UDP datagrams MUST NOT be fragmented at the IP layer.
+    TEXT[!MUST,implementation]: In IPv4
+    TEXT[!MUST,implementation]:    [IPv4], the Don't Fragment (DF) bit MUST be set if possible, to
+    TEXT[!MUST,implementation]:    prevent fragmentation on the path.
     TEXT[!MUST]: Therefore, an endpoint MUST NOT close a connection
     TEXT[!MUST]:    when it receives a datagram that does not meet size constraints; the
     TEXT[!MUST]:    endpoint MAY discard such datagrams.
@@ -1880,25 +1880,25 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9000
     TEXT[!MAY]:    header options/extensions.
 
   SECTION: [Handling of ICMP Messages by PMTUD](#section-14.2.1)
-    TEXT[!MUST]:    An endpoint MUST ignore an ICMP message that claims the PMTU has
-    TEXT[!MUST]:    decreased below QUIC's smallest allowed maximum datagram size.
-    TEXT[!SHOULD]:    QUIC endpoints using PMTUD SHOULD validate ICMP messages to protect
-    TEXT[!SHOULD]:    from packet injection as specified in [RFC8201] and Section 5.2 of
-    TEXT[!SHOULD]:    [RFC8085].
-    TEXT[!SHOULD]: This validation SHOULD use the quoted packet supplied in
-    TEXT[!SHOULD]:    the payload of an ICMP message to associate the message with a
-    TEXT[!SHOULD]:    corresponding transport connection (see Section 4.6.1 of [DPLPMTUD]).
-    TEXT[!MUST]:    ICMP message validation MUST include matching IP addresses and UDP
-    TEXT[!MUST]:    ports [RFC8085] and, when possible, connection IDs to an active QUIC
-    TEXT[!MUST]:    session.
-    TEXT[!SHOULD]: The endpoint SHOULD ignore all ICMP messages that fail
-    TEXT[!SHOULD]:    validation.
-    TEXT[!MUST]:    An endpoint MUST NOT increase the PMTU based on ICMP messages; see
-    TEXT[!MUST]:    Item 6 in Section 3 of [DPLPMTUD].
-    TEXT[!MAY]: Any reduction in QUIC's maximum
-    TEXT[!MAY]:    datagram size in response to ICMP messages MAY be provisional until
-    TEXT[!MAY]:    QUIC's loss detection algorithm determines that the quoted packet has
-    TEXT[!MAY]:    actually been lost.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST ignore an ICMP message that claims the PMTU has
+    TEXT[!MUST,implementation,test]:    decreased below QUIC's smallest allowed maximum datagram size.
+    TEXT[!SHOULD,exception]:    QUIC endpoints using PMTUD SHOULD validate ICMP messages to protect
+    TEXT[!SHOULD,exception]:    from packet injection as specified in [RFC8201] and Section 5.2 of
+    TEXT[!SHOULD,exception]:    [RFC8085].
+    TEXT[!SHOULD,exception]: This validation SHOULD use the quoted packet supplied in
+    TEXT[!SHOULD,exception]:    the payload of an ICMP message to associate the message with a
+    TEXT[!SHOULD,exception]:    corresponding transport connection (see Section 4.6.1 of [DPLPMTUD]).
+    TEXT[!MUST,exception]:    ICMP message validation MUST include matching IP addresses and UDP
+    TEXT[!MUST,exception]:    ports [RFC8085] and, when possible, connection IDs to an active QUIC
+    TEXT[!MUST,exception]:    session.
+    TEXT[!SHOULD,exception]: The endpoint SHOULD ignore all ICMP messages that fail
+    TEXT[!SHOULD,exception]:    validation.
+    TEXT[!MUST,implementation]:    An endpoint MUST NOT increase the PMTU based on ICMP messages; see
+    TEXT[!MUST,implementation]:    Item 6 in Section 3 of [DPLPMTUD].
+    TEXT[!MAY,exception]: Any reduction in QUIC's maximum
+    TEXT[!MAY,exception]:    datagram size in response to ICMP messages MAY be provisional until
+    TEXT[!MAY,exception]:    QUIC's loss detection algorithm determines that the quoted packet has
+    TEXT[!MAY,exception]:    actually been lost.
 
   SECTION: [Datagram Packetization Layer PMTU Discovery](#section-14.3)
     TEXT[!SHOULD,implementation]:    Endpoints SHOULD set the initial value of BASE_PLPMTU (Section 5.1 of

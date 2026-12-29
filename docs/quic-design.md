@@ -13746,20 +13746,22 @@ answers nothing.
 
 ### The socket (part 6c)
 
-`Hyperdrive.Server.UDP` over `cbits/udp.c`, in `hyperdrive-server` as the
+`Hyperdrive.Server.UDP` over `cbits/hd_udp.c`, in `hyperdrive-server` as the
 package outline has it. The rest of the driver sees a record of functions,
 so that tests can give it any errno:
 
 ```haskell
-data Socket = Socket
-  { recvOne    :: IO Received        -- Got path octets | Refused why |
-                                     -- NothingNow | Failed errno
-  , sendOne    :: PathInfo -> ByteString -> IO SendResult
-                                     -- Gone | WouldBlock | TooLarge | Failed errno
-  , onReadable :: IO () -> IO (IO ())
-  , onWritable :: IO () -> IO (IO ())  -- as 'Transport' has them
-  , closeUdp   :: IO ()
-  , udpFacts   :: UdpFacts           -- the address bound, buffer sizes as
+data UdpSocket = UdpSocket
+  { recvOne     :: IO Received       -- Got path octets | Refused why |
+                                     -- NothingNow | RecvFailed errno
+  , sendOne     :: PathInfo -> ByteString -> IO SendResult
+                                     -- Gone | WouldBlock | TooLarge |
+                                     -- SendFailed errno
+  , onReadable  :: IO () -> IO (IO ())
+  , onWritable  :: IO () -> IO (IO ())  -- as 'Transport' has them
+  , kernelDrops :: IO Word64         -- for want of room in its buffer
+  , closeUdp    :: IO ()
+  , udpFacts    :: UdpFacts          -- the address bound, buffer sizes as
                                      -- read back, whether DF is set
   }
 ```
@@ -13791,6 +13793,55 @@ data Socket = Socket
   next has the number (F5).
 - **Other systems** build behind `#ifdef`: with no don't-fragment bit, no
   probes. Only Linux is tested, and the documentation says so.
+
+**As built** (2026-12-28), where it says more than the plan:
+
+- What opening asks of the system is a record too (`System`), so tests
+  refuse each option in turn. `bind` is last: a datagram that arrived
+  before the options were set would lack what they ask for.
+- The octets of `Got` are the receive buffer's own and stand until the next
+  `recvOne`; the endpoint's shell copies what it keeps.
+- A link-local peer's scope is kept inside its address, in the second 32
+  bits, as BSD's kernels do; they are always zero in such an address (RFC
+  4291, Section 2.5.6), and one in which they are not is refused
+  (`OddLinkLocal`). So the core tells the same address on two links apart
+  and knows nothing of scopes.
+- IPv4 broadcast and multicast are told by one check: PKTINFO's
+  `ipi_spec_dst`, the address to answer from, differs from `ipi_addr`, the
+  one written to. IPv6 multicast is ff00::/8. A socket bound to one address
+  is written to at no other, so it needs neither check nor PKTINFO.
+- The kernel's count of drops comes with the next datagram queued after the
+  loss, and is of 32 bits; `kernelDrops` carries it on past them.
+- Flow labels (RFC 9000 Section 9.7) are Linux's own, asked for by
+  IPV6_AUTOFLOWLABEL, as an operator's 2 in `net.ipv6.auto_flowlabels`
+  labels only the sockets that ask. With 0 none can, and that is logged.
+- **A source that is no other host's is refused** (`NoSuchPeer`; Fable's
+  review, finding 1). Linux drops such IPv4 datagrams itself but not IPv6
+  ones, and sends what is written to `::` to the host itself, so a forged
+  source had us write to local ports that no one outside can reach. By
+  IPv6 any port of the address written to is refused too (second review,
+  finding 1, proved from the wire): the kernel names the same interface
+  for such a forgery as for a client on this host, so they cannot be told
+  apart. The price is that a client on the host reaches the server by
+  `::1`, by IPv4 or from another address, not from the same IPv6 address;
+  and one bound to loopback cannot write to another address of ours.
+- **Left open:** a source forged as *another* of the host's IPv6 addresses
+  is still answered, to a local port, within the limit of three times
+  its octets. The host's firewall can drop those (nftables, before
+  routing: `fib saddr type local iif != "lo" drop`). 6d-iii is to say so
+  in the server's documentation, or to keep a list of the host's addresses.
+- A datagram from a global address to one of our link-local ones is
+  received but cannot be answered (EINVAL), as our address's scope is not
+  kept.
+- An error of finding 6's kind, a socket lost to an asynchronous exception,
+  is kept off by the caller's `bracket`; and `closeUdp` only once no thread
+  is in `recvOne` or `sendOne` (finding 7): 6d-iii has both to do and to
+  test.
+- The tests that need interfaces of their own run in a network namespace:
+  the test program starts itself again under `unshare -Urn`. Where a
+  system does not allow that (Ubuntu's AppArmor) the test fails, unless
+  HYPERDRIVE_NO_NAMESPACE=1 leaves them out. CI's workflow lifts the
+  restriction.
 
 ### The inboxes (part 6d-i)
 

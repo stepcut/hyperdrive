@@ -17,6 +17,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
+      # the UDP socket's tests make a network namespace of their own, which
+      # Ubuntu's AppArmor lets no ordinary user do
+      - run: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       # builds the packages, runs their test suites, and checks that
       # requirement coverage matches .duvet/snapshot.txt. Alongside, for
       # the silent runs: memory and the busiest processes every 5
@@ -51,6 +54,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
+      # the UDP socket's tests make a network namespace of their own, which
+      # Ubuntu's AppArmor lets no ordinary user do
+      - run: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       - run: nix develop -c scripts/mutation-test
       # the mutant files of the differential against ngtcp2 and of the
       # runs against aioquic, each run whatever the others did (Fable's
