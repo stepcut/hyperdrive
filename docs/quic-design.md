@@ -14062,6 +14062,58 @@ H3_GENERAL_PROTOCOL_ERROR is recommended there).
 There is no queue of connections to accept, so none can end while waiting
 in one (HAProxy CVE-2026-158572).
 
+**Part 6d-i as built** (2026-12-28; `Hyperdrive.Server.QUIC.Inbox`, `Turn`,
+`Clock` and `Counters`), where it says more than the plan:
+
+- **A waiting datagram costs its octets and 256 more,** in both budgets,
+  about what its path, its `ByteString` and its place in the queue take. By
+  octets alone 10,000 inboxes of 256 datagrams of 21 octets would count as
+  54 MB and take 640.
+- **The budget is short when half of it is used.** From then on an inbox
+  holds what an equal share of the whole pays for, 16 datagrams at least;
+  the live connections are counted beside the budget, by whoever starts and
+  ends them (6d-ii).
+- **An empty inbox may take room from a sixteenth more** (Fable's review,
+  finding 4): the shares bind only from about 114 connections on, so that
+  many full inboxes of large datagrams would have used all 64 MiB and shut
+  out everyone else. The hard limit is 68 MiB with it, and the last 4 are
+  one datagram each for connections whose owners keep up.
+- Room is taken from the budget before the inbox is looked at, and given
+  back if the datagram is not put there. The other way round, an inbox
+  closed in between would give back what was not yet taken.
+- **A stateless reset is told once** while it waits: it is the one thing in
+  the inbox's second part that a peer could repeat without bound.
+- **More than 1024 datagrams unsent: none are taken in** until there are
+  fewer; and with more than 32 unsent, sending does not stop because
+  something came. The plan's rule alone, one datagram sent for as many as 32
+  read, would let a client that never pauses have our answers pile up.
+- What is above the connection is two functions here (`Above`), given each
+  output and a tick, and answering with inputs and a deadline. 6d-ii's
+  `Running` goes on top. The inputs are applied before the next output is
+  given, and what they put out comes after the outputs already there.
+- `wakeAbove` sets a flag and then fills the `MVar`; the turn clears it
+  before the tick, so a wake during the tick makes another.
+- The timer waits an hour at most, as a deadline can be the end of time,
+  which the timer manager's arithmetic would take for the past. A deadline
+  that is only put off is not told to the timer: it goes off at the old time,
+  finds nothing passed, and is set again.
+- A turn that ends the connection sends the close, posts the hand-over, and
+  then, if the socket took no close, `CloseUnsent`. Of two hand-overs in one
+  entry (we closed, and then read the peer's close) the last is posted.
+- The loop ends with the hand-over; `dropHeld` then gives back the held
+  datagrams' room, the timer and the wait for the socket, and `closeInbox`
+  the inbox's. Calling both, however the owner ended, is 6d-ii's `finally`.
+- **An owner can be killed at any point,** so each step that takes something
+  and the note of it are under one mask, none over anything that waits.
+  `handedOver` says whether the endpoint was told of the end: 6d-ii's
+  `finally` posts `ConnClosed` only if not, as after a `ConnClosing` it
+  would take the stand-in down.
+- Fable reviewed it (`fable-step6d1-build-review.md`): no fault that this
+  part can reach. Its five findings are settled: the test that a wake
+  between `arm`'s two steps is not lost, a note for each timer of whether it
+  has fired, the masks, the sixteenth, and a test that did not show its
+  claim.
+
 ### The dispatcher, failures and shutdown (part 6d-iii)
 
 `Hyperdrive.Server.QUIC`: `withQuic :: Settings -> QuicSettings -> Protocol

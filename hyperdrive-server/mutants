@@ -753,3 +753,453 @@ why: from IPv4's
 why: and from IPv6's
 - put64(p.ipi6_addr.s6_addr + 8, from_lo);
 + (void)from_lo;
+
+file: src/Hyperdrive/Server/QUIC/Inbox.hs
+
+why: the budget is a hard limit
+- if used <= limit then pure True else release b n >> pure False
++ if used <= 2 * limit then pure True else release b n >> pure False
+
+why: what was over it is given back
+- if used <= limit then pure True else release b n >> pure False
++ pure (used <= limit)
+
+why: a datagram costs more than its octets
+- datagramCost bs = B.length bs + 256
++ datagramCost bs = B.length bs
+
+why: the shares count once half the budget is used
+- if used * 2 <= budgetLimit b then pure Nothing else do
++ if used <= budgetLimit b then pure Nothing else do
+
+why: and not before
+- if used * 2 <= budgetLimit b then pure Nothing else do
++ if used < 0 then pure Nothing else do
+
+why: a share is one connection's part
+- pure (Just (budgetLimit b `div` max 1 live))
++ pure (Just (budgetLimit b `div` max 1 (min 1 live)))
+
+why: 256 datagrams at most
+- | n >= inboxMost || n >= inboxLeast && maybe False (held + cost >) share -> (box, InboxFull)
++ | n > inboxMost || n >= inboxLeast && maybe False (held + cost >) share -> (box, InboxFull)
+
+why: 16 at least
+- | n >= inboxMost || n >= inboxLeast && maybe False (held + cost >) share -> (box, InboxFull)
++ | n >= inboxMost || maybe False (held + cost >) share -> (box, InboxFull)
+
+why: a share is exact
+- | n >= inboxMost || n >= inboxLeast && maybe False (held + cost >) share -> (box, InboxFull)
++ | n >= inboxMost || n >= inboxLeast && maybe False (held >) share -> (box, InboxFull)
+
+why: a datagram wakes the owner
+- if put == Taken then void (tryPutMVar wake ()) else release budget cost
++ if put == Taken then pure () else release budget cost
+
+why: one that was not put there costs nothing
+- if put == Taken then void (tryPutMVar wake ()) else release budget cost
++ void (tryPutMVar wake ())
+
+why: one stateless reset is enough
+- | input == PeerReset, PeerReset `elem` inputs -> (box, True)
++ | False -> (box, True)
+
+why: and it is only resets that are not repeated
+- | input == PeerReset, PeerReset `elem` inputs -> (box, True)
++ | input `elem` inputs -> (box, True)
+
+why: the inputs come in order
+- Open inputs ds held | not (null inputs) -> (Open [] ds held, reverse inputs)
++ Open inputs ds held | not (null inputs) -> (Open [] ds held, inputs)
+
+why: and once
+- Open inputs ds held | not (null inputs) -> (Open [] ds held, reverse inputs)
++ Open inputs ds held | not (null inputs) -> (Open inputs ds held, reverse inputs)
+
+why: what is left in the inbox is still paid for
+- in (Open inputs later (held - cost), (toList now, cost))
++ in (Open inputs later held, (toList now, cost))
+
+why: inputs are something waiting
+- Open inputs ds _ -> not (null inputs && Seq.null ds)
++ Open _ ds _ -> not (Seq.null ds)
+
+why: and so are datagrams
+- Open inputs ds _ -> not (null inputs && Seq.null ds)
++ Open inputs _ _ -> not (null inputs)
+
+why: a closed inbox takes nothing more (kazu's quic, issue 170)
+- Open _ ds held -> (Shut, (Seq.length ds, held))
++ Open _ ds held -> (Open [] Seq.empty 0, (Seq.length ds, held))
+
+why: closing gives back what was held
+- Open _ ds held -> (Shut, (Seq.length ds, held))
++ Open _ ds _ -> (Shut, (Seq.length ds, 0))
+
+why: the mail wakes the dispatcher
+- void (tryPutMVar (mailWake mail) ())
++ pure ()
+
+why: what the endpoint says wakes the owner
+- void (tryPutMVar (inboxWake inbox) ())
++ pure ()
+
+why: the mail comes in order
+- if null waiting then pure [] else reverse <$> atomicModifyIORef' ref (\as -> ([], as))
++ if null waiting then pure [] else atomicModifyIORef' ref (\as -> ([], as))
+
+why: an owner that keeps up still gets its datagrams
+- room <- reserveUpTo (if idle then budgetLimit budget + budgetLimit budget `div` 16 else budgetLimit budget) budget cost
++ room <- reserve budget cost
+
+why: the last sixteenth is for those alone
+- room <- reserveUpTo (if idle then budgetLimit budget + budgetLimit budget `div` 16 else budgetLimit budget) budget cost
++ room <- reserveUpTo (budgetLimit budget + budgetLimit budget `div` 16) budget cost
+
+why: and it is a limit
+- room <- reserveUpTo (if idle then budgetLimit budget + budgetLimit budget `div` 16 else budgetLimit budget) budget cost
++ room <- if idle then True <$ addGauge (budgetGauge budget) cost else reserve budget cost
+
+file: src/Hyperdrive/Server/QUIC/Clock.hs
+
+why: a timer that waits is moved, not made again
+- Just (at, r, fired) | not gone -> when (t0 < at) $ do
++ Just (at, r, fired) | not gone, t0 >= at -> when (t0 < at) $ do
+
+why: one that has fired is made again
+- Just (at, r, fired) | not gone -> when (t0 < at) $ do
++ Just (at, r, fired) | not gone || gone -> when (t0 < at) $ do
+
+why: a later deadline costs nothing
+- Just (at, r, fired) | not gone -> when (t0 < at) $ do
++ Just (at, r, fired) | not gone -> when (t0 /= at) $ do
+
+why: the timer's new time is noted
+- writeIORef current (Just (t, r, fired)) >> moveTo r micros
++ writeIORef current (Just (at, r, fired)) >> moveTo r micros
+
+why: and it is moved
+- writeIORef current (Just (t, r, fired)) >> moveTo r micros
++ writeIORef current (Just (t, r, fired))
+
+why: that it has fired is noted
+- r <- register micros (writeIORef fired True >> action)
++ r <- register micros action
+
+why: it wakes the owner
+- r <- register micros (writeIORef fired True >> action)
++ r <- register micros (writeIORef fired True)
+
+why: stopping takes the timer away
+- mapM_ (\(_, r, _) -> remove r) =<< readIORef current
++ pure ()
+
+why: and it is not used again
+- writeIORef current Nothing
++ pure ()
+
+why: at most an hour
+- let !t = min t0 (addDuration n longest)
++ let !t = t0
+
+why: rounded up to a millisecond, never down
+- pure (t, fromIntegral ((ns + 999999) `div` 1000000) * 1000)
++ pure (t, fromIntegral (ns `div` 1000000) * 1000)
+
+file: src/Hyperdrive/Server/QUIC/Turn.hs
+
+why: what the endpoint says comes to the connection
+- takeInputs (loopInbox loop) >>= mapM_ (feed loop now)
++ void (takeInputs (loopInbox loop))
+
+why: what a tick answers does too
+- forM_ inputs (feed loop now)
++ pure ()
+
+why: 32 datagrams in a turn
+- turnMost = 32
++ turnMost = 33
+
+why: with more than 1024 unsent, none are taken in
+- unless (unsent > queueMost) $ do
++ do
+
+why: nothing goes to a connection that has ended
+- forM_ ds $ \(Datagram path bs) -> unlessOver loop $ coreReceive (loopCore loop) now path bs >>= absorb loop now
++ forM_ ds $ \(Datagram path bs) -> coreReceive (loopCore loop) now path bs >>= absorb loop now
+
+why: the end is told
+- Just events -> finish loop events >> pure Over
++ Just _ -> pure Over
+
+why: a wait for the socket is not something to do
+- pure (waiting || unsent && not blocked)
++ pure (waiting || unsent)
+
+why: what is unsent is
+- pure (waiting || unsent && not blocked)
++ pure waiting
+
+why: a wake is something to do
+- somethingCame loop = (||) <$> inboxWaiting (loopInbox loop) <*> readIORef (loopWoken loop)
++ somethingCame loop = inboxWaiting (loopInbox loop)
+
+why: earlier wakings are forgotten before the wait
+- busy <- tryTakeMVar (inboxWake (loopInbox loop)) >> pending loop
++ busy <- pending loop
+
+why: and before the look, or one that comes between them is lost
+- busy <- tryTakeMVar (inboxWake (loopInbox loop)) >> pending loop
++ busy <- pending loop <* tryTakeMVar (inboxWake (loopInbox loop))
+
+why: the alarm is for the connection's deadline
+- let times = catMaybes [core, tick, (`addDuration` heldFor) <$> oldest]
++ let times = catMaybes [tick, (`addDuration` heldFor) <$> oldest, Nothing <* core]
+
+why: and for the application's
+- let times = catMaybes [core, tick, (`addDuration` heldFor) <$> oldest]
++ let times = catMaybes [core, (`addDuration` heldFor) <$> oldest, Nothing <* tick]
+
+why: and for the oldest datagram held
+- let times = catMaybes [core, tick, (`addDuration` heldFor) <$> oldest]
++ let times = catMaybes [core, tick, Nothing <* oldest]
+
+why: the first of them
+- unless (null times) (setAlarm (loopAlarm loop) (minimum times))
++ unless (null times) (setAlarm (loopAlarm loop) (maximum times))
+
+why: a deadline is met when it comes, not after
+- forM_ core $ \t -> when (t <= now) $ do
++ forM_ core $ \t -> when (t < now) $ do
+
+why: and not before
+- forM_ core $ \t -> when (t <= now) $ do
++ forM_ core $ \t -> when (t <= addDuration now (milliseconds 10)) $ do
+
+why: more than 2 ms late is late
+- when (since now t > milliseconds 2) (count (cTimeoutsLate counters))
++ when (since now t >= milliseconds 2) (count (cTimeoutsLate counters))
+
+why: a Timeout whose next has passed must not spin
+- notStale (loopDeadline loop)
++ pure ()
+
+why: nor a tick's
+- notStale (loopTickAt loop)
++ pure ()
+
+why: a wake is a tick
+- when (woken || maybe False (<= now) tick) $ do
++ when (maybe False (<= now) tick) $ do
+
+why: and so is the application's deadline
+- when (woken || maybe False (<= now) tick) $ do
++ when woken $ do
+
+why: one wake is one tick
+- when woken (atomicWriteIORef (loopWoken loop) False)
++ pure ()
+
+why: it waits 1 ms
+- writeIORef ref $! Just $! addDuration now (milliseconds 1)
++ writeIORef ref $! Just $! addDuration now (milliseconds 2)
+
+why: that is counted
+- count (cStaleDeadline counters)
++ pure ()
+
+why: a wake that comes during the tick is another
+- react loop now =<< aboveTick (loopAbove loop) now
++ (aboveTick (loopAbove loop) now >>= react loop now) >> atomicWriteIORef (loopWoken loop) False
+
+why: the application's deadline is from its last answer
+- react loop now (Reaction inputs tick) = do
++ react loop now (Reaction inputs tick) = when (isJust tick) $ do
+
+why: an entry's last deadline counts, and none is none
+- writeIORef (loopDeadline loop) $! listToMaybe [ t | Deadline t <- reverse outs ]
++ writeIORef (loopDeadline loop) $! listToMaybe [ t | Deadline t <- outs ]
+
+why: when the peer has moved, what is held for its old address goes
+- PathActive path -> moved loop path
++ PathActive _ -> pure ()
+
+why: before a close what was to be sent goes
+- letGo loop =<< readIORef (loopQueue loop)
++ pure ()
+
+why: and the close is sent
+- writeIORef (loopQueue loop) $! Seq.fromList (map (Queued Nothing) datagrams)
++ writeIORef (loopQueue loop) $! Seq.fromList (map (Queued Nothing) (drop 1 datagrams))
+
+why: one end is told to the endpoint, the last
+- let final = take 1 [ e | ToEndpoint e <- reverse outs, isLast e ]
++ let final = [ e | ToEndpoint e <- outs, isLast e ]
+
+why: the hand-over is told after the close is sent, and once
+- ToEndpoint e -> unless (isLast e) (tellEndpoint loop (FromConnection (loopHandle loop) e)) >> go rest
++ ToEndpoint e -> tellEndpoint loop (FromConnection (loopHandle loop) e) >> go rest
+
+why: what is above is told nothing after the end
+- go (if isEnd o then Seq.filter forEndpoint rest' else rest')
++ go rest'
+
+why: but the endpoint is
+- go (if isEnd o then Seq.filter forEndpoint rest' else rest')
++ go (if isEnd o then Seq.empty else rest')
+
+why: the outputs a reaction makes come after the others
+- let rest' = foldl (|>) rest more
++ let rest' = Seq.fromList more <> rest
+
+why: a reaction sets the application's deadline
+- answers (Reaction inputs tick) = do
++ answers (Reaction inputs _) | tick <- Nothing = do
+
+why: a connection that has ended is given no reaction
+- if isJust over then pure [] else coreInput (loopCore loop) now i >>= outgoing) inputs
++ if isJust over && null inputs then pure [] else coreInput (loopCore loop) now i >>= outgoing) inputs
+
+why: only what is held goes when the peer has moved
+- let (gone, kept) = Seq.partition (\d -> isJust (queuedHeld d) && outPath (queued d) == old) q
++ let (gone, kept) = Seq.partition (\d -> outPath (queued d) == old) q
+
+why: and only what is held for where it was
+- let (gone, kept) = Seq.partition (\d -> isJust (queuedHeld d) && outPath (queued d) == old) q
++ let (gone, kept) = Seq.partition (\d -> isJust (queuedHeld d) && (outPath (queued d) == old || True)) q
+
+why: once it has moved, that is where it is
+- writeIORef (loopPath loop) path
++ pure ()
+
+why: 256 are held
+- heldMost = 256
++ heldMost = 257
+
+why: for 100 ms
+- heldFor = milliseconds 100
++ heldFor = milliseconds 101
+
+why: from when the socket first refused it
+- | isJust (queuedHeld d) = pure $! q |> d
++ | isJust (queuedHeld d) = pure $! q |> d { queuedHeld = Just now }
+
+why: what comes while the socket takes none is held, and paid for
+- if blocked then hold loop now q (Queued Nothing d) >>= writeIORef (loopQueue loop)
++ if False then hold loop now q (Queued Nothing d) >>= writeIORef (loopQueue loop)
+
+why: one held is paid for once
+- | isJust (queuedHeld d) = pure $! q |> d
++ | isJust (queuedHeld d), Seq.length q > heldMost = pure $! q |> d
+
+why: what is not held is let go and counted
+- if room then pure $! q |> d { queuedHeld = Just now } else count (cLetGo (driverCounters driver)) >> pure q
++ if room then pure $! q |> d { queuedHeld = Just now } else pure q
+
+why: the budget for all is a limit
+- room <- if Seq.length q >= heldMost then pure False else reserve (driverHeld driver) (costOf d)
++ room <- if Seq.length q >= heldMost then pure False else True <$ reserve (driverHeld driver) (costOf d)
+
+why: what is let go gives back its room
+- letGo loop ds = forM_ ds $ \d -> count (cLetGo (driverCounters (loopDriver loop))) >> unhold loop d
++ letGo loop ds = forM_ ds $ \_ -> count (cLetGo (driverCounters (loopDriver loop)))
+
+why: what is not held has none to give back
+- unhold loop d = when (isJust (queuedHeld d)) (release (driverHeld (loopDriver loop)) (costOf d))
++ unhold loop d = release (driverHeld (loopDriver loop)) (costOf d)
+
+why: the socket's word that it takes data again is heeded
+- Just _ -> not <$> readIORef (loopWritable loop)
++ Just _ -> pure True
+
+why: until then nothing is tried
+- Just _ -> not <$> readIORef (loopWritable loop)
++ Just _ -> pure False
+
+why: what is too old is let go before anything is sent
+- unless (Seq.null old) $ mask_ $ letGo loop old >> writeIORef (loopQueue loop) rest
++ pure ()
+
+why: once unblocked, a new registration can be made and waited for
+- when (isJust was) $ count (cUnblocked counters) >> writeIORef (loopBlocked loop) Nothing
++ when (isJust was) $ count (cUnblocked counters)
+
+why: with much unsent, sending does not stop for the inbox
+- came <- if n > 0 && Seq.length q <= turnMost then somethingCame loop else pure False
++ came <- if n > 0 then somethingCame loop else pure False
+
+why: with little, it does
+- came <- if n > 0 && Seq.length q <= turnMost then somethingCame loop else pure False
++ came <- if n < 0 && Seq.length q <= turnMost then somethingCame loop else pure False
+
+why: one is always sent
+- came <- if n > 0 && Seq.length q <= turnMost then somethingCame loop else pure False
++ came <- if Seq.length q <= turnMost then somethingCame loop else pure False
+
+why: 32 are sent in a turn
+- d :< rest | n < turnMost, not came -> do
++ d :< rest | n <= turnMost, not came -> do
+
+why: what has gone gives back its room
+- let gone = mask_ (unhold loop d >> writeIORef (loopQueue loop) rest)
++ let gone = writeIORef (loopQueue loop) rest
+
+why: a datagram too large is the connection's to know of
+- feed loop now (SendFailed path packets (B.length bs))
++ when (null packets) (feed loop now (SendFailed path packets (B.length bs)))
+
+why: another error is one datagram's
+- UDP.SendFailed e -> countErrno (cSendErrnos counters) e >> gone >> go (n + 1)
++ UDP.SendFailed e -> countErrno (cSendErrnos counters) e >> gone
+
+why: the socket's word is of now, not of the last time
+- atomicWriteIORef (loopWritable loop) False
++ pure ()
+
+why: and it wakes the owner
+- atomicWriteIORef (loopWritable loop) True >> wake (loopInbox loop)
++ atomicWriteIORef (loopWritable loop) True
+
+why: the dispatcher is told when the close did not go
+- when unsent (tellEndpoint loop (CloseUnsent (loopHandle loop)))
++ when (unsent && null events) (tellEndpoint loop (CloseUnsent (loopHandle loop)))
+
+why: and only then
+- when unsent (tellEndpoint loop (CloseUnsent (loopHandle loop)))
++ when (unsent || not (null events)) (tellEndpoint loop (CloseUnsent (loopHandle loop)))
+
+why: after the hand-over it is about
+- unsent <- foldM one False (toList q)
++ unsent <- foldM one False (toList q) >>= \u -> when u (tellEndpoint loop (CloseUnsent (loopHandle loop))) >> pure False
+
+why: the timer is given back
+- stopAlarm (loopAlarm loop)
++ pure ()
+
+why: and the wait for the socket
+- forM_ cancel id
++ pure ()
+
+why: a wake from another thread ends the wait
+- wakeAbove loop = atomicWriteIORef (loopWoken loop) True >> wake (loopInbox loop)
++ wakeAbove loop = atomicWriteIORef (loopWoken loop) True
+
+why: a kill leaves no held datagram's room taken
+- queueOne loop now d = mask_ $ do
++ queueOne loop now d = do
+
+why: nor a wait for the socket that no one knows of
+- holdAll = mask_ $ do
++ holdAll = do
+
+why: nor an end half told
+- finish loop events = mask_ $ do
++ finish loop events = do
+
+why: that the endpoint was told is on record
+- writeIORef (loopTold loop) True
++ pure ()
+
+why: and only then
+- handedOver = readIORef . loopTold
++ handedOver = fmap isJust . readIORef . loopLast

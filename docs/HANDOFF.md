@@ -9,7 +9,7 @@ user" sections.
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
 spec conformance. Branch `rfc9110-core`, pushed through
-parts 6a and 6b, this file's update with them.
+part 6c, and 6d-i with this file's update.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
 limit were haddock deadlocking on a dependency (StateVar, tasty-hunit;
@@ -46,7 +46,11 @@ Fable (`fable-step6ab-build-review.md`; its six findings are fixed).
 `hyperdrive-server/cbits/hd_udp.c`; "As built" in the plan). Its tests make
 a network namespace, and fail where the system lets them make none:
 `ci.yml` lifts Ubuntu's restriction, and `weekly.yml` on `master` does too.
-Fable reviewed it twice (`fable-step6c-build-review.md`, `-2.md`). The aioquic runs go all at once, and on a
+Fable reviewed it twice (`fable-step6c-build-review.md`, `-2.md`).
+**Part 6d-i, the inboxes and the owner's turn, is built** (2026-12-28;
+`Hyperdrive.Server.QUIC.*`; "Part 6d-i as built" in the plan) and reviewed
+by Fable (`fable-step6d1-build-review.md`; its five findings are settled).
+**Next is 6d-ii,** an owner's life. The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
 
