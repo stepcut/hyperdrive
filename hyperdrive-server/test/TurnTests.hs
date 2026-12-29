@@ -370,7 +370,7 @@ reactions = ioProperty $ do
   alarm' <- readIORef (wAlarm w)
   pure $ conjoin
     [ map snd es === [Came "x", Fed (StreamConsumed s 5), Fed (Probe 1)]
-    , heard === [ (at 1000, o) | o <- [StreamOpened s, StreamData s "hello" True, StreamAcknowledged s 1, StreamAcknowledged s 2] ]
+    , heard === [ (at 1000, o) | o <- [StreamOpened s, StreamData s "hello" True, ToEndpoint HandshakeCompleted, StreamAcknowledged s 1, StreamAcknowledged s 2] ]
     , sent === ["1", "2", "3"], mailed === [FromConnection (ConnHandle 7) HandshakeCompleted]
     , alarm === Just (at 1200), alarm' === Just (at 5000) ]
 
@@ -730,7 +730,7 @@ peerCloses = ioProperty $ do
 bothClose :: Property
 bothClose = ioProperty $ do
   w <- newWorld
-  answers w (const ([], snd closing ++ [DrainingUntil (at 1300) why, ToEndpoint (ConnDraining (at 1300))]))
+  answers w (const ([], snd closing ++ [DrainingUntil (at 1300) why, ToEndpoint (ConnDraining (at 1300)), ToEndpoint HandshakeCompleted]))
   put w "x"
   _ <- turn (wLoop w)
   mailed <- told w

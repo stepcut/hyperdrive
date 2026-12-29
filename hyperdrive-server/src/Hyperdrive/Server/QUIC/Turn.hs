@@ -84,7 +84,8 @@ shellCore sh = Core (Shell.receive sh) (Shell.input sh)
 data Above = Above
   { aboveOutput :: Time -> Output -> IO (Maybe Reaction)
     -- ^ each output but 'Deadline' and 'ToEndpoint', in order, up to the
-    -- connection's end and with it; Nothing changes nothing
+    -- connection's end and with it; Nothing changes nothing. And
+    -- 'HandshakeCompleted', which the endpoint is told of too
   , aboveTick   :: Time -> IO Reaction
     -- ^ its deadline has passed, or 'wakeAbove' was called: once a turn at most
   }
@@ -291,13 +292,16 @@ absorb loop now sent0 = do
       EmptyL -> pure ()
       o :< rest -> case o of
         Deadline _ -> go rest
+        ToEndpoint HandshakeCompleted -> tellEndpoint loop (FromConnection (loopHandle loop) HandshakeCompleted) >> give o rest
         ToEndpoint e -> unless (isLast e) (tellEndpoint loop (FromConnection (loopHandle loop) e)) >> go rest
-        _ -> do
-          reaction <- aboveOutput above now o
-          more <- if isEnd o then pure [] else maybe (pure []) answers reaction
-          -- after its end, what is above is told nothing more
-          let rest' = foldl (|>) rest more
-          go (if isEnd o then Seq.filter forEndpoint rest' else rest')
+        _ -> give o rest
+
+    give o rest = do
+      reaction <- aboveOutput above now o
+      more <- if isEnd o then pure [] else maybe (pure []) answers reaction
+      -- after its end, what is above is told nothing more
+      let rest' = foldl (|>) rest more
+      go (if isEnd o then Seq.filter forEndpoint rest' else rest')
 
     answers (Reaction inputs tick) = do
       writeIORef (loopTickAt loop) tick
@@ -305,7 +309,7 @@ absorb loop now sent0 = do
                          if isJust over then pure [] else coreInput (loopCore loop) now i >>= outgoing) inputs
 
     forEndpoint = \case
-      ToEndpoint _ -> True
+      ToEndpoint e -> e /= HandshakeCompleted
       _ -> False
 
 isEnd :: Output -> Bool

@@ -1204,6 +1204,326 @@ why: and only then
 - handedOver = readIORef . loopTold
 + handedOver = fmap isJust . readIORef . loopLast
 
+why: what is above hears that the handshake is complete
+- ToEndpoint HandshakeCompleted -> tellEndpoint loop (FromConnection (loopHandle loop) HandshakeCompleted) >> give o rest
++ ToEndpoint HandshakeCompleted -> tellEndpoint loop (FromConnection (loopHandle loop) HandshakeCompleted) >> go rest
+
+why: and the endpoint too
+- ToEndpoint HandshakeCompleted -> tellEndpoint loop (FromConnection (loopHandle loop) HandshakeCompleted) >> give o rest
++ ToEndpoint HandshakeCompleted -> give o rest
+
+why: but nothing above does after an end
+- ToEndpoint e -> e /= HandshakeCompleted
++ ToEndpoint _ -> True
+
+# Not here: a tick in the handshake refuses it only if the server is
+# stopping. Nothing else makes a tick there, so no test can tell.
+file: src/Hyperdrive/Server/QUIC/Owner.hs
+
+why: a connection is counted from its start
+- void (addGauge live 1)
++ pure ()
+
+why: a fork that fails counts nothing
+- void (closeInbox inbox >> addGauge live (-1))
++ void (closeInbox inbox)
+
+why: its inbox is closed
+- void (closeInbox inbox >> addGauge live (-1))
++ void (addGauge live (-1))
+
+why: and the endpoint told
+- post (driverMail (ownersDriver os)) (FromConnection handle ConnClosed)
++ pure ()
+
+why: and it is reported
+- if isAsync e then throwIO e else Nothing <$ report os e
++ if isAsync e then throwIO e else pure Nothing
+
+why: and it was never alive
+- alive (subtract 1)
++ pure ()
+
+why: an owner is alive no more at its end
+- life os handle inbox nc unmask = lives `finally` atomically (modifyTVar' (ownersLive os) (subtract 1))
++ life os handle inbox nc unmask = lives
+
+why: the timer wakes what the owner waits in
+- (const (join (readIORef (ownWake own))))
++ (const (pure ()))
+
+why: a protocol whose owner is killed hears of it
+- ending os own P.Broke
++ pure ()
+
+why: the inbox gives its room back
+- , void (closeInbox inbox)
++ , pure ()
+
+why: and is counted no more
+- , void (addGauge (budgetLive (ownersInboxes os)) (-1))
++ , pure ()
+
+why: datagrams held give theirs back
+- , readIORef loops >>= mapM_ dropHeld
++ , pure ()
+
+why: the endpoint is told
+- unless told (post
++ when told (post
+
+why: and once
+- unless told (post
++ unless (told && False) (post
+
+why: TLS is freed
+- , readIORef shell >>= mapM_ closeShell
++ , pure ()
+
+why: what broke it is reported
+- either (reportIf os) pure r
++ either (\e -> const (pure ()) (reportIf os e)) pure r
+
+why: handlers are not left
+- , dismiss os own timer
++ , pure ()
+
+why: the shell is there to be closed
+- writeIORef shell (Just sh)
++ pure ()
+
+why: the loop is there to be cleaned up
+- writeIORef loops (Just loop)
++ pure ()
+
+why: a wake reaches the loop
+- atomicWriteIORef (ownWake own) (wakeAbove loop)
++ pure ()
+
+why: a shutdown before the start is seen
+- when stopping (wakeAbove loop)
++ pure ()
+
+why: the turns can be killed
+- unmask (begin loop now first >> runLoop loop)
++ (begin loop now first >> runLoop loop)
+
+why: each link is tried
+- inTurn = foldr finally (pure ())
++ inTurn = foldr (>>) (pure ())
+
+why: a handshake takes a permit
+- Shaking _ -> bracket_ (waitQSem (ownersSteps os)) (signalQSem (ownersSteps os)) (coreReceive core now path bs)
++ Shaking _ -> coreReceive core now path bs
+
+why: and gives it back
+- bracket_ (waitQSem (ownersSteps os)) (signalQSem (ownersSteps os))
++ bracket_ (waitQSem (ownersSteps os)) (pure ())
+
+why: later datagrams take none
+- _ -> coreReceive core now path bs }
++ _ -> bracket_ (waitQSem (ownersSteps os)) (signalQSem (ownersSteps os)) (coreReceive core now path bs) }
+
+why: an address that was not validated is not given
+- when (used `elem` good) $ atomicWriteIORef
++ when True $ atomicWriteIORef
+
+why: a new one that was is
+- when (used `elem` good) $ atomicWriteIORef
++ when False $ atomicWriteIORef
+
+why: misuse is reported
+- ProtocolMisuse m          -> Nothing <$ report os (toException (QUICDriverBug m))
++ ProtocolMisuse _          -> nothing
+
+why: the path in use is followed
+- paths (\(Paths _ good) -> Paths p good)
++ paths id
+
+why: and its validation
+- Paths used (p : filter (/= p) good))
++ Paths used (filter (/= p) good))
+
+why: the end by the client is told
+- DrainingUntil _ why       -> end why
++ DrainingUntil _ _         -> nothing
+
+why: the end by us is told, with its reason
+- ClosingUntil _ why        -> end why
++ ClosingUntil _ _          -> nothing
+
+why: the protocol starts
+- ToEndpoint HandshakeCompleted -> Just <$> starting os own now
++ ToEndpoint HandshakeCompleted -> nothing
+
+why: what came before the start is kept
+- Shaking es -> Nothing <$ writeIORef (ownStage own) (Shaking (e : es))
++ Shaking _ -> nothing
+
+why: and told in its order
+- calls os own (start : map next (reverse es))
++ calls os own (start : map next es)
+
+why: a protocol that did not start is not told of the end
+- writeIORef (ownStage own) (Leaving Nothing)
++ pure ()
+
+why: a started one is called
+- (writeIORef (ownStage own) $! Serving r)
++ pure ()
+
+why: a handler asks for the client's address
+- P.peer = sockAddrOf <$> readIORef (ownPeer own)
++ P.peer = pure (sockAddrOf (ownLocal own))
+
+why: a handler's wake is the loop's
+- P.wake = join (readIORef (ownWake own))
++ P.wake = pure ()
+
+why: a shutdown refuses a handshake
+- Shaking _ -> pure (if stopping then
++ Shaking _ -> pure (if stopping && False then
+
+why: the grace ends
+- | over -> pure
++ | over, stopping, False -> pure
+
+why: it is told of the shutdown once
+- when stopping (writeIORef (ownTold own) True)
++ pure ()
+
+why: and only of one that is
+- [ runStop r now | stopping, not told ]
++ [ runStop r now | not told ]
+
+why: a wake is a tick
+- ++ [ runTick r now ])
++ ++ [ runTick r now | stopping ])
+
+why: nothing counts after a close
+- | any closes actions -> leaving own >>
++ | any closes actions -> pure () >>
+
+why: a close ends the calls
+- | any closes actions -> leaving
++ | null rest, any closes actions -> leaving
+
+why: a deadline is kept
+- | null rest -> pure (done (map toInput actions : inputs) deadline)
++ | null rest -> deadline `seq` pure (done (map toInput actions : inputs) Nothing)
+
+why: one that threw is called no more
+- leaving own >> report os e
++ report os e
+
+why: what the protocol throws is reported
+- leaving own >> report os e
++ leaving own
+
+why: and closes the connection
+- pure (done ([Shutdown (protocolBug (ownersProtocol os)) B.empty] : inputs) Nothing)
++ pure (done inputs Nothing)
+
+why: a chunk is looked at
+- P.Send _ bss _ -> mapM_ evaluate bss
++ P.Send _ _ _ -> pure ()
+
+why: a deadline is looked at
+- mapM_ evaluate deadline
++ pure ()
+
+why: the end is told once, though it throws
+- let toldOf r = writeIORef (ownStage own) Finished >> tried
++ let toldOf r = tried
+
+why: what the end throws is caught
+- tried (runEnd r why) >>= either (report os) pure
++ runEnd r why
+
+why: one that threw hears of the end
+- Leaving (Just r) -> toldOf r
++ Leaving (Just _) -> pure ()
+
+why: a handler can be killed
+- (try (unmask act) >>= either
++ (try act >>= either
+
+why: what escapes a handler is reported
+- (try (unmask act) >>= either (reportIf os) pure)
++ (void (try (unmask act) :: IO (Either SomeException ())))
+
+why: one that has gone leaves the table
+- (if IntMap.member n m then IntMap.delete n m else
++ (if IntMap.member n m then m else
+
+why: in either order
+- (if IntMap.member n m then IntMap.delete n m else IntMap.insert n t m, ())
++ (case t of { Nothing -> IntMap.delete n m; _ -> IntMap.insert n t m }, ())
+
+why: and says so
+- (note n Nothing >> ring hands)
++ (note n Nothing)
+
+why: one that is killed leaves too
+- pure) `finally` (note
++ pure) >> (note
+
+why: handlers are killed though the owner is
+- dismiss os own timer = (waits `finally` killAll)
++ dismiss os own timer = (waits >> killAll)
+
+why: the shutdown's end reaches a wait for handlers
+- atomicWriteIORef (ownWake own) (ring hands)
++ pure ()
+
+why: no grace for what was told nothing
+- Leaving Nothing -> pure True
++ Leaving Nothing -> pure False
+
+why: the wait ends when all have gone
+- unless (gone || over || now >= deadline) $ do
++ unless (over || now >= deadline) $ do
+
+why: or the shutdown's grace is over
+- unless (gone || over || now >= deadline) $ do
++ unless (gone || now >= deadline) $ do
+
+why: or theirs is
+- unless (gone || over || now >= deadline) $ do
++ unless (gone || over) $ do
+
+why: which wakes it
+- setAlarm alarm deadline
++ pure ()
+
+why: and is as long as it is set
+- (fromIntegral (ownersGrace os) * 1000)
++ (fromIntegral (ownersGrace os))
+
+why: they are killed
+- killAll = readIORef
++ killAll = when False $ readIORef
+
+why: what is thrown to the owner goes on
+- Left e | isAsync e -> throwIO e
++ Left e | False, isAsync e -> throwIO e
+
+why: a handler may find its connection gone
+- | Just ConnectionClosed <- fromException e = pure ()
++ | Just ConnectionClosed <- fromException e = report os e
+
+why: a stack that overflowed is no order of things
+- | Just a <- fromException e, a `elem` [StackOverflow, HeapOverflow] = report os e
++ | Just a <- fromException e, a `elem` [HeapOverflow] = report os e
+
+why: a kill is
+- | isAsync e = pure ()
++ | isAsync e = report os e
+
+why: a report that throws harms nothing
+- report os e = void (tried (ownersReport os e))
++ report os e = ownersReport os e
+
 file: src/Hyperdrive/Server/EditRef.hs
 
 why: the new value is evaluated before it is put in

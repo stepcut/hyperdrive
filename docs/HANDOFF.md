@@ -9,7 +9,7 @@ user" sections.
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
 spec conformance. Branch `rfc9110-core`, pushed through
-part 6d-i, and the timer queue with this file's update.
+part 6d-i, and 6d-ii and the timer queue with this file's update.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
 limit were haddock deadlocking on a dependency (StateVar, tasty-hunit;
@@ -37,7 +37,7 @@ twice by Fable (`fable-step6-plan-review.md`, `-rereview.md`); the user
 decided questions 1 to 3 as recommended. Question 4, the types HTTP/3 will
 stand on, was decided the same day after a survey of nine others
 (`step6-survey-h3-boundary.md`): "The application's side" in the plan has
-them, to be built in part 6d-ii; `ClosingUntil` and `DrainingUntil` carry the
+them, built in part 6d-ii; `ClosingUntil` and `DrainingUntil` carry the
 reason already. **Parts 6a (freeing at closing, `Outgoing`,
 the hand-over, `RefuseHandshake`, `ServerFailed`) and 6b (the endpoint's
 stand-ins for closed connections) are built** (2026-12-28) and reviewed by
@@ -50,12 +50,15 @@ Fable reviewed it twice (`fable-step6c-build-review.md`, `-2.md`).
 **Part 6d-i, the inboxes and the owner's turn, is built** (2026-12-28;
 `Hyperdrive.Server.QUIC.*`; "Part 6d-i as built" in the plan) and reviewed
 by Fable (`fable-step6d1-build-review.md`; its five findings are settled).
+**Part 6d-ii, an owner's life, is built** (2026-12-28; `Owner.hs` and
+`Protocol.hs`, with the types of question 4; "Part 6d-ii as built" in the
+plan). Fable reviews it together with 6d-iii.
 **The server has a timer queue of its own** (2026-12-29;
 `Hyperdrive.Server.TimerQueue`; "The timers" in the plan): GHC's can stop
 for more than a second when the CPUs are busy (its #9809). An `IORef` that
 many threads change is changed with `editRef`, not `atomicModifyIORef'`.
 Reviewed by Fable (`fable-timers-build-review.md`): no error.
-**Next is 6d-ii,** an owner's life. The aioquic runs go all at once, and on a
+**Next is 6d-iii,** the dispatcher, failures and shutdown. The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
 

@@ -19,6 +19,7 @@ import Data.Maybe (fromJust)
 import Data.Word (Word64)
 import Hyperdrive.HTTP1.Connection (Config, Misuse, defaultConfig)
 import qualified Hyperdrive.HTTP2.Connection as H2
+import qualified Hyperdrive.QUIC.Connection.Types as QUIC
 import Hyperdrive.Server.TLS (TLSSettings)
 import Hyperdrive.Semantics.Field
 import Hyperdrive.Semantics.Message
@@ -140,6 +141,7 @@ instance Exception ConnectionClosed
 data ServerError
   = DriverBug !Misuse                     -- ^ the driver fed the core an input out of order
   | HTTP2DriverBug !H2.Misuse             -- ^ the same, for the HTTP/2 core
+  | QUICDriverBug !QUIC.Misuse            -- ^ the same, for a QUIC connection: the protocol above it did
   | InvalidRequestFromCore !RequestError  -- ^ the core handed over a head 'mkRequest' rejects
   | InvalidResponse !ResponseError        -- ^ the response is not allowed for the request
   | InvalidTrailers !TrailerError         -- ^ a stream returned trailers it may not send

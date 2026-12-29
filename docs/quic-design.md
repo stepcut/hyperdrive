@@ -14118,6 +14118,47 @@ in one (HAProxy CVE-2026-158572).
   has fired, the masks, the sixteenth, and a test that did not show its
   claim.
 
+**Part 6d-ii as built** (2026-12-28; `Hyperdrive.Server.QUIC.Owner` and
+`Protocol`), where it says more than the plan:
+
+- **`startOwner` does what follows a failed fork itself:** it closes the
+  inbox, posts `ConnClosed`, reports the exception and gives Nothing. The
+  dispatcher has only to put the inbox in its map first.
+- **Only received datagrams take a permit,** and only until the handshake
+  is complete, not every call of the shell: no input makes TLS do anything.
+  So a timer, a shutdown or a client's second flight of ACKs never waits
+  for others' signatures, but for the datagrams before it in the turn. The
+  turn's time is read before that wait, so under load the first round-trip
+  time can come out too long, never too short.
+- **`HandshakeCompleted` is given to what is above** as well as to the
+  endpoint: it is where the protocol starts.
+- **What a call says is looked at before it is applied,** all that the
+  connection would look at: the list, each action, each chunk, the
+  deadline. A thunk that throws is then the protocol's mistake, and the
+  connection closes with `protocolBug`; found by the shell it would have
+  broken the connection.
+- **After a `Close`, a throw or `protocolStopped` only `runEnd` is called,**
+  also when events were waiting behind the one that was answered.
+- **At a tick** `runStop` comes before `runTick`, and what the two say is
+  applied as one. A shutdown that begins before the protocol has started is
+  seen by the tick of the turn it starts in, so nothing looks for it there.
+- **The owner outlives the connection** by its handlers' grace. By then the
+  endpoint is told, and the shell, the inbox and the held datagrams are
+  gone; what is left is a thread with a table. The wait ends when the last
+  handler has gone, at the grace's end, or when the shutdown's grace is
+  over. A handler that has not ended is then killed, by a thread of its
+  own, as one that masks would hold up the rest. If `protocolStart` threw
+  there is no grace: nothing could tell the handlers of the end.
+- **`ownersLive` counts the owners until then.** The endpoint's limit of
+  10,000 does not count those in their grace, so clients that open and close
+  could have more threads than that. 6d-iii's dispatcher is to refuse a
+  connection by this count too.
+- **An owner can be killed** in its turns, and in each wait of its clean-up;
+  the links of the clean-up are each tried whatever became of the one
+  before, so a second kill does not leave a key behind.
+- **Not reported:** a handler's `ConnectionClosed`, and what was thrown to a
+  thread from outside. A stack or heap overflow is, though it comes that way.
+
 **The timers** (2026-12-29; `Hyperdrive.Server.TimerQueue` and `EditRef`, over
 `cbits/hd_wake.c`). The tests of 6d-ii found that every timer of the process
 could stop for 1.3 s, and a small program for 2 s

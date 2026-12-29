@@ -7,12 +7,13 @@ import TLSTests (tlsTests)
 import Data.List (intercalate)
 import System.Environment (getArgs)
 import Test.Tasty
+import OwnerTests (ownerTests)
 import TimerQueueTests (heldTests, timerQueueTests)
 import TurnTests (turnTests)
 import UDPTests (namespaceMain, udpTests)
 
 -- The HTTP/2 tests move megabytes; they run after the others, some of
--- which measure time or the live heap. So do the turns', whose threads
+-- which measure time or the live heap. So do the owners', whose threads
 -- keep the CPUs busy: that holds up GHC's timers, and with them the tests
 -- that use them to measure (Hyperdrive.Server.TimerQueue). The last holds
 -- them up on purpose.
@@ -21,7 +22,8 @@ main = getArgs >>= \args -> if args == ["--in-a-namespace"] then namespaceMain e
   [ serverTests, udpTests, timerQueueTests, inboxTests
   , after AllFinish "$2 == \"hyperdrive-server\"" h2Tests
   , after AllFinish "$2 == \"hyperdrive-server\"" tlsTests
-  , after AllFinish (others ["turn", held]) turnTests
+  , after AllFinish (others ["turn", "owner", held]) turnTests
+  , after AllFinish (others ["turn", "owner", held]) ownerTests
   , after AllFinish (others [held]) heldTests ]
   where
     held = "GHC's timers held up"
