@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-28, steps 1 to 5 done, step 6 under way)
+# Handoff (updated 2026-12-29, steps 1 to 5 done, step 6 under way)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -9,7 +9,7 @@ user" sections.
 **Goal:** a Haskell HTTP/1.1, /2, /3 server built from the ground up,
 faster than warp/Kazu Yamamoto's stack and with stronger evidence of
 spec conformance. Branch `rfc9110-core`, pushed through
-part 6c, and 6d-i with this file's update.
+part 6d-i, and the timer queue with this file's update.
 CI (`.github/workflows`) runs `nix flake check` on every push, about
 18 min since fbeb35b. The "silent" runs that hit the job's 90-minute
 limit were haddock deadlocking on a dependency (StateVar, tasty-hunit;
@@ -50,6 +50,11 @@ Fable reviewed it twice (`fable-step6c-build-review.md`, `-2.md`).
 **Part 6d-i, the inboxes and the owner's turn, is built** (2026-12-28;
 `Hyperdrive.Server.QUIC.*`; "Part 6d-i as built" in the plan) and reviewed
 by Fable (`fable-step6d1-build-review.md`; its five findings are settled).
+**The server has a timer queue of its own** (2026-12-29;
+`Hyperdrive.Server.TimerQueue`; "The timers" in the plan): GHC's can stop
+for more than a second when the CPUs are busy (its #9809). An `IORef` that
+many threads change is changed with `editRef`, not `atomicModifyIORef'`.
+Reviewed by Fable (`fable-timers-build-review.md`): no error.
 **Next is 6d-ii,** an owner's life. The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
@@ -458,7 +463,9 @@ Open:
   `B.concat` and `<>` return an argument unchanged when the others are
   empty, which a copy rule must allow for.
 - GHC's timer manager and STM over shared `TVar`s were bottlenecks at
-  hundreds of thousands of requests a second.
+  hundreds of thousands of requests a second. `timeout` in a test can hold
+  up its caller for half a second when other tests keep the CPUs busy: a
+  test that measures time runs apart from those (`test/Main.hs`).
 - Profiling builds distort small functions: use them for proportions.
 - Allocation and time disagree often enough that both are needed.
   Allocation counts include pinned byte arrays. A scratch program

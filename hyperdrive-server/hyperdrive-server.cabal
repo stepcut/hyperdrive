@@ -13,6 +13,7 @@ maintainer:         jeremy@seereason.com
 category:           Web
 build-type:         Simple
 extra-source-files: cbits/hd_udp.h
+                    cbits/hd_wake.h
                     test/data/*.pem
                     test/data/*.key
 
@@ -27,6 +28,7 @@ library
   exposed-modules:  Hyperdrive.Server
                     Hyperdrive.Server.Connection
                     Hyperdrive.Server.Date
+                    Hyperdrive.Server.EditRef
                     Hyperdrive.Server.HTTP2
                     Hyperdrive.Server.QUIC.Clock
                     Hyperdrive.Server.QUIC.Counters
@@ -35,6 +37,7 @@ library
                     Hyperdrive.Server.Settings
                     Hyperdrive.Server.TLS
                     Hyperdrive.Server.Timer
+                    Hyperdrive.Server.TimerQueue
                     Hyperdrive.Server.Transport
                     Hyperdrive.Server.UDP
                     Hyperdrive.Server.Wait
@@ -51,6 +54,7 @@ library
                   , stm                  >= 2.5  && < 2.6
                   , time                 >= 1.12 && < 1.16
   c-sources:        cbits/hd_udp.c
+                    cbits/hd_wake.c
   include-dirs:     cbits
   cc-options:       -O2 -Wall
 
@@ -65,6 +69,7 @@ test-suite hyperdrive-server-tests
                     MemoryTransport
                     ServerTests
                     TLSTests
+                    TimerQueueTests
                     TurnTests
                     UDPTests
   default-language: GHC2021

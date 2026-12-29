@@ -40,6 +40,7 @@ import GHC.Clock (getMonotonicTimeNSec)
 import GHC.IO.Exception (IOException(..))
 import Hyperdrive.Server.Connection
 import Hyperdrive.Server.Timer
+import Hyperdrive.Server.TimerQueue (expiry, sleep)
 import Hyperdrive.Server.TLS
 import Hyperdrive.Server.Transport
 import Network.Socket
@@ -103,8 +104,8 @@ startServer settings timers app = do
         r <- try (accept listener)
         case r of
           Left (e :: IOException)
-            | ioe_errno e `elem` map (Just . (\(Errno c) -> c)) [eMFILE, eNFILE] -> threadDelay 10000
-            | otherwise -> threadDelay 1000
+            | ioe_errno e `elem` map (Just . (\(Errno c) -> c)) [eMFILE, eNFILE] -> sleep (timersQueue timers) 10000
+            | otherwise -> sleep (timersQueue timers) 1000
           Right (s, peer) -> do
             -- the handshake timeout counts from here (T4)
             acceptedAt <- getMonotonicTimeNSec
@@ -127,19 +128,19 @@ startServer settings timers app = do
           close listener
           -- graceful: idle connections close now, busy ones after their exchange
           beginShutdown timers
-          grace <- registerDelay (settingsShutdownGrace settings)
+          grace <- expiry (timersQueue timers) (settingsShutdownGrace settings)
           atomically $ (readTVar live >>= check . (== 0)) `orElse` (readTVar grace >>= check)
           -- the grace period's end: HTTP/2 connections reset their
           -- streams left and send their GOAWAY (D10, V5), briefly
           busy <- (> 0) <$> readTVarIO live
           when busy $ do
             endShutdownGrace timers
-            brief <- registerDelay 1000000
+            brief <- expiry (timersQueue timers) 1000000
             atomically $ (readTVar live >>= check . (== 0)) `orElse` (readTVar brief >>= check)
           -- forced: kill what is left, without waiting on any one thread
           remaining <- Map.keys <$> readTVarIO threads
           mapM_ (\t -> forkIO (killThread t)) remaining
           when (not (null remaining)) $ do
-            patience <- registerDelay 1000000
+            patience <- expiry (timersQueue timers) 1000000
             atomically $ (readTVar live >>= check . (== 0)) `orElse` (readTVar patience >>= check)
   pure (Server port stop)

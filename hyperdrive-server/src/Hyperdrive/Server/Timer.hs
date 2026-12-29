@@ -3,8 +3,8 @@
 -- server, and per connection a deadline that is cheap to set. The same
 -- registry carries the shutdown signal to each connection.
 --
--- GHC's timer manager is exact, but every registration and
--- cancellation goes through one shared, locked structure; with one per
+-- A timer queue is exact, but every registration and cancellation goes
+-- through one shared structure; with one per
 -- wait and per write, threads queue on it, and a benchmark ran at a
 -- seventh of the speed it reached without timers. Here setting a
 -- deadline is a write to the connection's own 'IORef', and the ticker
@@ -31,6 +31,7 @@
 module Hyperdrive.Server.Timer
   ( Timers
   , withTimers
+  , timersQueue
   , Timer
   , Wake(..)
   , withTimer
@@ -47,7 +48,7 @@ module Hyperdrive.Server.Timer
   , clockMillis
   ) where
 
-import Control.Concurrent (forkIOWithUnmask, killThread, threadDelay)
+import Control.Concurrent (forkIOWithUnmask, killThread)
 import Control.Exception (bracket, mask_)
 import Control.Monad (forM_, forever, when)
 import Data.IORef
@@ -56,6 +57,8 @@ import Data.Word (Word64)
 import GHC.Clock (getMonotonicTimeNSec)
 import Hyperdrive.Semantics.Field (FieldValue)
 import Hyperdrive.Server.Date
+import Hyperdrive.Server.EditRef (editRef)
+import Hyperdrive.Server.TimerQueue (TimerQueue, sleep, withTimerQueue)
 
 data Timers = Timers
   { timersRegistry :: !(IORef (IntMap.IntMap Timer))
@@ -65,6 +68,7 @@ data Timers = Timers
   , timersClock    :: !(IORef Word64)  -- ^ monotonic nanoseconds at the last tick
   , timersTick     :: !Word64          -- ^ nanoseconds between ticks
   , timersDate     :: !DateCache
+  , timersQueue    :: !TimerQueue      -- ^ for what needs a timer of its own
   }
 
 -- | Why a connection was woken.
@@ -99,10 +103,10 @@ data Armed
 -- brings the clock and the date up to date, every given number of
 -- microseconds, stopping it afterwards.
 withTimers :: Int -> (Timers -> IO a) -> IO a
-withTimers resolution act = do
+withTimers resolution act = withTimerQueue $ \queue -> do
   timers <- Timers <$> newIORef IntMap.empty <*> newIORef 0 <*> newIORef False <*> newIORef False
                    <*> (newIORef =<< getMonotonicTimeNSec) <*> pure (fromIntegral resolution * 1000)
-                   <*> newDateCache
+                   <*> newDateCache <*> pure queue
   let tick = do
         now <- getMonotonicTimeNSec
         writeIORef (timersClock timers) now
@@ -114,7 +118,7 @@ withTimers resolution act = do
             Writing deadline     | deadline <= now -> (Disarmed, timerAbort t)
             s                                      -> (s, pure ())
           fire
-  bracket (forkIOWithUnmask (\unmask -> unmask (forever (threadDelay resolution >> tick))))
+  bracket (forkIOWithUnmask (\unmask -> unmask (forever (sleep queue resolution >> tick))))
           killThread
           (const (act timers))
 
@@ -130,15 +134,15 @@ withTimer timers wake abort act = do
   bracket (mask_ (register t)) unregister (const (act t))
   where
     register t = do
-      k <- atomicModifyIORef' (timersNext timers) (\n -> (n + 1, n))
-      atomicModifyIORef' (timersRegistry timers) (\m -> (IntMap.insert k t m, ()))
+      k <- editRef (timersNext timers) (\n -> (n + 1, n))
+      editRef (timersRegistry timers) (\m -> (IntMap.insert k t m, ()))
       -- either 'beginShutdown' sees this timer, or this sees its flag
-      stopping <- atomicModifyIORef' (timersStopping timers) (\b -> (b, b))
+      stopping <- editRef (timersStopping timers) (\b -> (b, b))
       when stopping (atomicWriteIORef (timerStopping t) True)
-      over <- atomicModifyIORef' (timersGraceOver timers) (\b -> (b, b))
+      over <- editRef (timersGraceOver timers) (\b -> (b, b))
       when over (atomicWriteIORef (timerGraceOver t) True)
       pure k
-    unregister k = atomicModifyIORef' (timersRegistry timers) (\m -> (IntMap.delete k m, ()))
+    unregister k = editRef (timersRegistry timers) (\m -> (IntMap.delete k m, ()))
 
 -- | Arm the timer for a wait for input that must end by the deadline,
 -- giving the generation its 'WakeTimer' will carry. A 'WakeTimer' with

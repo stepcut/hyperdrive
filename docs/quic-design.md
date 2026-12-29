@@ -932,6 +932,9 @@ user's go-ahead. (b) is kept only if it measures better.
   SUGGESTION 10).
 - **Two deadlines:** the owner waits for the earlier of the QUIC core's
   and HTTP/3's (`Deadline`, `H3Deadline`).
+- **Changed (the user, 2026-12-29):** (a) is over a timer queue of our own,
+  not GHC's, which can stop for seconds: "The timers", in step 6. (b) is
+  still to be measured against it.
 
 **Q16. UDP I/O in the first version.**
 - **The socket:** one dual-stack socket (`IPV6_V6ONLY` off) per listening
@@ -13584,7 +13587,8 @@ so is anything a user of `hyperdrive-server` sees: `withServer` and
   connection, a handler thread for each request; 32 datagrams a wake-up,
   256 an inbox, 64 MiB for all inboxes (Q3).
 - GHC's timer manager, one registration for each owner, made again only
-  when the deadline moves earlier (Q15).
+  when the deadline moves earlier (Q15). (Since 2026-12-29 a timer queue of
+  our own: "The timers", below.)
 - A dual-stack socket through our own C binding, one datagram a call; the
   owner calls `sendmsg` itself (Q16).
 - PROBE through both socket options (Q12); `contextPeer` from the
@@ -14094,7 +14098,7 @@ in one (HAProxy CVE-2026-158572).
 - `wakeAbove` sets a flag and then fills the `MVar`; the turn clears it
   before the tick, so a wake during the tick makes another.
 - The timer waits an hour at most, as a deadline can be the end of time,
-  which the timer manager's arithmetic would take for the past. A deadline
+  which GHC's timer manager would take for the past. A deadline
   that is only put off is not told to the timer: it goes off at the old time,
   finds nothing passed, and is set again.
 - A turn that ends the connection sends the close, posts the hand-over, and
@@ -14113,6 +14117,60 @@ in one (HAProxy CVE-2026-158572).
   between `arm`'s two steps is not lost, a note for each timer of whether it
   has fired, the masks, the sixteenth, and a test that did not show its
   claim.
+
+**The timers** (2026-12-29; `Hyperdrive.Server.TimerQueue` and `EditRef`, over
+`cbits/hd_wake.c`). The tests of 6d-ii found that every timer of the process
+could stop for 1.3 s, and a small program for 2 s
+(`step6-timer-convoy.md`). GHC's timer manager keeps all timers in one
+`IORef`, changed with `atomicModifyIORef'`, which puts in a thunk and
+evaluates it after. A thread that loses its capability in between holds up
+the next to change the queue, that one the next, and the timer thread behind
+them; once they can go on, each may wait a time slice of 20 ms for its turn.
+With busy CPUs the chain grows faster than it shrinks. It is GHC's #9809,
+mended in its `master` on 2026-11-12, and in no release. Loss recovery
+cannot work so, and nor can the timeouts that protect HTTP/1.1 and HTTP/2.
+The user decided on a queue of our own, for both.
+
+- **`editRef` evaluates the new value first,** and puts it in only if the
+  old one is still there. A thread that is stopped in the middle holds up
+  nobody: the others go on, and it begins again. It is also used for the
+  registry of connections' timers and the count of socket errors, which
+  many threads change too.
+- **One thread for each server,** which sleeps in poll(2) until the first
+  timer is due. Whoever puts in an earlier one writes an octet to a pipe
+  that it polls too. The call is a `safe` one, so it holds no capability.
+  Nothing in it is Linux's alone.
+- **A timer's action runs on that thread,** and must be quick; one that
+  throws stops no other. It is not masked: a masked thread's stack overflows
+  without an end (Fable's review).
+- **An edit can come too late again and again** if others change the queue
+  without a pause, the timer thread's too. Each owner changes it a few times
+  a round trip at most. With 32 threads that did nothing else (800,000 timers
+  made and cancelled a second) the longest sleep of 1 ms took 54 ms; a test
+  does the same with a thread for each capability.
+- **Never early,** and rounded up to a millisecond, as poll counts them.
+  Late by as long as the thread waits for a capability, and then the thread
+  it wakes: 60 to 80 ms at worst with every CPU overloaded, in 24 runs in
+  which GHC's was 40 to 60 at worst in most and 940 and 1,340 ms in two.
+- **At the queue's end what is left goes off,** and a later `sleep` or
+  `expiry` does not wait. A shutdown begun by another thread could still be
+  waiting out its grace as `withServer` returns; it would wait for ever.
+- **The pipe is closed by a finalizer,** once nobody can write to it. Closed
+  at the end, a thread that had just changed the queue could write its octet
+  to a connection that had been given the number since.
+- **Used by** the clock of the QUIC owners, the ticker of HTTP/1.1 and
+  HTTP/2, the shutdown's graces, and the pause after a failed `accept`.
+  `withTimers` makes the queue, and `timersQueue` gives it to 6d-iii.
+- **Still GHC's:** `settingsHandlerTimeLimit`, which is
+  `System.Timeout.timeout` around the application, and whatever the
+  application uses itself. Such a call can also hold up the thread that
+  makes it.
+- **Tests** that use GHC's timers to measure time run apart from the
+  owners' and the turns', which keep the CPUs busy: `timeout` alone held
+  one up for 460 ms there. One test holds GHC's timer thread for 0.9 s, and
+  our timers go on.
+- Fable reviewed it (`fable-timers-build-review.md`): no error. Its three
+  suggestions are taken, and those of its notes that change something.
 
 ### The dispatcher, failures and shutdown (part 6d-iii)
 

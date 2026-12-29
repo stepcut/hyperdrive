@@ -15,6 +15,7 @@ import Hyperdrive.QUIC.Time
 import Hyperdrive.Server.QUIC.Clock
 import Hyperdrive.Server.QUIC.Counters
 import Hyperdrive.Server.QUIC.Inbox
+import Hyperdrive.Server.TimerQueue (withTimerQueue)
 import System.Timeout (timeout)
 import Test.QuickCheck
 import Test.Tasty
@@ -262,7 +263,7 @@ stopped = ioProperty $ do
   setAlarm alarm (ms 9)
   (=== [Made 5000, Removed, Made 9000]) <$> did
 
--- the timer manager has taken the first timer from its queue when it is
+-- the timer queue has taken the first timer out when it is
 -- stopped, and runs its action only after the second was made
 stopsLate :: Property
 stopsLate = ioProperty $ do
@@ -284,8 +285,8 @@ stopsLate = ioProperty $ do
   (=== [Made 50000, Removed, Made 60000, Moved 40000, Removed]) . reverse <$> readIORef did
 
 systems :: Property
-systems = ioProperty $ do
-  clock <- systemClock
+systems = ioProperty $ withTimerQueue $ \queue -> do
+  let clock = systemClock queue
   rang <- newEmptyMVar
   alarm <- newAlarm clock (void (tryPutMVar rang ()))
   start <- readClock clock

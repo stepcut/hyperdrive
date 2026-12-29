@@ -28,6 +28,7 @@ import Hyperdrive.Server.QUIC.Clock
 import Hyperdrive.Server.QUIC.Counters
 import Hyperdrive.Server.QUIC.Inbox
 import Hyperdrive.Server.QUIC.Turn
+import Hyperdrive.Server.TimerQueue (withTimerQueue)
 import Hyperdrive.Server.UDP
 import Hyperdrive.TLS (ConfigSettings(..), defaultConfigSettings)
 import qualified Hyperdrive.TLS as T
@@ -944,8 +945,8 @@ refusedBlocked = ioProperty $ do
 -- | A client's and a server's loop, each in its thread, each other's
 -- socket putting what is sent in the other's inbox.
 realLoops :: Property
-realLoops = ioProperty $ do
-  clock <- systemClock
+realLoops = ioProperty $ withTimerQueue $ \queue -> do
+  let clock = systemClock queue
   now <- readClock clock
   ((server, firstS), (client, firstC)) <- pair now
   budget <- newBudget 10000000

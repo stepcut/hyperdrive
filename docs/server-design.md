@@ -11,7 +11,9 @@ Implemented in `hyperdrive-server` (`Hyperdrive.Server`,
   registered every wait and every write with GHC's timer manager, and
   threads queued on its lock: 34k requests a second against warp's
   595k (docs/benchmarks.md). `registerDelay` was never an option, since
-  its timers cannot be cancelled.
+  its timers cannot be cancelled. The ticker sleeps on a timer queue of the
+  server's own since 2026-12-29, as GHC's can stop for seconds on busy CPUs
+  ("The timers" in docs/quic-design.md).
 - `serveConnection` takes the shutdown signal as an `STM ()` argument;
   `runServer` and `withServer` (which returns a `Server` with its port
   and a shutdown action) are built on it.

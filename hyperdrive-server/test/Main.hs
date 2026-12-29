@@ -4,14 +4,25 @@ import H2Tests (h2Tests)
 import InboxTests (inboxTests)
 import ServerTests (serverTests)
 import TLSTests (tlsTests)
+import Data.List (intercalate)
 import System.Environment (getArgs)
 import Test.Tasty
+import TimerQueueTests (heldTests, timerQueueTests)
 import TurnTests (turnTests)
 import UDPTests (namespaceMain, udpTests)
 
 -- The HTTP/2 tests move megabytes; they run after the others, some of
--- which measure time or the live heap.
+-- which measure time or the live heap. So do the turns', whose threads
+-- keep the CPUs busy: that holds up GHC's timers, and with them the tests
+-- that use them to measure (Hyperdrive.Server.TimerQueue). The last holds
+-- them up on purpose.
 main :: IO ()
 main = getArgs >>= \args -> if args == ["--in-a-namespace"] then namespaceMain else defaultMain $ localOption (mkTimeout (120 * 1000000)) $ testGroup "server"
-  [ serverTests, udpTests, inboxTests, turnTests, after AllFinish "$2 == \"hyperdrive-server\"" h2Tests
-  , after AllFinish "$2 == \"hyperdrive-server\"" tlsTests ]
+  [ serverTests, udpTests, timerQueueTests, inboxTests
+  , after AllFinish "$2 == \"hyperdrive-server\"" h2Tests
+  , after AllFinish "$2 == \"hyperdrive-server\"" tlsTests
+  , after AllFinish (others ["turn", held]) turnTests
+  , after AllFinish (others [held]) heldTests ]
+  where
+    held = "GHC's timers held up"
+    others = intercalate " && " . map (\n -> "$2 != \"" ++ n ++ "\"")

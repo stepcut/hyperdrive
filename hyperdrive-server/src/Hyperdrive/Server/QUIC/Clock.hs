@@ -1,6 +1,6 @@
 -- | The time, and what wakes an owner at a time (docs/quic-design.md, Q15
--- and step 6, "The owner"): GHC's timer manager, with one registration
--- for each owner.
+-- and step 6, "The owner"): the server's timer queue, with one timer for
+-- each owner.
 module Hyperdrive.Server.QUIC.Clock
   ( Clock(..)
   , Alarm(..)
@@ -14,18 +14,18 @@ import Control.Exception (mask_)
 import Control.Monad (when)
 import Data.IORef
 import GHC.Clock (getMonotonicTimeNSec)
-import GHC.Event (getSystemTimerManager, registerTimeout, unregisterTimeout, updateTimeout)
 import Hyperdrive.QUIC.Time (Duration(..), Time(..), addDuration, milliseconds, since)
+import Hyperdrive.Server.TimerQueue (TimerQueue, cancel, move, register)
 
 data Clock = Clock
   { readClock :: IO Time
   , newAlarm  :: IO () -> IO Alarm
-    -- ^ the action runs on the timer manager's thread, so it must be quick
+    -- ^ the action runs on the timer queue's thread, so it must be quick
     -- and must not block
   }
 
 -- | It may go off early, or when nothing is due any more: whoever it wakes
--- looks at the time.
+-- looks at the time. Only one thread at a time may set or stop it.
 data Alarm = Alarm
   { setAlarm  :: Time -> IO ()  -- ^ goes off by this time, or up to 1 ms after; one already past, at once
   , stopAlarm :: IO ()
@@ -38,12 +38,10 @@ data Registration = Registration
   , remove :: IO ()
   }
 
-systemClock :: IO Clock
-systemClock = do
-  manager <- getSystemTimerManager
-  pure $ clockOver (Time <$> getMonotonicTimeNSec) $ \micros fire -> do
-    key <- registerTimeout manager micros fire
-    pure (Registration (updateTimeout manager key) (unregisterTimeout manager key))
+systemClock :: TimerQueue -> Clock
+systemClock queue = clockOver (Time <$> getMonotonicTimeNSec) $ \micros fire -> do
+  key <- register queue micros fire
+  pure (Registration (move queue key) (cancel queue key))
 
 -- | Over a clock, and what makes a timer that fires once, so many
 -- microseconds from now.
@@ -56,7 +54,7 @@ systemClock = do
 -- its own: one that is stopped just as it fires can still say so after the
 -- next was made.
 clockOver :: IO Time -> (Int -> IO () -> IO Registration) -> Clock
-clockOver now register = Clock now $ \action -> do
+clockOver now new = Clock now $ \action -> do
   current <- newIORef Nothing
   let set t0 = mask_ $ do
         held <- readIORef current
@@ -68,7 +66,7 @@ clockOver now register = Clock now $ \action -> do
           _ -> do
             (t, micros) <- fromNow t0
             fired <- newIORef False
-            r <- register micros (writeIORef fired True >> action)
+            r <- new micros (writeIORef fired True >> action)
             writeIORef current (Just (t, r, fired))
       stop = mask_ $ do
         mapM_ (\(_, r, _) -> remove r) =<< readIORef current
@@ -82,7 +80,7 @@ clockOver now register = Clock now $ \action -> do
           Duration ns = since t n
       pure (t, fromIntegral ((ns + 999999) `div` 1000000) * 1000)
 
--- | An hour. A deadline can be the end of time, which the timer manager's
--- arithmetic would take for the past; it is looked at again before then.
+-- | An hour. A deadline can be the end of time; it is looked at again
+-- before then.
 longest :: Duration
 longest = milliseconds 3600000

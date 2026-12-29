@@ -883,12 +883,12 @@ why: and it is moved
 + writeIORef current (Just (t, r, fired))
 
 why: that it has fired is noted
-- r <- register micros (writeIORef fired True >> action)
-+ r <- register micros action
+- r <- new micros (writeIORef fired True >> action)
++ r <- new micros action
 
 why: it wakes the owner
-- r <- register micros (writeIORef fired True >> action)
-+ r <- register micros (writeIORef fired True)
+- r <- new micros (writeIORef fired True >> action)
++ r <- new micros (writeIORef fired True)
 
 why: stopping takes the timer away
 - mapM_ (\(_, r, _) -> remove r) =<< readIORef current
@@ -1203,3 +1203,110 @@ why: that the endpoint was told is on record
 why: and only then
 - handedOver = readIORef . loopTold
 + handedOver = fmap isJust . readIORef . loopLast
+
+file: src/Hyperdrive/Server/EditRef.hs
+
+why: the new value is evaluated before it is put in
+- (new, b) -> new `seq` case casMutVar# ref old new s1 of
++ (new, b) -> case casMutVar# ref old new s1 of
+
+why: an edit that came too late is made again
+- (# s2, _, _ #) -> go s2
++ (# s2, _, _ #) -> (# s2, b #)
+
+file: src/Hyperdrive/Server/TimerQueue.hs
+
+# Not here: a queue that never learns of its end. Every server then hangs
+# as it closes, and the suite runs for longer than a mutant is given.
+
+why: the thread that sleeps is told of the end
+- queueRing queue >> takeMVar ended)
++ takeMVar ended)
+
+why: withTimerQueue returns when no action can run any more
+- takeMVar ended)
++ pure ())
+
+why: a wait ends when its queue does
+- not (open q') || t <= after
++ t <= after
+
+why: none goes off early
+- not (open q') || t <= after
++ True
+
+why: what went off is taken out
+- in (q' { waiting = later }, (open q', past))
++ in (q', (open q', past))
+
+why: an action that overflows the stack is stopped
+- mapM_ (alone . unmask) due
++ mapM_ alone due
+
+why: one that throws does not stop the others
+- alone act = act `catch` \(_ :: SomeException) -> pure ()
++ alone act = act
+
+why: the time to wait is rounded up
+- ((t - now - 1) `div` 1000000 + 1)
++ ((t - now) `div` 1000000)
+
+why: what is past is not waited for
+- | t <= now = 0
++ | False = 0
+
+why: poll takes an int
+- fromIntegral (min 86400000 (
++ fromIntegral (id (
+
+why: nothing is taken in after the end
+- in if open q
++ in if True
+
+why: each has a number of its own
+- next = next q + 1 }
++ next = next q }
+
+why: an earlier one wakes the thread
+- (due, True, isFirst due q)
++ (due, True, False)
+
+why: one that has gone off is not moved
+- Nothing  -> (q, False)
++ Nothing  -> (q { waiting = Map.insert new (pure ()) (waiting q) }, False)
+
+why: one that is moved leaves its old place
+- Map.insert new act (Map.delete old (waiting q))
++ Map.insert new act (waiting q)
+
+why: one that is moved to the front wakes the thread
+- isFirst new q)
++ False)
+
+why: where it was moved to is noted
+- writeIORef ref new
++ pure ()
+
+why: one that is cancelled is gone
+- (q { waiting = Map.delete due (waiting q) }, ())
++ (q, ())
+
+why: a time before now is now
+- max 0 (min 9007199254740992 micros)
++ min 9007199254740992 micros
+
+why: the end of time is not the past
+- max 0 (min 9007199254740992 micros)
++ max 0 micros
+
+why: a sleep that is killed leaves nothing
+- (cancel queue . snd)
++ (const (pure ()))
+
+why: nobody sleeps on a queue that has ended
+- when taken (takeMVar over)
++ takeMVar over
+
+why: nor waits for an expiry there
+- unless taken $ atomically (writeTVar over True)
++ pure ()

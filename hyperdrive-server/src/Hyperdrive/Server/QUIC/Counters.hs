@@ -21,6 +21,7 @@ import Data.Word (Word64)
 import Foreign.C.Error (Errno(..))
 import GHC.Exts
 import GHC.IO (IO(..))
+import Hyperdrive.Server.EditRef (editRef)
 
 -- | Changed by one atomic addition, so that no thread waits for another
 -- and nothing is allocated.
@@ -61,4 +62,4 @@ count :: Gauge -> IO ()
 count g = void (addGauge g 1)
 
 countErrno :: IORef (IntMap.IntMap Word64) -> Errno -> IO ()
-countErrno ref (Errno e) = atomicModifyIORef' ref (\m -> (IntMap.insertWith (+) (fromIntegral e) 1 m, ()))
+countErrno ref (Errno e) = editRef ref (\m -> (IntMap.insertWith (+) (fromIntegral e) 1 m, ()))
