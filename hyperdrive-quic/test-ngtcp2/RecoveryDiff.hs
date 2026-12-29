@@ -525,8 +525,9 @@ alike =
       , both 1210 (Acked [(13, 24)] 16000) ["latest_rtt" =: t 60, "smoothed_rtt" =: t 53.984375, "rttvar" =: t 20.46875, "cwnd" =: 42000] ]
   , Scenario "losses over more than the period, one between them acknowledged: not persistent congestion" []
       ([ both 1000 (Send 5 0) [], both 1010 (Acked [(0, 4)] 0) ["cwnd" =: 18000] ]
-       ++ [ both now (Send 1 0) [] | now <- [1010, 1060, 1110, 1160, 1210, 1260] ]
-      -- 5, 6, 8 and 9 lost, 200 ms from first to last; three PTOs are 3 (10 + 15 + 25) = 150
+       ++ [ both now (Send 1 0) [] | now <- [1020, 1060, 1110, 1160, 1210, 1260] ]
+      -- 5, 6, 8 and 9 lost, 190 ms from first to last, all sent after the
+      -- sample at 1010; three PTOs are 3 (10 + 15 + 25) = 150
        ++ [ both 1270 (Acked [(10, 10), (7, 7)] 0) ["cwnd" =: 9000, "ssthresh" =: 9000, "recovery_start" =: t 1270, "bytes_in_flight" =: 0
                                                   , "smoothed_rtt" =: t 10, "rttvar" =: t 3.75, "first_rtt_sample" =: t 1010] ])
   , Scenario "no sample: the PTO from the initial RTT, doubled" []

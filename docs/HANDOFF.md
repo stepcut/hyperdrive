@@ -45,7 +45,7 @@ Fable (`fable-step6ab-build-review.md`; its six findings are fixed).
 **Part 6c, the socket, is built** (2026-12-28; `Hyperdrive.Server.UDP` over
 `hyperdrive-server/cbits/hd_udp.c`; "As built" in the plan). Its tests make
 a network namespace, and fail where the system lets them make none:
-`ci.yml` lifts Ubuntu's restriction, and `weekly.yml` on `master` must too.
+`ci.yml` lifts Ubuntu's restriction, and `weekly.yml` on `master` does too.
 Fable reviewed it twice (`fable-step6c-build-review.md`, `-2.md`). The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
@@ -53,12 +53,13 @@ machine busy with mutants some then outlast the 5 s their peer is given:
 The weekly run of 2026-12-28 (on 92030cd) failed by seven mutants. Three
 are settled: a duplicate's did not compile (mended in 241d303), one is no
 longer there, and one was no difference, so its check is out of the code (a
-datagram from another path). Three were caught here the same day, so
-whether the tests catch them hangs on seeds or the collector: "the path to
-go back to keeps its slot", "loss recovery's timer is set again as the
-budget goes" and "the plaintext is copied out of the receive buffer". The
-last is `mutants-ngtcp2`'s "with none between them acknowledged", not run
-again since. **To do:** tests that catch these four every time.
+datagram from another path). Three have had a test of their own since
+241d303, two hours after the commit that run tested: "the path to go back
+to keeps its slot", "loss recovery's timer is set again as the budget
+goes" and "the plaintext is copied out of the receive buffer". The last,
+`mutants-ngtcp2`'s "with none between them acknowledged", had a scenario
+that spanned the period exactly, by mistake, so only the random schedules
+caught it, at times; it now spans more.
 
 Step 5's plan is "Step 5: the endpoint" there, its five questions decided
 by the user as recommended. **Part 5a,
