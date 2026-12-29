@@ -66,6 +66,9 @@ jobs:
         with:
           ref: ${{ env.BRANCH }}
       - uses: cachix/install-nix-action@v31
+      # the UDP socket's tests make a network namespace of their own, which
+      # Ubuntu's AppArmor lets no ordinary user do
+      - run: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
       # memory and disk each minute: the log is all that is left of a
       # runner that ran out of either
       - run: |
