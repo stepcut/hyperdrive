@@ -1,4 +1,3 @@
-{-# LANGUAGE MagicHash, UnboxedTuples #-}
 -- | What the QUIC driver counts (docs/quic-design.md, step 6): for tests,
 -- and for whoever runs the server.
 module Hyperdrive.Server.QUIC.Counters
@@ -12,33 +11,22 @@ module Hyperdrive.Server.QUIC.Counters
   , newCounters
   , count
   , countErrno
+    -- * One for each kind of a thing
+  , Tally
+  , newTally
+  , tally
+  , readTally
   ) where
 
-import Control.Monad (void)
 import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
 import Data.Word (Word64)
 import Foreign.C.Error (Errno(..))
-import GHC.Exts
-import GHC.IO (IO(..))
+import Hyperdrive.QUIC.Endpoint (DropCause)
 import Hyperdrive.Server.EditRef (editRef)
-
--- | Changed by one atomic addition, so that no thread waits for another
--- and nothing is allocated.
-data Gauge = Gauge (MutableByteArray# RealWorld)
-
-newGauge :: IO Gauge
-newGauge = IO $ \s0 -> case newByteArray# 8# s0 of
-  (# s1, a #) -> case writeIntArray# a 0# 0# s1 of s2 -> (# s2, Gauge a #)
-
--- | Gives the new value.
-addGauge :: Gauge -> Int -> IO Int
-addGauge (Gauge a) (I# n) = IO $ \s0 -> case fetchAddIntArray# a 0# n s0 of
-  (# s1, old #) -> (# s1, I# (old +# n) #)
-
-readGauge :: Gauge -> IO Int
-readGauge (Gauge a) = IO $ \s0 -> case atomicReadIntArray# a 0# s0 of
-  (# s1, n #) -> (# s1, I# n #)
+import Hyperdrive.Server.QUIC.Gauge
+import Hyperdrive.Server.QUIC.Inbox (Put)
+import Hyperdrive.Server.UDP (Refusal)
 
 data Counters = Counters
   { cSent          :: !Gauge  -- ^ datagrams the kernel took
@@ -52,14 +40,46 @@ data Counters = Counters
                               --   one before was met: a bug, and it would spin
   , cSendErrnos    :: !(IORef (IntMap.IntMap Word64))
                               -- ^ every other error of sending, by its number
+    -- The dispatcher's
+  , cReceived      :: !Gauge  -- ^ datagrams for the endpoint
+  , cRefused       :: !(Tally Refusal)
+                              -- ^ those that did not get so far
+  , cDropped       :: !(Tally DropCause)
+                              -- ^ those the endpoint dropped
+  , cUnauthentic   :: !Gauge  -- ^ and those it would have refused, but could not open
+  , cPut           :: !(Tally Put)
+                              -- ^ what became of those for a connection
+  , cReplies       :: !Gauge  -- ^ sent by the dispatcher for no connection: Retry, Version Negotiation,
+                              --   stateless resets, refusals
+  , cCloses        :: !Gauge  -- ^ sent again for a connection that has closed
+  , cRepliesLost   :: !Gauge  -- ^ of either, those the socket would not take just then
+  , cBugs          :: !Gauge  -- ^ datagrams given up because the endpoint threw
+  , cRecvErrnos    :: !(IORef (IntMap.IntMap Word64))
   }
 
 newCounters :: IO Counters
 newCounters = Counters <$> newGauge <*> newGauge <*> newGauge <*> newGauge <*> newGauge <*> newGauge <*> newGauge
                        <*> newGauge <*> newIORef IntMap.empty
-
-count :: Gauge -> IO ()
-count g = void (addGauge g 1)
+                       <*> newGauge <*> newTally <*> newTally <*> newGauge <*> newTally <*> newGauge <*> newGauge
+                       <*> newGauge <*> newGauge <*> newIORef IntMap.empty
 
 countErrno :: IORef (IntMap.IntMap Word64) -> Errno -> IO ()
 countErrno ref (Errno e) = editRef ref (\m -> (IntMap.insertWith (+) (fromIntegral e) 1 m, ()))
+
+------------------------------------------------------------------------------
+-- One for each kind of a thing
+------------------------------------------------------------------------------
+
+newtype Tally a = Tally (IntMap.IntMap Gauge)
+
+newTally :: forall a. (Enum a, Bounded a) => IO (Tally a)
+newTally = Tally . IntMap.fromList <$> mapM (\a -> (,) (fromEnum a) <$> newGauge) [minBound .. maxBound :: a]
+
+tally :: Enum a => Tally a -> a -> IO ()
+tally (Tally gauges) a = mapM_ count (IntMap.lookup (fromEnum a) gauges)
+
+-- | Those that are not 0.
+readTally :: Enum a => Tally a -> IO [(a, Int)]
+readTally (Tally gauges) = do
+  counts <- mapM readGauge gauges
+  pure [ (toEnum a, n) | (a, n) <- IntMap.toList counts, n /= 0 ]

@@ -32,6 +32,7 @@ Shape (Q2, decided 2026-12-02):
 -}
 module QuicInterface where
 
+import Control.Exception (SomeException)
 import Data.ByteString (ByteString)
 import Data.Word (Word8, Word16, Word32, Word64)
 
@@ -476,6 +477,7 @@ data EInput
   = EDatagram PathInfo ByteString                 -- the endpoint parses the invariant header (RFC 8999)
   | ETruncated PathInfo                           -- MSG_TRUNC: counted and dropped
   | EShutdown                                     -- refuse new connections
+  | EOwners Int                                   -- the connections with a thread, closed ones too (6d-iii)
     -- the shell's answers
   | ETokenHashed PathInfo ByteString TokenHash
   | ETokenOpened Incoming TokenCheck
@@ -555,6 +557,16 @@ connectionEvent = undefined
 -- | The last `AnswerClose` for this one did not go: it is owed again.
 closeUnsent :: EndpointShell -> Time -> ConnHandle -> IO [Answer]
 closeUnsent = undefined
+
+-- | How many connections have a thread, those that have closed among them
+-- (6d-iii): `EOwners`.
+ownersAlive :: EndpointShell -> Time -> Int -> IO [Answer]
+ownersAlive = undefined
+
+-- | The endpoint cannot go on: the source of random octets failed, or a
+-- connection's event could not be applied. Anything else that `datagram`
+-- throws costs that datagram, no more (6d-iii).
+newtype EndpointFailed = EndpointFailed SomeException
 
 -- | Of the stand-ins, since the start.
 shellStandIns :: EndpointShell -> IO StandInTotals

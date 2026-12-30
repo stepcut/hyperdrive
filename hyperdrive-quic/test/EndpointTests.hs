@@ -47,6 +47,7 @@ endpointTests = testGroup "Endpoint (step 5, part 5b)"
     [ testProperty "the policy, by a table" (once policy)
     , testProperty "the default limits, reached one by one" (once defaultLimits)
     , testProperty "an IPv4 address mapped into IPv6 is the IPv4 one; a /64 is one address" (once prefixes)
+    , testProperty "connections whose threads are still there count, once each" (once ownersCount)
     , testProperty "shutdown refuses, and connections go on" (once shutdown)
     ]
   , testGroup "buckets"
@@ -931,6 +932,11 @@ prefixes = conjoin
   where
     kinds ips = map kindOf (snd (mapAccumL (\w (ip, n) -> sendTo (Time 0) (PathInfo server (Address ip 50000)) (Init ("client-" <> octets8 n) Absent 1200) w)
       (world defaultEndpointSettings) (zip (cycle ips) [1 .. 11])))
+
+ownersCount :: Property
+ownersCount = map (\n -> kindOf (snd (one (tell (EOwners n) connected)))) [0, 9999, 10000] === ["accepted", "accepted", "refused"]
+  .&&. counterexample "fewer again" (kindOf (snd (one (tell (EOwners 3) (tell (EOwners 10000) connected)))) === "accepted")
+  where one = sendTo (Time 0) (from 50001) (hello "client-1")
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
 -- # If a server refuses to accept a new connection, it SHOULD send an

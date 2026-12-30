@@ -43,11 +43,13 @@ data Protocol = Protocol
 
 -- | A connection's, from the end of its handshake. If one of these throws,
 -- the connection is closed with 'protocolBug'. After that, or after a
--- 'Close', only 'runEnd' follows.
+-- 'Close', only 'runEnd' follows. What is thrown to the thread from outside
+-- must be let through: it is how the shutdown ends a call that hangs.
 data Running = Running
   { runEvent :: Time -> Event -> IO Said
   , runTick  :: Time -> IO Said     -- ^ its deadline has passed, or 'wake' was called, or neither
-  , runStop  :: Time -> IO Said     -- ^ shutdown has begun; at most once
+  , runStop  :: Time -> IO Said     -- ^ shutdown has begun; at most once, and not at all if its grace is
+                                    --   over before the connection's thread comes to it
   , runEnd   :: Ended -> IO ()
     -- ^ once, and the last. It has to leave a mark that stays, which every
     -- read and write of a handler looks at before it waits, and then wake
@@ -66,7 +68,8 @@ data Ended
 data Connection = Connection
   { wake  :: IO ()           -- ^ from any thread, at any time; it never waits
   , fork  :: IO () -> IO ()  -- ^ starts a handler, which is killed if it outlives the connection by more than
-                             --   the grace. From the owner's thread only
+                             --   the grace. From the owner's thread only, that is in a call of
+                             --   'Running' or 'protocolStart': it throws in any other
   , peer  :: IO SockAddr     -- ^ the last address of the client's that was validated
   , local :: !SockAddr       -- ^ ours, as the handshake began
   }

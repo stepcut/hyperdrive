@@ -4,7 +4,12 @@
 -- connection with a protocol the test makes up, and a client's loop, each
 -- in its thread, with the real clock. What one sends is put in the
 -- other's inbox.
-module OwnerTests (ownerTests) where
+module OwnerTests
+  ( ownerTests
+    -- * For the dispatcher's
+  , Script(..), script, scripted, silent, Call(..), isTheEnd
+  , soon, home, flipped, settings, request, answer, byClient, byServer, bugCode, stoppedCode
+  ) where
 
 import Control.Concurrent
 import Control.Concurrent.STM
@@ -69,6 +74,7 @@ ownerTests = testGroup "owner"
       , testProperty "and at once if the shutdown's grace is over, or ends" (once handlerForced)
       , testProperty "what escapes one is reported, but for the order of things" (once handlerThrows)
       , testProperty "10,000 that end at once leave none behind" (once manyHandlers)
+      , testProperty "none starts from another thread than the connection's" (once handlerForks)
       ]
   , testGroup "shutdown"
       [ testProperty "a handshake is refused, though it began after" (once refusesHandshake)
@@ -143,6 +149,7 @@ withWorld s protocol act = ioProperty $ withTimers 10000 $ \timers -> do
   counters <- newCounters
   steps <- newQSem (sPermits s)
   live <- newTVarIO 0
+  threads <- newTVarIO mempty
   heard <- newTVarIO []
   whereabouts <- newTVarIO home
   reaches <- newTVarIO (const True)
@@ -163,7 +170,7 @@ withWorld s protocol act = ioProperty $ withTimers 10000 $ \timers -> do
         , ownersInboxes = inboxes, ownersShell = sc, ownersSteps = steps, ownersTimers = timers
         , ownersProtocol = protocol, ownersGrace = sGrace s
         , ownersReport = \e -> atomically (modifyTVar' reports (show e :)) >> sReport s e
-        , ownersLive = live }
+        , ownersLive = live, ownersThreads = threads }
       note o = Nothing <$ atomically (modifyTVar' heard (o :))
   now <- readClock clock
   (client, first) <- either fail pure =<< newClient cc now (ClientStart (flipped home) odcid scid "localhost" False B.empty)
@@ -183,6 +190,7 @@ withWorld s protocol act = ioProperty $ withTimers 10000 $ \timers -> do
   ended <- soon ((== 0) <$> readTVar live)
   mapM_ killThread =<< readIORef clients
   closeShell client
+  listed <- length <$> readTVarIO threads
   used <- budgetUsed inboxes
   counted <- readGauge (budgetLive inboxes)
   held <- budgetUsed heldS
@@ -191,7 +199,7 @@ withWorld s protocol act = ioProperty $ withTimers 10000 $ \timers -> do
   shut <- tell boxS Timeout
   pure $ conjoin
     [ r, counterexample "the owner has ended" ended
-    , counterexample "nothing is left" ((used, counted, held, sessions, shut) === (0, 0, 0, 0, False))
+    , counterexample "nothing is left" ((used, counted, held, sessions, shut, listed) === (0, 0, 0, 0, False, 0))
     , counterexample ("told once: " ++ show ends) (length ends === 1) ]
   where
     isEnd = \case
@@ -690,6 +698,21 @@ handlerThrows = withScript setup script
   ended <- within 5000 (noneLeft w)
   pure $ conjoin [ length reports === 2, counterexample (show reports) (any ("boom" `isInfixOf`) reports && any ("overflow" `isInfixOf`) reports)
                  , ended === Just () ]
+
+handlerForks :: Property
+handlerForks = ioProperty $ do
+  ran <- newTVarIO False
+  met <- newTVarIO Nothing
+  pure $ withScript setup script
+    { onStart = \c -> silent <$ fork c (try (fork c (atomically (writeTVar ran True))) >>= atomically . writeTVar met . Just) } $ \w calls -> do
+    _ <- started w calls
+    _ <- soon (isJust <$> readTVar met)
+    threadDelay 5000
+    says w (Shutdown 7 "")
+    ended <- within 5000 (noneLeft w)
+    r <- readTVarIO met
+    ran' <- readTVarIO ran
+    pure $ conjoin [ran' === False, ended === Just (), counterexample (show r) (maybe False (either (\e -> let _ = e :: IOException in True) (const False)) r)]
 
 manyHandlers :: Property
 manyHandlers = ioProperty $ do

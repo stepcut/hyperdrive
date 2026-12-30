@@ -748,6 +748,26 @@ why: a restarted process, or another, cannot reset our connections or accept our
 - EndpointShell <$> newIORef (newEndpoint settings now) <*> pure draw <*> draw 32 <*> draw 32 <*> draw 32 <*> newIORef []
 + EndpointShell <$> newIORef (newEndpoint settings now) <*> pure draw <*> draw 32 <*> draw 32 <*> pure (B.replicate 32 0) <*> newIORef []
 
+why: random octets that fail end the endpoint, not a datagram (step 6, part 6d-iii)
+- where draw = fatal . source
++ where draw = source
+
+why: but an exception thrown to the thread is not one of ours
+- if isNothing (fromException e :: Maybe SomeAsyncException) && isNothing (fromException e :: Maybe EndpointFailed)
++ if isNothing (fromException e :: Maybe EndpointFailed)
+
+why: nor is one named twice
+- if isNothing (fromException e :: Maybe SomeAsyncException) && isNothing (fromException e :: Maybe EndpointFailed)
++ if isNothing (fromException e :: Maybe SomeAsyncException)
+
+why: the same octets time after time end the endpoint too
+- | otherwise = fatal (throwIO (ShellBug "new connection IDs that are in use, time after time"))
++ | otherwise = throwIO (ShellBug "new connection IDs that are in use, time after time")
+
+why: the endpoint hears of threads that outlive their connections
+- ownersAlive es now n = fatal (run es now (EOwners n))
++ ownersAlive es now n = fatal (run es now (EOwners (min 0 n)))
+
 why: keys held in C are freed at the close
 - mapM_ (Q.freePacketKeys . snd) held
 + mapM_ (Q.freePacketKeys . snd) (take 0 held)
@@ -1060,7 +1080,7 @@ why: and a draining one
 + ConnDraining until' -> pure []
 
 why: an answer that did not go is told
-- closeUnsent es now h = run es now (ECloseUnsent h)
+- closeUnsent es now h = fatal (run es now (ECloseUnsent h))
 + closeUnsent es now h = pure []
 
 file: src/Hyperdrive/QUIC/Shell.hs

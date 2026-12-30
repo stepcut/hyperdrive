@@ -8,6 +8,8 @@ module Hyperdrive.Server.TLS
   , defaultTLSSettings
   , TLSServer
   , newTLSServer
+  , loadSource
+  , newSteps
   , handshakeTLS
   , openTLSSessions
   , handshakeSteps
@@ -81,19 +83,26 @@ handshakeSteps = tsSteps
 -- HTTP/2, @h2@ is offered before @http/1.1@ (T2).
 newTLSServer :: TLSSettings -> Bool -> IO TLSServer
 newTLSServer s http2 = do
-  certs <- load (tlsCertificates s)
-  key <- load (tlsKey s)
+  certs <- loadSource (tlsCertificates s)
+  key <- loadSource (tlsKey s)
   r <- TLS.newConfig (TLS.defaultConfigSettings TLS.Server)
          { TLS.csCertificate = Just (certs, key)
          , TLS.csALPN = ["h2" | http2] ++ ["http/1.1"]
          , TLS.csGroups = Just (tlsGroups s)
          , TLS.csVersions = (tlsMinVersion s, TLS.TLS13) }
   config <- either (\(TLS.TLSError e) -> throwIO (userError ("TLS configuration: " ++ e))) pure r
+  TLSServer config <$> newSteps s
+
+loadSource :: CertificateSource -> IO ByteString
+loadSource source = case source of
+  FromFile f -> B.readFile f
+  FromPEM b -> pure b
+
+-- | A permit for each handshake step that may run at once.
+newSteps :: TLSSettings -> IO QSem
+newSteps s = do
   steps <- maybe ((* 2) <$> getNumCapabilities) pure (tlsMaxHandshakeSteps s)
-  TLSServer config <$> newQSem (max 1 steps)
-  where
-    load (FromFile f) = B.readFile f
-    load (FromPEM b) = pure b
+  newQSem (max 1 steps)
 
 -- | Ciphertext received and not yet processed, at most (T1): a receive of
 -- up to 64 KiB, and a record.

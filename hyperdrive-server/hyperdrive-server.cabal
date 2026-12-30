@@ -30,8 +30,11 @@ library
                     Hyperdrive.Server.Date
                     Hyperdrive.Server.EditRef
                     Hyperdrive.Server.HTTP2
+                    Hyperdrive.Server.QUIC
                     Hyperdrive.Server.QUIC.Clock
                     Hyperdrive.Server.QUIC.Counters
+                    Hyperdrive.Server.QUIC.Dispatcher
+                    Hyperdrive.Server.QUIC.Gauge
                     Hyperdrive.Server.QUIC.Inbox
                     Hyperdrive.Server.QUIC.Owner
                     Hyperdrive.Server.QUIC.Protocol
@@ -71,6 +74,7 @@ test-suite hyperdrive-server-tests
                     InboxTests
                     MemoryTransport
                     OwnerTests
+                    QuicTests
                     ServerTests
                     TLSTests
                     TimerQueueTests

@@ -147,6 +147,11 @@ data EInput
   = EDatagram !PathInfo !ByteString
   | ETruncated !PathInfo                            -- ^ longer than the buffer it was read into (MSG_TRUNC)
   | EShutdown                                       -- ^ refuse new connections from now on
+  | EOwners !Int
+    -- ^ so many connections have a thread, now, those among them that have
+    -- closed and whose handlers are still at work. They count toward
+    -- 'maxConnections', or clients that open and close could have any
+    -- number of them
     -- The shell's answers
   | ETokenHashed !PathInfo !ByteString !TokenHash   -- ^ to 'EHashToken'
   | ETokenOpened !Incoming !TokenCheck              -- ^ to 'EOpenToken'
@@ -382,6 +387,7 @@ data Endpoint = Endpoint
   , eRefusals   :: !Bucket
   , eThrottled  :: !Bucket
   , eShutdown   :: !Bool
+  , eOwners     :: !Int                              -- ^ as last told
   , eStandIns   :: !(IM.IntMap StandIn)              -- ^ by the handle of the connection each stands for
   , eEnds       :: !(S.Set End)                      -- ^ theirs, the soonest first
   , eTotals     :: !StandInTotals }
@@ -444,6 +450,7 @@ newEndpoint s now = Endpoint
   , eRefusals = fullBucket (esRefusals s) now
   , eThrottled = fullBucket (esThrottled s) now
   , eShutdown = False
+  , eOwners = 0
   , eStandIns = IM.empty
   , eEnds = S.empty
   , eTotals = StandInTotals 0 0 0 }
@@ -478,6 +485,7 @@ endpointStep now input e0 = case input of
   EDatagram path bs -> arrived now path bs e
   ETruncated _ -> (e, [EDropped TruncatedDatagram])
   EShutdown -> (e { eShutdown = True }, [])
+  EOwners n -> (e { eOwners = n }, [])
   ETokenHashed path bs h -> case M.lookup (pathRemote path) (eTokens e) >>= M.lookup h of
     Just c
       | Just s <- IM.lookup c (eStandIns e) -> (e { eStandIns = IM.insert c s { siClose = Nothing } (eStandIns e) }, [EDropped ClosedReset])
@@ -673,7 +681,7 @@ verdictOn now inc original verdict e = case verdict of
 
 admissionState :: Incoming -> Endpoint -> AdmissionState
 admissionState inc e = AdmissionState
-  { liveConnections = eLive e
+  { liveConnections = max (eLive e) (eOwners e)
   , handshakesInProgress = eHandshakes e
   , handshakesForPrefix = without
   , validatedForPrefix = with

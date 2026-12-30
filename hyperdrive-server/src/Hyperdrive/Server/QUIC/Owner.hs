@@ -14,7 +14,7 @@ module Hyperdrive.Server.QUIC.Owner
   , toInput
   ) where
 
-import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread)
+import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread, myThreadId)
 import Control.Concurrent.MVar
 import Control.Concurrent.QSem
 import Control.Concurrent.STM
@@ -25,7 +25,7 @@ import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
 import Data.Maybe (catMaybes)
 import Hyperdrive.QUIC.Connection.Types
-import Hyperdrive.QUIC.Endpoint (ConnHandle)
+import Hyperdrive.QUIC.Endpoint (ConnHandle(..))
 import Hyperdrive.QUIC.Shell (Shell, ShellConfig, closeShell, newServer)
 import Hyperdrive.QUIC.Time (Duration(..), Time, addDuration)
 import Hyperdrive.Server.QUIC.Clock
@@ -49,6 +49,8 @@ data Owners = Owners
   , ownersGrace    :: !Int           -- ^ microseconds the handlers have once the connection has ended
   , ownersReport   :: SomeException -> IO ()
   , ownersLive     :: !(TVar Int)    -- ^ the owners there are: each until its handlers have gone or been killed
+  , ownersThreads  :: !(TVar (IntMap.IntMap ThreadId))
+                                     -- ^ theirs, by the connection's handle, for as long
   }
 
 ------------------------------------------------------------------------------
@@ -98,8 +100,10 @@ data Stage
 -- where it waits. What lets go of things is a chain, each link of which is
 -- tried whatever became of those before it.
 life :: Owners -> ConnHandle -> Inbox -> NewConn -> (forall a. IO a -> IO a) -> IO ()
-life os handle inbox nc unmask = lives `finally` atomically (modifyTVar' (ownersLive os) (subtract 1))
+life os handle@(ConnHandle number) inbox nc unmask = (listed >> lives) `finally` unlisted
   where
+    listed = myThreadId >>= atomically . modifyTVar' (ownersThreads os) . IntMap.insert number
+    unlisted = atomically $ modifyTVar' (ownersThreads os) (IntMap.delete number) >> modifyTVar' (ownersLive os) (subtract 1)
     driver = ownersDriver os
     lives = do
       own <- newOwn nc
@@ -232,12 +236,13 @@ starting os own now = readIORef (ownStage own) >>= \case
   Shaking es -> do
     -- which it stays if the start throws
     writeIORef (ownStage own) (Leaving Nothing)
+    owner <- myThreadId
     let start = do
           (r, said) <- protocolStart (ownersProtocol os) connection now
           said <$ (writeIORef (ownStage own) $! Serving r)
         connection = P.Connection
           { P.wake = join (readIORef (ownWake own))
-          , P.fork = handler os (ownHands own)
+          , P.fork = handler os owner (ownHands own)
           , P.peer = sockAddrOf <$> readIORef (ownPeer own)
           , P.local = sockAddrOf (ownLocal own) }
         next e = readIORef (ownStage own) >>= \case
@@ -348,10 +353,12 @@ newHands = Hands <$> newIORef IntMap.empty <*> newIORef 0 <*> newEmptyMVar
 ring :: Hands -> IO ()
 ring hands = void (tryPutMVar (handsBell hands) ())
 
--- | Start one. Only the owner's thread does, so none is made once the
+-- | Start one. Only the owner's thread can, so none is made once the
 -- owner has begun to kill them.
-handler :: Owners -> Hands -> IO () -> IO ()
-handler os hands act = mask_ $ do
+handler :: Owners -> ThreadId -> Hands -> IO () -> IO ()
+handler os owner hands act = mask_ $ do
+  me <- myThreadId
+  when (me /= owner) $ throwIO (userError "a handler is started from its connection's thread only")
   n <- readIORef (handsNext hands)
   writeIORef (handsNext hands) $! n + 1
   t <- forkIOWithUnmask $ \unmask ->

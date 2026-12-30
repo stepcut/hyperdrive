@@ -20,16 +20,18 @@ module Hyperdrive.QUIC.Shell.Endpoint
   , closeEndpointShell
   , shellCounts
   , shellStandIns
+  , EndpointFailed(..)
     -- * Entry points
   , Answer(..)
   , datagram
   , truncatedDatagram
   , refuseNew
+  , ownersAlive
   , connectionEvent
   , closeUnsent
   ) where
 
-import Control.Exception (bracket, throwIO)
+import Control.Exception (Exception(..), SomeAsyncException, SomeException, bracket, catch, throwIO)
 import Control.Monad (replicateM)
 import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
 import Data.ByteString (ByteString)
@@ -38,7 +40,7 @@ import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Unsafe as BU
 import Data.IORef
 import Data.List (partition)
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Word (Word32, Word64, Word8)
 import Foreign.Marshal.Alloc (allocaBytes)
 import Foreign.Marshal.Utils (copyBytes)
@@ -68,6 +70,26 @@ data EndpointShell = EndpointShell
                                                -- ^ those keys by period: this one's and the last one's, once used
   }
 
+-- | The endpoint cannot go on, and why. It is thrown when the source of
+-- random octets fails, or gives the same ones time after time, wherever
+-- that is met; and when a connection's event could not be applied, as what
+-- a connection says it says once: it would wait for its new IDs for ever,
+-- or its routes would never go.
+--
+-- Anything else that 'datagram' throws costs that datagram, no more.
+newtype EndpointFailed = EndpointFailed SomeException
+  deriving Show
+
+instance Exception EndpointFailed where
+  displayException (EndpointFailed e) = "the QUIC endpoint has failed: " ++ displayException e
+
+-- | What it throws itself ends the endpoint; not what is thrown to its
+-- thread.
+fatal :: IO a -> IO a
+fatal act = act `catch` \e ->
+  if isNothing (fromException e :: Maybe SomeAsyncException) && isNothing (fromException e :: Maybe EndpointFailed)
+    then throwIO (EndpointFailed e) else throwIO (e :: SomeException)
+
 -- | A new endpoint with keys of its own.
 newEndpointShell :: EndpointSettings -> Time -> IO EndpointShell
 newEndpointShell = newEndpointShellFrom Q.randomBytes
@@ -75,8 +97,9 @@ newEndpointShell = newEndpointShellFrom Q.randomBytes
 -- | With another source of random octets, the keys among them: for
 -- tests, which give a seeded sequence.
 newEndpointShellFrom :: (Int -> IO ByteString) -> EndpointSettings -> Time -> IO EndpointShell
-newEndpointShellFrom draw settings now =
+newEndpointShellFrom source settings now =
   EndpointShell <$> newIORef (newEndpoint settings now) <*> pure draw <*> draw 32 <*> draw 32 <*> draw 32 <*> newIORef []
+  where draw = fatal . source
 
 -- | Frees the keys held in C. It must not be used after.
 closeEndpointShell :: EndpointShell -> IO ()
@@ -118,12 +141,18 @@ truncatedDatagram es now path = run es now (ETruncated path)
 
 -- | No new connections from now on.
 refuseNew :: EndpointShell -> Time -> IO [Answer]
-refuseNew es now = run es now EShutdown
+refuseNew es now = fatal (run es now EShutdown)
+
+-- | How many connections have a thread, those that have closed among them:
+-- see 'EOwners'.
+ownersAlive :: EndpointShell -> Time -> Int -> IO [Answer]
+ownersAlive es now n = fatal (run es now (EOwners n))
 
 -- | What a connection has for the endpoint: its core's 'ToEndpoint'. One
--- from a connection already closed changes nothing.
+-- from a connection already closed changes nothing. Whatever goes wrong
+-- here is an 'EndpointFailed'.
 connectionEvent :: EndpointShell -> Time -> ConnHandle -> EndpointEvent -> IO [Answer]
-connectionEvent es now h ev = case ev of
+connectionEvent es now h ev = fatal $ case ev of
   HandshakeCompleted -> run es now (EHandshakeCompleted h)
   ConnClosed -> run es now (EConnClosed h)
   WantIds n -> run es now (EWantIds h n)
@@ -140,7 +169,7 @@ connectionEvent es now h ev = case ev of
 -- socket would not take says so by this too, but after its 'ConnClosing':
 -- before that there is no stand-in, and this does nothing.
 closeUnsent :: EndpointShell -> Time -> ConnHandle -> IO [Answer]
-closeUnsent es now h = run es now (ECloseUnsent h)
+closeUnsent es now h = fatal (run es now (ECloseUnsent h))
 
 -- The endpoint's step, and those of the answers to its questions. If one
 -- throws, the endpoint is left as it was.
@@ -186,7 +215,7 @@ run es now input = do
     -- octets do not do time after time.
     again made
       | made < 4 = pure ()
-      | otherwise = throwIO (ShellBug "new connection IDs that are in use, time after time")
+      | otherwise = fatal (throwIO (ShellBug "new connection IDs that are in use, time after time"))
 
 ------------------------------------------------------------------------
 -- Connection IDs and reset tokens
@@ -366,7 +395,7 @@ reservedVersion asked random
 buildRetry :: EndpointShell -> Time -> PathInfo -> ConnectionId -> ConnectionId -> IO ByteString
 buildRetry es now path original@(ConnectionId odcid) clientScid@(ConnectionId scid) = other (4 :: Int)
   where
-    other 0 = throwIO (ShellBug "a Retry's connection ID that is the client's, time after time")
+    other 0 = fatal (throwIO (ShellBug "a Retry's connection ID that is the client's, time after time"))
     other n = do
       retryScid@(ConnectionId ours) <- fst <$> newId es
       if retryScid == original then other (n - 1) else do

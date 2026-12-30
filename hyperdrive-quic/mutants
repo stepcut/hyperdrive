@@ -4976,6 +4976,18 @@ why: shutdown is remembered
 - EShutdown -> (e { eShutdown = True }, [])
 + EShutdown -> (e, [])
 
+why: a connection that has closed counts while its handlers are at work (step 6, part 6d-iii)
+- EOwners n -> (e { eOwners = n }, [])
++ EOwners _ -> (e, [])
+
+why: but is not counted twice
+- liveConnections = max (eLive e) (eOwners e)
++ liveConnections = eLive e + eOwners e
+
+why: and those the endpoint has count, whatever was last told
+- liveConnections = max (eLive e) (eOwners e)
++ liveConnections = eOwners e
+
 why: connections are counted
 - , eLive = eLive e + 1
 + , eLive = eLive e

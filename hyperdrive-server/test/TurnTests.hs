@@ -45,7 +45,8 @@ turnTests = testGroup "turn"
       , testProperty "a deadline that passes during the 32nd datagram is met in the next turn" (once passesDuring)
       , testProperty "the last deadline counts, and none is none" (once lastDeadline)
       , testProperty "deadlines met late are counted" (once metLate)
-      , testProperty "a deadline that has passed straight after a Timeout waits 1 ms" (once stale)
+      , testProperty "timers that have all passed are met in one turn" (once several)
+      , testProperty "a deadline that has passed after five Timeouts waits 1 ms" (once stale)
       , testProperty "and so does the tick's" (once staleTick)
       , testProperty "what comes before the wait is seen" (once beforeWait)
       , testProperty "and what comes as it begins to wait" (once wakeRace)
@@ -216,7 +217,7 @@ unblock w = free w >> atomicModifyIORef' (wWritable w) (\r -> (Nothing, r)) >>= 
 theOrder :: Property
 theOrder = ioProperty $ do
   w <- newWorld
-  writeIORef (wConn w) $ \_ -> modifyIORef (wNow w) (`addDuration` milliseconds 1) >> pure ([], [Deadline (at 1000)])
+  writeIORef (wConn w) $ \e -> modifyIORef (wNow w) (`addDuration` milliseconds 1) >> pure ([], [Deadline (at (if e == Fed Timeout then 5000 else 1000))])
   mapM_ (put w) (numbered 33)
   mapM_ (feedIt w) [Probe 1, Probe 2]
   one <- turn (wLoop w)
@@ -283,6 +284,24 @@ metLate = ioProperty $ do
   met <- counted w cTimeouts
   pure ((inTime, late, met) === (0, 1, 2))
 
+-- | As when a loss is found late, and the PTO has passed too.
+several :: Property
+several = ioProperty $ do
+  w <- newWorld
+  left <- newIORef (4 :: Int)
+  writeIORef (wConn w) $ \case
+    Fed Timeout -> atomicModifyIORef' left (\n -> (n - 1, ([], [Deadline (at (if n > 0 then 1000 else 1500))])))
+    _ -> pure ([], [Deadline (at 999)])
+  put w "x"
+  _ <- turn (wLoop w)
+  _ <- arm (wLoop w)
+  alarm <- readIORef (wAlarm w)
+  _ <- turn (wLoop w)
+  es <- entriesOf w
+  n <- counted w cStaleDeadline
+  met <- counted w cTimeouts
+  pure ((alarm, map snd es, n, met) === (Just (at 1500), Came "x" : replicate 5 (Fed Timeout), 0, 1))
+
 stale :: Property
 stale = ioProperty $ do
   w <- newWorld
@@ -299,8 +318,8 @@ stale = ioProperty $ do
   _ <- turn (wLoop w)
   next <- entriesOf w
   n <- counted w cStaleDeadline
-  pure $ conjoin [ one === Idle, alarm === Just (at 1001), map snd es === [Came "x", Fed Timeout]
-                 , next === [(at 1001, Fed Timeout)], n === 2 ]
+  pure $ conjoin [ one === Idle, alarm === Just (at 1001), map snd es === Came "x" : replicate 5 (Fed Timeout)
+                 , next === replicate 5 (at 1001, Fed Timeout), n === 2 ]
 
 staleTick :: Property
 staleTick = ioProperty $ do

@@ -49,7 +49,7 @@ import Data.Sequence (Seq, (|>))
 import qualified Data.Sequence as Seq
 import Data.Foldable (toList)
 import Hyperdrive.QUIC.Connection.Types (Input(PeerReset), PathInfo)
-import Hyperdrive.Server.QUIC.Counters
+import Hyperdrive.Server.QUIC.Gauge
 
 ------------------------------------------------------------------------------
 -- Budgets
@@ -123,7 +123,7 @@ data Put
   | InboxFull
   | BufferBudget  -- ^ all inboxes together hold as much as they may
   | OwnerGone     -- ^ the connection has ended, and the dispatcher has not been told yet
-  deriving (Eq, Show)
+  deriving (Eq, Show, Enum, Bounded)
 
 inboxMost, inboxLeast :: Int
 inboxMost = 256

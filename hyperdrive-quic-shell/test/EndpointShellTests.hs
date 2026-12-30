@@ -6,7 +6,7 @@
 -- and the endpoint with connections by every test over the link.
 module EndpointShellTests (endpointShellTests) where
 
-import Control.Exception (try)
+import Control.Exception (AsyncException(..), Exception, SomeException, fromException, throwIO, try)
 import Control.Monad (forM, replicateM)
 import Data.Bits (complementBit, shiftL, shiftR, xor, (.&.), (.|.))
 import Data.ByteString (ByteString)
@@ -42,6 +42,11 @@ endpointShellTests = testGroup "The endpoint's shell (step 5, part 5c)"
     , testProperty "one in use already is drawn again" (once idsAgain)
     , testProperty "in use time after time: a bug, and the endpoint as it was" (once idsStuck)
     , testProperty "a connection's events: IDs given, routed, retired; after its end, nothing" (once events)
+    ]
+  , testGroup "what ends the endpoint (step 6, part 6d-iii)"
+    [ testProperty "random octets that fail: at a datagram, at an event, at the start; and it is as it was" (once drawFails)
+    , testProperty "an exception thrown to the thread stays what it is" (once drawKilled)
+    , testProperty "connections whose threads are still there are told of" (once ownersTold)
     ]
   , testGroup "stateless resets"
     [ testProperty "a lost connection's ID draws one with its token, smaller than the datagram" (once resetsSent)
@@ -241,9 +246,48 @@ idsStuck = ioProperty $ do
   wanted <- try (connectionEvent es t0 h (WantIds 1))
   counts <- shellCounts es
   let stuck r = case r of
-        Left e -> const True (e :: ShellBug)
+        Left (EndpointFailed e) -> maybe False (const True) (fromException e :: Maybe ShellBug)
         Right _ -> False
   pure (stuck second .&&. stuck wanted .&&. counts === before)
+
+-- | An endpoint, with a connection, whose random octets then fail so.
+drawing :: Exception e => e -> IO (EndpointShell, ConnHandle)
+drawing e = do
+  works <- newIORef True
+  es <- newEndpointShellFrom (\n -> readIORef works >>= \w -> if w then pure (B.replicate n 0x11) else throwIO e) defaultEndpointSettings t0
+  (h, _) <- accepted es t0 path =<< clientsInitial
+  writeIORef works False
+  pure (es, h)
+
+drawFails :: Property
+drawFails = ioProperty $ do
+  (es, h) <- drawing (userError "no octets")
+  before <- shellCounts es
+  atDatagram <- try (arrives es t0 (from 2) =<< clientsInitial)
+  atEvent <- try (connectionEvent es t0 h (WantIds 1))
+  counts <- shellCounts es
+  atStart <- try (newEndpointShellFrom (\_ -> throwIO (userError "no octets")) defaultEndpointSettings t0)
+  let ended r = case r of
+        Left (EndpointFailed e) -> fromException e === Just (userError "no octets")
+        Right _ -> counterexample "no exception" False
+  pure (ended atDatagram .&&. ended atEvent .&&. ended (() <$ atStart) .&&. counts === before)
+
+drawKilled :: Property
+drawKilled = ioProperty $ do
+  (es, h) <- drawing ThreadKilled
+  atDatagram <- try (arrives es t0 (from 2) =<< clientsInitial)
+  atEvent <- try (connectionEvent es t0 h (WantIds 1))
+  let left r = either (\e -> fromException (e :: SomeException)) (const Nothing) r
+  pure (map left [atDatagram, atEvent] === [Just ThreadKilled, Just ThreadKilled])
+
+ownersTold :: Property
+ownersTold = ioProperty $ do
+  es <- endpointWith plain []
+  told <- ownersAlive es t0 10000
+  refused <- arrives es t0 path =<< clientsInitial
+  _ <- ownersAlive es t0 9999
+  (_, _) <- accepted es t0 path =<< clientsInitial
+  pure (told === [] .&&. counterexample (show refused) (isReply refused))
 
 events :: Property
 events = ioProperty $ do

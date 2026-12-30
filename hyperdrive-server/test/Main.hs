@@ -8,6 +8,7 @@ import Data.List (intercalate)
 import System.Environment (getArgs)
 import Test.Tasty
 import OwnerTests (ownerTests)
+import QuicTests (quicMemoryTests, quicTests)
 import TimerQueueTests (heldTests, timerQueueTests)
 import TurnTests (turnTests)
 import UDPTests (namespaceMain, udpTests)
@@ -22,9 +23,12 @@ main = getArgs >>= \args -> if args == ["--in-a-namespace"] then namespaceMain e
   [ serverTests, udpTests, timerQueueTests, inboxTests
   , after AllFinish "$2 == \"hyperdrive-server\"" h2Tests
   , after AllFinish "$2 == \"hyperdrive-server\"" tlsTests
-  , after AllFinish (others ["turn", "owner", held]) turnTests
-  , after AllFinish (others ["turn", "owner", held]) ownerTests
+  , after AllFinish (others ["turn", "owner", "quic", memory, held]) turnTests
+  , after AllFinish (others ["turn", "owner", "quic", memory, held]) ownerTests
+  , after AllFinish (others ["turn", "owner", "quic", memory, held]) quicTests
+  , after AllFinish (others [memory, held]) quicMemoryTests
   , after AllFinish (others [held]) heldTests ]
   where
+    memory = "quic, by itself"
     held = "GHC's timers held up"
     others = intercalate " && " . map (\n -> "$2 != \"" ++ n ++ "\"")

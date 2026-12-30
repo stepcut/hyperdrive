@@ -13832,15 +13832,15 @@ data UdpSocket = UdpSocket
 - **Left open:** a source forged as *another* of the host's IPv6 addresses
   is still answered, to a local port, within the limit of three times
   its octets. The host's firewall can drop those (nftables, before
-  routing: `fib saddr type local iif != "lo" drop`). 6d-iii is to say so
-  in the server's documentation, or to keep a list of the host's addresses.
+  routing: `fib saddr type local iif != "lo" drop`). The documentation of
+  `Hyperdrive.Server.QUIC` says so (6d-iii).
 - A datagram from a global address to one of our link-local ones is
   received but cannot be answered (EINVAL), as our address's scope is not
   kept.
 - An error of finding 6's kind, a socket lost to an asynchronous exception,
   is kept off by the caller's `bracket`; and `closeUdp` only once no thread
-  is in `recvOne` or `sendOne` (finding 7): 6d-iii has both to do and to
-  test.
+  is in `recvOne` or `sendOne` (finding 7): 6d-iii does both, and tests
+  them.
 - The tests that need interfaces of their own run in a network namespace:
   the test program starts itself again under `unshare -Urn`. Where a
   system does not allow that (Ubuntu's AppArmor) the test fails, unless
@@ -14151,11 +14151,21 @@ in one (HAProxy CVE-2026-158572).
   there is no grace: nothing could tell the handlers of the end.
 - **`ownersLive` counts the owners until then.** The endpoint's limit of
   10,000 does not count those in their grace, so clients that open and close
-  could have more threads than that. 6d-iii's dispatcher is to refuse a
-  connection by this count too.
+  could have more threads than that. 6d-iii's dispatcher tells the endpoint
+  of this count too, which refuses a connection by it.
 - **An owner can be killed** in its turns, and in each wait of its clean-up;
   the links of the clean-up are each tried whatever became of the one
   before, so a second kill does not leave a key behind.
+- **The permits are each server's own,** not those that TCP's take, as the
+  plan has it: a process that runs both can make twice as many signatures
+  at once, four for each capability. Whoever runs the two together (step 7)
+  can share them.
+- **`fork` throws in any thread but the owner's,** as nobody would kill a
+  handler started after the end.
+- **An owner's reports** are made on its thread and are not limited, as
+  HTTP/2's are: one that hangs holds up that connection only, and what a
+  connection can cause ends it.
+- **For step 7:** `runEnd` is given no time, unlike the other calls.
 - **Not reported:** a handler's `ConnectionClosed`, and what was thrown to a
   thread from outside. A stack or heap overflow is, though it comes that way.
 
@@ -14270,6 +14280,59 @@ EAGAIN, datagrams let go, late timers, bugs; and of stand-ins those made,
 pushed out and ended, their answers, and those the limit refused (G13).
 `StandInTotals` has the first three; the driver counts the answers
 (`AnswerClose`) and the refusals (`Ignored ClosedLimit`).
+
+**Part 6d-iii as built** (2026-12-29; `Hyperdrive.Server.QUIC` and
+`QUIC.Dispatcher`), where it says more than the plan:
+
+- **`EndpointFailed`** is the type the dispatcher goes by. The shell wraps in
+  it a failure of the entropy source wherever it is met, four IDs in a row
+  that were taken, and whatever is thrown while anything but a datagram is
+  handled. An exception thrown from outside is not wrapped.
+- **The endpoint is told how many owners live** (`ownersAlive`, an `EOwners`),
+  each time the dispatcher finds the number changed, and refuses a new
+  connection by the larger of that and its own count. So those whose
+  handlers have their grace count among the 10,000.
+- **Commands go from the server to the dispatcher in order:** serve, refuse,
+  stop. It says when it refuses, and no owner starts after that: a wait
+  for the owners to end that began earlier could miss one.
+- **A forced end waits a second for the owners, kills those left, and waits a
+  second more.** It takes them from `ownersThreads`, and kills each from a
+  thread of its own, as `killThread` waits for one that masks. If an owner
+  is there even then, the socket is closed when the last one has gone: its
+  descriptor's number could be another file's by the time it sends.
+- **While it fails the dispatcher does not empty its mail,** as the plan had
+  it do. What the owners say to it is bounded, as they receive nothing any
+  more, and there is no endpoint left to tell.
+- **The wait after a failed receive** does nothing else, the mail included:
+  it is 100 ms at most, and the loop looks at both after it.
+- **`quicCounts` has beside the plan's** what became of each datagram given
+  to a connection, and four numbers of now: owners, connections that have
+  not closed, octets in the inboxes, octets held for the socket.
+- **Reports are made by threads of their own,** one at a time and one a second
+  at most for bugs and for errors of receiving, so whoever is told cannot
+  hold up the dispatcher.
+- **The action is interrupted by `QuicFailed`,** an asynchronous exception,
+  and only while it runs; `withQuic` throws what the failure was, also if
+  the action caught the interruption and returned.
+- **An interrupted shutdown goes on at once to its forced part,** which cannot
+  be interrupted and takes two seconds at most for each of its two waits.
+- **Several timers met in one turn.** A test found deadlines set in the past,
+  one or two in some runs. It is no fault of the core's: a `Timeout` meets
+  one of loss recovery's timers, and if it is late the next may have passed
+  too (each packet number space's losses, then the PTO). The turn now gives
+  up to five, and only a sixth is counted as a bug and waits 1 ms.
+- **Near `retryAbovePerPrefix`** a client's first flight of two datagrams can
+  be split: the first draws a Retry, and the second, with the count just
+  below 10 again, is admitted. That connection is nobody's, and ends by
+  its handshake timeout, 10 s. It is counted among the client's own
+  prefix, and shutdown closes it, so it is left as it is. The same can
+  happen at `maxConnections`: the first datagram is refused, a connection
+  ends, and the second is admitted. It has a place for 10 s.
+- **Residency** is tested with 1,500 connections, not 10,000: the last 1,200
+  may add 400 octets each, where one that is kept takes tens of thousands.
+- **What 6c left open** is met. The socket is closed under the rule of its
+  finding 7, and tested; and how to drop a source forged as another of the
+  host's IPv6 addresses is in the documentation of `Hyperdrive.Server.QUIC`.
 
 ### Tests against other people's clients (parts 6e to 6g)
 

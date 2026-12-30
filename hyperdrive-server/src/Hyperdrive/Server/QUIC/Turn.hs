@@ -228,6 +228,7 @@ deadlines loop now = do
     count (cTimeouts counters)
     when (since now t > milliseconds 2) (count (cTimeoutsLate counters))
     feed loop now Timeout
+    others (4 :: Int)
     notStale (loopDeadline loop)
   unlessOver loop $ do
     tick <- readIORef (loopTickAt loop)
@@ -240,6 +241,12 @@ deadlines loop now = do
       notStale (loopTickAt loop)
   where
     counters = driverCounters (loopDriver loop)
+    -- A Timeout meets one of loss recovery's timers. If it is late the next
+    -- may have passed too: each packet number space's losses, then the PTO,
+    -- which counts from the last packet sent and so is not known until the
+    -- losses are sent again.
+    others left = unlessOver loop $ readIORef (loopDeadline loop) >>= \next ->
+      when (left > 0 && maybe False (<= now) next) $ feed loop now Timeout >> others (left - 1)
     -- a deadline just met whose next has passed too would have the owner
     -- turn for ever: a bug, which must not stop the other connections
     notStale ref = readIORef ref >>= \next -> when (maybe False (<= now) next) $ do

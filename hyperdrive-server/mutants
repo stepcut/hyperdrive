@@ -313,12 +313,12 @@ why: each handshake step waits for the cap's semaphore (T5; coverage audit S-1)
 + r <- bracket_ (pure ()) (pure ()) (TLS.handshake sess)
 
 why: the cap is the setting, not more (T5; S-1)
-- TLSServer config <$> newQSem (max 1 steps)
-+ TLSServer config <$> newQSem (max 2 steps)
+- newQSem (max 1 steps)
++ newQSem (max 2 steps)
 
 why: a cap of 0 is taken as 1, not a server that never shakes hands (S-1)
-- TLSServer config <$> newQSem (max 1 steps)
-+ TLSServer config <$> newQSem steps
+- newQSem (max 1 steps)
++ newQSem steps
 
 why: the lowest version served is TLS 1.2 (T2; coverage audit T-4)
 - , tlsMinVersion = TLS.TLS12
@@ -1218,6 +1218,11 @@ why: but nothing above does after an end
 
 # Not here: a tick in the handshake refuses it only if the server is
 # stopping. Nothing else makes a tick there, so no test can tell.
+
+why: timers that have all passed are met in one turn
+- others (4 :: Int)
++ others (0 :: Int)
+
 file: src/Hyperdrive/Server/QUIC/Owner.hs
 
 why: a connection is counted from its start
@@ -1245,8 +1250,16 @@ why: and it was never alive
 + pure ()
 
 why: an owner is alive no more at its end
-- life os handle inbox nc unmask = lives `finally` atomically (modifyTVar' (ownersLive os) (subtract 1))
-+ life os handle inbox nc unmask = lives
+- >> modifyTVar' (ownersLive os) (subtract 1)
++ >> pure ()
+
+why: nor on the list of threads
+- atomically $ modifyTVar' (ownersThreads os) (IntMap.delete number) >>
++ atomically $
+
+why: on which it is while it lives
+- . modifyTVar' (ownersThreads os) . IntMap.insert number
++ . const (pure ())
 
 why: the timer wakes what the owner waits in
 - (const (join (readIORef (ownWake own))))
@@ -1524,6 +1537,10 @@ why: a report that throws harms nothing
 - report os e = void (tried (ownersReport os e))
 + report os e = ownersReport os e
 
+why: a handler cannot start another, which nobody would kill
+- when (me /= owner) $
++ when (me /= me) $
+
 file: src/Hyperdrive/Server/EditRef.hs
 
 why: the new value is evaluated before it is put in
@@ -1630,3 +1647,286 @@ why: nobody sleeps on a queue that has ended
 why: nor waits for an expiry there
 - unless taken $ atomically (writeTVar over True)
 + pure ()
+
+file: src/Hyperdrive/Server/QUIC/Counters.hs
+
+why: each kind is counted by itself
+- (IntMap.lookup (fromEnum a) gauges)
++ (IntMap.lookup 0 gauges)
+
+file: src/Hyperdrive/Server/QUIC/Dispatcher.hs
+
+why: the failure is told to who runs the server
+- void (tried (u (ownersReport (dsOwners d) e)))
++ pure ()
+
+why: by a thread of its own
+- void (tried (forkIOWithUnmask (\u -> void (tried (u (ownersReport (dsOwners d) e))))))
++ void (tried (ownersReport (dsOwners d) e))
+
+why: what it was is kept, for withQuic to throw
+- atomically (writeTVar (dsFailure d) (Just e))
++ pure ()
+
+why: the connections close with INTERNAL_ERROR
+- mapM_ (`tell` ServerFailed)
++ mapM_ (const (pure ()))
+
+why: those left are killed
+- forM_ left (forkIO . killThread)
++ forM_ left (const (pure ()))
+
+why: but have a second first
+- expiry (timersQueue (ownersTimers os)) 1000000
++ expiry (timersQueue (ownersTimers os)) 1000
+
+why: no longer, once they have ended
+- check . (== 0)) `orElse` (readTVar enough >>= check)
++ const retry) `orElse` (readTVar enough >>= check)
+
+why: a failed server's socket is closed
+- expelOwners d (pure ()) `finally` closeSocket d
++ expelOwners d (pure ())
+
+why: not while an owner is left
+- if n == 0 then act else
++ if n >= 0 then act else
+
+why: by whom it is then closed waits for the last
+- unmask (atomically (readTVar live >>= check . (== 0)))
++ unmask (pure ())
+
+why: a socket is closed once
+- (\held -> pure (Nothing, held)) >>=
++ (\held -> pure (held, held)) >>=
+
+why: datagrams are counted
+- count (cReceived counters)
++ pure ()
+
+why: the endpoint's own failure is the server's
+- | Just (EndpointFailed _) <- fromException e -> throwIO e
++ | False -> throwIO e
+
+why: what else it throws is counted
+- count (cBugs counters) >> reportLimited
++ reportLimited
+
+why: and reported
+- count (cBugs counters) >> reportLimited d (dsBugs d) now e
++ count (cBugs counters)
+
+why: why a datagram was refused is counted
+- tally (cRefused counters) why >> next n
++ next n
+
+why: an interrupted call is not an error
+- | e == eINTR ->
++ | False ->
+
+why: errors of receiving are counted
+- countErrno (cRecvErrnos counters) e
++ pure ()
+
+why: EBADF will not go away
+- (e `elem` [eBADF, eNOTSOCK, eINVAL, eFAULT])
++ (e `elem` [eNOTSOCK, eINVAL, eFAULT])
+
+why: nor ENOTSOCK
+- (e `elem` [eBADF, eNOTSOCK, eINVAL, eFAULT])
++ (e `elem` [eBADF, eINVAL, eFAULT])
+
+why: nor EINVAL
+- (e `elem` [eBADF, eNOTSOCK, eINVAL, eFAULT])
++ (e `elem` [eBADF, eNOTSOCK, eFAULT])
+
+why: nor EFAULT
+- (e `elem` [eBADF, eNOTSOCK, eINVAL, eFAULT])
++ (e `elem` [eBADF, eNOTSOCK, eINVAL])
+
+why: ten seconds of others are enough
+- >= milliseconds 10000) $ throwIO
++ >= milliseconds 20000) $ throwIO
+
+why: they are reported
+- reportLimited d (dsErrors d) now (toException (errorOf e))
++ pure ()
+
+why: the wait doubles
+- (min 100 (2 * pause))
++ (min 100 pause)
+
+why: to 100 ms
+- (min 100 (2 * pause))
++ (2 * pause)
+
+why: the streak is counted from its start
+- go 0 (Just (Streak began
++ go 0 (Just (Streak now
+
+why: a datagram that was refused ends it
+- tally (cRefused counters) why >> next n
++ tally (cRefused counters) why >> go n streak
+
+why: so does one received
+-           next n
++           go n streak
+
+why: it waits its time, also if it is woken before
+- >> takeMVar wake >> waits
++ >> takeMVar wake
+
+why: new connections are refused
+- refuseNew es now >>= mapM_ (carry d now)
++ pure ()
+
+why: the shutdown waits until they are
+- atomically (writeTVar (dsRefusing d) True)
++ pure ()
+
+why: how many owners live is told as it changes
+- ownersAlive es now live >>= mapM_ (carry d now)
++ pure ()
+
+why: once
+- writeIORef (dsTold d) live
++ pure ()
+
+why: a connection that has ended is forgotten
+- when (ends ev) $ modifyIORef'
++ when False $ modifyIORef'
+
+why: what a connection says reaches the endpoint
+- connectionEvent es now h ev >>= mapM_ (carry d now)
++ pure ()
+
+why: a close that was not sent is told too
+- CloseUnsent h -> closeUnsent es now h >>= mapM_ (carry d now)
++ CloseUnsent _ -> pure ()
+
+why: the inbox is found again
+- modifyIORef' (dsInboxes d) (IntMap.insert (numberOf h) box)
++ pure ()
+
+why: what became of a datagram is counted
+- maybe (pure OwnerGone) (\box -> putDatagram box path bs) >>= tally (cPut counters)
++ maybe (pure OwnerGone) (\box -> putDatagram box path bs) >>= const (pure ())
+
+why: a connection's first datagram is its first
+- putDatagram box (ncPath nc) bs >>= tally (cPut counters)
++ pure ()
+
+why: a close that would not go is made again
+- unless went $ closeUnsent
++ when False $ closeUnsent
+
+why: a close is counted as one
+- went <- send (cCloses counters) path bs
++ went <- send (cReplies counters) path bs
+
+why: what the socket would not take is counted
+- WouldBlock -> False <$ count (cRepliesLost counters)
++ WouldBlock -> pure False
+
+why: and is not sent
+- WouldBlock -> False <$ count (cRepliesLost counters)
++ WouldBlock -> True <$ count (cRepliesLost counters)
+
+why: what the endpoint drops is counted
+- Ignored cause -> tally (cDropped counters) cause
++ Ignored _ -> pure ()
+
+why: a report a second
+- (\t -> since now t < milliseconds 1000) <$> readIORef lastAt
++ (const False) <$> readIORef lastAt
+
+why: and not one alone
+- (\t -> since now t < milliseconds 1000) <$> readIORef lastAt
++ (const True) <$> readIORef lastAt
+
+why: one at a time
+- unless (recent || still) $ do
++ unless recent $ do
+
+why: a report made lets the next be made
+- (unmask (ownersReport (dsOwners d) e))) `finally` atomicWriteIORef busy False
++ (unmask (ownersReport (dsOwners d) e)))
+
+file: src/Hyperdrive/Server/QUIC.hs
+
+why: datagrams of 1200 octets are received
+- when (udpReceiveSize (quicUDP quic) < 1200)
++ when (udpReceiveSize (quicUDP quic) < 0)
+
+why: a socket opened for nothing is closed
+- bracketOnError open closeUdp
++ bracketOnError open (const (pure ()))
+
+why: the most connections are the settings'
+- { maxConnections = fromMaybe maxBound (settingsMaxConnections settings) }
++ { maxConnections = maxBound }
+
+why: the action is interrupted when the server fails
+- (\there -> when there (throwTo me (QuicFailed e)))
++ (\there -> when False (throwTo me (QuicFailed e)))
+
+why: but not once it has ended
+- Right _ -> met <$ putMVar inAction False
++ Right _ -> met <$ putMVar inAction True
+
+why: interrupted while another shuts down, that one hurries
+- (atomically (writeTVar hurry True) >> atomically
++ (atomically
+
+why: the failure is thrown even if the action returns
+- (Just e, _, _, _) -> throwIO e
++ (Just e, _, _, Left _) -> throwIO e
+
+why: what the action threw comes out
+- (_, _, _, Left e) -> throwIO (e :: SomeException)
++ (_, _, _, Left e) | False -> throwIO (e :: SomeException)
+
+why: what interrupted the shutdown comes out
+- (_, _, Left e, _) -> throwIO e
++ (_, _, Left _, _) | False -> throwIO (userError "")
+
+why: one shuts down, the others wait
+- if not first then atomically (readTVar done >>= check) else do
++ if not first then pure () else do
+
+why: no new connections in the shutdown
+- command d Refuse
++ pure ()
+
+why: the protocol is told of it
+- beginShutdown timers
++ pure ()
+
+why: the grace is the settings'
+- expiry (timersQueue timers) (settingsShutdownGrace settings)
++ expiry (timersQueue timers) 1000
+
+why: a failure ends the wait
+- mapM readTVar [grace, hurry, dsOver d]
++ mapM readTVar [grace, hurry]
+
+why: and so does hurry
+- mapM readTVar [grace, hurry, dsOver d]
++ mapM readTVar [grace, dsOver d]
+
+why: with all of them gone it is over
+- gone >>= \g -> check (g || or early)
++ check (or early)
+
+why: until then it is not
+- gone >>= \g -> check (g || or early)
++ pure ()
+
+why: the socket is closed at the end
+-   closeSocket d
++   pure ()
+
+# Not here, as no test can make the difference: the second 'expelOwners' of
+# the forced end, and 'dsRefusing' in the wait before it. Each is for a
+# connection that begins just as the shutdown does, and the other meets it
+# too. Nor closing the endpoint, whose keys the garbage collector would free.
