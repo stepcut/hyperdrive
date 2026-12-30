@@ -1,0 +1,9 @@
+-- For scripts/sanitize-c: the packages that have C, with it built under
+-- AddressSanitizer and UndefinedBehaviorSanitizer.
+import: cabal.project
+
+package hyperdrive-tls
+  ghc-options: -optc-fsanitize=address,undefined -optc-fno-sanitize-recover=all -optc-fno-omit-frame-pointer -optc-g -optl-fsanitize=address,undefined
+
+package hyperdrive-server
+  ghc-options: -optc-fsanitize=address,undefined -optc-fno-sanitize-recover=all -optc-fno-omit-frame-pointer -optc-g -optl-fsanitize=address,undefined

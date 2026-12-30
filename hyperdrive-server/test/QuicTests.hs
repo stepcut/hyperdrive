@@ -4,7 +4,12 @@
 -- step 6, part 6d-iii): a whole server with clients of ours, each a loop
 -- in its thread. Most run over a socket that the test makes up; some over
 -- loopback.
-module QuicTests (quicTests, quicMemoryTests) where
+module QuicTests
+  ( quicTests
+  , quicMemoryTests
+    -- * For the attacks (HostileTests)
+  , Net(..), netSocket, arrive, at, Client(..), clientOver, says, Place(..), placed, untilIO
+  ) where
 
 import Control.Concurrent
 import Control.Concurrent.STM
@@ -175,7 +180,7 @@ withClients timers = bracket start (\c -> readIORef (csAll c) >>= mapM_ cEnd)
 
 -- | One whose path, as it sees it, is this, and which sends so.
 clientOver :: Clients -> PathInfo -> UdpSocket -> Inbox -> IO Client
-clientOver cs path socket box = do
+clientOver cs path socket box = mask_ $ do
   heard <- newTVarIO []
   sent <- newIORef B.empty
   held <- newBudget 10000000
@@ -190,7 +195,7 @@ clientOver cs path socket box = do
   loop <- newLoop (Driver noting (csClock cs) held mail counters) (ConnHandle 0) box path (shellCore client)
             (Above (const (\o -> Nothing <$ atomically (modifyTVar' heard (o :)))) (\_ -> pure (Reaction [] Nothing)))
   gone <- newEmptyMVar
-  t <- mask_ $ forkIOWithUnmask $ \u ->
+  t <- forkIOWithUnmask $ \u ->
     (void (try (u (begin loop now first >> runLoop loop)) :: IO (Either SomeException ()))) `finally` putMVar gone ()
   let c = Client box heard sent (killThread t >> readMVar gone >> closeShell client)
   c <$ atomicModifyIORef' (csAll cs) (\all' -> (c : all', ()))
@@ -258,7 +263,10 @@ data Place = Place
 -- action has: then its socket was closed, once and last, and nothing is
 -- left of what it counts.
 withPlace :: (Place -> IO Property) -> Property
-withPlace act = ioProperty $ withTimers 10000 $ \timers -> withClients timers $ \clients -> do
+withPlace = ioProperty . placed
+
+placed :: (Place -> IO Property) -> IO Property
+placed act = withTimers 10000 $ \timers -> withClients timers $ \clients -> do
   net <- newNet
   reports <- newTVarIO []
   server <- newTVarIO Nothing

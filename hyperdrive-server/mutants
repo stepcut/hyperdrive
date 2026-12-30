@@ -1242,8 +1242,16 @@ why: and the endpoint told
 + pure ()
 
 why: and it is reported
-- if isAsync e then throwIO e else Nothing <$ report os e
+- if isAsync e then throwIO e else Nothing <$ tried (forkIOWithUnmask (\u -> u (report os e)))
 + if isAsync e then throwIO e else pure Nothing
+
+why: by a thread of its own
+- Nothing <$ tried (forkIOWithUnmask (\u -> u (report os e)))
++ Nothing <$ report os e
+
+why: a path the core forgets is no longer good
+- paths (\(Paths used good) -> Paths used (filter (/= p) good))
++ nothing
 
 why: and it was never alive
 - alive (subtract 1)

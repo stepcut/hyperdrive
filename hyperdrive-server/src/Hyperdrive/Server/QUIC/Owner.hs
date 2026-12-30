@@ -73,7 +73,9 @@ startOwnerWith forking os handle inbox nc = mask_ $ do
       void (closeInbox inbox >> addGauge live (-1))
       alive (subtract 1)
       post (driverMail (ownersDriver os)) (FromConnection handle ConnClosed)
-      if isAsync e then throwIO e else Nothing <$ report os e
+      -- by a thread of its own, or whoever is told could hold up the
+      -- dispatcher, whose thread this is
+      if isAsync e then throwIO e else Nothing <$ tried (forkIOWithUnmask (\u -> u (report os e)))
   where
     live = budgetLive (ownersInboxes os)
     alive = atomically . modifyTVar' (ownersLive os)

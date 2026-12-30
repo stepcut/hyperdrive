@@ -14334,6 +14334,35 @@ pushed out and ended, their answers, and those the limit refused (G13).
   finding 7, and tested; and how to drop a source forged as another of the
   host's IPv6 addresses is in the documentation of `Hyperdrive.Server.QUIC`.
 
+**Three more checks of 6d** (2026-12-30), as after steps 4 and 5:
+
+- **The published advisories, read again for the driver**
+  (`~/src/quic-survey/step6-advisories.md`; docs/advisories.md, rows D6 to D9
+  and "Found by the third reading"). None applies. One small fault of ours
+  on the way: if no thread could be made for a connection, the report of that
+  was made on the dispatcher's thread, which whoever is told could hold up. A
+  thread of its own makes it now. And what frees a path that the
+  core forgets had no test. Step 7 got three more obligations.
+- **Attacks on the whole server** (`HostileTests`): its real threads on four
+  capabilities, over a socket that refuses, blocks and wakes for no reason, with
+  clients whose datagrams are lost, repeated, altered, cut and held back, that
+  move, vanish and leave, and among forged and replayed datagrams; a protocol
+  that throws, hangs and leaves handlers behind; and one of five ends, after the
+  attack or at any moment of it. Then no thread, handler or octet may be left,
+  each connection's protocol was called in order, by one thread, and told how it
+  ended, each client was closed only for a reason it can have earned, bugs and
+  failures were reported and counted, no client has had octets not its own, and
+  one that behaves was served before the attack, and during and after it where
+  the end waits for the moves. It found no fault of the server's. It sees from
+  outside only: alone it catches 47 of the 148 mutants of `Owner`, `Dispatcher` and
+  `QUIC.hs`, which have tests of their own.
+- **The C under sanitizers** (`scripts/sanitize-c`; in the weekly `mutation` job of
+  `ci.yml`): both packages' suites under AddressSanitizer, LeakSanitizer and
+  UndefinedBehaviorSanitizer, and `scripts/c-edges.c`, which calls the functions
+  that take a buffer with sizes at random, right and wrong, on buffers that end
+  at a page that cannot be touched; the others have the suites only. No fault
+  found.
+
 ### Tests against other people's clients (parts 6e to 6g)
 
 **6e, every day.** The HTTP/0.9 responder is test code, with a handler

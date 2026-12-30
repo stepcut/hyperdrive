@@ -1,4 +1,4 @@
-# Handoff (updated 2026-12-29, steps 1 to 5 done, step 6 under way)
+# Handoff (updated 2026-12-30, steps 1 to 5 done, step 6 under way)
 
 Read this first, then `git log`. It is committed with part 5
 (2026-12-10); keep it current as each step lands.
@@ -61,9 +61,11 @@ Reviewed by Fable (`fable-timers-build-review.md`): no error.
 **Part 6d-iii, the dispatcher, failures and shutdown, is built** (2026-12-29;
 `Hyperdrive.Server.QUIC` and `QUIC.Dispatcher`; "Part 6d-iii as built" in the
 plan). Fable reviewed it together with 6d-ii
-(`step6d-review.md`): no error; its findings are settled. **Next is 6e,** the tests
-against other people's clients, after another look through the survey of
-advisories for the driver's sake. The aioquic runs go all at once, and on a
+(`step6d-review.md`): no error; its findings are settled. **Three more checks of
+6d** (2026-12-30; "Three more checks of 6d" in the plan): the advisories read for the
+driver, attacks on the whole server (`HostileTests`), and the C under sanitizers
+(`scripts/sanitize-c`). **Next is 6e,** the tests against other people's clients.
+The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
 
@@ -565,7 +567,8 @@ Open:
   (`TLS=1` for TLS); `nix develop .#tlsfuzzer -c scripts/tlsfuzzer`;
   `scripts/differential-llhttp`, `scripts/differential-nghttp2`,
   `scripts/differential-ngtcp2`, `scripts/differential-http1`;
-  `scripts/interop-aioquic [--mutants]`; `scripts/harness-trace
+  `scripts/interop-aioquic [--mutants]`; the C under sanitizers:
+  `scripts/sanitize-c [--edges [ROUNDS [SEED]]]`; `scripts/harness-trace
   record DIR` / `compare A B` (the QUIC shell harness's order, before
   and after a change to it). `*_SURVEY=N` in front of a
   differential lists every kind of difference (the stream survey runs

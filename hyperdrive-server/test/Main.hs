@@ -1,6 +1,7 @@
 module Main (main) where
 
 import H2Tests (h2Tests)
+import HostileTests (hostileTests)
 import InboxTests (inboxTests)
 import ServerTests (serverTests)
 import TLSTests (tlsTests)
@@ -23,12 +24,14 @@ main = getArgs >>= \args -> if args == ["--in-a-namespace"] then namespaceMain e
   [ serverTests, udpTests, timerQueueTests, inboxTests
   , after AllFinish "$2 == \"hyperdrive-server\"" h2Tests
   , after AllFinish "$2 == \"hyperdrive-server\"" tlsTests
-  , after AllFinish (others ["turn", "owner", "quic", memory, held]) turnTests
-  , after AllFinish (others ["turn", "owner", "quic", memory, held]) ownerTests
-  , after AllFinish (others ["turn", "owner", "quic", memory, held]) quicTests
-  , after AllFinish (others [memory, held]) quicMemoryTests
+  , after AllFinish (others ["turn", "owner", "quic", memory, hostile, held]) turnTests
+  , after AllFinish (others ["turn", "owner", "quic", memory, hostile, held]) ownerTests
+  , after AllFinish (others ["turn", "owner", "quic", memory, hostile, held]) quicTests
+  , after AllFinish (others [memory, hostile, held]) quicMemoryTests
+  , after AllFinish (others [hostile, held]) hostileTests
   , after AllFinish (others [held]) heldTests ]
   where
     memory = "quic, by itself"
+    hostile = "quic, under attack"
     held = "GHC's timers held up"
     others = intercalate " && " . map (\n -> "$2 != \"" ++ n ++ "\"")

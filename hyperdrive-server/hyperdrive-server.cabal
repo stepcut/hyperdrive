@@ -71,6 +71,7 @@ test-suite hyperdrive-server-tests
   main-is:          Main.hs
   other-modules:    H2Client
                     H2Tests
+                    HostileTests
                     InboxTests
                     MemoryTransport
                     OwnerTests

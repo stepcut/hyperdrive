@@ -6,3 +6,4 @@ dist-nghttp2/
 dist-ngtcp2/
 __pycache__/
 dist-ticky/
+dist-sanitize/

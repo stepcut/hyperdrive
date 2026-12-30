@@ -70,7 +70,8 @@ data Connection = Connection
   , fork  :: IO () -> IO ()  -- ^ starts a handler, which is killed if it outlives the connection by more than
                              --   the grace. From the owner's thread only, that is in a call of
                              --   'Running' or 'protocolStart': it throws in any other
-  , peer  :: IO SockAddr     -- ^ the last address of the client's that was validated
+  , peer  :: IO SockAddr     -- ^ the last address of the client's that was validated. One it returns to while the
+                             --   connection still remembers it counts at once, before it is validated again
   , local :: !SockAddr       -- ^ ours, as the handshake began
   }
 

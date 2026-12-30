@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# The C of hyperdrive-tls and hyperdrive-server under AddressSanitizer
+# (with its search for leaks) and UndefinedBehaviorSanitizer:
+#
+#   scripts/sanitize-c              scripts/c-edges.c, then both packages' test suites
+#   scripts/sanitize-c --edges [ROUNDS [SEED]]
+#                                   the first alone
+#
+# The test suites run the C as the server does, from GHC's threads, but
+# with buffers whose ends nothing guards; c-edges guards them. The first
+# line of either failure is the sanitizer's, and names the C's line.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [ -z "${IN_NIX_SHELL:-}" ]; then exec nix develop -c "$0" "$@"; fi
+flags="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+out=dist-sanitize
+mkdir -p $out
+# shellcheck disable=SC2046,SC2086
+"${CC:-cc}" -std=gnu11 -g -O1 -Wall -Wextra $flags -Ihyperdrive-tls/cbits -Ihyperdrive-server/cbits \
+  scripts/c-edges.c hyperdrive-tls/cbits/*.c hyperdrive-server/cbits/*.c \
+  $(pkg-config --cflags --libs libssl-awslc libcrypto-awslc) -o $out/c-edges
+export ASAN_OPTIONS=detect_stack_use_after_return=1
+if [ "${1:-}" = "--edges" ]; then
+  shift
+  exec $out/c-edges hyperdrive-tls/test/data "$@"
+fi
+$out/c-edges hyperdrive-tls/test/data
+# one after the other: the server's tests measure time
+for p in hyperdrive-tls hyperdrive-server; do
+  cabal test --offline --project-file=cabal.sanitize.project --builddir=$out --test-show-details=failures "$p:$p-tests"
+done

@@ -64,6 +64,7 @@ ownerTests = testGroup "owner"
       , testProperty "the shell's making" (once makingThrows)
       , testProperty "the report" (once reportThrows)
       , testProperty "the fork" (once forkThrows)
+      , testProperty "the fork, and the report hangs" (once forkReportHangs)
       , testProperty "killed in the handshake, waiting, in a call, for a permit, and as handlers have their grace" (once killedAnywhere)
       ]
   , testGroup "handlers"
@@ -509,8 +510,18 @@ forkThrows :: Property
 forkThrows = withScript setup { sFork = \_ -> boom } script $ \w _ -> do
   _ <- putDatagram (wServer w) home "x"
   t <- wStart w
+  _ <- soon (not . null <$> readTVar (wReports w))
   reports <- readTVarIO (wReports w)
   pure (t === Nothing .&&. length reports === 1)
+
+-- | It is the dispatcher that would wait.
+forkReportHangs :: Property
+forkReportHangs = ioProperty $ do
+  free <- newEmptyMVar
+  pure $ withScript setup { sFork = \_ -> boom, sReport = \_ -> readMVar free } script $ \w _ -> do
+    t <- timeout 10000000 (wStart w)
+    putMVar free ()
+    pure (t === Just Nothing)
 
 killedAnywhere :: Property
 killedAnywhere = conjoin
@@ -819,10 +830,17 @@ addresses = ioProperty $ do
     atomically (writeTVar (wReaches w) (const True) >> writeTVar (wAt w) elsewhere)
     heard3 <- hasMoved 3
     moved' <- becomes (there elsewhere)
+    -- the first is forgotten three PTOs after its last packet, so that a
+    -- return to it is to be validated again
+    threadDelay 1500000
+    atomically (writeTVar (wReaches w) (/= home) >> writeTVar (wAt w) home)
+    heard4 <- hasMoved 4
+    forgotten <- now
     says w (Shutdown 7 "")
     pure $ conjoin
       [ (heard1, heard2, heard3) === (True, True, True), unproven === there home, back === there home
-      , counterexample "the new address" moved' ]
+      , counterexample "the new address" moved'
+      , heard4 === True, counterexample "forgotten" (forgotten === there elsewhere) ]
   where
     there :: PathInfo -> SockAddr
     there = sockAddrOf . pathRemote
