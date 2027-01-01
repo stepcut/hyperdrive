@@ -4,6 +4,7 @@ dist-prof/
 dist-llhttp/
 dist-nghttp2/
 dist-ngtcp2/
+dist-interop/
 __pycache__/
 dist-ticky/
 dist-sanitize/

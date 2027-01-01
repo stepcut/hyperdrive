@@ -14378,10 +14378,46 @@ row will say so (F7). With it:
 - ngtcp2's example client, in two unprivileged network namespaces with
   `netem` between: transfer, loss, ChaCha20, Retry, key update, a client
   whose address changes, a path of a smaller MTU, IPv6. That it speaks
-  HTTP/0.9 to a server is not yet tried (G22); if it does not, the runner's
-  image of it does;
-- h3spec 0.1.15's cases for QUIC servers (I). It is not known to work
-  against a server without HTTP/3; if it does not, it waits for step 7.
+  HTTP/0.9 to a server was not known (G22); it does;
+- h3spec 0.1.15's cases for QUIC servers (I). That it works against a server
+  without HTTP/3 was not known either; it does.
+
+**Part 6e as built** (2026-12-30; `hyperdrive-server/hq`,
+`scripts/interop-clients`, flake check `interop-clients`). Both unknowns are
+settled: ngtcp2's client, built with its HTTP/0.9 codec
+(`nix/ngtcp2-hq-client.nix`; nixpkgs' 1.23.0), gets files from our server,
+and h3spec needs no HTTP/3 for its QUIC cases.
+
+- **The responder** (`HTTP09.hs`) is in the test suite, where it is driven
+  with events and times that the test makes up, and in `hyperdrive-hq`, a
+  program behind the flag `interop`, which 6g's image can use. A handler
+  has a slot for one piece; the connection takes it when the last `Send`
+  was answered.
+- **The script** gives each case a server, two namespaces and a pair of
+  interfaces of its own, so that cases run at once. A case compares the
+  files, asks of the server's counts that nothing went wrong, nothing is
+  left and no datagram was too long for the socket, and looks in the logs for what it is about, as a transfer would pass
+  without it: a Retry, packets of the next key phase both ways, the client's
+  address at the request's beginning and end, the size that the MTU search
+  must find.
+- **15 cases:** transfer, multiplexing (1000 requests), loss, disorder
+  (reordered and doubled), ChaCha20, AES-256, Retry, key update, a new port
+  and a new address the client knows nothing of, a migration, an MTU of 1300
+  and of 1500, IPv6, h3spec. No fault of ours was found. h3spec: 43 of 44;
+  the other is CRYPTO in 0-RTT, which we do not offer.
+- **The small MTU** needs many small files: a probe goes only with nothing in
+  flight, and 12 are lost before the search is down to 1252. A single file of
+  3 MB gives it ten such moments. The client's `--no-pmtud` is so that only
+  our side's search meets the limit.
+- **Fable's review** (`~/src/quic-survey/step6e-review.md`): no error. Of 13
+  faults put into the core, the shell and the C, the cases caught seven. Four
+  more are caught by what was then added: a wrong PATH_RESPONSE, one
+  connection ID kept on two paths, a lost MTU probe believed, IPv6's probes
+  sized for IPv4. Losses found only by time and a repeated packet taken as new
+  do not show at a client; the harness's tests are for those.
+- It needs the kernel's `sch_netem`, which CI loads first.
+- `scripts/mutation-test` now stops when `MUTATION_TEST_OPTIONS` matches no
+  test: before, every mutant "survived".
 
 **6f, qlog and a key log.** qlog in the drafts' current form (main schema
 and events, both -16), JSON text sequences, the Core events. Events are

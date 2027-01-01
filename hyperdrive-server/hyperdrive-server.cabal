@@ -17,6 +17,11 @@ extra-source-files: cbits/hd_udp.h
                     test/data/*.pem
                     test/data/*.key
 
+flag interop
+  description: Build the server that other people's QUIC clients are tested against
+  default:     False
+  manual:      True
+
 common warnings
   ghc-options: -Wall
 
@@ -64,13 +69,32 @@ library
   include-dirs:     cbits
   cc-options:       -O2 -Wall
 
+executable hyperdrive-hq
+  import:           warnings
+  if !flag(interop)
+    buildable:      False
+  hs-source-dirs:   hq
+  main-is:          Serve.hs
+  other-modules:    HTTP09
+  default-language: GHC2021
+  ghc-options:      -O2 -threaded -rtsopts "-with-rtsopts=-N4 -A8m"
+  build-depends:    base
+                  , bytestring
+                  , containers
+                  , directory
+                  , hyperdrive-quic
+                  , hyperdrive-server
+                  , stm
+
 test-suite hyperdrive-server-tests
   import:           warnings
   type:             exitcode-stdio-1.0
-  hs-source-dirs:   test
+  hs-source-dirs:   test hq
   main-is:          Main.hs
   other-modules:    H2Client
                     H2Tests
+                    HTTP09
+                    HTTP09Tests
                     HostileTests
                     InboxTests
                     MemoryTransport

@@ -1938,3 +1938,117 @@ why: the socket is closed at the end
 # the forced end, and 'dsRefusing' in the wait before it. Each is for a
 # connection that begins just as the shutdown does, and the other meets it
 # too. Nor closing the endpoint, whose keys the garbage collector would free.
+
+file: hq/HTTP09.hs
+
+why: a request may not climb out of the site
+- && BC.all allowed path && not (".." `B.isInfixOf` path))
++ && BC.all allowed path)
+
+why: nor hold any octet
+- && BC.all allowed path && not (".." `B.isInfixOf` path))
++ && not (".." `B.isInfixOf` path))
+
+why: a path begins with a slash
+- guard ("/" `B.isPrefixOf` path &&
++ guard (
+
+why: a request that is too long is refused
+- | B.length text > requestLimit -> refuse sid (not fin)
++ | False -> refuse sid (not fin)
+
+why: one of just the limit is not
+- | B.length text > requestLimit -> refuse sid (not fin)
++ | B.length text >= requestLimit -> refuse sid (not fin)
+
+why: the client is asked to stop only if it has not ended
+- | B.length text > requestLimit -> refuse sid (not fin)
++ | B.length text > requestLimit -> refuse sid True
+
+why: nothing runs before the end of the request
+- | not fin -> [] <$ modifyIORef' asks (Map.insert sid ask { askText = text })
++ | not fin, B.length text < 6 -> [] <$ modifyIORef' asks (Map.insert sid ask { askText = text })
+
+why: octets give a request no more time
+- | not fin -> [] <$ modifyIORef' asks (Map.insert sid ask { askText = text })
++ | not fin -> [] <$ modifyIORef' asks (Map.insert sid (Ask text (addDuration now requestTime)))
+
+why: a request that is whole too late is refused
+- | now >= askUntil ask -> refuse sid False
++ | now > askUntil ask, False -> refuse sid False
+
+why: the first of the requests' times counts
+- else Just (minimum (askUntil <$> m))
++ else Just (maximum (askUntil <$> m))
+
+why: a request's time is over when it says so
+- late <- Map.keys . Map.filter ((<= now) . askUntil) <$> readIORef asks
++ late <- Map.keys . Map.filter ((< now) . askUntil) <$> readIORef asks
+
+why: the client of a request that is late is asked to stop
+- gone <- concat <$> mapM (`refuse` True) late
++ gone <- concat <$> mapM (`refuse` False) late
+
+why: a request given up by its client is given up
+- WasReset sid _ -> Map.member sid <$> readIORef asks >>= \waits -> if waits then refuse sid False else pure []
++ WasReset _ _ -> pure []
+
+why: an answer that is not wanted is let go of
+- pure [ Release sid | asked || not (null answer) ]
++ pure [ Release sid | asked ]
+
+why: so is a request whose answer is not
+- pure [ Release sid | asked || not (null answer) ]
++ pure [ Release sid | asked || not (null answer), not asked ]
+
+why: its handler ends
+- mapM_ (atomically . (`writeTVar` True) . anLeft) answer
++ mapM_ (atomically . (`writeTVar` False) . anLeft) answer
+
+why: a stream only the client sends on is refused
+- | otherwise -> pure [Stop sid refused]
++ | otherwise -> pure []
+
+why: only one send without room
+- Chunk bs -> [Send sid [bs] False] <$ modifyIORef' answers (Map.insert sid answer { anRoom = False })
++ Chunk bs -> [Send sid [bs] False] <$ modifyIORef' answers (Map.insert sid answer { anRoom = True })
+
+why: what came while there was no room is sent once there is
+- modifyIORef' answers (Map.adjust (\a -> a { anRoom = True }) sid) >> next sid
++ [] <$ modifyIORef' answers (Map.adjust (\a -> a { anRoom = True }) sid)
+
+why: a stream that has ended is released
+- End -> [Send sid [] True, Release sid] <$ modifyIORef' answers (Map.delete sid)
++ End -> [Send sid [] True] <$ modifyIORef' answers (Map.delete sid)
+
+why: a piece waits until the one before is taken
+- readTVar (anPiece answer) >>= \case { Nought -> pure (); _ -> retry }
++ readTVar (anPiece answer) >>= \case { Nought -> pure (); _ -> pure () }
+
+why: the connection is woken for each piece
+- wake conn
++ pure ()
+
+why: a handler ends when the connection does
+- ended <- (||) <$> readTVar over <*> readTVar (anLeft answer)
++ ended <- readTVar (anLeft answer)
+
+why: that stays so for one that did not wait yet
+- , runEnd = \_ -> atomically (writeTVar over True) }, begun)
++ , runEnd = \_ -> atomically (writeTVar over True) >> atomically (writeTVar over False) }, begun)
+
+why: no empty piece is sent
+- mapM ($ \bs -> unless (B.null bs) (say (Chunk bs)))
++ mapM ($ \bs -> say (Chunk bs))
+
+why: what is not there is a reset, not an empty answer
+- Right Nothing -> say Failed
++ Right Nothing -> say End
+
+why: so is what throws
+- | otherwise -> say Failed
++ | otherwise -> say End
+
+why: what was received gives its credit back
+- Arrived sid bs fin -> ([ Consumed sid (B.length bs) | not (B.null bs) ] ++) <$> arrived now sid bs fin
++ Arrived sid bs fin -> arrived now sid bs fin

@@ -16,7 +16,7 @@
   outputs = { self, nixpkgs, hpack-test-case, structured-field-tests, tlsfuzzer, tlslite-ng }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
 
       # GHC 9.14: 9.10.3's runtime left threads blocked on a black hole
       # with no wake-up (hyperdrive-tls-tests hung about 3% of runs under
@@ -68,6 +68,10 @@
       # Python with aioquic 1.3.0, the peer of part 3.4's interop tests
       aioquicPython = pkgs: pkgs.python3.withPackages (p: [ p.aioquic ]);
 
+      # what scripts/interop-clients runs
+      interopClients = pkgs: let p = self.packages.${pkgs.stdenv.hostPlatform.system}; in
+        [ p.ngtcp2-hq-client p.h3spec-released pkgs.python3 pkgs.util-linux pkgs.iproute2 ];
+
       benchTools = pkgs: [
         (haskellPackages pkgs).hyperdrive-bench
         pkgs.wrk
@@ -77,7 +81,7 @@
         pkgs.openssl # certificates for TLS=1
       ];
     in {
-      packages = forAllSystems (pkgs: {
+      packages = forAllSystems (system: pkgs: {
         bench-ntex-uring = benchNtex pkgs "uring";
         bench-ntex-polling = benchNtex pkgs "polling";
         duvet = pkgs.callPackage ./nix/duvet.nix { };
@@ -100,12 +104,28 @@
         hyperdrive-server = (haskellPackages pkgs).hyperdrive-server;
         hyperdrive-tls = (haskellPackages pkgs).hyperdrive-tls;
         hyperdrive-bench = (haskellPackages pkgs).hyperdrive-bench;
+      } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        # the server that other people's QUIC clients are tested against
+        # (docs/quic-design.md, step 6, part 6e), and two of them. h3spec's
+        # program is for x86_64-linux only. The server is compiled against
+        # the package as it is, rather than by the package's flag, which
+        # would build the library a second time; its options are those of
+        # hyperdrive-server.cabal
+        hyperdrive-hq = pkgs.runCommand "hyperdrive-hq" {
+          nativeBuildInputs = [ ((haskellPackages pkgs).ghcWithPackages (p: [ p.hyperdrive-server ])) ];
+        } ''
+          mkdir -p $out/bin
+          ghc -XGHC2021 -Wall -O2 -threaded -rtsopts "-with-rtsopts=-N4 -A8m" \
+            -outputdir objects -i${./hyperdrive-server/hq} ${./hyperdrive-server/hq}/Serve.hs -o $out/bin/hyperdrive-hq
+        '';
+        ngtcp2-hq-client = pkgs.callPackage ./nix/ngtcp2-hq-client.nix { };
+        h3spec-released = pkgs.callPackage ./nix/h3spec.nix { };
       });
 
       # `nix flake check` builds the packages (which runs their test
       # suites) and checks requirement coverage. Mutation testing is too
       # slow for every check; run scripts/mutation-test separately.
-      checks = forAllSystems (pkgs: {
+      checks = forAllSystems (system: pkgs: {
         hyperdrive-semantics = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-semantics;
         hyperdrive-abnf = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-abnf;
         hyperdrive-schedule = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-schedule;
@@ -135,6 +155,21 @@
             '';
           });
 
+      } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        # the server against ngtcp2's client and h3spec, over a network of
+        # its own (docs/quic-design.md, step 6, part 6e). It needs the
+        # kernel's sch_netem
+        interop-clients = pkgs.runCommand "interop-clients" {
+          nativeBuildInputs = interopClients pkgs;
+        } ''
+          mkdir -p hyperdrive-server/test scripts
+          cp -r ${./hyperdrive-server/test/data} hyperdrive-server/test/data
+          cp ${./scripts/interop-clients} scripts/interop-clients
+          export HYPERDRIVE_HQ=${self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-hq}/bin/hyperdrive-hq
+          python3 scripts/interop-clients
+          touch $out
+        '';
+      } // {
         # the differential tests against ngtcp2 (docs/quic-design.md, "The
         # codecs against ngtcp2", part 3d-ii's streams, and "Key
         # derivation against ngtcp2"): the flagged suites alone, against
@@ -189,7 +224,7 @@
         '';
       });
 
-      devShells = forAllSystems (pkgs: {
+      devShells = forAllSystems (system: pkgs: {
         default = (haskellPackages pkgs).shellFor {
           packages = p: [ p.hyperdrive-schedule p.hyperdrive-hpack-codec p.hyperdrive-semantics p.hyperdrive-abnf p.hyperdrive-http1 p.hyperdrive-http2 p.hyperdrive-quic p.hyperdrive-quic-shell p.hyperdrive-server p.hyperdrive-tls ];
           nativeBuildInputs = [
@@ -227,6 +262,13 @@
           # first, so that its python3 is the one found
           nativeBuildInputs = [ (aioquicPython pkgs) ] ++ old.nativeBuildInputs;
         });
+      } // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        # the default shell with ngtcp2's client and h3spec, for the server
+        # against other people's clients: scripts/interop-clients
+        interop-clients = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
+          nativeBuildInputs = old.nativeBuildInputs ++ interopClients pkgs;
+        });
+      } // {
         # the default shell with h2spec, for conformance over h2c:
         # nix develop .#h2spec -c scripts/h2spec
         h2spec = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {

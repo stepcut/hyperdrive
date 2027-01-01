@@ -2,6 +2,7 @@ module Main (main) where
 
 import H2Tests (h2Tests)
 import HostileTests (hostileTests)
+import HTTP09Tests (http09Tests)
 import InboxTests (inboxTests)
 import ServerTests (serverTests)
 import TLSTests (tlsTests)
@@ -21,7 +22,7 @@ import UDPTests (namespaceMain, udpTests)
 -- them up on purpose.
 main :: IO ()
 main = getArgs >>= \args -> if args == ["--in-a-namespace"] then namespaceMain else defaultMain $ localOption (mkTimeout (120 * 1000000)) $ testGroup "server"
-  [ serverTests, udpTests, timerQueueTests, inboxTests
+  [ serverTests, udpTests, timerQueueTests, inboxTests, http09Tests
   , after AllFinish "$2 == \"hyperdrive-server\"" h2Tests
   , after AllFinish "$2 == \"hyperdrive-server\"" tlsTests
   , after AllFinish (others ["turn", "owner", "quic", memory, hostile, held]) turnTests

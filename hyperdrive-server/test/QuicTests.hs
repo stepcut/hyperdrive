@@ -7,8 +7,9 @@
 module QuicTests
   ( quicTests
   , quicMemoryTests
-    -- * For the attacks (HostileTests)
+    -- * For the attacks and the responder (HostileTests, HTTP09Tests)
   , Net(..), netSocket, arrive, at, Client(..), clientOver, says, Place(..), placed, untilIO
+  , withClients, realClient, asks, hears, served, quiet
   ) where
 
 import Control.Concurrent

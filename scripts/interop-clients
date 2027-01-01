@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""The server against other people's QUIC clients (docs/quic-design.md,
+step 6, part 6e): ngtcp2's example client, for HTTP/0.9, and h3spec's
+cases for QUIC servers.
+
+  nix develop .#interop-clients -c scripts/interop-clients [-j N] [CASE ...]
+
+Without names it runs every case; --list names them. It builds the server
+(hyperdrive-server/hq) first, unless HYPERDRIVE_HQ says where it is.
+
+Each case has a server of its own, in a network namespace of its own, and
+its client in another, with a pair of interfaces between that delays, loses,
+reorders or cuts as the case says. That needs no privileges where the system
+lets anyone make namespaces, and the kernel's sch_netem.
+
+A case passes only if every file arrives as it is, the server reports
+nothing wrong, and the logs show that what the case is about took place:
+that there was a Retry, say. The logs are kept in the directory that is
+named at the end; the files too, of a case that failed.
+"""
+import argparse
+import concurrent.futures
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA = os.path.join(ROOT, "hyperdrive-server", "test", "data")
+PORT = 4433
+SERVER, CLIENT, CLIENT2 = "10.9.0.1", "10.9.0.2", "10.9.0.3"
+SERVER6, CLIENT6 = "fd09::1", "fd09::2"
+
+CASES = {}
+
+
+def case(f):
+    CASES[f.__name__.replace("_", "-")] = f
+    return f
+
+
+class Failed(Exception):
+    pass
+
+
+def check(ok, what):
+    if not ok:
+        raise Failed(what)
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+class Net:
+    """Two namespaces, ours with the server's end and another with the client's."""
+
+    def __init__(self, dir):
+        self.dir = dir
+        self.server = None
+        self.other = subprocess.Popen(["unshare", "-n", "sleep", "600"])
+        ours = os.readlink("/proc/self/ns/net")
+        until(lambda: os.readlink(self.ns()) != ours, "the client's namespace")
+        with open("/proc/sys/net/ipv6/conf/default/accept_dad", "w") as f:
+            f.write("0")
+        run("ip", "link", "set", "lo", "up")
+        run("ip", "link", "add", "name", "hdserver", "type", "veth", "peer", "name", "hdclient")
+        run("ip", "link", "set", "hdclient", "netns", str(self.other.pid))
+        self.there("sh", "-c", "echo 0 > /proc/sys/net/ipv6/conf/hdclient/accept_dad")
+        for a in [SERVER + "/24", SERVER6 + "/64"]:
+            run("ip", "addr", "add", a, "dev", "hdserver")
+        for a in [CLIENT + "/24", CLIENT2 + "/24", CLIENT6 + "/64"]:
+            self.there("ip", "addr", "add", a, "dev", "hdclient")
+        run("ip", "link", "set", "hdserver", "up")
+        self.there("ip", "link", "set", "hdclient", "up")
+
+    def ns(self):
+        return "/proc/%d/ns/net" % self.other.pid
+
+    def inside(self, args):
+        return ["nsenter", "--net=" + self.ns()] + list(args)
+
+    def there(self, *args):
+        run(*self.inside(args))
+
+    def link(self, *netem):
+        """What happens to every packet, either way."""
+        run("tc", "qdisc", "add", "dev", "hdserver", "root", "netem", "limit", "10000", *netem)
+        self.there("tc", "qdisc", "add", "dev", "hdclient", "root", "netem", "limit", "10000", *netem)
+
+    def lost(self):
+        """How many packets each way lost: to the client, and to the server."""
+        def drops(args):
+            out = subprocess.run(args, check=True, capture_output=True, text=True).stdout
+            return int(re.search(r"dropped (\d+)", out).group(1))
+        show = ["tc", "-s", "qdisc", "show", "dev"]
+        return drops(show + ["hdserver"]), drops(self.inside(show + ["hdclient"]))
+
+    def files(self, sizes):
+        """What the server has, {name: octets}."""
+        www = os.path.join(self.dir, "www")
+        os.makedirs(www)
+        for name, size in sizes.items():
+            with open(os.path.join(www, name), "wb") as f:
+                f.write(random.randbytes(size))
+
+    def serve(self, *more):
+        os.makedirs(os.path.join(self.dir, "www"), exist_ok=True)
+        self.log = open(os.path.join(self.dir, "server.log"), "w+")
+        self.server = subprocess.Popen(
+            [os.environ["HYPERDRIVE_HQ"], str(PORT), os.path.join(DATA, "ec.pem"), os.path.join(DATA, "ec.key"),
+             os.path.join(self.dir, "www"), *more], stdin=subprocess.PIPE, stdout=self.log, stderr=subprocess.STDOUT)
+        until(lambda: "ready " in self.said() or self.server.poll() is not None, "the server")
+        check(self.server.poll() is None, "the server did not start: " + self.said())
+
+    def said(self):
+        with open(os.path.join(self.dir, "server.log")) as f:
+            return f.read()
+
+    def counts(self):
+        """Ends the server, and gives what it counted."""
+        self.server.stdin.close()
+        check(self.server.wait(20) == 0, "the server ended with an error")
+        said = self.said()
+        check("exception" not in said, "the server reported an exception")
+        counts = {k: v for k, v in re.findall(r"(\w+) = (\d+|\[.*?\](?=[,}]))", said)}
+        for zero in ["countBugs", "countOwners", "countConnections", "countInboxes", "countHeld", "countStale", "countTooLarge"]:
+            check(counts.get(zero) == "0", "%s is %s" % (zero, counts.get(zero)))
+        return counts
+
+    def get(self, names, *options, host=SERVER, missing=(), seconds=60):
+        """Has ngtcp2's client fetch these, compares them, and gives its log."""
+        down = tempfile.mkdtemp(prefix="down", dir=self.dir)
+        url = "https://%s/" % ("[%s]" % host if ":" in host else host)
+        log = os.path.join(self.dir, "client.log")
+        with open(log, "w") as f:
+            try:
+                code = subprocess.run(
+                    self.inside(["ngtcp2-hq-client", host, str(PORT), *[url + n for n in names], "--download=" + down,
+                                 "--exit-on-all-streams-close", "--no-quic-dump", "--no-http-dump", *options]),
+                    stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=seconds).returncode
+            except subprocess.TimeoutExpired:
+                raise Failed("the client was not done in %d s" % seconds)
+        check(code == 0, "the client ended with %d" % code)
+        for n in names:
+            if n not in missing:
+                with open(os.path.join(self.dir, "www", n), "rb") as a:
+                    try:
+                        with open(os.path.join(down, n), "rb") as b:
+                            check(a.read() == b.read(), "%s arrived otherwise" % n)
+                    except FileNotFoundError:
+                        raise Failed("%s did not arrive" % n)
+        with open(log, errors="replace") as f:
+            return f.read()
+
+    def requests(self):
+        """The client's addresses as each request began and ended: {path: (begin, end)}."""
+        found = {}
+        for what, path, peer in re.findall(r"^(begin|end) (\S+) (\S+)$", self.said(), re.M):
+            found.setdefault(path, {})[what] = peer
+        return {p: (r.get("begin"), r.get("end")) for p, r in found.items()}
+
+    def close(self):
+        for p in [self.server, self.other]:
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait()
+
+
+def until(done, what, seconds=20):
+    end = time.monotonic() + seconds
+    while not done():
+        check(time.monotonic() < end, "waited in vain for " + what)
+        time.sleep(0.01)
+
+
+def longest(log):
+    """The octets of the longest datagram that the client received."""
+    return max(int(n) for n in re.findall(r"con recv packet len=(\d+)", log))
+
+
+def seen(log, pattern, what):
+    check(re.search(pattern, log, re.M), "the client's log shows no " + what)
+
+
+# --- the cases -------------------------------------------------------------
+
+@case
+def transfer(net):
+    """Files from none to 5 MB, and one that is not there"""
+    net.files({"none": 0, "one": 1, "small": 1000, "middle": 100000, "large": 5000000})
+    net.link("delay", "5ms")
+    net.serve()
+    log = net.get(["none", "one", "small", "middle", "large", "missing"], missing=["missing"])
+    seen(log, r"HTTP stream 0x14 closed with error code 0x1$", "reset for what is not there")
+    check(len(re.findall(r"HTTP stream 0x\w+ closed with error code 0x0$", log, re.M)) == 5, "five streams did not end well")
+    seen(log, r"Negotiated ALPN is hq-interop$", "ALPN")
+    net.counts()
+
+
+@case
+def multiplexing(net):
+    """1000 files, where 100 streams may be open at once"""
+    names = {"f%d" % i: random.randrange(3000) for i in range(1000)}
+    net.files(names)
+    net.link("delay", "5ms")
+    net.serve()
+    log = net.get(list(names))
+    seen(log, r"frm rx .*MAX_STREAMS", "MAX_STREAMS")
+    net.counts()
+
+
+@case
+def loss(net):
+    """Three packets in a hundred lost, each way"""
+    net.files({"a": 2000000, "b": 2000000, "c": 10})
+    net.link("delay", "10ms", "loss", "3%")
+    net.serve()
+    net.get(["a", "b", "c"])
+    to_client, to_server = net.lost()
+    check(to_client > 20 and to_server > 5, "only %d and %d packets were lost" % (to_client, to_server))
+    net.counts()
+
+
+@case
+def disorder(net):
+    """Packets that overtake one another, and that come twice"""
+    net.files({"a": 1000000, "b": 1000000})
+    net.link("delay", "10ms", "3ms", "duplicate", "5%")
+    net.serve()
+    log = net.get(["a", "b"])
+    numbers = [int(n) for n in re.findall(r"pkt rx pkn=(\d+) dcid=\w+ type=1RTT", log)]
+    check(any(b < a for a, b in zip(numbers, numbers[1:])), "no packet overtook another")
+    net.counts()
+
+
+@case
+def chacha20(net):
+    """A client that has only ChaCha20-Poly1305"""
+    net.files({"a": 1000000})
+    net.link("delay", "5ms")
+    net.serve()
+    log = net.get(["a"], "--ciphers=TLS_CHACHA20_POLY1305_SHA256")
+    seen(log, r"Negotiated cipher suite is TLS_CHACHA20_POLY1305_SHA256$", "ChaCha20")
+    net.counts()
+
+
+@case
+def aes256(net):
+    """A client that has only AES-256-GCM"""
+    net.files({"a": 1000000})
+    net.link("delay", "5ms")
+    net.serve()
+    log = net.get(["a"], "--ciphers=TLS_AES_256_GCM_SHA384")
+    seen(log, r"Negotiated cipher suite is TLS_AES_256_GCM_SHA384$", "AES-256")
+    net.counts()
+
+
+@case
+def retry(net):
+    """A server that sends each client a Retry first"""
+    net.files({"a": 100000})
+    net.link("delay", "5ms")
+    net.serve("retry")
+    log = net.get(["a"])
+    seen(log, r"pkt rx .*type=Retry", "Retry")
+    check(int(net.counts()["countReplies"]) >= 1, "the server counts no reply of the endpoint's")
+
+
+@case
+def key_update(net):
+    """The client updates the keys during a transfer"""
+    net.files({"a": 5000000})
+    net.link("delay", "10ms", "rate", "20mbit")
+    net.serve()
+    log = net.get(["a"], "--key-update=500ms")
+    seen(log, r"pkt tx .*type=1RTT k=1", "packet sent with new keys")
+    seen(log, r"pkt rx .*type=1RTT k=1", "packet received with new keys")
+    net.counts()
+
+
+@case
+def rebound_port(net):
+    """The client's port changes, as at a NAT, and it does not know"""
+    net.files({"a": 5000000})
+    net.link("delay", "10ms", "rate", "20mbit")
+    net.serve()
+    log = net.get(["a"], "--change-local-addr=700ms", "--nat-rebinding")
+    seen(log, r"frm rx .*PATH_CHALLENGE", "PATH_CHALLENGE of the server's")
+    (begin, end) = net.requests()["/a"]
+    check(begin != end and begin.startswith(CLIENT + ":") and end.startswith(CLIENT + ":"), "the client was at %s, then %s" % (begin, end))
+    net.counts()
+
+
+@case
+def rebound_address(net):
+    """The client's address changes, as at a NAT, and it does not know"""
+    moved(net, "--nat-rebinding")
+
+
+@case
+def migration(net):
+    """The client goes to another address, and validates the path"""
+    log = moved(net)
+    asked = re.findall(r"frm tx .*PATH_CHALLENGE.* data=(0x\w+)", log)
+    answered = re.findall(r"frm rx .*PATH_RESPONSE.* data=(0x\w+)", log)
+    check(set(asked) & set(answered), "the client's challenges %s were answered with %s" % (asked, answered))
+    for way, who in [("tx", "client"), ("rx", "server")]:
+        check(len(set(re.findall(r"pkt %s pkn=\d+ dcid=(0x\w+) type=1RTT" % way, log))) > 1,
+              "the %s used one connection ID for both paths" % who)
+
+
+def moved(net, *options):
+    net.files({"a": 5000000})
+    net.link("delay", "10ms", "rate", "20mbit")
+    net.serve()
+    # the client asks the routes for its address when it is to change it
+    route = ["ip", "route", "replace", "10.9.0.0/24", "dev", "hdclient", "src"]
+    net.there(*route, CLIENT)
+    # the client has its first address when its request has come
+    def change():
+        until(lambda: "begin /a" in net.said(), "the request")
+        net.there(*route, CLIENT2)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        changed = pool.submit(change)
+        log = net.get(["a"], "--change-local-addr=700ms", *options)
+        changed.result()
+    seen(log, r"frm rx .*PATH_CHALLENGE", "PATH_CHALLENGE of the server's")
+    (begin, end) = net.requests()["/a"]
+    check(begin.startswith(CLIENT + ":") and end.startswith(CLIENT2 + ":"), "the client was at %s, then %s" % (begin, end))
+    net.counts()
+    return log
+
+
+@case
+def small_mtu(net):
+    """A path that loses what is over 1300 octets, and says nothing"""
+    # a probe goes only when nothing else is under way, and twelve are lost
+    # before the search is down to 1252: that takes more pauses than one
+    # large file has
+    names = {"f%d" % i: 5000 for i in range(1000)}
+    net.files(names)
+    net.link("delay", "5ms")
+    # the interface it arrives at drops what is longer
+    net.there("ip", "link", "set", "hdclient", "mtu", "1300")
+    net.serve()
+    log = net.get(list(names), "--no-pmtud")
+    check(longest(log) == 1252, "the longest datagram had %d octets" % longest(log))
+    link = json.loads(subprocess.run(["ip", "-s", "-j", "link", "show", "hdserver"], check=True, capture_output=True, text=True).stdout)
+    dropped = link[0]["stats64"]["tx"]["dropped"]
+    # three of each size, and no other datagram
+    check(dropped == 12, "%d datagrams were too long for it" % dropped)
+    net.counts()
+
+
+@case
+def full_mtu(net):
+    """The server finds that a path takes 1500 octets"""
+    net.files({"a": 3000000})
+    net.link("delay", "5ms")
+    net.serve()
+    log = net.get(["a"])
+    check(longest(log) == 1472, "the longest datagram had %d octets" % longest(log))
+    net.counts()
+
+
+@case
+def ipv6(net):
+    """Over IPv6"""
+    net.files({"a": 1000000})
+    net.link("delay", "5ms")
+    net.serve()
+    log = net.get(["a"], host=SERVER6)
+    check(longest(log) == 1452, "the longest datagram had %d octets" % longest(log))
+    begin, _ = net.requests()["/a"]
+    check(begin.startswith("[" + CLIENT6 + "]"), "the client was at " + begin)
+    net.counts()
+
+
+@case
+def h3spec(net):
+    """h3spec's cases for QUIC servers"""
+    net.serve()
+    r = subprocess.run(net.inside(["h3spec", "-n", "-m", "QUIC servers", SERVER, str(PORT)]),
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    with open(os.path.join(net.dir, "client.log"), "w") as f:
+        f.write(r.stdout + r.stderr)
+    # the one that is left out is CRYPTO in 0-RTT, which we do not offer
+    check(r.returncode == 0 and "44 examples, 0 failures, 1 pending" in r.stdout and "0-RTT is not possible" in r.stdout,
+          "not 43 of 44:\n" + r.stdout[-3000:])
+    net.counts()
+
+
+# --- running them ----------------------------------------------------------
+
+def inside(name, dir):
+    net = None
+    try:
+        net = Net(dir)
+        CASES[name](net)
+    except (Failed, subprocess.SubprocessError, OSError) as e:
+        print(e)
+        return 1
+    finally:
+        if net is not None:
+            net.close()
+    for d in os.listdir(dir):
+        if d == "www" or d.startswith("down"):
+            shutil.rmtree(os.path.join(dir, d))
+    return 0
+
+
+def one(name, logs):
+    dir = os.path.join(logs, name)
+    shutil.rmtree(dir, ignore_errors=True)
+    os.makedirs(dir)
+    began = time.monotonic()
+    r = subprocess.run(["unshare", "-Urn", sys.executable, os.path.abspath(__file__), "--inside", dir, name],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return r.returncode == 0, r.stdout, time.monotonic() - began
+
+
+def build():
+    flags = ["--offline", "--builddir=dist-interop", "--constraint=hyperdrive-server +interop"]
+    target = "hyperdrive-server:exe:hyperdrive-hq"
+    subprocess.run(["cabal", "build", "-v1", *flags, target], cwd=ROOT, check=True, stdout=sys.stderr)
+    return subprocess.run(["cabal", "list-bin", *flags, target], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def main():
+    p = argparse.ArgumentParser(description="The server against other people's QUIC clients.")
+    p.add_argument("-j", type=int, default=4, metavar="N", help="cases at once (4)")
+    p.add_argument("--list", action="store_true", help="name the cases")
+    p.add_argument("--inside", metavar="DIR", help=argparse.SUPPRESS)
+    p.add_argument("cases", nargs="*", metavar="CASE")
+    a = p.parse_args()
+    if a.list:
+        for n, f in CASES.items():
+            print("%-16s %s" % (n, f.__doc__))
+        return 0
+    unknown = [n for n in a.cases if n not in CASES]
+    if unknown:
+        p.error("no such case: " + ", ".join(unknown))
+    if a.inside:
+        return inside(a.cases[0], a.inside)
+    if "HYPERDRIVE_HQ" not in os.environ:
+        os.environ["HYPERDRIVE_HQ"] = build()
+    logs = os.path.join(tempfile.gettempdir(), "hyperdrive-interop", "clients")
+    names = a.cases or list(CASES)
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(a.j) as pool:
+        for name, (ok, out, took) in zip(names, pool.map(lambda n: one(n, logs), names)):
+            print("%-4s %-16s %5.1f s  %s" % ("ok" if ok else "FAIL", name, took, CASES[name].__doc__), flush=True)
+            if not ok:
+                failed += 1
+                print("     " + out.strip().replace("\n", "\n     "), flush=True)
+    print("%d of %d passed; logs in %s" % (len(names) - failed, len(names), logs))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

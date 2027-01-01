@@ -199,6 +199,7 @@ class Copy:
     def test(self, pkg, stop_at_first_failure=True):
         """Run the package's test suites; True if they all pass. Each is
         stopped at its first failing test."""
+        said = ""
         for suite in test_suites(self.work / pkg, self.suites.get(str(pkg), [])):
             key = (str(pkg), suite)
             if key not in self.binaries:
@@ -232,7 +233,8 @@ class Copy:
                 return None, "".join(output)
             if failed or proc.returncode != 0:
                 return False, "".join(output)
-        return True, ""
+            said += "".join(output)
+        return True, said
 
 
 def try_mutant(copy, pkg, m):
@@ -320,6 +322,10 @@ def main():
                     passed, output = copy.test(pkg, stop_at_first_failure=False)
                     if not passed:
                         errors.append(output[-5000:])
+                        return
+                    # with a pattern that matches nothing, every mutant would survive
+                    if TEST_OPTIONS and not re.search(r"^All [1-9]\d* tests? passed", output, re.MULTILINE):
+                        errors.append(f"no test of {pkg} matches MUTATION_TEST_OPTIONS")
                         return
 
         # one build alone first, so that cabal sets up its store and
