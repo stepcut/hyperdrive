@@ -15016,9 +15016,9 @@ its handler had thrown: a 500.
 
   32 KiB is enough for every head that we would accept, unless its encoder uses
   Huffman where that is longer: each field counts 32 octets more than it has, which
-  is more than its representation adds. quic-go does this too (S 2). 1 KiB is well
-  under the 4 KiB of credit that a unidirectional stream has, so a frame that is
-  kept cannot wait for credit that it holds itself.
+  is more than its representation adds. quic-go does this too (S 2). The credit for
+  what comes on a unidirectional stream goes back as it comes, as no more than
+  that 1 KiB is ever kept.
 - **Request streams:** HEADERS, DATA any number of times, HEADERS, with unknown
   frames between. Anything else known is H3_FRAME_UNEXPECTED for the connection,
   and so are HTTP/2's types (0x02, 0x06, 0x08, 0x09). After our 2xx to a CONNECT, of the
@@ -15265,6 +15265,11 @@ wrong one to name, and nothing would show it: browsers try, fail, and stay with 
   QPACK streams, the parser's errors. *Tests:* each rule of "Frames and streams", at every
   cut; the real QUIC core below, so that a misuse fails the test. *Mutants:* each row,
   `Send` and `Prioritise` the other way round.
+  *As built (2027-01-02):* `Hyperdrive.HTTP3.Connection`, which rejects every request until
+  7c-ii. The tests' `Below` is the QUIC core with a client of frames, no TLS and no
+  timers, which 7d has to add. A frame of no meaning before the client's SETTINGS is H3_MISSING_SETTINGS,
+  as any other type is. What comes of a PRIORITY_UPDATE and of the client's GOAWAY, the
+  charges, and the reserved codes for H3_NO_ERROR are left to 7c-ii and 7d.
 - **7c-ii, requests and responses.** Heads, content, trailers, responses, `Expect`, credit,
   `Release`. *Tests:* a model of RFC 9114 Section 4.1's sequences, over random frames,
   cuts, and lists of handlers' inputs in one call, with the connection's 2 MiB full

@@ -83,8 +83,9 @@ answered (2027-01-02, in the plan); HTTP/3 will be on by default where there is 
 looked at again before a release. First came a fix of HTTP/2's minimum
 rate, which reset a stream that only waited behind a more urgent one (question 4): the
 connection's reserve (C8 in http2-core-design.md), built 2027-01-02. 7a (QPACK and the frames, `hyperdrive-http3`)
-was built the same day, and 7b (`StreamFinished`, and
-`Hyperdrive.QUIC.Application`) after it. Next is 7c-i.
+was built the same day, 7b (`StreamFinished`, and
+`Hyperdrive.QUIC.Application`) and 7c-i (HTTP/3's streams without requests,
+`Hyperdrive.HTTP3.Connection`) after it. Next is 7c-ii.
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.

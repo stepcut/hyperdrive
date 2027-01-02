@@ -1,5 +1,6 @@
 module Main (main) where
 
+import ConnectionTests (connectionTests)
 import CorpusTests (corpusTests)
 import FrameTests (frameTests)
 import QpackTests (qpackTests)
@@ -11,4 +12,4 @@ main = do
   text <- rfc9204
   corpus <- corpusTests
   defaultMain $ localOption (mkTimeout (120 * 1000000)) $ testGroup "hyperdrive-http3"
-    [ qpackTests text, corpus, frameTests ]
+    [ qpackTests text, corpus, frameTests, connectionTests ]

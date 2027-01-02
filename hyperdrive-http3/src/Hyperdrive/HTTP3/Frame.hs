@@ -173,8 +173,11 @@ readFrame reader bs = case reader of
 -- as long as the next, and there are only as many as the payload's
 -- length has binary digits; and an octet is copied only into a piece half
 -- as long again at least, so not often, however the payload was cut.
+--
+-- The bang, which is for both equations: a copy not yet made would hold
+-- the datagram as a slice does.
 piled :: ByteString -> [ByteString] -> [ByteString]
-piled new (old : older) | B.length old < 2 * B.length new = piled (old <> new) older
+piled !new (old : older) | B.length old < 2 * B.length new = piled (old <> new) older
 piled new pieces = new : pieces
 
 -- | The octets that a reader holds, in pieces, latest first. For the

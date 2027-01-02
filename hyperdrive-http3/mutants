@@ -230,6 +230,10 @@ why: the pieces are put together in the order they came
 - Kept (B.concat (reverse (BU.unsafeTake n bs : pieces))) (BU.unsafeDrop n bs)
 + Kept (B.concat (BU.unsafeTake n bs : pieces)) (BU.unsafeDrop n bs)
 
+why: a piece is copied when it comes, not when it is next looked at
+- piled !new (old : older) | B.length old < 2 * B.length new = piled (old <> new) older
++ piled new (old : older) | B.length old < 2 * B.length new = piled (old <> new) older
+
 why: a payload whole at once is not copied
 - | null pieces, B.length bs >= n -> Kept (BU.unsafeTake n bs) (BU.unsafeDrop n bs)
 + | null pieces, B.length bs >= n -> Kept (B.copy (BU.unsafeTake n bs)) (BU.unsafeDrop n bs)
@@ -239,12 +243,12 @@ why: a piece kept does not hold its datagram
 + | otherwise -> More (Keeping (n - B.length bs) (piled bs pieces))
 
 why: small pieces are joined, or a payload an octet at a time costs a list of octets
-- piled new (old : older) | B.length old < 2 * B.length new = piled (old <> new) older
-+ piled new (old : older) | B.length old < B.length new = piled (old <> new) older
+- piled !new (old : older) | B.length old < 2 * B.length new = piled (old <> new) older
++ piled !new (old : older) | B.length old < B.length new = piled (old <> new) older
 
 why: an older piece comes first
-- piled new (old : older) | B.length old < 2 * B.length new = piled (old <> new) older
-+ piled new (old : older) | B.length old < 2 * B.length new = piled (new <> old) older
+- piled !new (old : older) | B.length old < 2 * B.length new = piled (old <> new) older
++ piled !new (old : older) | B.length old < 2 * B.length new = piled (new <> old) older
 
 why: only the payload is passed on, not what follows it
 - in Passed (BU.unsafeTake k bs) (pass (n - fromIntegral k)) (BU.unsafeDrop k bs)
@@ -289,3 +293,217 @@ why: a frame's length is its payload's, not its header's too
 why: a GOAWAY's length is its identifier's
 - goAwayFrame sid = frameHeader GOAWAY (varintLength sid) <> encodeVarint sid
 + goAwayFrame sid = frameHeader GOAWAY 1 <> encodeVarint sid
+
+file: src/Hyperdrive/HTTP3/Connection.hs
+
+why: our limit on a field section is what the configuration says
+- settings = [ (maxFieldSectionSize, fromIntegral (configMaxFieldSectionSize (cConfig c0)))
++ settings = [ (maxFieldSectionSize, 0)
+
+why: our SETTINGS have a reserved one (Section 7.2.4.1)
+- reserved r = 0x1f * (r .&. 0xffffff) + 0x21
++ reserved r = 0x1f * (r .&. 0xffffff) + 0x22
+
+why: the reserved values differ, from one to the next
+- mixed = b `xor` (b `shiftR` 31)
++ mixed = b * 0
+
+why: the stream's priority is said after the Send that opens it
+- openControl c0 = (c2 { cOurControl = True }, [Send ourControl [B.cons 0x00 (settingsFrame settings)] False, Prioritise ourControl first])
++ openControl c0 = (c2 { cOurControl = True }, [Prioritise ourControl first, Send ourControl [B.cons 0x00 (settingsFrame settings)] False])
+
+why: our control stream goes before all others
+- first = fromJust (mkPriority 0 False)
++ first = fromJust (mkPriority 3 False)
+
+why: our control stream is never ended (Section 6.2.1)
+- openControl c0 = (c2 { cOurControl = True }, [Send ourControl [B.cons 0x00 (settingsFrame settings)] False, Prioritise ourControl first])
++ openControl c0 = (c2 { cOurControl = True }, [Send ourControl [B.cons 0x00 (settingsFrame settings)] True, Prioritise ourControl first])
+
+why: our control stream is opened once
+- PeerAllows Unidirectional n | n > 0, not (cOurControl c) -> openControl c
++ PeerAllows Unidirectional n | n > 0 -> openControl c
+
+why: it waits until the client allows one
+- PeerAllows Unidirectional n | n > 0, not (cOurControl c) -> openControl c
++ PeerAllows Unidirectional _ | not (cOurControl c) -> openControl c
+
+why: the client may not stop our control stream (Section 6.2.1)
+- | s == ourControl -> close c ClosedCriticalStream
++ | s == ourControl -> (c, [])
+
+why: nothing is said after a close
+- | cClosed c' = (c', acc)
++ | False = (c', acc)
+
+why: a request is released after its reset
+- | otherwise -> (c, [Reset s (code RequestRejected), Stop s (code RequestRejected), Release s])
++ | otherwise -> (c, [Release s, Reset s (code RequestRejected), Stop s (code RequestRejected)])
+
+why: credit comes back for what we read
+- credit = [Consumed (StreamId sid) (B.length bs) | not (B.null bs)]
++ credit = [Consumed (StreamId sid) 1 | not (B.null bs)]
+
+why: a stream that is unknown is stopped, and so its credit given back (Section 6.2)
+- , if fin then credit else [Stop (StreamId sid) (code StreamCreationError)] )
++ , if fin then credit else [] )
+
+why: a stream may end before its type (Section 6.2)
+- Untyped _ -> Right c { cUnis = M.delete sid (cUnis c) }
++ Untyped _ -> Left StreamCreationError
+
+why: a control or QPACK stream that ends closes the connection
+- c2 <- if fin then uniOver sid u1 c1 else Right c1 { cUnis = M.insert sid u1 (cUnis c1) }
++ c2 <- Right c1 { cUnis = M.insert sid u1 (cUnis c1) }
+
+why: a type may be in any length
+- let joined = before <> B.take (8 - B.length before) bs
++ let joined = before <> B.take (4 - B.length before) bs
+
+why: of a type that was cut a copy is kept, and not what it came in
+- Incomplete -> Right (c, Just (Untyped (B.copy joined)))
++ Incomplete -> Right (c, Just (Untyped joined))
+
+why: a stream that we stop is forgotten
+- Nothing -> Right ( c1 { cUnis = M.delete sid (cUnis c1) }
++ Nothing -> Right ( c1
+
+why: a stream that ended before its type is forgotten
+- Untyped _ -> Right c { cUnis = M.delete sid (cUnis c) }
++ Untyped _ -> Right c
+
+why: what follows a type that was cut is read from the right octet
+- maybe (Right (c, Nothing)) (\u' -> uniRead (B.drop (i - B.length before) bs) u' c) typed
++ maybe (Right (c, Nothing)) (\u' -> uniRead (B.drop i bs) u' c) typed
+
+why: one control stream (Section 6.2.1)
+- 0x00 -> once [ () | ControlStream _ <- open ] (ControlStream (Control False SETTINGS newReader))
++ 0x00 -> once [] (ControlStream (Control False SETTINGS newReader))
+
+why: no push stream from a client (Section 6.2.2)
+- 0x01 -> Left StreamCreationError
++ 0x01 -> Right Nothing
+
+why: one encoder stream (RFC 9204, Section 4.2)
+- 0x02 -> once [ () | EncoderStream <- open ] EncoderStream
++ 0x02 -> once [] EncoderStream
+
+why: one decoder stream
+- 0x03 -> once [ () | DecoderStream _ <- open ] (DecoderStream Between)
++ 0x03 -> once [] (DecoderStream Between)
+
+why: a table of no size is allowed (Section 4.3.1)
+- | B.all (== 0x20) bs -> Right (c, Just u)
++ | B.null bs -> Right (c, Just u)
+
+why: and no other size
+- | B.all (== 0x20) bs -> Right (c, Just u)
++ | B.all ((== 0x20) . (.&. 0xe0)) bs -> Right (c, Just u)
+
+why: only a cancellation is allowed (Sections 4.4.1 and 4.4.3)
+- | o .&. 0xc0 == 0x40 -> Right (if o .&. 0x3f == 0x3f then Within 0 0x3f else Between)
++ | o .&. 0x80 == 0 -> Right (if o .&. 0x3f == 0x3f then Within 0 0x3f else Between)
+
+why: a cancellation's integer has a 6-bit prefix
+- | o .&. 0xc0 == 0x40 -> Right (if o .&. 0x3f == 0x3f then Within 0 0x3f else Between)
++ | o .&. 0xc0 == 0x40 -> Right (if o .&. 0x1f == 0x1f then Within 0 0x3f else Between)
+
+why: an integer's prefix counts
+- | o .&. 0xc0 == 0x40 -> Right (if o .&. 0x3f == 0x3f then Within 0 0x3f else Between)
++ | o .&. 0xc0 == 0x40 -> Right (if o .&. 0x3f == 0x3f then Within 0 0 else Between)
+
+why: an integer has an end
+- | bit > 56 || n' > maxVarint -> Left DecoderStreamError
++ | n' > maxVarint -> Left DecoderStreamError
+
+why: an integer is of 62 bits at most
+- | bit > 56 || n' > maxVarint -> Left DecoderStreamError
++ | bit > 56 -> Left DecoderStreamError
+
+why: SETTINGS come first (Section 6.2.1)
+- | not settings, ty /= SETTINGS = Left MissingSettings
++ | False = Left MissingSettings
+
+why: SETTINGS come once (Section 7.2.4)
+- SETTINGS | settings -> Left FrameUnexpected
++ SETTINGS | False -> Left FrameUnexpected
+
+why: SETTINGS have a limit
+- | otherwise -> upTo 1024 ExcessiveLoad
++ | otherwise -> Right (keep n)
+
+why: no DATA there (Section 7.2.1)
+- DATA -> Left FrameUnexpected
++ DATA -> Right (skip n)
+
+why: no HEADERS there (Section 7.2.2)
+- HEADERS -> Left FrameUnexpected
++ HEADERS -> Right (skip n)
+
+why: no PUSH_PROMISE from a client (Section 7.2.5)
+- PUSH_PROMISE -> Left FrameUnexpected
++ PUSH_PROMISE -> Right (skip n)
+
+why: no priority of a push (RFC 9218, Section 7.2)
+- PRIORITY_UPDATE_PUSH -> Left IdError
++ PRIORITY_UPDATE_PUSH -> Right (skip n)
+
+why: PRIORITY_UPDATE has a limit
+- PRIORITY_UPDATE_REQUEST -> upTo 1024 ExcessiveLoad
++ PRIORITY_UPDATE_REQUEST -> upTo 1023 ExcessiveLoad
+
+why: an identifier has 8 octets at most
+- GOAWAY -> upTo 8 FrameError
++ GOAWAY -> upTo 9 FrameError
+
+why: the same of MAX_PUSH_ID
+- MAX_PUSH_ID -> upTo 8 FrameError
++ MAX_PUSH_ID -> upTo 8 ExcessiveLoad
+
+why: the same of CANCEL_PUSH
+- CANCEL_PUSH -> upTo 8 FrameError
++ CANCEL_PUSH -> upTo 7 FrameError
+
+why: a limit is what is still allowed
+- where upTo most e = if n > most then Left e else Right (keep n)
++ where upTo most e = if n >= most then Left e else Right (keep n)
+
+why: none of HTTP/2's frames (Section 7.2.8)
+- _ | fromHTTP2 ty -> Left FrameUnexpected
++ _ | False -> Left FrameUnexpected
+
+why: a setting of HTTP/2's has its own error (Section 7.2.4.1)
+- Left _ -> Left SettingsError
++ Left _ -> Left FrameError
+
+why: SETTINGS cut short are a frame's error (Section 7.1)
+- Left SettingsCut -> Left FrameError
++ Left SettingsCut -> Left SettingsError
+
+why: the client's limit is kept
+- Right settings -> Right c { cPeer = PeerSettings (lookup maxFieldSectionSize settings) }
++ Right _ -> Right c
+
+why: a GOAWAY is no larger than the last (Section 5.2)
+- if maybe False (pushId >) (cPeerGoAway c) then Left IdError else Right c { cPeerGoAway = Just pushId }
++ if maybe False (pushId >=) (cPeerGoAway c) then Left IdError else Right c { cPeerGoAway = Just pushId }
+
+why: the last GOAWAY counts, not the first
+- if maybe False (pushId >) (cPeerGoAway c) then Left IdError else Right c { cPeerGoAway = Just pushId }
++ if maybe False (pushId >) (cPeerGoAway c) then Left IdError else Right c { cPeerGoAway = Just (maybe pushId id (cPeerGoAway c)) }
+
+why: a MAX_PUSH_ID is no smaller than the last (Section 7.2.7)
+- if maybe False (pushId <) (cMaxPushId c) then Left IdError else Right c { cMaxPushId = Just pushId }
++ if maybe False (pushId <=) (cMaxPushId c) then Left IdError else Right c { cMaxPushId = Just pushId }
+
+why: nothing was promised that could be cancelled (Section 7.2.3)
+- CANCEL_PUSH -> identifier >> Left IdError
++ CANCEL_PUSH -> identifier >> Right c
+
+why: a PRIORITY_UPDATE names a request stream (RFC 9218, Section 7.2)
+- Just (sid, _) | sid .&. 3 == 0 -> Right c
++ Just (sid, _) | sid .&. 1 == 0 -> Right c
+
+why: SETTINGS are marked as come
+- controlRead rest ctl { ctlSettings = True, ctlReader = newReader } c'
++ controlRead rest ctl { ctlReader = newReader } c'
