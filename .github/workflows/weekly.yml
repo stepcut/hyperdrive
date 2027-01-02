@@ -109,3 +109,57 @@ jobs:
       - run: scripts/sanitize-c --edges 20000 $RANDOM
       - if: success() || failure()
         run: scripts/sanitize-c
+
+  # the server in the quic-interop-runner, against six other QUIC clients
+  # (docs/quic-design.md, step 6, part 6g). Our image is built once, as that
+  # takes longer than a client's cases
+  interop-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BRANCH }}
+      - uses: cachix/install-nix-action@v31
+      # for the tests of the packages it is made from, as above
+      - run: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cp "$(nix build -L --no-link --print-out-paths .#interop-image)" interop-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: interop-image
+          path: interop-image.tar.gz
+          retention-days: 7
+
+  interop:
+    needs: interop-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [ngtcp2, picoquic, aioquic, kwik, rama, quic-go]
+    name: interop (${{ matrix.client }})
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BRANCH }}
+      - uses: cachix/install-nix-action@v31
+      - uses: actions/download-artifact@v5
+        with:
+          name: interop-image
+      # podman runs without privileges, in namespaces of its own; the
+      # simulator filters IPv6
+      - run: |
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          sudo modprobe ip6table_filter
+      - env:
+          HYPERDRIVE_INTEROP_IMAGE: ${{ github.workspace }}/interop-image.tar.gz
+          HYPERDRIVE_INTEROP_STATE: ${{ runner.temp }}/interop
+        run: nix develop .#interop-runner -c scripts/interop-runner -c ${{ matrix.client }}
+      # the cases that did not do as expected: what was on the link, qlog, keys
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-${{ matrix.client }}
+          path: ${{ runner.temp }}/interop/logs
+          if-no-files-found: ignore
