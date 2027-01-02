@@ -15279,6 +15279,26 @@ wrong one to name, and nothing would show it: browsers try, fail, and stay with 
   map. nghttp3's client as the other side, in memory. *Mutants:* `Release` at `EndBody`,
   each piece of the order, each place that gives credit,
   `Stop` put off to `Release`, no `Release` after the client's STOP_SENDING.
+  *As built (2027-01-02):* in `Hyperdrive.HTTP3.Connection`, whose inputs and outputs for
+  handlers are copies of HTTP/2's until 7e-i. `ProtocolMisuse` is new: what the driver did
+  wrong, before the connection closes with H3_INTERNAL_ERROR. What a stream says to QUIC is put together
+  at the end of a `step`, `Send`, `Reset`, `Stop`, `Release` in this order, a `Send` of
+  64 KiB at most and one unanswered at a time. `RequestEnd` is said at the fin, not at the
+  trailers. The credit for a field section is held until it is whole, so what
+  heads may hold is bounded by the connection's credit. Of what comes, a slice is copied
+  if it is less than a quarter of its buffer, and so is what a handler writes
+  (`Hyperdrive.HTTP3.Slice`). Trailers larger than the client wants break the response
+  off, and a larger head becomes a 500. nghttp3's client, in
+  `scripts/differential-nghttp3`, understands us and is understood. Fable's review
+  (`step7c-ii-review.md`) found no error. From it: a CONNECT is a tunnel only after
+  a 2xx, and a default authority is not used (RFC 9114 Section 4.3.1). It objects to F23 above, by which
+  a client that sends more than 32 large heads side by side waits for 7d's 30 s with no way
+  on: that is kept as decided, and the other ways are to give the credit as the octets come, at 3.2 MiB a
+  connection, or to hold it only up to half the window. For 7e: a log line for a
+  response head that became a 500, and the box's joining of DATA frames of one octet, without which
+  they hold about a hundred times the window. A handler that keeps one field of a head
+  keeps up to 32 KiB. A tunnel cannot yet say H3_CONNECT_ERROR (Section 4.4). Left to 7d, besides
+  what is there: the reserved code for a close with H3_NO_ERROR.
 - **7d, cancelling, closing, priorities, time, the budget.** *Tests:* each row
   of "Cancelling", before and after each state; GOAWAY with requests that cross it; no
   close before the last response, nor on an idle connection before the second GOAWAY, is

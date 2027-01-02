@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Differential tests of QPACK against nghttp3's (docs/quic-design.md,
-# "Step 7", part 7a). They need nghttp3's C library, so they are behind a
+# Differential tests against nghttp3: QPACK, and its client (docs/quic-design.md,
+# "Step 7", parts 7a and 7c-ii). They need nghttp3's C library, so they are behind a
 # flag and have a shell of their own:
 #
 #   scripts/differential-nghttp3                        the tests

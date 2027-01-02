@@ -6797,8 +6797,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST]:    On a given stream, receipt of multiple requests or receipt of an
     TEXT[!MUST]:    additional HTTP response following a final HTTP response MUST be
     TEXT[!MUST]:    treated as malformed.
-    TEXT[!MUST]:    Receipt of an invalid sequence of frames MUST be treated as a
-    TEXT[!MUST]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation]:    Receipt of an invalid sequence of frames MUST be treated as a
+    TEXT[!MUST,implementation]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[implementation]:   In particular, a DATA
+    TEXT[implementation]:    frame before any HEADERS frame, or a HEADERS or DATA frame after the
+    TEXT[implementation]:    trailing HEADERS frame, is considered invalid.
     TEXT[!MAY,exception]:    A server MAY send one or more PUSH_PROMISE frames before, after, or
     TEXT[!MAY,exception]:    interleaved with the frames of a response message.
     TEXT[!MUST,exception]: PUSH_PROMISE frames are not permitted on push streams;
@@ -6822,17 +6825,17 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!SHOULD]: Because some messages are large or unbounded, endpoints
     TEXT[!SHOULD]:    SHOULD begin processing partial HTTP messages once enough of the
     TEXT[!SHOULD]:    message has been received to make progress.
-    TEXT[!SHOULD]: If a client-initiated
-    TEXT[!SHOULD]:    stream terminates without enough of the HTTP message to provide a
-    TEXT[!SHOULD]:    complete response, the server SHOULD abort its response stream with
-    TEXT[!SHOULD]:    the error code H3_REQUEST_INCOMPLETE.
+    TEXT[!SHOULD,implementation]: If a client-initiated
+    TEXT[!SHOULD,implementation]:    stream terminates without enough of the HTTP message to provide a
+    TEXT[!SHOULD,implementation]:    complete response, the server SHOULD abort its response stream with
+    TEXT[!SHOULD,implementation]:    the error code H3_REQUEST_INCOMPLETE.
     TEXT[!MAY]: When the server does
     TEXT[!MAY]:    not need to receive the remainder of the request, it MAY abort
     TEXT[!MAY]:    reading the request stream, send a complete response, and cleanly
     TEXT[!MAY]:    close the sending part of the stream.
-    TEXT[!SHOULD]: The error code H3_NO_ERROR
-    TEXT[!SHOULD]:    SHOULD be used when requesting that the client stop sending on the
-    TEXT[!SHOULD]:    request stream.
+    TEXT[!SHOULD,implementation]: The error code H3_NO_ERROR
+    TEXT[!SHOULD,implementation]:    SHOULD be used when requesting that the client stop sending on the
+    TEXT[!SHOULD,implementation]:    request stream.
     TEXT[!MUST,exception]: Clients MUST NOT discard complete responses as a
     TEXT[!MUST,exception]:    result of having their request terminated abruptly, though clients
     TEXT[!MUST,exception]:    can always discard responses at their discretion for other reasons.
@@ -6846,8 +6849,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!SHOULD]: When possible, it is RECOMMENDED that servers
     TEXT[!SHOULD]:    send an HTTP response with an appropriate status code rather than
     TEXT[!SHOULD]:    cancelling a request it has already begun processing.
-    TEXT[!SHOULD]:    Implementations SHOULD cancel requests by abruptly terminating any
-    TEXT[!SHOULD]:    directions of a stream that are still open.
+    TEXT[!SHOULD,implementation]:    Implementations SHOULD cancel requests by abruptly terminating any
+    TEXT[!SHOULD,implementation]:    directions of a stream that are still open.
+    TEXT[implementation]:   To do so, an
+    TEXT[implementation]:    implementation resets the sending parts of streams and aborts reading
+    TEXT[implementation]:    on the receiving parts of streams; see Section 2.4 of
+    TEXT[implementation]:    [QUIC-TRANSPORT].
     TEXT[!SHOULD]: The server SHOULD
     TEXT[!SHOULD]:    abort its response stream with the error code H3_REQUEST_REJECTED.
     TEXT[!MUST]:    Servers MUST NOT use the H3_REQUEST_REJECTED error code for requests
@@ -6857,9 +6864,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!SHOULD]:    stream with the error code H3_REQUEST_CANCELLED.
     TEXT[!SHOULD,exception]:    Client SHOULD use the error code H3_REQUEST_CANCELLED to cancel
     TEXT[!SHOULD,exception]:    requests.
-    TEXT[!MAY]: Upon receipt of this error code, a server MAY abruptly
-    TEXT[!MAY]:    terminate the response using the error code H3_REQUEST_REJECTED if no
-    TEXT[!MAY]:    processing was performed.
+    TEXT[!MAY,implementation]: Upon receipt of this error code, a server MAY abruptly
+    TEXT[!MAY,implementation]:    terminate the response using the error code H3_REQUEST_REJECTED if no
+    TEXT[!MAY,implementation]:    processing was performed.
     TEXT[!MUST,exception]: Clients MUST NOT use the
     TEXT[!MUST,exception]:    H3_REQUEST_REJECTED error code, except when a server has requested
     TEXT[!MUST,exception]:    closure of the request stream with this error code.
@@ -6876,11 +6883,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!SHOULD,exception]:    request was never applied.
 
   SECTION: [Malformed Requests and Responses](#section-4.1.2)
+    TEXT[implementation]:    A request or response that is defined as having content when it
+    TEXT[implementation]:    contains a Content-Length header field (Section 8.6 of [HTTP]) is
+    TEXT[implementation]:    malformed if the value of the Content-Length header field does not
+    TEXT[implementation]:    equal the sum of the DATA frame lengths received.
     TEXT[!MUST,exception]:    Intermediaries that process HTTP requests or responses (i.e., any
     TEXT[!MUST,exception]:    intermediary not acting as a tunnel) MUST NOT forward a malformed
     TEXT[!MUST,exception]:    request or response.
-    TEXT[!MUST]: Malformed requests or responses that are
-    TEXT[!MUST]:    detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
+    TEXT[!MUST,implementation]: Malformed requests or responses that are
+    TEXT[!MUST,implementation]:    detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
     TEXT[!MAY]:    For malformed requests, a server MAY send an HTTP response indicating
     TEXT[!MAY]:    the error prior to closing or resetting the stream.
     TEXT[!MUST,exception]: Clients MUST NOT
@@ -6918,10 +6929,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
   SECTION: [Header Size Constraints](#section-4.2.2)
     TEXT[!MAY]:    An HTTP/3 implementation MAY impose a limit on the maximum size of
     TEXT[!MAY]:    the message header it will accept on an individual HTTP message.
-    TEXT[!SHOULD]: An implementation that
-    TEXT[!SHOULD]:    has received this parameter SHOULD NOT send an HTTP message header
-    TEXT[!SHOULD]:    that exceeds the indicated size, as the peer will likely refuse to
-    TEXT[!SHOULD]:    process it.
+    TEXT[implementation]:    server that receives a larger header section than it is willing to
+    TEXT[implementation]:    handle can send an HTTP 431 (Request Header Fields Too Large) status
+    TEXT[implementation]:    code ([RFC6585]).
+    TEXT[!SHOULD,implementation]: An implementation that
+    TEXT[!SHOULD,implementation]:    has received this parameter SHOULD NOT send an HTTP message header
+    TEXT[!SHOULD,implementation]:    that exceeds the indicated size, as the peer will likely refuse to
+    TEXT[!SHOULD,implementation]:    process it.
 
   SECTION: [HTTP Control Data](#section-4.3)
     TEXT[!MUST]: Endpoints MUST NOT
@@ -6961,10 +6975,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST]:    All HTTP/3 requests MUST include exactly one value for the :method,
     TEXT[!MUST]:    :scheme, and :path pseudo-header fields, unless the request is a
     TEXT[!MUST]:    CONNECT request; see Section 4.4.
-    TEXT[!MUST]:    If the :scheme pseudo-header field identifies a scheme that has a
-    TEXT[!MUST]:    mandatory authority component (including "http" and "https"), the
-    TEXT[!MUST]:    request MUST contain either an :authority pseudo-header field or a
-    TEXT[!MUST]:    Host header field.
+    TEXT[!MUST,implementation]:    If the :scheme pseudo-header field identifies a scheme that has a
+    TEXT[!MUST,implementation]:    mandatory authority component (including "http" and "https"), the
+    TEXT[!MUST,implementation]:    request MUST contain either an :authority pseudo-header field or a
+    TEXT[!MUST,implementation]:    Host header field.
     TEXT[!MUST]: If these fields are present, they MUST NOT be
     TEXT[!MUST]:    empty.
     TEXT[!MUST]: If both fields are present, they MUST contain the same value.
@@ -6979,11 +6993,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
 
   SECTION: [The CONNECT Method](#section-4.4)
     TEXT[!MUST]:    A CONNECT request MUST be constructed as follows:
-    TEXT[!MAY,exception]: Extension frames MAY be used if
-    TEXT[!MAY,exception]:    specifically permitted by the definition of the extension.
-    TEXT[!MUST,exception]: Receipt
-    TEXT[!MUST,exception]:    of any other known frame type MUST be treated as a connection error
-    TEXT[!MUST,exception]:    of type H3_FRAME_UNEXPECTED.
+    TEXT[implementation]:    Once the CONNECT method has completed, only DATA frames are permitted
+    TEXT[implementation]:    to be sent on the stream.
+    TEXT[!MAY,implementation,exception]: Extension frames MAY be used if
+    TEXT[!MAY,implementation,exception]:    specifically permitted by the definition of the extension.
+    TEXT[!MUST,implementation,exception]: Receipt
+    TEXT[!MUST,implementation,exception]:    of any other known frame type MUST be treated as a connection error
+    TEXT[!MUST,implementation,exception]:    of type H3_FRAME_UNEXPECTED.
     TEXT[!SHOULD,exception]: TCP connections that remain half closed in a single
     TEXT[!SHOULD,exception]:    direction are not invalid, but are often handled poorly by servers,
     TEXT[!SHOULD,exception]:    so clients SHOULD NOT close a stream for sending while they still
@@ -7236,9 +7252,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!SHOULD,exception]: The
     TEXT[!SHOULD,exception]:    client SHOULD abort reading the stream with an error code of
     TEXT[!SHOULD,exception]:    H3_REQUEST_CANCELLED.
-    TEXT[!MUST]: Receiving a
-    TEXT[!MUST]:    CANCEL_PUSH frame on a stream other than the control stream MUST be
-    TEXT[!MUST]:    treated as a connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation]: Receiving a
+    TEXT[!MUST,implementation]:    CANCEL_PUSH frame on a stream other than the control stream MUST be
+    TEXT[!MUST,implementation]:    treated as a connection error of type H3_FRAME_UNEXPECTED.
     TEXT[!MUST]: If a CANCEL_PUSH frame is received that
     TEXT[!MUST]:    references a push ID greater than currently allowed on the
     TEXT[!MUST]:    connection, this MUST be treated as a connection error of type
@@ -7256,9 +7272,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,implementation]:    connection error of type H3_FRAME_UNEXPECTED.
     TEXT[!MUST]:    SETTINGS frames MUST NOT be sent on any stream other than the control
     TEXT[!MUST]:    stream.
-    TEXT[!MUST]: If an endpoint receives a SETTINGS frame on a different
-    TEXT[!MUST]:    stream, the endpoint MUST respond with a connection error of type
-    TEXT[!MUST]:    H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation]: If an endpoint receives a SETTINGS frame on a different
+    TEXT[!MUST,implementation]:    stream, the endpoint MUST respond with a connection error of type
+    TEXT[!MUST,implementation]:    H3_FRAME_UNEXPECTED.
     TEXT[!MUST,implementation]:    The same setting identifier MUST NOT occur more than once in the
     TEXT[!MUST,implementation]:    SETTINGS frame.
     TEXT[!MAY,implementation]: A receiver MAY treat the presence of duplicate
@@ -7351,15 +7367,17 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,implementation]:    H3_FRAME_UNEXPECTED.
 
   SECTION: [GOAWAY](#section-7.2.6)
+    TEXT[implementation]:    The GOAWAY frame is always sent on the control stream.
     TEXT[!MUST,exception]:    A client MUST treat receipt of a GOAWAY frame containing a stream ID
     TEXT[!MUST,exception]:    of any other type as a connection error of type H3_ID_ERROR.
     TEXT[!MUST,exception]: A client MUST treat a GOAWAY frame on a stream other than
     TEXT[!MUST,exception]:    the control stream as a connection error of type H3_FRAME_UNEXPECTED.
 
   SECTION: [MAX_PUSH_ID](#section-7.2.7)
-    TEXT[!MUST]: Receipt
-    TEXT[!MUST]:    of a MAX_PUSH_ID frame on any other stream MUST be treated as a
-    TEXT[!MUST]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[implementation]:    The MAX_PUSH_ID frame is always sent on the control stream.
+    TEXT[!MUST,implementation]: Receipt
+    TEXT[!MUST,implementation]:    of a MAX_PUSH_ID frame on any other stream MUST be treated as a
+    TEXT[!MUST,implementation]:    connection error of type H3_FRAME_UNEXPECTED.
     TEXT[!MUST]:    A server MUST NOT send a MAX_PUSH_ID frame.
     TEXT[!MUST,exception]: A client MUST treat the
     TEXT[!MUST,exception]:    receipt of a MAX_PUSH_ID frame as a connection error of type
@@ -7390,8 +7408,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST]:    H3_NO_ERROR.
 
   SECTION: [HTTP/3 Error Codes](#section-8.1)
-    TEXT[!SHOULD]:    Implementations SHOULD select an error code from this space with some
-    TEXT[!SHOULD]:    probability when they would have sent H3_NO_ERROR.
+    TEXT[!SHOULD,implementation]:    Implementations SHOULD select an error code from this space with some
+    TEXT[!SHOULD,implementation]:    probability when they would have sent H3_NO_ERROR.
 
   SECTION: [Extensions to HTTP/3](#section-9)
     TEXT[!MUST,implementation]:    Implementations MUST ignore unknown or unsupported values in all
@@ -7798,9 +7816,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
   SECTION: [HTTP/3 PRIORITY_UPDATE Frame](#section-7.2)
     TEXT[!MUST]:    The PRIORITY_UPDATE frame MUST be sent on the client control stream
     TEXT[!MUST]:    (see Section 6.2.1 of [HTTP/3]).
-    TEXT[!MUST]: Receiving a PRIORITY_UPDATE frame
-    TEXT[!MUST]:    on a stream other than the client control stream MUST be treated as a
-    TEXT[!MUST]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation]: Receiving a PRIORITY_UPDATE frame
+    TEXT[!MUST,implementation]:    on a stream other than the client control stream MUST be treated as a
+    TEXT[!MUST,implementation]:    connection error of type H3_FRAME_UNEXPECTED.
     TEXT[!MUST]:    The request-stream variant of PRIORITY_UPDATE (type=0xF0700) MUST
     TEXT[!MUST]:    reference a request stream.
     TEXT[!MUST,implementation]: If a server receives a PRIORITY_UPDATE

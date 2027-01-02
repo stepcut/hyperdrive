@@ -7,6 +7,7 @@
 -- the shortest example.
 module Main (main) where
 
+import ClientTests (clientTests)
 import Control.Monad (forM_, replicateM)
 import Data.Bits (shiftL, shiftR)
 import Data.ByteString (ByteString)
@@ -133,8 +134,9 @@ survey n = do
 main :: IO ()
 main = lookupEnv "NGHTTP3_SURVEY" >>= \s -> case s of
   Just n -> survey (read n)
-  Nothing -> defaultMain $ localOption (mkTimeout (300 * 1000000)) $ testGroup "QPACK against nghttp3"
-    [ testProperty "the decoders agree, on whole sections and damaged ones" prop_decoders
+  Nothing -> defaultMain $ localOption (mkTimeout (300 * 1000000)) $ testGroup "Against nghttp3"
+    [ clientTests
+    , testProperty "the decoders agree, on whole sections and damaged ones" prop_decoders
     , testProperty "nghttp3 reads what we encode" prop_oursToTheirs
     , testProperty "we read what nghttp3 encodes" prop_theirsToOurs
     , testProperty "our sections are no longer than nghttp3's" prop_noLonger ]

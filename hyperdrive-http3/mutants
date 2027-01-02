@@ -309,24 +309,24 @@ why: the reserved values differ, from one to the next
 + mixed = b * 0
 
 why: the stream's priority is said after the Send that opens it
-- openControl c0 = (c2 { cOurControl = True }, [Send ourControl [B.cons 0x00 (settingsFrame settings)] False, Prioritise ourControl first])
-+ openControl c0 = (c2 { cOurControl = True }, [Prioritise ourControl first, Send ourControl [B.cons 0x00 (settingsFrame settings)] False])
+- openControl c0 = (c2 { cOurControl = True }, [Q.Send ourControl [B.cons 0x00 (settingsFrame settings)] False, Q.Prioritise ourControl first])
++ openControl c0 = (c2 { cOurControl = True }, [Q.Prioritise ourControl first, Send ourControl [B.cons 0x00 (settingsFrame settings)] False])
 
 why: our control stream goes before all others
 - first = fromJust (mkPriority 0 False)
 + first = fromJust (mkPriority 3 False)
 
 why: our control stream is never ended (Section 6.2.1)
-- openControl c0 = (c2 { cOurControl = True }, [Send ourControl [B.cons 0x00 (settingsFrame settings)] False, Prioritise ourControl first])
-+ openControl c0 = (c2 { cOurControl = True }, [Send ourControl [B.cons 0x00 (settingsFrame settings)] True, Prioritise ourControl first])
+- openControl c0 = (c2 { cOurControl = True }, [Q.Send ourControl [B.cons 0x00 (settingsFrame settings)] False, Q.Prioritise ourControl first])
++ openControl c0 = (c2 { cOurControl = True }, [Q.Send ourControl [B.cons 0x00 (settingsFrame settings)] True, Q.Prioritise ourControl first])
 
 why: our control stream is opened once
-- PeerAllows Unidirectional n | n > 0, not (cOurControl c) -> openControl c
-+ PeerAllows Unidirectional n | n > 0 -> openControl c
+- Q.PeerAllows Unidirectional n | n > 0, not (cOurControl c) -> map ToQuic <$> openControl c
++ Q.PeerAllows Unidirectional n | n > 0 -> map ToQuic <$> openControl c
 
 why: it waits until the client allows one
-- PeerAllows Unidirectional n | n > 0, not (cOurControl c) -> openControl c
-+ PeerAllows Unidirectional _ | not (cOurControl c) -> openControl c
+- Q.PeerAllows Unidirectional n | n > 0, not (cOurControl c) -> map ToQuic <$> openControl c
++ Q.PeerAllows Unidirectional _ | not (cOurControl c) -> map ToQuic <$> openControl c
 
 why: the client may not stop our control stream (Section 6.2.1)
 - | s == ourControl -> close c ClosedCriticalStream
@@ -336,16 +336,12 @@ why: nothing is said after a close
 - | cClosed c' = (c', acc)
 + | False = (c', acc)
 
-why: a request is released after its reset
-- | otherwise -> (c, [Reset s (code RequestRejected), Stop s (code RequestRejected), Release s])
-+ | otherwise -> (c, [Release s, Reset s (code RequestRejected), Stop s (code RequestRejected)])
-
 why: credit comes back for what we read
-- credit = [Consumed (StreamId sid) (B.length bs) | not (B.null bs)]
-+ credit = [Consumed (StreamId sid) 1 | not (B.null bs)]
+- credit = [Q.Consumed (StreamId sid) (B.length bs) | not (B.null bs)]
++ credit = [Q.Consumed (StreamId sid) 1 | not (B.null bs)]
 
 why: a stream that is unknown is stopped, and so its credit given back (Section 6.2)
-- , if fin then credit else [Stop (StreamId sid) (code StreamCreationError)] )
+- , if fin then credit else [Q.Stop (StreamId sid) (code StreamCreationError)] )
 + , if fin then credit else [] )
 
 why: a stream may end before its type (Section 6.2)
@@ -507,3 +503,363 @@ why: a PRIORITY_UPDATE names a request stream (RFC 9218, Section 7.2)
 why: SETTINGS are marked as come
 - controlRead rest ctl { ctlSettings = True, ctlReader = newReader } c'
 + controlRead rest ctl { ctlReader = newReader } c'
+
+why: a request's octets that are no content have their credit given back
+- | otherwise = Went r { rOwed = 0 } (reverse (ToQuic (Q.Consumed stream (rOwed r)) : said))
++ | otherwise = Went r { rOwed = 0 } (reverse said)
+
+why: a field section that is not whole keeps its credit
+- | rOwed r == 0 || keeping (rReader r) = Went r (reverse said)
++ | rOwed r == 0 = Went r (reverse said)
+
+why: content is not given back before the handler takes it
+- in go r { rReader = reader, rOwed = rOwed r - n, rQueued = rQueued r + n } (Content stream d' : said) rest
++ in go r { rReader = reader, rQueued = rQueued r + n } (Content stream d' : said) rest
+
+why: a stream does not end inside a frame (Section 7.1)
+- | not (betweenFrames (rReader r)) = Failed r (reverse said) FrameError
++ | False = Failed r (reverse said) FrameError
+
+why: a request without its head is incomplete (Section 4.1)
+- | ReadingHead <- rReading r = after said (cancel (ResetByServer RequestIncomplete) RequestIncomplete sid r)
++ | ReadingHead <- rReading r = after said (cancel (ResetByServer RequestIncomplete) RequestCancelled sid r)
+
+why: content is as long as was declared (Section 4.1.2)
+- | maybe False (/= rReceived r) (rLength r) = after said (cancel ContentNotAsDeclared MessageError sid r)
++ | False = after said (cancel ContentNotAsDeclared MessageError sid r)
+
+why: the trailers are passed on
+- let trailers = case rReading r of { AfterTrailers ts -> ts; _ -> emptyFields }
++ let trailers = emptyFields
+
+why: no 100 once the request has ended
+- in giveBack r { rReading = AllRead, rExpects = False } (RequestEnd stream trailers : said)
++ in giveBack r { rReading = AllRead } (RequestEnd stream trailers : said)
+
+why: no more content than was declared, before it is read
+- -> if maybe False (< received) (rLength r) then cancelled ContentNotAsDeclared MessageError
++ -> if False then cancelled ContentNotAsDeclared MessageError
+
+why: content means that no 100 is owed
+- else Went r { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
++ else Went r { rReceived = received, rReader = pass n } []
+
+why: a DATA frame of nothing is no content
+- else Went r { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
++ else Went r { rReceived = received, rReader = pass n, rExpects = False } []
+
+why: a head that is too long is refused before it is read
+- | n > longest -> answered (answer tooLarge sid r)
++ | n >= longest -> answered (answer tooLarge sid r)
+
+why: a tunnel has only DATA (Section 4.4)
+- | tunnel -> unexpected
++ | False -> unexpected
+
+why: before the response to a CONNECT its request goes on
+- tunnel = rConnect r && rResponse r /= Awaiting
++ tunnel = rConnect r
+
+why: trailers that are too long break the request off
+- | n > longest -> cancelled (ResetByServer ExcessiveLoad) ExcessiveLoad
++ | n > longest + 1 -> cancelled (ResetByServer ExcessiveLoad) ExcessiveLoad
+
+why: no SETTINGS on a request stream (Section 7.2.4)
+- SETTINGS -> unexpected
++ SETTINGS -> Went r { rReader = skip n } []
+
+why: no CANCEL_PUSH there (Section 7.2.3)
+- CANCEL_PUSH -> unexpected
++ CANCEL_PUSH -> Went r { rReader = skip n } []
+
+why: no PUSH_PROMISE there
+- PUSH_PROMISE -> unexpected
++ PUSH_PROMISE -> Went r { rReader = skip n } []
+
+why: no GOAWAY there (Section 7.2.6)
+- GOAWAY -> unexpected
++ GOAWAY -> Went r { rReader = skip n } []
+
+why: no MAX_PUSH_ID there (Section 7.2.7)
+- MAX_PUSH_ID -> unexpected
++ MAX_PUSH_ID -> Went r { rReader = skip n } []
+
+why: no PRIORITY_UPDATE there (RFC 9218, Section 7.2)
+- PRIORITY_UPDATE_REQUEST -> unexpected
++ PRIORITY_UPDATE_REQUEST -> Went r { rReader = skip n } []
+
+why: nor one of a push
+- PRIORITY_UPDATE_PUSH -> unexpected
++ PRIORITY_UPDATE_PUSH -> Went r { rReader = skip n } []
+
+why: none of HTTP/2's frames there (Section 7.2.8)
+- _ | fromHTTP2 ty -> unexpected
++ _ | False -> unexpected
+
+why: QPACK's errors are the connection's
+- Qpack.ConnectionScope -> Failed r [] DecompressionFailed
++ Qpack.ConnectionScope -> cancelled (ResetByServer DecompressionFailed) DecompressionFailed
+
+why: but for an integer that is too large
+- Qpack.StreamScope -> cancelled (ResetByServer DecompressionFailed) DecompressionFailed
++ Qpack.StreamScope -> Failed r [] DecompressionFailed
+
+why: too many trailers break the request off
+- Qpack.SectionTooLarge -> cancelled (ResetByServer ExcessiveLoad) ExcessiveLoad
++ Qpack.SectionTooLarge -> Went r { rReading = AfterTrailers emptyFields } []
+
+why: trailers that are malformed break the request off
+- Left _ -> cancelled (ResetByServer MessageError) MessageError
++ Left _ -> Went r { rReading = AfterTrailers emptyFields } []
+
+why: too many fields are refused
+- Qpack.SectionTooLarge -> refuse tooLarge
++ Qpack.SectionTooLarge -> malformed
+
+why: a malformed request is no request
+- Left (Malformed _) -> malformed
++ Left (Malformed _) -> refuse tooLarge
+
+why: a refusal has its own status
+- Left (CD.Refused status _) -> refuse status
++ Left (CD.Refused _ _) -> refuse tooLarge
+
+why: an expectation that we do not know is refused
+- | any (/= "100-continue") expectations = refuse ExpectationFailed
++ | False = refuse ExpectationFailed
+
+why: a request that says it has content, and has ended
+- | isLast, maybe False (/= 0) (controlContentLength rc) = malformed
++ | False = malformed
+
+why: a request that has ended expects nothing
+- , rExpects = not isLast && not (null expectations)
++ , rExpects = not isLast
+
+why: no content goes to a HEAD
+- , rIsHead = controlMethod rc == HEAD
++ , rIsHead = False
+
+why: whether content may come
+- } [NewRequest (StreamId sid) (RequestHead rc (not isLast))]
++ } [NewRequest (StreamId sid) (RequestHead rc True)]
+
+why: a reset before the head is whole rejects the request
+- ReadingHead -> answered (cancel (ResetByClient e) RequestRejected sid r)
++ ReadingHead -> answered (cancel (ResetByClient e) RequestCancelled sid r)
+
+why: a client that answers our stop with a reset still gets the response
+- Dropped -> Went r []                            -- it is the answer to our stop
++ Dropped -> answered (cancel (ResetByClient e) RequestCancelled sid r)
+
+why: a response that QUIC has whole is not reset for the client's reset
+- _ | rSending r == Open -> answered (cancel (ResetByClient e) RequestCancelled sid r)
++ _ | True -> answered (cancel (ResetByClient e) RequestCancelled sid r)
+
+why: a handler that still reads hears of the reset
+- | otherwise -> answered (tell (ResetByClient e) sid (fst (dropped RequestCancelled sid r)))
++ | otherwise -> Went (fst (dropped RequestCancelled sid r)) []
+
+why: a client that reset its request is not asked to stop
+- where r = r0 { rEnded = True, rOwed = 0, rQueued = 0 }
++ where r = r0 { rOwed = 0, rQueued = 0 }
+
+why: QUIC has reset a part that the client stopped
+- | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid r in Went r' { rReset = Nothing } outs
++ | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid r in Went r' { rReset = Nothing, rSending = Open } outs
+
+why: a handler hears of an abort once
+- | rHandler r == Running = (r { rHandler = Told }, [RequestAborted (StreamId sid) why])
++ | rHandler r == Running = (r, [RequestAborted (StreamId sid) why])
+
+why: the credit for content that nobody will read goes back
+- _ | rEnded r -> (r', [ ToQuic (Q.Consumed (StreamId sid) left) | left > 0 ])
++ _ | rEnded r -> (r', [])
+
+why: and if more may come, the client is asked to stop
+- | otherwise -> (r' { rStop = Just e }, [])
++ | otherwise -> (r', [])
+
+why: our own response is the whole of it
+- (sends (headersFrame [(":status", C.pack (show (statusCode status))), ("content-length", "0")]) r) { rResponse = Complete }
++ (sends (headersFrame [(":status", C.pack (show (statusCode status))), ("content-length", "0")]) r)
+
+why: no head larger than the client wants (Section 4.2.2)
+- | tooLong c fields = Went (ownResponse InternalServerError r) []
++ | False = Went (ownResponse InternalServerError r) []
+
+why: the limit itself is allowed
+- Just most -> fromIntegral (sum [ B.length n + B.length v + 32 | (n, v) <- fields ]) > most
++ Just most -> fromIntegral (sum [ B.length n + B.length v + 32 | (n, v) <- fields ]) >= most
+
+why: one response to a request
+- | rResponse r /= Awaiting = Misused RespondTwice
++ | False = Misused RespondTwice
+
+why: a handler's response that crossed the abort is none
+- | rSending r /= Open = Went r []                -- the handler's answer crossed the abort
++ | False = Went r []                -- the handler's answer crossed the abort
+
+why: a response without content ends with its head
+- headerOnly = not (respHasContent h) || rIsHead r
++ headerOnly = rIsHead r
+
+why: a length is said only of content
+- ++ [("content-length", C.pack (show n)) | Just n <- [respLength h], respHasContent h]
++ ++ [("content-length", C.pack (show n)) | Just n <- [respLength h]]
+
+why: one write at a time
+- | rWrite r /= Answered -> Misused WroteBeforeWritable
++ | False -> Misused WroteBeforeWritable
+
+why: no more than was declared
+- | maybe False (< written') declared -> abort sid r
++ | False -> abort sid r
+
+why: a write of nothing is no frame, and is answered
+- | n == 0 -> Went r [Writable (StreamId sid)]
++ | n == 0 -> Went r []
+
+why: a small write is one string with its header
+- let r' | n <= 1024 = sends (header <> d) r
++ let r' | n <= 0 = sends (header <> d) r
+
+why: a small slice of a large buffer is copied
+- | otherwise = sends (owned d) (sends header r)
++ | otherwise = sends d (sends header r)
+
+why: no less than was declared
+- | maybe False (/= written) declared || tooLong c fields -> abort sid r
++ | tooLong c fields -> abort sid r
+
+why: no trailers larger than the client wants
+- | maybe False (/= written) declared || tooLong c fields -> abort sid r
++ | maybe False (/= written) declared -> abort sid r
+
+why: a response is not released at EndBody, only with the handler
+- released = (rHandler r1 == NoHandler || rHandler r1 == Returned) && rSending r1 /= Open
++ released = rSending r1 /= Open
+
+why: nor before QUIC has its end
+- released = (rHandler r1 == NoHandler || rHandler r1 == Returned) && rSending r1 /= Open
++ released = (rHandler r1 == NoHandler || rHandler r1 == Returned) && rResponse r1 == Complete
+
+why: it is released after the client's STOP_SENDING
+- released = (rHandler r1 == NoHandler || rHandler r1 == Returned) && rSending r1 /= Open
++ released = (rHandler r1 == NoHandler || rHandler r1 == Returned) && (rSending r1 == EndGiven || rReset r1 /= Nothing)
+
+why: a 100 goes before the response, not within it
+- | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False } []
++ | rExpects r = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False } []
+
+why: one 100
+- | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False } []
++ | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) []
+
+why: a handler takes no more than it was given
+- _ | n < 0 || n > rQueued r -> Misused ConsumedMoreThanQueued
++ _ | False -> Misused ConsumedMoreThanQueued
+
+why: what it took is credit for the client
+- | otherwise -> Went r { rQueued = rQueued r - n } [ ToQuic (Q.Consumed (StreamId sid) n) | n > 0 ]
++ | otherwise -> Went r { rQueued = rQueued r - n } []
+
+why: a handler without a response failed
+- Awaiting -> answered (answer InternalServerError sid r)
++ Awaiting -> abort sid r
+
+why: the client is asked to stop when the handler returns, not at the release
+- Complete -> answered (dropped NoError sid r)
++ Complete -> Went r []
+
+why: nobody reads once the handler has returned
+- | rSending r /= Open = answered (dropped NoError sid r)
++ | rSending r /= Open = Went r []
+
+why: a large write goes in pieces
+- largestSend = 65536
++ largestSend = 10000000
+
+why: one thing at a time for QUIC
+- | rSending r /= Open || rWaiting r || (Seq.null (rOut r) && not ended) = (r, [])
++ | rSending r /= Open || (Seq.null (rOut r) && not ended) = (r, [])
+
+why: the end goes with the last octets, and not before
+- fin = ended && Seq.null rest
++ fin = ended
+
+why: a handler waits for the end of its write
+- Partly k | k > n -> Partly (k - n)
++ Partly k | k > n -> Given
+
+why: QUIC's answer to a head is no handler's
+- [ Writable (StreamId sid) | rWrite r == Given ]) c
++ [Writable (StreamId sid)]) c
+
+why: a write is answered once
+- put sid (Went r { rWaiting = False, rWrite = if rWrite r == Given then Answered else rWrite r }
++ put sid (Went r { rWaiting = False }
+
+why: the order of what QUIC is told
+- , said ++ [Q.Release stream] )
++ , Q.Release stream : said )
+
+why: a reset goes after what was sent, and the stop is no less than it
+- said = sent ++ [ Q.Reset stream (code e) | Just e <- [rReset r1] ] ++ stops
++ said = sent ++ [ Q.Reset stream (code e) | Just e <- [rReset r1] ]
+
+why: what was said once is not said again
+- | otherwise -> (c1 { cRequests = M.insert sid r1 { rReset = Nothing, rStop = Nothing } (cRequests c1) }, said)
++ | otherwise -> (c1 { cRequests = M.insert sid r1 (cRequests c1) }, said)
+
+why: a stream whose response is under way is remembered
+- , cFinishing = if rSending r1 == EndGiven then S.insert sid (cFinishing c1) else cFinishing c1 }
++ , cFinishing = cFinishing c1 }
+
+why: and one that was reset is not
+- , cFinishing = if rSending r1 == EndGiven then S.insert sid (cFinishing c1) else cFinishing c1 }
++ , cFinishing = S.insert sid (cFinishing c1) }
+
+why: one that is acknowledged before the handler returns is over then
+- | Just r <- M.lookup sid (cRequests c) -> (c { cRequests = M.insert sid r { rSending = Acked } (cRequests c) }, [])
++ | Just _ <- M.lookup sid (cRequests c) -> (c, [])
+
+why: handlers hear of the connection's end
+- , [ RequestAborted (StreamId sid) ConnectionEnded | (sid, r) <- M.toList (cRequests c), rHandler r == Running ]
++ , [ RequestAborted (StreamId sid) ConnectionEnded | (sid, r) <- M.toList (cRequests c), rHandler r == Told ]
+
+why: a write on a stream that is gone is answered
+- Nothing -> (c, [Writable (StreamId sid)])
++ Nothing -> (c, [])
+
+why: now and then another code for H3_NO_ERROR (Section 8.1)
+- | a `mod` often == 0 = let (b, c2) = random c1 in (ErrorCode (reserved b), c2)
++ | a `mod` often == 1 = let (b, c2) = random c1 in (ErrorCode (reserved b), c2)
+
+why: only for H3_NO_ERROR
+- | e /= NoError || often == 0 = (e, c)
++ | often == 0 = (e, c)
+
+why: a slice of a large buffer is copied before a handler keeps it
+- let !d' = owned d
++ let !d' = d
+
+why: and so is a head
+- Kept payload rest -> case section config sid (owned payload) (fin && B.null rest) r { rReader = newReader } of
++ Kept payload rest -> case section config sid payload (fin && B.null rest) r { rReader = newReader } of
+
+file: src/Hyperdrive/HTTP3/Slice.hs
+
+why: a slice of a quarter is kept, and a smaller one copied
+- Just n | 4 * B.length bs < n -> B.copy bs
++ Just n | B.length bs < n -> B.copy bs
+
+file: src/Hyperdrive/HTTP3/Connection.hs
+
+why: a tunnel needs a 2xx (Section 4.4)
+- , rConnect = rConnect r && statusClass (respStatus h) == Successful } []
++ , rConnect = rConnect r } []
+
+why: a request has an authority of its own (Section 4.3.1)
+- (configTarget config) { contextDefaultAuthority = Nothing } fs of
++ (configTarget config) fs of

@@ -14,14 +14,23 @@
 module Below
   ( World(..)
   , start
+  , startWith
   , Sent(..)
   , send
   , frames
+  , silently
+  , says
+  , drive
   , allow
   , Outcome(..)
   , outcome
   , misuses
   , octetsSent
+  , ended
+  , resets
+  , stops
+  , heard
+  , actions
   ) where
 
 import Data.ByteString (ByteString)
@@ -29,7 +38,7 @@ import qualified Data.ByteString as B
 import Data.List (sortOn)
 import qualified Data.Map.Strict as M
 import Data.Word (Word64)
-import Hyperdrive.HTTP3.Connection (Output(..), newConn, step)
+import Hyperdrive.HTTP3.Connection (newConn, step)
 import qualified Hyperdrive.HTTP3.Connection as H
 import Hyperdrive.HTTP3.Error
 import Hyperdrive.QUIC.Application
@@ -51,16 +60,20 @@ data World = World
   , wNow     :: !Time
   , wPacket  :: !Word64                    -- ^ the client's next packet number
   , wOffsets :: !(M.Map Word64 Word64)     -- ^ what the client has sent on each stream
-  , wActions :: ![Action]                  -- ^ all that HTTP/3 has said, latest first
+  , wSaid    :: ![H.Output]                -- ^ all that HTTP/3 has said, latest first
+  , wAcks    :: !Bool                      -- ^ the client acknowledges what it is sent
   , wOutputs :: ![Q.Output]                -- ^ all that QUIC has said, latest first
   }
 
 -- | A server whose handshake is complete, with a client that allows it this
--- many unidirectional streams.
+-- many unidirectional streams, and any length of response.
 start :: Word64 -> World
-start unis = ping w1 -- a packet, so that what waited for one is sent
+start = startWith H.defaultConfig { H.configReservedCodes = 0 }
+
+startWith :: H.Config -> Word64 -> World
+startWith config unis = ping w1 -- a packet, so that what waited for one is sent
   where
-    w1 = settle o2 (World q2 (newConn H.defaultConfig 1) t0 1 M.empty [] [])
+    w1 = settle o2 (World q2 (newConn config 1) t0 1 M.empty [] True [])
     t0 = Time 1000000000
     path = PathInfo (Address (IPv4 0x7f000001) 4433) (Address (IPv4 0x7f000001) 50000)
     ident n = ConnectionId (B.replicate 8 n)
@@ -73,7 +86,7 @@ start unis = ping w1 -- a packet, so that what waited for one is sent
                              , TlsDone "hq-interop" (encodeTransportParameters client []) ] ] q1
     client = defaultTransportParameters
       { tpInitialSourceConnectionId = Just (B.replicate 8 0x33)
-      , tpInitialMaxData = 1048576, tpInitialMaxStreamDataBidiLocal = 1048576
+      , tpInitialMaxData = 1000000000, tpInitialMaxStreamDataBidiLocal = 1000000000
       , tpInitialMaxStreamDataUni = 4096, tpInitialMaxStreamsUni = unis }
 
 ping :: World -> World
@@ -90,10 +103,21 @@ settle (o : rest) w0 = case toEvent o of
   Nothing -> settle rest w
   Just e ->
     let (h, said) = step (wNow w) [H.FromQuic e] (wHttp w)
-        actions = [ a | ToQuic a <- said ]
-        (q, outs) = feed (wNow w) (map toInput actions) (wQuic w)
-    in settle (rest ++ outs) w { wQuic = q, wHttp = h, wActions = reverse actions ++ wActions w }
+        (w', outs) = given h said w
+    in settle (rest ++ outs) w'
   where w = w0 { wOutputs = o : wOutputs w0 }
+
+-- what HTTP/3 says to QUIC, given to it
+given :: H.Conn -> [H.Output] -> World -> (World, [Q.Output])
+given h said w = (w { wQuic = q, wHttp = h, wSaid = reverse said ++ wSaid w }, outs)
+  where (q, outs) = feed (wNow w) [ toInput a | H.ToQuic a <- said ] (wQuic w)
+
+-- | What handlers say, in one call.
+says :: [H.Input] -> World -> World
+says inputs w0 = settle outs w
+  where
+    (h, said) = step (wNow w0) inputs (wHttp w0)
+    (w, outs) = given h said w0
 
 toEvent :: Q.Output -> Maybe Event
 toEvent o = case o of
@@ -120,7 +144,7 @@ toInput a = case a of
   Close e why      -> Shutdown e why
 
 -- | A packet of the client's with these frames, a millisecond after the one
--- before. It acknowledges all that it was sent.
+-- before. It acknowledges all that it was sent, if it does at all.
 frames :: [Frame] -> World -> World
 frames fs w = settle outs w { wQuic = q, wNow = now, wPacket = wPacket w + 1 }
   where
@@ -129,7 +153,19 @@ frames fs w = settle outs w { wQuic = q, wNow = now, wPacket = wPacket w + 1 }
     (q, outs) = feed now [ DatagramArrived path 1200
                          , PacketOpened path (Opening ApplicationSpace (wPacket w) Current 0x40 (ConnectionId B.empty) 0)
                              (encodeFrames (ack ++ fs)) ] (wQuic w)
-    ack = [ Ack n 0 [(0, n)] Nothing | n : _ <- [[ outNumber p | p <- packetsSent (wOutputs w) ]] ]
+    ack = [ Ack n 0 [(0, n)] Nothing | wAcks w, n : _ <- [[ outNumber p | p <- packetsSent (wOutputs w) ]] ]
+
+-- | While the client does this, it acknowledges nothing.
+silently :: (World -> World) -> World -> World
+silently f w = (f w { wAcks = False }) { wAcks = wAcks w }
+
+-- | The client acknowledges until nothing more is sent on any stream.
+drive :: World -> World
+drive w = if any ofStream (sentIn new) then drive w' else w'
+  where
+    w' = ping (ping w)
+    new = take (length (wOutputs w') - length (wOutputs w)) (wOutputs w')
+    ofStream f = case f of { Stream {} -> True; ResetStream {} -> True; F.StopSending {} -> True; _ -> False }
 
 -- latest first
 packetsSent :: [Q.Output] -> [OutPacket]
@@ -149,13 +185,14 @@ data Sent
 
 -- | In a packet of its own.
 send :: Word64 -> Sent -> World -> World
-send sid what w = case what of
+send sid what w0 = case what of
   Octets bs -> octets bs False
   Last bs -> octets bs True
   End -> octets B.empty True
   Cut -> frames [ResetStream sid 0x10c off] w
   Halt -> frames [F.StopSending sid 0x10c] w
   where
+    w = w0 { wOffsets = M.insertWith (\_ sent -> sent) sid 0 (wOffsets w0) }
     off = M.findWithDefault 0 sid (wOffsets w)
     octets bs fin = (frames [Stream sid off bs fin] w { wOffsets = M.insert sid (off + fromIntegral (B.length bs)) (wOffsets w) })
 
@@ -174,6 +211,29 @@ outcome w = case [ c | ClosingUntil _ (ClosedByUs c _) <- wOutputs w ] of
 
 misuses :: World -> [Misuse]
 misuses w = [ m | ProtocolMisuse m <- wOutputs w ]
+
+-- | What HTTP/3 told handlers, in order; and what it told QUIC.
+heard :: World -> [H.Output]
+heard w = [ o | o <- reverse (wSaid w), notAction o ]
+  where notAction o = case o of { H.ToQuic _ -> False; _ -> True }
+
+actions :: World -> [Action]
+actions w = [ a | H.ToQuic a <- reverse (wSaid w) ]
+
+framesSent :: World -> [Frame]
+framesSent = sentIn . wOutputs
+
+sentIn :: [Q.Output] -> [Frame]
+sentIn outs = concat [ fs | p <- reverse (packetsSent outs), Right fs <- [decodeFrames OneRtt (outPayload p)] ]
+
+-- | Whether we sent a stream's end, and with which codes we reset streams
+-- and asked the client to stop them.
+ended :: Word64 -> World -> Bool
+ended sid w = or [ fin | Stream s _ _ fin <- framesSent w, s == sid ]
+
+resets, stops :: World -> [(Word64, Word64)]
+resets w = [ (s, e) | ResetStream s e _ <- framesSent w ]
+stops w = [ (s, e) | F.StopSending s e <- framesSent w ]
 
 -- | What we sent on a stream, put together.
 octetsSent :: Word64 -> World -> ByteString

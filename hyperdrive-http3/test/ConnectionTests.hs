@@ -9,7 +9,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.Maybe (isNothing)
 import Data.Word (Word64)
-import Hyperdrive.HTTP3.Connection
+import Hyperdrive.HTTP3.Connection hiding (Consumed, Writable)
 import Hyperdrive.HTTP3.Error
 import Hyperdrive.HTTP3.Frame
 import Hyperdrive.Priority (mkPriority)
@@ -33,7 +33,6 @@ connectionTests = testGroup "The connection: streams without requests (step 7, 7
   , testProperty "the credit for all we read or pass over comes back" $ once creditBack
   , testProperty "nothing that is kept holds a datagram or a thunk" $ once keptSmall
   , testProperty "events in one step are as in one each" $ once together
-  , testProperty "requests are rejected until they are served (7c-ii)" $ once rejected
   , testProperty "nothing is said after a close" $ once silence
   ]
 
@@ -65,7 +64,7 @@ ourStream = case B.uncons sent of
     , case readSettings payload of
         Right [limit, (other, _)] -> limit === (0x06, 32768) .&&. counterexample (show other) (isReserved other)
         s -> counterexample (show s) False
-    , counterexample "the order" $ case reverse (wActions w) of
+    , counterexample "the order" $ case actions w of
         Send a _ False : Prioritise b p : _ -> (a, b, Just p) === (StreamId 3, StreamId 3, mkPriority 0 False)
         as -> counterexample (show as) False
     , fine w, outcome w === Going ]
@@ -83,12 +82,12 @@ opensOnce = conjoin
   , counterexample "then one" (opens w1 === 1)
   , counterexample "then more" (opens (allow 9 (allow 3 w1)) === 1)
   , counterexample "for requests, which a server opens none of" $
-      snd (step (Time 0) [FromQuic (PeerAllows Bidirectional 5)] (newConn defaultConfig 1)) === []
+      length (snd (step (Time 0) [FromQuic (PeerAllows Bidirectional 5)] (newConn defaultConfig 1))) === 0
   , fine w1 ]
   where
     w0 = start 0
     w1 = allow 1 w0
-    opens w = length [ () | Send (StreamId 3) _ _ <- wActions w ]
+    opens w = length [ () | Send (StreamId 3) _ _ <- actions w ]
 
 reservedSetting :: Word64 -> Word64 -> Property
 reservedSetting a b = a /= b ==> conjoin [ counterexample (show s) (all (isReserved . fst) [s]) | s <- [of' a, of' b] ]
@@ -259,7 +258,7 @@ stopped :: Property
 stopped = conjoin
   [ counterexample (show sent) $
       let w = foldl' (flip (uncurry send)) (start 3) sent
-      in [ (s, e) | Stop s e <- reverse (wActions w) ] === expected .&&. fine w
+      in [ (s, e) | Stop s e <- actions w ] === expected .&&. fine w
   | (steps, expected) <- rows, sent <- cuts steps ]
   where
     rows = [ ([(uni 0, Octets "\x21 and more"), (uni 0, Octets "still more")], [(StreamId (uni 0), 0x103)])
@@ -319,26 +318,14 @@ together = conjoin
   [ map (\e -> [e]) events `gives` [events], take 5 (map (\e -> [e]) events) `gives` [take 5 events] ]
   where
     gives a b = said a === said b
-    said = reverse . snd . foldl' (\(c, acc) es -> let (c', o) = step (Time 0) (map FromQuic es) c in (c', reverse o ++ acc)) (newConn defaultConfig 1, [])
+    said = map show . reverse . snd . foldl' (\(c, acc) es -> let (c', o) = step (Time 0) (map FromQuic es) c in (c', reverse o ++ acc)) (newConn defaultConfig 1, [])
     events = [ PeerAllows Unidirectional 3, Opened (StreamId 2), Arrived (StreamId 2) "\x40" False, Opened (StreamId 6)
              , Arrived (StreamId 6) "\x21" False, Arrived (StreamId 2) ("\x00" <> frame SETTINGS "") False, Opened (StreamId 0)
              , Arrived (StreamId 2) (frame DATA "") False, Arrived (StreamId 2) "more" False ]
 
-rejected :: Property
-rejected = conjoin
-  [ fine w, outcome w === Going
-  , [ a | a <- reverse (wActions w), about a ] === [Reset (StreamId 0) 0x10b, Stop (StreamId 0) 0x10b, Release (StreamId 0)] ]
-  where
-    w = send 0 (Last "anything") (start 3)
-    about a = case a of
-      Send s _ _ -> s == StreamId 0
-      Reset s _ -> s == StreamId 0
-      Stop s _ -> s == StreamId 0
-      Release s -> s == StreamId 0
-      _ -> False
-
 silence :: Property
-silence = snd (step (Time 0) events (newConn defaultConfig 1)) === [ToQuic (Close 0x103 "")]
+silence = snd (step (Time 0) events (newConn defaultConfig 1)) `shows'` [ToQuic (Close 0x103 "")]
   where
     events = map FromQuic [ Opened (StreamId 2), Arrived (StreamId 2) "\x01" False, Opened (StreamId 6), Arrived (StreamId 6) "\x21" False
                           , Arrived (StreamId 2) "\x01" True, PeerAllows Unidirectional 3, Opened (StreamId 0) ]
+    shows' a b = show a === show b

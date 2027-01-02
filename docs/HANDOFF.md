@@ -84,8 +84,8 @@ looked at again before a release. First came a fix of HTTP/2's minimum
 rate, which reset a stream that only waited behind a more urgent one (question 4): the
 connection's reserve (C8 in http2-core-design.md), built 2027-01-02. 7a (QPACK and the frames, `hyperdrive-http3`)
 was built the same day, 7b (`StreamFinished`, and
-`Hyperdrive.QUIC.Application`) and 7c-i (HTTP/3's streams without requests,
-`Hyperdrive.HTTP3.Connection`) after it. Next is 7c-ii.
+`Hyperdrive.QUIC.Application`), 7c-i (HTTP/3's streams without requests,
+`Hyperdrive.HTTP3.Connection`) and 7c-ii (requests and responses) after it. Next is 7d.
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
@@ -357,8 +357,8 @@ Decisions the user made during them, each recorded in its note:
   `Hyperdrive.Priority`), shared by HTTP/2 and HTTP/3.
 - `hyperdrive-http2`: HPACK, frames, the sans-IO HTTP/2 core
   (docs/http2-core-design.md, docs/priorities-design.md).
-- `hyperdrive-http3`: QPACK without a dynamic table, and HTTP/3's frames and error
-  codes (docs/quic-design.md, "Step 7", part 7a). The connection core comes in 7c.
+- `hyperdrive-http3`: QPACK without a dynamic table, HTTP/3's frames and error
+  codes, and the sans-IO connection core (docs/quic-design.md, "Step 7", parts 7a and 7c).
 - `hyperdrive-tls`: TLS over AWS-LC through a C shim (`cbits/hd_tls.c`,
   `cbits/hd_quic.c`), `Hyperdrive.TLS` and `Hyperdrive.TLS.QUIC`
   (docs/tls-design.md). OpenSSL 3.5 (T9) is postponed until after

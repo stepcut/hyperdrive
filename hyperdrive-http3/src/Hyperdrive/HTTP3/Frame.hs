@@ -30,6 +30,7 @@ module Hyperdrive.HTTP3.Frame
   , pass
   , skip
   , betweenFrames
+  , keeping
   , held
     -- * Payloads
   , Setting
@@ -131,6 +132,11 @@ skip n = Skipping n
 betweenFrames :: Reader -> Bool
 betweenFrames (InHeader b) = B.null b
 betweenFrames _ = False
+
+-- | Whether it is within a payload that is kept.
+keeping :: Reader -> Bool
+keeping (Keeping _ _) = True
+keeping _ = False
 
 -- | Read on, as far as the next thing to say.
 readFrame :: Reader -> ByteString -> Read
