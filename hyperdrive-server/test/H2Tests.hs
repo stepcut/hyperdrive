@@ -2,7 +2,11 @@
 -- | The HTTP/2 driver (docs/http2-driver-design.md), over loopback
 -- sockets with the test client of "H2Client", and in memory where the
 -- client must stop reading.
-module H2Tests (h2Tests) where
+module H2Tests
+  ( h2Tests
+    -- * For HTTP/3's (H3Tests)
+  , Log(..), app, fields, large, waitFor, withLog
+  ) where
 
 import Control.Concurrent
 import Control.Exception hiding (assert)
@@ -195,16 +199,21 @@ name = fromJust . mkFieldName
 
 -- | A server with the test application, and what it reported.
 withH2 :: (Settings -> Settings) -> (Log -> Server -> IORef [SomeException] -> IO a) -> IO a
-withH2 adjust act = do
-  tmp <- getTemporaryDirectory
-  (file, h) <- openBinaryTempFile tmp "h2-test"
-  B.hPut h (B.take 100000 large) >> hClose h
-  lg <- Log <$> newIORef Nothing <*> newEmptyMVar <*> newEmptyMVar <*> pure file
+withH2 adjust act = withLog $ \lg -> do
   errs <- newIORef []
   let settings = adjust defaultSettings
         { settingsHost = Just "127.0.0.1", settingsPort = 0, settingsTimerResolution = 10000
         , settingsOnException = \e -> atomicModifyIORef' errs (\es -> (e : es, ())) }
-  (withServer settings (app lg) $ \srv -> act lg srv errs) `finally` removeFile file
+  withServer settings (app lg) $ \srv -> act lg srv errs
+
+-- | What the application is given, with a file that is gone after.
+withLog :: (Log -> IO a) -> IO a
+withLog act = do
+  tmp <- getTemporaryDirectory
+  (file, h) <- openBinaryTempFile tmp "h2-test"
+  B.hPut h (B.take 100000 large) >> hClose h
+  lg <- Log <$> newIORef Nothing <*> newEmptyMVar <*> newEmptyMVar <*> pure file
+  act lg `finally` removeFile file
 
 request :: ByteString -> ByteString -> [(ByteString, ByteString)]
 request m p = [(":method", m), (":scheme", "http"), (":authority", "localhost"), (":path", p)]

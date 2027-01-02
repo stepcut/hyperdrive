@@ -86,8 +86,9 @@ connection's reserve (C8 in http2-core-design.md), built 2027-01-02. 7a (QPACK a
 was built the same day, 7b (`StreamFinished`, and
 `Hyperdrive.QUIC.Application`), 7c-i (HTTP/3's streams without requests,
 `Hyperdrive.HTTP3.Connection`), 7c-ii (requests and responses), 7d (shutdown,
-priorities, time and the budget) and 7e-i (`Hyperdrive.Server.Handler`, which HTTP/2 now
-uses) after it. Next is 7e-ii.
+priorities, time and the budget) 7e-i (`Hyperdrive.Server.Handler`, which HTTP/2 now
+uses) and 7e-ii (the driver, `Hyperdrive.Server.HTTP3`, and one `withServer` for all three
+protocols, with `Alt-Svc`) after it. Next is 7f.
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.

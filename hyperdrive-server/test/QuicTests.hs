@@ -8,8 +8,8 @@ module QuicTests
   ( quicTests
   , quicMemoryTests
     -- * For the attacks and the responder (HostileTests, HTTP09Tests)
-  , Net(..), netSocket, arrive, at, Client(..), clientOver, clientAt, says, Place(..), placed, untilIO
-  , withClients, realClient, asks, hears, served, quiet
+  , Net(..), newNet, netSocket, arrive, at, Client(..), clientOver, clientAt, Clients(..), says, Place(..), withPlace, serving, placed, untilIO
+  , withClients, realClient, clientTo, asks, hears, served, quiet
   ) where
 
 import Control.Concurrent
@@ -48,7 +48,7 @@ import Hyperdrive.Server.Timer
 import Hyperdrive.Server.UDP
 import Hyperdrive.TLS (defaultConfigSettings)
 import qualified Hyperdrive.TLS as T
-import Network.Socket (SockAddr(..), tupleToHostAddress)
+import Network.Socket (PortNumber, SockAddr(..), tupleToHostAddress)
 import OwnerTests hiding (settings)
 import qualified OwnerTests
 import System.Directory (listDirectory)
@@ -334,12 +334,15 @@ reported p = map show . reverse <$> readTVarIO (pReports p)
 
 -- | A client with a socket of its own.
 realClient :: Clients -> QuicServer -> IO Client
-realClient cs server = do
+realClient cs = clientTo cs . quicPort
+
+clientTo :: Clients -> PortNumber -> IO Client
+clientTo cs port = do
   socket <- openUdp defaultUdpSettings { udpBufferSize = 200000 } (const (pure ())) (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
   box <- newInbox =<< newBudget 100000000
   wakeup <- newEmptyMVar
   gone <- newEmptyMVar
-  let path = PathInfo (udpLocal (udpFacts socket)) (Address (IPv4 0x7f000001) (fromIntegral (quicPort server)))
+  let path = PathInfo (udpLocal (udpFacts socket)) (Address (IPv4 0x7f000001) (fromIntegral port))
       receives = recvOne socket >>= \case
         Got p bs -> putDatagram box p (B.copy bs) >> receives  -- the socket's buffer is used again
         NothingNow -> bracket (onReadable socket (void (tryPutMVar wakeup ()))) id (const (takeMVar wakeup)) >> receives

@@ -8,8 +8,9 @@ module Hyperdrive.Server.TLS
   , defaultTLSSettings
   , TLSServer
   , newTLSServer
-  , loadSource
-  , newSteps
+  , newTLSServerWith
+  , Credentials(..)
+  , loadCredentials
   , handshakeTLS
   , openTLSSessions
   , handshakeSteps
@@ -82,16 +83,29 @@ handshakeSteps = tsSteps
 -- wrong (a key that is not the certificate's, an encrypted key). With
 -- HTTP/2, @h2@ is offered before @http/1.1@ (T2).
 newTLSServer :: TLSSettings -> Bool -> IO TLSServer
-newTLSServer s http2 = do
-  certs <- loadSource (tlsCertificates s)
-  key <- loadSource (tlsKey s)
+newTLSServer s http2 = loadCredentials s >>= \c -> newTLSServerWith c http2
+
+-- | What a server's listeners share: the certificate chain and the key, read
+-- once, and the permits for handshake steps (T5).
+data Credentials = Credentials
+  { credSettings :: !TLSSettings
+  , credChain    :: !ByteString
+  , credKey      :: !ByteString
+  , credSteps    :: !QSem
+  }
+
+loadCredentials :: TLSSettings -> IO Credentials
+loadCredentials s = Credentials s <$> loadSource (tlsCertificates s) <*> loadSource (tlsKey s) <*> newSteps s
+
+newTLSServerWith :: Credentials -> Bool -> IO TLSServer
+newTLSServerWith (Credentials s certs key steps) http2 = do
   r <- TLS.newConfig (TLS.defaultConfigSettings TLS.Server)
          { TLS.csCertificate = Just (certs, key)
          , TLS.csALPN = ["h2" | http2] ++ ["http/1.1"]
          , TLS.csGroups = Just (tlsGroups s)
          , TLS.csVersions = (tlsMinVersion s, TLS.TLS13) }
   config <- either (\(TLS.TLSError e) -> throwIO (userError ("TLS configuration: " ++ e))) pure r
-  TLSServer config <$> newSteps s
+  pure (TLSServer config steps)
 
 loadSource :: CertificateSource -> IO ByteString
 loadSource source = case source of

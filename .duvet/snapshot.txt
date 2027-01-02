@@ -7105,9 +7105,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST]:    already have retried unprocessed requests on another HTTP connection.
     TEXT[!MUST]:    Receiving a GOAWAY containing a larger identifier than previously
     TEXT[!MUST]:    received MUST be treated as a connection error of type H3_ID_ERROR.
-    TEXT[implementation]:    An endpoint that is attempting to gracefully shut down a connection
-    TEXT[implementation]:    can send a GOAWAY frame with a value set to the maximum possible
-    TEXT[implementation]:    value (2^62-4 for servers, 2^62-1 for clients).  This ensures that
+    TEXT[implementation,test]:    An endpoint that is attempting to gracefully shut down a connection
+    TEXT[implementation,test]:    can send a GOAWAY frame with a value set to the maximum possible
+    TEXT[implementation,test]:    value (2^62-4 for servers, 2^62-1 for clients).
+    TEXT[implementation]:   This ensures that
     TEXT[implementation]:    the peer stops creating new requests or pushes.  After allowing time
     TEXT[implementation]:    for any in-flight requests or pushes to arrive, the endpoint can send
     TEXT[implementation]:    another GOAWAY frame indicating which requests or pushes it might

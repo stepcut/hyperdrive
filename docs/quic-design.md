@@ -1355,6 +1355,9 @@ excluded feature, a deviation, a gap or a conflict.
   - **Sizing:** each listener has its own connection limit (T3), and
     browsers keep a TCP connection while using QUIC, so a host with both
     listeners should be sized for about twice its clients.
+  - **UDP has to be let through** a firewall on the port of the TLS listener. Behind a port mapping,
+    `altSvcPort` has to name the port outside: otherwise browsers try the wrong one, fail, and
+    stay with TCP, and nothing shows it.
 
 ## The interface, checked
 
@@ -15363,6 +15366,38 @@ wrong one to name, and nothing would show it: browsers try, fail, and stay with 
   fails; the failure of QUIC, with TCP busy, and a shutdown within a second of it; a
   shutdown with either side idle and the other busy, which takes one grace and cuts
   none; `Alt-Svc` in each state. *Mutants:* each wake, each place that frees.
+  *As built (2027-01-02):*
+  - `Server/HTTP3.hs` is the driver: the core's state, an inbox for what handlers say, and a map of the
+    handlers' boxes. `Server/Beside.hs` is QUIC's thread beside the TLS listener, and the `Alt-Svc`
+    field. `QuicSettings` moved to `Server/QUIC/Settings.hs`, as `Settings` has it within it now.
+  - `withQuicOver` loads the certificate itself and calls `withQuicBeside`, which is given `Credentials`:
+    the chain, the key and the handshake permits, which the TLS listener uses too. `openQuic` opens the
+    socket; `startServer` takes the function that does, so that the tests can give one that fails.
+  - **A server with `settingsTLS` now has a UDP port too**, unless `settingsHTTP3` is Nothing.
+  - The certificate is read before TCP's port is bound, and no longer after.
+  - `Alt-Svc` is put on by wrapping the application for the TCP side, so what the cores answer by themselves
+    (and a handler's 500 or 503) goes without.
+  - `configMaxRequestStreams` is what QUIC is told, whatever `http3Quic` says of bidirectional streams.
+  - A handler that cannot be started is reported, and its request answered with 500 by the core, which is
+    told that the handler is done.
+  - Nothing is kept of 300,000 requests to one connection (driven by hand, once; the suite has 5,000 over
+    loopback), nor of 10,000 connections of three requests (once; the suite has 1,500).
+    Content of 1 MiB in frames of one octet, to a handler that does not read, holds about 1 MB.
+  - Bytes allocated for each GET: 28,500 in the driver, the core and the handler. Over loopback, one request at a
+    time and with our own QUIC client in the same process, 581,500; with a protocol that only sends 60 octets back,
+    530,300. So QUIC and the client are most of it: for step 8. HTTP/2's numbers are as in 7e-i.
+  - Two properties of the test client, not of the server, looked like faults: the TLS listener lingers until
+    the client closes its side (`timeoutLinger`), and a client that ends before its close is sent
+    leaves the server to its idle timeout.
+  - `settingsOnException` runs in the connection's thread for what the driver reports; by the code, if it throws
+    there the connection ends. No test shows it.
+  - Fable's review (`step7e-ii-review.md`) found no error in the driver. From it: a stop that is interrupted
+    goes on at once to its forced part on TCP's side too (an older gap: connections were left running);
+    `Alt-Svc` goes off as soon as QUIC has failed (`quicFailed`), and not when its thread is interrupted for it, which is
+    up to two seconds later; `startServer` masks itself; the retry with another port is tested on the
+    server itself. Left as it was: a TCP connection accepted in the moment of an interrupted stop may not be in
+    the list of those to kill, and ends by itself at its next idle moment.
+  - Left for 7f: a log line for a response head that became a 500, and H3_CONNECT_ERROR from a tunnel.
 - **7f, other people's clients, and attacks.** In `scripts/interop-clients`: ngtcp2's
   HTTP/3 client, curl (8.23 with HTTP/3 is in nixpkgs), aioquic, and h3spec's cases for
   HTTP/3 servers. In the interop runner: `http3`, for each client that has it. Browsers

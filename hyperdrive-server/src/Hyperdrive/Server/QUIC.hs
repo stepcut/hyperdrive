@@ -32,6 +32,9 @@ module Hyperdrive.Server.QUIC
   , LogCounts(..)
     -- * For the tests
   , withQuicOver
+    -- * For a server of more than QUIC
+  , withQuicBeside
+  , openQuic
   , QuicFailed(..)
   ) where
 
@@ -44,9 +47,9 @@ import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
 import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64)
-import Hyperdrive.QUIC.Connection.Types (Address(..), ConnSettings(..), defaultConnSettings)
+import Hyperdrive.QUIC.Connection.Types (Address(..), ConnSettings(..))
 import Hyperdrive.QUIC.Endpoint
-  (AdmissionSettings(..), DropCause, EndpointSettings(..), StandInTotals, defaultEndpointSettings)
+  (AdmissionSettings(..), DropCause, EndpointSettings(..), StandInTotals)
 import Hyperdrive.QUIC.Shell (newShellConfig, withKeyLog)
 import Hyperdrive.QUIC.Shell.Endpoint (closeEndpointShell, newEndpointShell, shellStandIns)
 import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
@@ -57,6 +60,7 @@ import Hyperdrive.Server.QUIC.Inbox (Budget, Put, budgetUsed, newBudget, newMail
 import Hyperdrive.Server.QUIC.Log
 import Hyperdrive.Server.QUIC.Owner
 import Hyperdrive.Server.QUIC.Protocol (Protocol(..))
+import Hyperdrive.Server.QUIC.Settings
 import Hyperdrive.Server.QUIC.Turn (Driver(..))
 import Hyperdrive.Server.Settings
 import Hyperdrive.Server.TLS
@@ -65,47 +69,6 @@ import Hyperdrive.Server.TimerQueue (expiry)
 import Hyperdrive.Server.UDP
 import qualified Hyperdrive.TLS as TLS
 import Network.Socket hiding (close, socket)
-
--- | What QUIC has beside the server's 'Settings'. Of those it uses the
--- host and the port, TLS (which it must have; the least version is always
--- 1.3), the most connections, the graces, the timers' resolution and
--- 'settingsOnException'.
-data QuicSettings = QuicSettings
-  { quicUDP        :: !UdpSettings
-  , quicEndpoint   :: !EndpointSettings
-    -- ^ but for 'maxConnections', which is 'settingsMaxConnections'
-  , quicConnection :: !ConnSettings
-    -- ^ but for the ALPN list, which is the protocol's, and the sizes of
-    -- datagrams, which are the socket's
-  , quicInboxes    :: !Int
-    -- ^ octets of datagrams, of all connections together, that wait for
-    -- their connections' threads
-  , quicHeld       :: !Int
-    -- ^ and that wait for the socket to take them
-  , quicSay        :: String -> IO ()
-    -- ^ told, in a line each, what of the socket's options could not be had
-  , quicQlog       :: !(Maybe QlogSettings)
-    -- ^ a log of each connection in qlog, a file each, for finding faults:
-    -- it has the clients' addresses and connection IDs. The first file that cannot be made or
-    -- written ends all logging, secrets too, and is told to
-    -- 'settingsOnException'
-  , quicKeyLog     :: !(Maybe FilePath)
-    -- ^ a file to which the connections' secrets are added, as lines of the
-    -- NSS key log format. Who has it can read all that they carry. A
-    -- fault of its file ends 'quicQlog' too, and the other way round
-  }
-
-defaultQuicSettings :: QuicSettings
-defaultQuicSettings = QuicSettings
-  { quicUDP = defaultUdpSettings
-  , quicEndpoint = defaultEndpointSettings
-  , quicConnection = defaultConnSettings
-  , quicInboxes = 64 * 1024 * 1024
-  , quicHeld = 16 * 1024 * 1024
-  , quicSay = \line -> putStrLn ("hyperdrive: " ++ line)
-  , quicQlog = Nothing
-  , quicKeyLog = Nothing
-  }
 
 -- | A running server.
 data QuicServer = QuicServer
@@ -119,6 +82,12 @@ data QuicServer = QuicServer
     -- when done, and then the socket is closed. Calling it again waits for
     -- the same. Not for a connection's own threads: it waits for them, so
     -- there it takes the whole grace.
+  , quicHurry    :: IO ()
+    -- ^ the shutdown, if one is under way, does not wait for the grace's
+    -- end. It returns at once
+  , quicFailed   :: STM Bool
+    -- ^ the server has failed: known up to two seconds before the action is
+    -- interrupted for it
   }
 
 -- | The dispatcher has failed, and the server with it. Thrown to the
@@ -142,9 +111,11 @@ instance Exception QuicFailed where
 withQuic :: Settings -> QuicSettings -> Protocol -> (QuicServer -> IO a) -> IO a
 withQuic settings quic protocol act =
   withTimers (settingsTimerResolution settings) $ \timers ->
-    withQuicOver settings quic protocol timers (systemClock (timersQueue timers)) open act
-  where
-    open = do
+    withQuicOver settings quic protocol timers (systemClock (timersQueue timers)) (openQuic settings quic) act
+
+-- | The server's socket, on the host and the port of the settings.
+openQuic :: Settings -> QuicSettings -> IO UdpSocket
+openQuic settings quic = do
       let port = settingsPort settings
           hints = defaultHints { addrFlags = [AI_PASSIVE], addrSocketType = Datagram }
       address <- case settingsHost settings of
@@ -157,12 +128,16 @@ withQuic settings quic protocol act =
 
 -- | Over a socket, once it is opened, and a clock.
 withQuicOver :: Settings -> QuicSettings -> Protocol -> Timers -> Clock -> IO UdpSocket -> (QuicServer -> IO a) -> IO a
-withQuicOver settings quic protocol timers clock open act = mask $ \restore -> do
+withQuicOver settings quic protocol timers clock open act = do
   -- read first, so that a missing file fails the start before anything is open
   tls <- maybe (throwIO (userError "TLS configuration: QUIC needs a certificate")) pure (settingsTLS settings)
-  certs <- loadSource (tlsCertificates tls)
-  key <- loadSource (tlsKey tls)
-  steps <- newSteps tls
+  credentials <- loadCredentials tls
+  withQuicBeside credentials settings quic protocol timers clock open act
+
+-- | The same, with a certificate and permits for handshakes' steps that
+-- are shared with a listener of TCP.
+withQuicBeside :: Credentials -> Settings -> QuicSettings -> Protocol -> Timers -> Clock -> IO UdpSocket -> (QuicServer -> IO a) -> IO a
+withQuicBeside credentials settings quic protocol timers clock open act = mask $ \restore -> do
   -- RFC 9000 Section 18.2: "Values below 1200 are invalid."
   when (udpReceiveSize (quicUDP quic) < 1200) $ throwIO (userError "QUIC: datagrams of 1200 octets must be received")
   (d, server, inboxes) <- bracketOnError open closeUdp $ \socket ->
@@ -176,7 +151,7 @@ withQuicOver settings quic protocol timers clock open act = mask $ \restore -> d
         endpoint = (quicEndpoint quic)
           { esAdmission = (esAdmission (quicEndpoint quic)) { maxConnections = fromMaybe maxBound (settingsMaxConnections settings) } }
     config <- newShellConfig (TLS.defaultConfigSettings TLS.Server)
-      { TLS.csCertificate = Just (certs, key), TLS.csGroups = Just (tlsGroups tls) } conn
+      { TLS.csCertificate = Just (credChain credentials, credKey credentials), TLS.csGroups = Just (tlsGroups (credSettings credentials)) } conn
       >>= either (\(TLS.TLSError e) -> throwIO (userError ("TLS configuration: " ++ e))) pure
     shell <- maybe pure (\l -> if isJust (quicKeyLog quic) then withKeyLog (logKeys l) else pure) logging config
     driver <- Driver socket clock <$> newBudget (quicHeld quic) <*> newMail <*> newCounters
@@ -184,7 +159,7 @@ withQuicOver settings quic protocol timers clock open act = mask $ \restore -> d
     live <- newTVarIO 0
     threads <- newTVarIO IntMap.empty
     let owners = Owners
-          { ownersDriver = driver, ownersInboxes = inboxes, ownersShell = shell, ownersLog = logging, ownersSteps = steps, ownersTimers = timers
+          { ownersDriver = driver, ownersInboxes = inboxes, ownersShell = shell, ownersLog = logging, ownersSteps = credSteps credentials, ownersTimers = timers
           , ownersProtocol = protocol, ownersGrace = settingsHandlerGrace settings
           , ownersReport = settingsOnException settings, ownersLive = live, ownersThreads = threads }
     es <- newEndpointShell endpoint now
@@ -199,7 +174,7 @@ withQuicOver settings quic protocol timers clock open act = mask $ \restore -> d
   let interrupt e = withMVar inAction (\there -> when there (throwTo me (QuicFailed e)))
       stop = orderly settings timers d begun done hurry
   _ <- forkIOWithUnmask (runDispatcher d interrupt) `onException` (closeSocket d >> closeEndpointShell (dsEndpoint d) >> mapM_ (endLogging timers) (ownersLog (dsOwners d)))
-  r <- try (restore (act (QuicServer (fromIntegral (addrPort (udpLocal server))) server (readCounts d inboxes) stop)))
+  r <- try (restore (act (QuicServer (fromIntegral (addrPort (udpLocal server))) server (readCounts d inboxes) stop (atomically (writeTVar hurry True)) (isJust <$> readTVar (dsFailure d)))))
   -- From here on the dispatcher throws nothing at us; what it may be
   -- throwing now arrives while we wait for the lock.
   let leave met = try (takeMVar inAction) >>= \got -> case got of

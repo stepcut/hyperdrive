@@ -6,8 +6,11 @@ module Hyperdrive.Server.Settings
   , Context(..)
   , Settings(..)
   , Timeouts(..)
+  , HTTP3Settings(..)
+  , AltSvc(..)
   , defaultSettings
   , defaultTimeouts
+  , defaultHTTP3Settings
   , ConnectionClosed(..)
   , ServerError(..)
   , withDate
@@ -19,7 +22,9 @@ import Data.Maybe (fromJust)
 import Data.Word (Word64)
 import Hyperdrive.HTTP1.Connection (Config, Misuse, defaultConfig)
 import qualified Hyperdrive.HTTP2.Connection as H2
+import qualified Hyperdrive.HTTP3.Connection as H3
 import qualified Hyperdrive.QUIC.Connection.Types as QUIC
+import Hyperdrive.Server.QUIC.Settings (QuicSettings, defaultQuicSettings)
 import Hyperdrive.Server.TLS (TLSSettings)
 import Hyperdrive.Semantics.Field
 import Hyperdrive.Semantics.Message
@@ -102,13 +107,45 @@ data Settings = Settings
     -- ^ serve TLS on this listener (docs/tls-design.md): HTTP/2 or HTTP/1.1
     -- by ALPN, never h2c (T2); 'Nothing': cleartext. A server on 80 and 443
     -- runs two listeners.
+  , settingsHTTP3            :: !(Maybe HTTP3Settings)
+    -- ^ HTTP/3 beside the TLS listener: on the same host and port number, by
+    -- UDP, which a firewall has to let through (docs/quic-design.md, step 7,
+    -- "The server"). It is on by default where 'settingsTLS' is set; without
+    -- that it does nothing. 'Nothing': no HTTP/3, and no UDP port
   , settingsHandlerGrace     :: !Int
-    -- ^ microseconds an HTTP/2 connection that has ended waits for its
+    -- ^ microseconds an HTTP/2 or HTTP/3 connection that has ended waits for its
     -- handlers to return before killing them (C2, V4); 5 s
   , settingsOnException      :: SomeException -> IO ()
     -- ^ told of exceptions from applications, and of bugs; not of
-    -- clients going away
+    -- clients going away. It may be called from a connection's own
+    -- thread: it should not block, and if it throws, that connection ends
   }
+
+-- | How HTTP/3 is served.
+data HTTP3Settings = HTTP3Settings
+  { http3Core   :: !H3.Config
+    -- ^ the HTTP/3 core's limits. Its 'H3.configMaxRequestStreams' is what
+    -- QUIC lets a client have open too
+  , http3Quic   :: !QuicSettings
+  , http3AltSvc :: !(Maybe AltSvc)
+    -- ^ whether the responses over HTTP/1.1 and HTTP/2 on the TLS listener
+    -- tell clients of HTTP/3, in an @Alt-Svc@ field. Without it no browser
+    -- finds HTTP/3, unless DNS says so
+  }
+
+data AltSvc = AltSvc
+  { altSvcMaxAge :: !Int
+    -- ^ seconds for which a client may remember it: a day by default.
+    -- Clients go on trying for as long after HTTP/3 is turned off
+  , altSvcPort   :: !(Maybe PortNumber)
+    -- ^ the port that clients are to use; 'Nothing': the one that is bound.
+    -- Behind a port mapping this has to be set, or HTTP/3 is never used,
+    -- and nothing shows it
+  } deriving (Eq, Show)
+
+defaultHTTP3Settings :: HTTP3Settings
+defaultHTTP3Settings = HTTP3Settings
+  { http3Core = H3.defaultConfig, http3Quic = defaultQuicSettings, http3AltSvc = Just (AltSvc 86400 Nothing) }
 
 defaultSettings :: Settings
 defaultSettings = Settings
@@ -125,6 +162,7 @@ defaultSettings = Settings
   , settingsTimerResolution = 100000
   , settingsHTTP2 = Just H2.defaultConfig
   , settingsTLS = Nothing
+  , settingsHTTP3 = Just defaultHTTP3Settings
   , settingsHandlerGrace = 5000000
   , settingsOnException = \e -> putStrLn ("hyperdrive: " ++ displayException e)
   }
@@ -141,6 +179,7 @@ instance Exception ConnectionClosed
 data ServerError
   = DriverBug !Misuse                     -- ^ the driver fed the core an input out of order
   | HTTP2DriverBug !H2.Misuse             -- ^ the same, for the HTTP/2 core
+  | HTTP3DriverBug !H3.Misuse             -- ^ the same, for the HTTP/3 core
   | QUICDriverBug !QUIC.Misuse            -- ^ the same, for a QUIC connection: the protocol above it did
   | InvalidRequestFromCore !RequestError  -- ^ the core handed over a head 'mkRequest' rejects
   | InvalidResponse !ResponseError        -- ^ the response is not allowed for the request

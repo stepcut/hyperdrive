@@ -41,6 +41,7 @@ module Hyperdrive.Server.Timer
   , deadlineIn
   , deadlineFrom
   , dateNow
+  , timersDateNow
   , beginShutdown
   , isShuttingDown
   , endShutdownGrace
@@ -180,6 +181,10 @@ deadlineFrom clock micros = clock + fromIntegral micros * 1000
 -- | The value of the @Date@ field, as of the last tick.
 dateNow :: Timer -> IO FieldValue
 dateNow t = currentDate (timerDate t)
+
+-- | The same, without a connection's timer.
+timersDateNow :: Timers -> IO FieldValue
+timersDateNow = currentDate . timersDate
 
 -- | Tell every connection, present and future, that the server is
 -- shutting down, and wake each.

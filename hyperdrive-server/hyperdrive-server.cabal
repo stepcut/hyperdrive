@@ -35,6 +35,8 @@ library
                     Hyperdrive.Server.Date
                     Hyperdrive.Server.EditRef
                     Hyperdrive.Server.HTTP2
+                    Hyperdrive.Server.Beside
+                    Hyperdrive.Server.HTTP3
                     Hyperdrive.Server.Handler
                     Hyperdrive.Server.QUIC
                     Hyperdrive.Server.QUIC.Clock
@@ -45,6 +47,7 @@ library
                     Hyperdrive.Server.QUIC.Log
                     Hyperdrive.Server.QUIC.Owner
                     Hyperdrive.Server.QUIC.Protocol
+                    Hyperdrive.Server.QUIC.Settings
                     Hyperdrive.Server.QUIC.Turn
                     Hyperdrive.Server.Settings
                     Hyperdrive.Server.TLS
@@ -59,6 +62,7 @@ library
                   , filepath             >= 1.4  && < 1.6
                   , hyperdrive-http1
                   , hyperdrive-http2
+                  , hyperdrive-http3
                   , hyperdrive-quic
                   , hyperdrive-quic-shell
                   , hyperdrive-schedule
@@ -98,6 +102,8 @@ test-suite hyperdrive-server-tests
   main-is:          Main.hs
   other-modules:    H2Client
                     H2Tests
+                    H3Client
+                    H3Tests
                     HTTP09
                     HTTP09Tests
                     HandlerTests
@@ -120,6 +126,7 @@ test-suite hyperdrive-server-tests
                   , hyperdrive-http1
                   , hyperdrive-http1:testing
                   , hyperdrive-http2
+                  , hyperdrive-http3
                   , filepath
                   , hyperdrive-quic
                   , hyperdrive-quic:recovery-oracle

@@ -1,6 +1,7 @@
 module Main (main) where
 
 import H2Tests (h2Tests)
+import H3Tests (h3MemoryTests, h3Tests)
 import HandlerTests (handlerTests)
 import HostileTests (hostileTests)
 import HTTP09Tests (http09Tests)
@@ -26,16 +27,19 @@ main :: IO ()
 main = getArgs >>= \args -> if args == ["--in-a-namespace"] then namespaceMain else defaultMain $ localOption (mkTimeout (120 * 1000000)) $ testGroup "server"
   [ serverTests, udpTests, timerQueueTests, inboxTests, handlerTests, http09Tests
   , after AllFinish "$2 == \"hyperdrive-server\"" h2Tests
+  , after AllFinish "$2 == \"hyperdrive-server\"" h3Tests
   , after AllFinish "$2 == \"hyperdrive-server\"" tlsTests
-  , after AllFinish (others ["turn", "owner", "quic", "logs", memory, hostile, held]) turnTests
-  , after AllFinish (others ["turn", "owner", "quic", "logs", memory, hostile, held]) ownerTests
-  , after AllFinish (others ["turn", "owner", "quic", "logs", memory, hostile, held]) quicTests
-  , after AllFinish (others ["logs", memory, hostile, held]) logTests
-  , after AllFinish (others [memory, hostile, held]) quicMemoryTests
+  , after AllFinish (others ["turn", "owner", "quic", "logs", memory, memory3, hostile, held]) turnTests
+  , after AllFinish (others ["turn", "owner", "quic", "logs", memory, memory3, hostile, held]) ownerTests
+  , after AllFinish (others ["turn", "owner", "quic", "logs", memory, memory3, hostile, held]) quicTests
+  , after AllFinish (others ["logs", memory, memory3, hostile, held]) logTests
+  , after AllFinish (others [memory, memory3, hostile, held]) quicMemoryTests
+  , after AllFinish (others [memory3, hostile, held]) h3MemoryTests
   , after AllFinish (others [hostile, held]) hostileTests
   , after AllFinish (others [held]) heldTests ]
   where
     memory = "quic, by itself"
+    memory3 = "HTTP/3, by itself"
     hostile = "quic, under attack"
     held = "GHC's timers held up"
     others = intercalate " && " . map (\n -> "$2 != \"" ++ n ++ "\"")

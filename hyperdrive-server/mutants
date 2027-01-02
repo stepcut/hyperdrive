@@ -330,8 +330,8 @@ why: a prefix of the preface waits for more before the protocol is chosen (V6)
 file: src/Hyperdrive/Server.hs
 
 why: the grace period's end is told to the connections before they are killed (V5)
-- endShutdownGrace timers
-+ pure ()
+- giveUp = endShutdownGrace timers
++ giveUp = pure ()
 
 file: src/Hyperdrive/Server/Timer.hs
 
@@ -2335,3 +2335,173 @@ why: so is what throws
 why: what was received gives its credit back
 - Arrived sid bs fin -> ([ Consumed sid (B.length bs) | not (B.null bs) ] ++) <$> arrived now sid bs fin
 + Arrived sid bs fin -> arrived now sid bs fin
+
+file: src/Hyperdrive/Server/HTTP3.hs
+
+why: HTTP/3, what handlers say reaches the core in the order they said it
+- msgs <- reverse <$> editRef (envInbox env) (\m -> ([], m))
++ msgs <- editRef (envInbox env) (\m -> ([], m))
+
+why: HTTP/3, and of several things said at once
+- editRef inbox (\m -> (reverse inputs ++ m, ()))
++ editRef inbox (\m -> (inputs ++ m, ()))
+
+why: HTTP/3, the owner is woken for what a handler says
+- wake connection
++ pure ()
+
+why: HTTP/3, a stream whose handler is done is forgotten
+- HandlerDone sid -> modifyIORef' (envStreams env) (IntMap.delete (key sid))
++ HandlerDone _ -> pure ()
+
+why: HTTP/3, the core hears of its deadline
+- actions <- feed env now (msgs ++ [TimedOut | due])
++ actions <- feed env now (msgs ++ [TimedOut | False, due])
+
+why: HTTP/3, at the deadline and not only after it
+- due <- maybe False (<= now) . H3.nextDeadline <$> readIORef (envConn env)
++ due <- maybe False (< now) . H3.nextDeadline <$> readIORef (envConn env)
+
+why: HTTP/3, the owner is told the core's deadline
+- said env actions = Said actions . H3.nextDeadline <$> readIORef (envConn env)
++ said env actions = Said actions . const Nothing . H3.nextDeadline <$> readIORef (envConn env)
+
+why: HTTP/3, a shutdown reaches the core
+- , runStop = \now -> said env =<< feed env now [Shutdown]
++ , runStop = \_ -> said env []
+
+why: HTTP/3, the connection's end reaches every handler
+- , runEnd = const (end env) }, Said [] Nothing)
++ , runEnd = const (pure ()) }, Said [] Nothing)
+
+why: HTTP/3, content that arrives reaches the handler
+- Content sid d -> deliver sid (content d)
++ Content _ _ -> none
+
+why: HTTP/3, so does its end
+- RequestEnd sid t -> deliver sid (requestEnd t)
++ RequestEnd _ _ -> none
+
+why: HTTP/3, a reset wakes the handler
+- RequestAborted sid r -> deliver sid (aborted (case r of { ContentNotAsDeclared -> Incomplete; _ -> Gone }))
++ RequestAborted _ _ -> none
+
+why: HTTP/3, content that is not as declared is told apart
+- RequestAborted sid r -> deliver sid (aborted (case r of { ContentNotAsDeclared -> Incomplete; _ -> Gone }))
++ RequestAborted sid _ -> deliver sid (aborted Gone)
+
+why: HTTP/3, room to write wakes the handler
+- Writable sid -> deliver sid writable
++ Writable _ -> none
+
+why: HTTP/3, the core hears that a handler is done
+- `finally` post (envSide env) [HandlerDone sid]
++ `finally` pure ()
+
+why: HTTP/3, a connection is secure
+- contextLocal = local (envConnection env), contextSecure = True }
++ contextLocal = local (envConnection env), contextSecure = False }
+
+why: HTTP/3, a handler that cannot start is reported
+- settingsOnException (envSettings env) e
++ pure ()
+
+why: HTTP/3, and its request is answered
+- pure [HandlerDone sid]
++ pure []
+
+why: HTTP/3, what is left when the server stops is closed without an error
+- , protocolStopped = code NoError
++ , protocolStopped = code InternalError
+
+file: src/Hyperdrive/Server/Beside.hs
+
+why: no Alt-Svc from when QUIC has failed, before its thread is interrupted
+- (False <$ (readTVar asked >>= check))) <* withdraw advert
++ (False <$ (readTVar asked >>= check)))
+
+why: no Alt-Svc after a failure
+- failing <- atomically ((True <$ (quicFailed server >>= check)) `orElse` (False <$
++ failing <- atomically ((True <$ (quicFailed server >>= \f -> check (f && False))) `orElse` (False <$
+
+why: a failure to start is the caller's
+- Nothing -> atomically (writeTVar started (Just (Left e)))
++ Nothing -> atomically (when False (writeTVar started (Just (Left e))))
+
+why: what is waited for is QUIC's end
+- ended = atomically (readTVar over >>= check)
++ ended = atomically (readTVar over >>= \_ -> pure ())
+
+why: one that is interrupted while it starts is stopped
+- r <- atomically (readTVar started >>= maybe retry pure) `onException` (hurry >> ask >> uninterruptibleMask_ ended)
++ r <- atomically (readTVar started >>= maybe retry pure)
+
+why: an interrupt does not wait for the grace's end
+- wait = ended `onException` (hurry >> uninterruptibleMask_ ended)
++ wait = ended `onException` uninterruptibleMask_ ended
+
+why: QUIC lets a client have as many requests open as HTTP/3 does
+- { tpInitialMaxStreamsBidi = configMaxRequestStreams (http3Core h3) } } }
++ { tpInitialMaxStreamsBidi = configMaxRequestStreams (http3Core h3) - 1 } } }
+
+why: another port can be told of
+- C.pack (show (fromMaybe bound (altSvcPort alt)))
++ C.pack (show (fromMaybe bound (altSvcPort alt { altSvcPort = Nothing })))
+
+why: a 421 has no Alt-Svc
+- Just v | responseStatus resp /= MisdirectedRequest, null
++ Just v | null
+
+why: the application's own Alt-Svc is left as it is
+- , null (lookupAll hAltSvc (responseHeaders resp)) ->
++ , not (null (lookupAll hAltSvc (responseHeaders resp))) || True ->
+
+why: QUIC's own failure is reported once
+- unless told $ settingsOnException settings e
++ told `seq` settingsOnException settings e
+
+why: a port is tried again as often as is said
+- if tries > 1 && such e
++ if tries > 0 && such e
+
+why: and only if it is taken
+- if tries > 1 && such e
++ if tries > 1 && (such e || True)
+
+file: src/Hyperdrive/Server.hs
+
+why: with a port asked for, no other is tried
+- taken e = settingsPort settings == 0 && ioe_errno e
++ taken e = ioe_errno e
+
+why: another port is tried only if the error is that it is taken
+- == Just ((\(Errno n) -> n) eADDRINUSE)
++ /= Nothing && (\(Errno n) -> n) eADDRINUSE /= 0
+
+why: an interrupted stop still kills what is left
+- graceful `onException` uninterruptibleMask_ (giveUp >> forced)
++ graceful
+
+why: HTTP/3 is on the port that TCP got
+- startBeside openUDP settings { settingsPort = port } h3
++ startBeside openUDP settings h3
+
+why: a start that fails closes TCP's port
+- begin = bracketOnError listening close $ \listener -> do
++ begin = listening >>= \listener -> do
+
+why: HTTP/3 does not tell of itself
+- h3 c advert app0
++ h3 c advert app
+
+why: both are told to stop at once
+- (((mapM_ besideAsk beside >> stopTCP) `onException`
++ (((stopTCP >> mapM_ besideAsk beside) `onException`
+
+why: the server waits for QUIC's end
+- `finally` mapM_ besideWait beside)
++ `finally` pure ())
+
+why: stopping again waits for the same
+- if already then atomically (readTVar done >>= check) else
++ if already then pure () else
