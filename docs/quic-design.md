@@ -15118,8 +15118,8 @@ A client's GOAWAY with a larger ID than its last is H3_ID_ERROR.
   takes another at 32 KB/s. HTTP/3 would have it more often, as it counts what is
   acknowledged, and up to 2 MiB wait their turn.
 - **A stream is held up** while octets or a fin that we have for the client are not
-  acknowledged, in QUIC or kept in `step`, or while its handler waits for content and no
-  100 is owed. So a handler that computes, or has nothing to say for an hour, is not
+  acknowledged, in QUIC or kept in `step`, or while its handler waits for content (a 100
+  that is owed goes then, or never, if the response has begun). So a handler that computes, or has nothing to say for an hour, is not
   timed (G1). **Moved** are octets of request streams that are acknowledged, or arrive.
 - **What is added is a reserve for the connection** (F7 to F9, G6, G7):
   - Each octet moved adds one to its stream's own allowance, as in C8, and one to the
@@ -15162,7 +15162,7 @@ HTTP/2 gets the same rule first, as a change of its own (question 4).
 
 As C10: a burst of 1,000 and 100 a second; at the end of it, H3_EXCESSIVE_LOAD. Each
 costs one: a request we refuse or answer ourselves; a stream error of ours; a
-client's reset or stop before our response has ended, unless the reset answers our `Stop`; an empty DATA frame; a
+client's reset or stop before QUIC has our response whole, unless the reset answers our `Stop`; an empty DATA frame; a
 PRIORITY_UPDATE that changes nothing, does not parse, or is for a stream that is
 over; a MAX_PUSH_ID or GOAWAY that says the same again; a
 unidirectional stream that ends before its type. Not charged, as Q9 has it: unknown
@@ -15306,6 +15306,29 @@ wrong one to name, and nothing would show it: browsers try, fail, and stay with 
   reset; a response kept in `step` that draws for itself; a drip on each of 100 streams, and a fin that is never acknowledged, which are;
   each charge; a PRIORITY_UPDATE at the edge of our count and of QUIC's. *Mutants:* each
   row, each time, each charge, the wait for the control stream.
+  *As built (2027-01-02):* the minimum rate is `Hyperdrive.HTTP3.Clocks`, a copy of
+  HTTP/2's with the streams that draw as one; a model that counts each millisecond agrees with it.
+  The tests' `Below` has time now, QUIC's deadlines and ours, and a slow link whose queue
+  drops packets. `step` takes `Shutdown` and `TimedOut`, and `nextDeadline` says when that
+  is due; one that comes early does nothing. Where the plan left it open:
+  - When the PING's answer comes, the last GOAWAY is due at once, and is written at the
+    `TimedOut` that the owner then gives, after all that the datagram had: requests in it
+    are served. A stream at or past it is rejected, which costs one when the
+    client has acknowledged that GOAWAY, and nothing before.
+  - The octets of a request's head count as moved, so a response that the client never
+    takes has 5 s and a little more.
+  - Closing at a shutdown's end can overtake a reset that QUIC's pacer holds back. The
+    client has then no end of that response, and an end of the connection.
+  - Of the 40 handlers that wait beside 30 images at 56 kbit/s, which carry 29, up to 12 are reset in the first
+    20 s. The images all arrive.
+  - HTTP/2's limit of requests on one connection (`configMaxRequests`) has no counterpart.
+  - Fable's review (`step7d-review.md`) found one error: a handler that began its response
+    and then waited for content that a client had announced with `Expect` was never
+    timed. For 7e: nobody tells handlers yet when QUIC itself ends the connection.
+  - For 7e-ii's driver: every `runEvent` and `runTick` returns `nextDeadline`; `runTick` gives `TimedOut` when
+    that is at or before the time it was called with, and uses that time, no later reading.
+  - `configMaxRequestStreams` has to be what QUIC was told, as a PRIORITY_UPDATE past it is
+    H3_ID_ERROR; 7e-ii sets both from one value.
 - **7e-i, one handler side for both.** `Hyperdrive.Server.Handler`, used by HTTP/2, right
   before its second user. *Tests:* HTTP/2's own and `h2spec` unchanged, and its
   allocations for each request counted before and after; the mutants follow their code.

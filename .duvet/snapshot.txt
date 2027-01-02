@@ -7078,6 +7078,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!SHOULD]:    NOT actively keep connections open.
 
   SECTION: [Connection Shutdown](#section-5.2)
+    TEXT[implementation]:    Requests or pushes with the indicated identifier or greater are
+    TEXT[implementation]:    rejected (Section 4.1.1) by the sender of the GOAWAY.
     TEXT[!MAY]: This
     TEXT[!MAY]:    identifier MAY be zero if no requests or pushes were processed.
     TEXT[!SHOULD]: Upon sending a GOAWAY frame, the endpoint
@@ -7103,6 +7105,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST]:    already have retried unprocessed requests on another HTTP connection.
     TEXT[!MUST]:    Receiving a GOAWAY containing a larger identifier than previously
     TEXT[!MUST]:    received MUST be treated as a connection error of type H3_ID_ERROR.
+    TEXT[implementation]:    An endpoint that is attempting to gracefully shut down a connection
+    TEXT[implementation]:    can send a GOAWAY frame with a value set to the maximum possible
+    TEXT[implementation]:    value (2^62-4 for servers, 2^62-1 for clients).  This ensures that
+    TEXT[implementation]:    the peer stops creating new requests or pushes.  After allowing time
+    TEXT[implementation]:    for any in-flight requests or pushes to arrive, the endpoint can send
+    TEXT[implementation]:    another GOAWAY frame indicating which requests or pushes it might
+    TEXT[implementation]:    accept before the end of the connection.
     TEXT[!MAY,implementation,exception]: Like the server,
     TEXT[!MAY,implementation,exception]:    the client MAY send subsequent GOAWAY frames so long as the specified
     TEXT[!MAY,implementation,exception]:    push ID is no greater than any previously sent value.
@@ -7824,12 +7833,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[!MUST,implementation]: If a server receives a PRIORITY_UPDATE
     TEXT[!MUST,implementation]:    (type=0xF0700) for a stream ID that is not a request stream, this
     TEXT[!MUST,implementation]:    MUST be treated as a connection error of type H3_ID_ERROR.
-    TEXT[!MUST]: The
-    TEXT[!MUST]:    stream ID MUST be within the client-initiated bidirectional stream
-    TEXT[!MUST]:    limit.
-    TEXT[!SHOULD]: If a server receives a PRIORITY_UPDATE (type=0xF0700) with a
-    TEXT[!SHOULD]:    stream ID that is beyond the stream limits, this SHOULD be treated as
-    TEXT[!SHOULD]:    a connection error of type H3_ID_ERROR.
+    TEXT[!MUST,implementation]: The
+    TEXT[!MUST,implementation]:    stream ID MUST be within the client-initiated bidirectional stream
+    TEXT[!MUST,implementation]:    limit.
+    TEXT[!SHOULD,implementation]: If a server receives a PRIORITY_UPDATE (type=0xF0700) with a
+    TEXT[!SHOULD,implementation]:    stream ID that is beyond the stream limits, this SHOULD be treated as
+    TEXT[!SHOULD,implementation]:    a connection error of type H3_ID_ERROR.
     TEXT[!MUST]:    The push-stream variant of PRIORITY_UPDATE (type=0xF0701) MUST
     TEXT[!MUST]:    reference a promised push stream.
     TEXT[!MUST,implementation]: If a server receives a

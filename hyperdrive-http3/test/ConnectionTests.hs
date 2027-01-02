@@ -108,7 +108,8 @@ reservedSetting a b = a /= b ==> conjoin [ counterexample (show s) (all (isReser
 rules :: Property
 rules = conjoin
   [ counterexample (why ++ ": " ++ show sent) $
-      let w = foldl' (flip (uncurry send)) (start 3) sent
+      -- a request is open, as without one the client's GOAWAY is the end
+      let w = foldl' (flip (uncurry send)) (send 0 (Octets "\x01") (start 3)) sent
       in outcome w === expected .&&. fine w
   | (why, steps, expected) <- rows, sent <- cuts steps ]
   where
@@ -221,7 +222,7 @@ data ControlFrame = Unknown Int | GoAway Word64 | MaxPush Word64 | Update Word64
 -- | Frames of a control stream after its SETTINGS, in any order.
 controlStream :: Property
 controlStream = forAll (oneof [listOf gen, zipWith inOrder [0 ..] <$> listOf gen]) $ \fs -> forAll (chop (B.cons 0 (frame SETTINGS "") <> B.concat (map octets fs))) $ \pieces ->
-  let w = foldl' (\w' p -> send (uni 0) (Octets p) w') (start 3) pieces
+  let w = foldl' (\w' p -> send (uni 0) (Octets p) w') (send 0 (Octets "\x01") (start 3)) pieces
   in classify (isNothing (judge Nothing Nothing fs)) "no error" $ outcome w === maybe Going ClosedWith (judge Nothing Nothing fs) .&&. fine w
   where
     gen = frequency [ (4, Unknown <$> choose (0, 300)), (4, GoAway <$> choose (0, 30)), (4, MaxPush <$> choose (0, 30))
@@ -230,7 +231,7 @@ controlStream = forAll (oneof [listOf gen, zipWith inOrder [0 ..] <$> listOf gen
     inOrder i f = case f of
       GoAway _ -> GoAway (maxVarint - i)
       MaxPush _ -> MaxPush i
-      Update n -> Update (n * 4)
+      Update n -> Update (n * 4 `mod` 400)
       Wrong _ -> Unknown 3
       Unknown n -> Unknown n
     octets f = case f of
@@ -244,7 +245,7 @@ controlStream = forAll (oneof [listOf gen, zipWith inOrder [0 ..] <$> listOf gen
       Unknown _ -> judge away push fs
       GoAway n | maybe True (n <=) away -> judge (Just n) push fs
       MaxPush n | maybe True (n >=) push -> judge away (Just n) fs
-      Update n | n `mod` 4 == 0 -> judge away push fs
+      Update n | n `mod` 4 == 0, n < 400 -> judge away push fs
       Wrong _ -> Just FrameUnexpected
       _ -> Just IdError
 

@@ -1,7 +1,12 @@
 {-# LANGUAGE OverloadedStrings, PatternSynonyms #-}
 -- | The HTTP/3 core (docs/quic-design.md, step 7): part 7c-ii, requests
 -- and their responses, on the real QUIC core.
-module RequestTests (requestTests) where
+-- Its ways to say things are 'TimeTests'' too.
+module RequestTests
+  ( requestTests
+  , Heard(..), Part(..), Seen(..)
+  , after, body, fieldsOf, fine, frame, get', grease, headers, hears, ok, post, sees, small
+  ) where
 
 import Below
 import Control.Exception (evaluate)
@@ -20,6 +25,7 @@ import Hyperdrive.QPACK.Decode (Section(..), decodeSection)
 import Hyperdrive.QPACK.Encode (encodeSection)
 import qualified Hyperdrive.QUIC.Application as Q
 import Hyperdrive.QUIC.Application (StreamId(..))
+import qualified Hyperdrive.QUIC.Frame as F
 import Hyperdrive.QUIC.Frame (Frame(Ping))
 import Hyperdrive.QUIC.Time (Time(..))
 import Hyperdrive.QUIC.Varint
@@ -567,12 +573,13 @@ heads = conjoin
 ------------------------------------------------------------------------------
 
 -- | A step of the client's on a stream, or of its handler's.
-data Move = Sends Word64 Sent | Says Word64 Int | Quiet Bool | Catch deriving (Show)
+data Move = Sends Word64 Sent | Says Word64 Int | Quiet Bool | Catch | Passes Word64 | Shuts | Updates Word64 Int deriving (Show)
 
 data Play = Play
   { pWorld    :: World
   , pEnded    :: [Word64]                    -- ^ streams that the client ended or reset
-  , pHandlers :: M.Map Word64 Driver }
+  , pHandlers :: M.Map Word64 Driver
+  , pFaults   :: [String] }
 
 -- | What a driver knows of a handler.
 data Driver = Driver { dResponded, dDone :: Bool, dWrites, dTaken :: Int }
@@ -582,20 +589,26 @@ data Driver = Driver { dResponded, dDone :: Bool, dWrites, dTaken :: Int }
 -- acknowledges all.
 anyone :: Property
 anyone = forAll (listOf move) $ \moves ->
-  let p = foldl' play (Play (start 3) [] M.empty) moves
+  let p = foldl' (\q m -> let q' = play q m in q' { pFaults = pFaults q' ++ timerFaults (wHttp (pWorld q')) }) (Play begun [] M.empty []) moves
+      begun = send 2 (Octets (B.cons 0 (settingsFrame []))) (start 3)
       -- a request of which the client sends no more is not over
       w1 = foldl' (\w' n -> if n `elem` pEnded p then w' else send n Cut w') (pWorld p) (opened p)
-      w = drive (says [ HandlerDone (StreamId n) | n <- running p { pWorld = w1 } ] w1 { wAcks = True })
-  in classify (outcome w == Going) "no error" $ conjoin
+      -- QUIC's pacer may hold back what is left for some seconds
+      w = iterate (drive . later 5000) (drive (says [ HandlerDone (StreamId n) | n <- running p { pWorld = w1 } ] w1 { wAcks = True })) !! 10
+      served = outcome w `elem` [Going, ClosedWith NoError]
+  in classify (outcome w == Going) "no error" $ classify (outcome w == ClosedWith NoError) "shut down"
+     $ classify (or [ True | RequestAborted _ StreamTimedOut <- heard w ]) "timed out" $ conjoin
        [ fine w
-       , counterexample "left" (outcome w /= Going .||. streamsKept (wHttp w) === (0, 0))
-       , counterexample "one release each" (outcome w /= Going .||. sort (released w) === sort (opened p))
+       , counterexample "the clocks" (pFaults p === [])
+       , counterexample "left" (not served .||. streamsKept (wHttp w) === (0, 0))
+       , counterexample "one release each" (not served .||. sort (released w) === sort (reached p w))
        , counterexample "no more credit than came" (conjoin [ counterexample (show n) (sum [ fromIntegral k | Q.Consumed (StreamId s) k <- actions w, s == n ] <= M.findWithDefault 0 n (wOffsets w)) | n <- opened p ])
        , counterexample "one abort each at most" (let as = aborts w in as === nub as)
        , counterexample "none after the handler returned" (conjoin [ length (filter isAbort (hears n (pWorld p))) === length (filter isAbort (hears n w)) | n <- finished' p ])
-       , conjoin [ counterexample (show n) (wholeOrReset (sees n w)) | outcome w == Going, n <- opened p ] ]
+       , conjoin [ counterexample (show (n, [ (pn, o, B.length b, f) | (pn, fs) <- packetsOf w, F.Stream s o b f <- fs, s == n ], [ a | a <- reverse (wSaid w), about n a ])) (wholeOrReset w n (sees n w)) | served, n <- reached p w ] ]
   where
-    move = frequency [ (8, Sends <$> stream <*> sent), (10, Says <$> stream <*> choose (0, 999)), (1, Quiet <$> arbitrary), (2, pure Catch) ]
+    move = frequency [ (8, Sends <$> stream <*> sent), (10, Says <$> stream <*> choose (0, 999)), (1, Quiet <$> arbitrary), (2, pure Catch)
+                     , (2, Passes <$> elements [10, 900, 3000, 20000, 400000]), (1, Updates <$> stream <*> choose (0, 7)), (1, frequency [(1, pure Shuts), (3, pure Catch)]) ]
     stream = (4 *) <$> choose (0, 4)
     sent = frequency [ (8, Octets <$> octets), (3, Last <$> octets), (1, pure End), (1, pure Cut), (1, pure Halt) ]
     octets = frequency [ (6, pure (headers post)), (2, pure (headers get')), (4, body <$> choose (0, 3000)), (1, pure (headers [("x", "y")]))
@@ -605,13 +618,19 @@ anyone = forAll (listOf move) $ \moves ->
       _ | outcome (pWorld p) /= Going -> p
       Quiet a -> p { pWorld = (pWorld p) { wAcks = a } }
       Catch -> p { pWorld = drive (pWorld p) }
+      Passes ms -> p { pWorld = later ms (pWorld p) }
+      Shuts -> p { pWorld = says [Shutdown] (pWorld p) }
+      Updates n u -> p { pWorld = send 2 (Octets (frame PRIORITY_UPDATE_REQUEST (encodeVarint n <> "u=" <> C.pack (show u)))) (pWorld p) }
       Sends n s | n `elem` pEnded p -> p
                 | otherwise -> p { pWorld = send n s (pWorld p), pEnded = [ n | over s ] ++ pEnded p }
       Says n k | n `elem` running p -> act n k p
                | otherwise -> p
     over s = case s of { Last _ -> True; End -> True; Cut -> True; _ -> False }
+    -- the streams that HTTP/3 heard of: a shutdown may close the connection
+    -- with the packet that opens one
+    reached p w = if outcome w == Going then opened p else [ n | n <- opened p, n `elem` released w || n `elem` [ s | NewRequest (StreamId s) _ <- heard w ] ]
     -- to use one is to open those below it
-    opened p = case M.lookupMax (wOffsets (pWorld p)) of { Just (n, _) -> [0, 4 .. n]; _ -> [] }
+    opened p = case M.lookupMax (M.filterWithKey (\n _ -> n `mod` 4 == 0) (wOffsets (pWorld p))) of { Just (n, _) -> [0, 4 .. n]; _ -> [] }
     running p = [ n | NewRequest (StreamId n) _ <- heard (pWorld p), maybe True (not . dDone) (M.lookup n (pHandlers p)) ]
     finished' p = [ n | (n, d) <- M.toList (pHandlers p), dDone d ]
     act n k p = p { pWorld = says inputs w, pHandlers = M.insert n d' (pHandlers p) }
@@ -635,7 +654,10 @@ anyone = forAll (listOf move) $ \moves ->
     released w = [ n | Q.Release (StreamId n) <- actions w ]
     aborts w = [ n | RequestAborted (StreamId n) _ <- heard w ]
     isAbort h = case h of { Aborted _ -> True; _ -> False }
-    wholeOrReset (Seen parts end rs _) = counterexample (show (end, rs)) (rs /= [] || end && Cut' `notElem` parts)
+    about n a = case a of { ToQuic (Q.Send (StreamId s) bs f) -> s == n && (length bs > 0 || f); ToQuic (Q.Reset (StreamId s) _) -> s == n; ToQuic (Q.Release (StreamId s)) -> s == n; RequestAborted (StreamId s) _ -> s == n; _ -> False }
+    -- the close at a shutdown's end may overtake a reset that the pacer
+    -- holds back; the client has no end of that response either way
+    wholeOrReset w n (Seen parts end rs _) = counterexample (show (end, rs)) (rs /= [] || outcome w == ClosedWith NoError && not end && or [ True | Q.Reset (StreamId s) _ <- actions w, s == n ] || end && Cut' `notElem` parts)
 
 -- | What handlers hear, what is left, and how the stream is broken off.
 together :: Property
@@ -676,23 +698,29 @@ longTrailers = conjoin
 -- buffer; looked at after each step, before the next can force what it left.
 kept :: Property
 kept = ioProperty $ do
-  steps <- mapM judged (drop 1 (scanl (\(c, _) is -> step (Time 0) is c) (newConn defaultConfig { configReservedCodes = 0 } 1, []) script))
+  steps <- mapM judged results
   pure $ conjoin steps
          .&&. counterexample "content is handed on as a copy" (and [ maybe True (<= 400) (bufferLength d) | (_, outs) <- results, Content _ d <- outs ])
          .&&. counterexample "and so are the fields" (and [ maybe True (<= 4000) (bufferLength (fieldValueBytes v))
                                                           | (_, outs) <- results, NewRequest _ rh <- outs, (_, v) <- fieldsToList (controlFields (requestControl rh)) ])
          .&&. counterexample "a slice of more than a quarter is not copied" (bufferLength large === Just 400 .&&. [ bufferLength d | Content _ d <- snd one ] === [Just 400])
   where
-    results = drop 1 (scanl (\(c, _) is -> step (Time 0) is c) (newConn defaultConfig { configReservedCodes = 0 } 1, []) script)
+    results = drop 1 (scanl (\(c, _) (t, is) -> step (Time (t * 1000000000)) is c) (newConn defaultConfig { configReservedCodes = 0 } 1, []) (zip [0 ..] script))
     sid = StreamId 0
     slice b = B.take (B.length b) (b <> B.replicate 100000 0)
     arrives b = FromQuic (Q.Arrived sid (slice b) False)
     large = B.take 200 (B.replicate 400 0x61)
     one = step (Time 0) [FromQuic (Q.Arrived sid large False)] (fst (step (Time 0) [FromQuic (Q.Opened sid), FromQuic (Q.Arrived sid (headers post <> frameHeader DATA 200) False)] (newConn defaultConfig 1)))
     h = headers (post ++ [("x", "abc")])
-    script = [ [FromQuic (Q.Opened sid)], [arrives (B.take 1 h)], [arrives (B.take 20 (B.drop 1 h))], [arrives (B.drop 21 h)], [arrives (body 90)]
+    other = StreamId 4
+    script = [ [FromQuic (Q.PeerAllows Q.Unidirectional 3)], [FromQuic (Q.Opened (StreamId 2)), FromQuic (Q.Arrived (StreamId 2) (slice (B.cons 0 (settingsFrame []))) False)]
+             , [FromQuic (Q.Arrived (StreamId 2) (slice (frame PRIORITY_UPDATE_REQUEST (encodeVarint 4 <> "u=1, i"))) False)]
+             , [FromQuic (Q.Opened sid)], [arrives (B.take 1 h)], [arrives (B.take 20 (B.drop 1 h))], [arrives (B.drop 21 h)], [arrives (body 90)]
              , [Consumed sid 40], [arrives (headers [("t", "u")])], [Respond sid ok], [WriteBody sid (slice (B.replicate 2000 7))]
-             , [EndBody sid (fieldsOf [("x", "y")])], [FromQuic (Q.Writable sid 9)], [HandlerDone sid], [FromQuic (Q.Finished sid)] ]
+             , [EndBody sid (fieldsOf [("x", "y")])], [FromQuic (Q.Writable sid 9)], [HandlerDone sid], [FromQuic (Q.Finished sid)]
+             , [FromQuic (Q.Opened other)], [FromQuic (Q.Arrived other (slice h) False)], [Respond other ok, WriteBody other (slice (B.replicate 2000 7))], [WantContent other]
+             , [FromQuic (Q.Opened (StreamId 8))], [Shutdown], [TimedOut], [FromQuic (Q.Acknowledged other 100)], [WriteBody other (slice (B.replicate 2000 7))]
+             , [TimedOut], [HandlerDone other], [FromQuic (Q.Finished other)] ] ++ replicate 30 [TimedOut]
     judged r@(c, _) = do
       _ <- evaluate c
       n <- octetsKept c

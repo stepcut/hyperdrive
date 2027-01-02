@@ -85,7 +85,8 @@ rate, which reset a stream that only waited behind a more urgent one (question 4
 connection's reserve (C8 in http2-core-design.md), built 2027-01-02. 7a (QPACK and the frames, `hyperdrive-http3`)
 was built the same day, 7b (`StreamFinished`, and
 `Hyperdrive.QUIC.Application`), 7c-i (HTTP/3's streams without requests,
-`Hyperdrive.HTTP3.Connection`) and 7c-ii (requests and responses) after it. Next is 7d.
+`Hyperdrive.HTTP3.Connection`), 7c-ii (requests and responses) and 7d (shutdown,
+priorities, time and the budget) after it. Next is 7e-i.
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.

@@ -29,7 +29,8 @@ library
   hs-source-dirs:   src
   default-language: GHC2021
   ghc-options:      -O2
-  exposed-modules:  Hyperdrive.HTTP3.Connection
+  exposed-modules:  Hyperdrive.HTTP3.Clocks
+                    Hyperdrive.HTTP3.Connection
                     Hyperdrive.HTTP3.Error
                     Hyperdrive.HTTP3.Frame
                     Hyperdrive.HTTP3.Slice
@@ -51,12 +52,14 @@ test-suite hyperdrive-http3-tests
   hs-source-dirs:   test
   main-is:          Main.hs
   other-modules:    Below
+                    ClocksTests
                     ConnectionTests
                     CorpusTests
                     FrameTests
                     QpackTests
                     RFC9204
                     RequestTests
+                    TimeTests
   default-language: GHC2021
   build-depends:    base
                   , bytestring

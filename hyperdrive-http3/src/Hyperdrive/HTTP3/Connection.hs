@@ -6,8 +6,8 @@
 --
 -- Built in parts. 7c-i: the unidirectional streams, which are the client's
 -- control stream and QPACK's two, and our control stream with our SETTINGS.
--- 7c-ii: requests and their responses. To come, in 7d: GOAWAY and the
--- shutdown, priorities, the timers, and the budget.
+-- 7c-ii: requests and their responses. 7d: the shutdown, priorities, time
+-- ('Hyperdrive.HTTP3.Clocks' has the minimum rate), and the budget.
 module Hyperdrive.HTTP3.Connection
   ( -- * Configuration
     Config(..)
@@ -17,6 +17,7 @@ module Hyperdrive.HTTP3.Connection
   , Conn
   , newConn
   , step
+  , nextDeadline
   , peerSettings
   , PeerSettings(..)
     -- * Inputs and outputs
@@ -29,6 +30,7 @@ module Hyperdrive.HTTP3.Connection
     -- * For the tests
   , unisRead
   , streamsKept
+  , timerFaults
   ) where
 
 import Control.Monad (foldM)
@@ -38,27 +40,29 @@ import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
 import qualified Data.ByteString.Unsafe as BU
 import Data.Char (toLower)
+import Data.List (mapAccumL)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromJust)
+import Data.Maybe (fromJust, fromMaybe, isJust)
 import Data.Sequence (Seq, (|>))
 import qualified Data.Sequence as Seq
-import Data.Set (Set)
-import qualified Data.Set as S
 import Data.Word (Word32, Word64, Word8)
+import qualified Hyperdrive.HTTP3.Clocks as Clocks
+import Hyperdrive.HTTP3.Clocks (Change(..), Clocks, Limits(..))
 import Hyperdrive.HTTP3.Error
 import Hyperdrive.HTTP3.Frame
 import Hyperdrive.HTTP3.Slice (owned)
-import Hyperdrive.Priority (mkPriority)
+import Hyperdrive.Priority (defaultPriority, mkPriority)
 import qualified Hyperdrive.QPACK.Decode as Qpack
 import Hyperdrive.QPACK.Encode (encodeSection)
 import Hyperdrive.QUIC.Application hiding (Event(..), Action(..))
 import Hyperdrive.QUIC.Application (Action, Event)
 import qualified Hyperdrive.QUIC.Application as Q
-import Hyperdrive.QUIC.Time (Time)
+import Hyperdrive.QUIC.Time (Duration(..), Time(..), addDuration, milliseconds, since)
 import Hyperdrive.QUIC.Varint
 import Hyperdrive.Semantics.ControlData hiding (Refused)
 import qualified Hyperdrive.Semantics.ControlData as CD
 import Hyperdrive.Semantics.Field (Fields, UnderscoreFields(..), emptyFields, fieldNameBytes, fieldValueBytes, fieldsToList)
+import Hyperdrive.Semantics.Priority (PriorityParams, applyParams, noParams, parsePriorityParams)
 import Hyperdrive.Semantics.Method (pattern CONNECT, pattern HEAD)
 import Hyperdrive.Semantics.Status (Status, StatusClass(..), mkStatus, statusClass, statusCode, pattern ExpectationFailed, pattern InternalServerError)
 import Hyperdrive.Semantics.Target (HostNames(..), TargetContext(..))
@@ -75,6 +79,16 @@ data Config = Config
     -- ^ as HTTP/2's: header fields with @_@ in their names; dropped
   , configReservedCodes       :: !Word64
     -- ^ one H3_NO_ERROR in this many is a reserved code instead, 32; 0, none
+  , configMaxRequestStreams   :: !Word64
+    -- ^ the request streams that QUIC lets the client have open at once,
+    -- 100: how far ahead a PRIORITY_UPDATE may look
+  , configBudgetBurst         :: !Word64    -- ^ C10: 1,000
+  , configBudgetRate          :: !Word64    -- ^ C10: 100 a second
+  , configHeadTimeout         :: !Duration  -- ^ C8: from a stream's opening to its whole head, 30 s. 0 does not turn it off
+  , configPingTimeout         :: !Duration  -- ^ C8: the shutdown's PING unanswered, 1 s
+  , configStreamIdleTimeout   :: !Duration  -- ^ C8: a stream the client holds up with no progress, 5 min; 0, off
+  , configMinRate             :: !Word64    -- ^ C8: octets a second such a stream must move, 240; 0, off
+  , configMinRateGrace        :: !Duration  -- ^ C8: the minimum rate's grace, 5 s
   } deriving (Eq, Show)
 
 defaultConfig :: Config
@@ -84,6 +98,14 @@ defaultConfig = Config
   , configTarget = TargetContext HTTPS Nothing False HostNamesOnly
   , configUnderscoreFields = DropUnderscores
   , configReservedCodes = 32
+  , configMaxRequestStreams = 100
+  , configBudgetBurst = 1000
+  , configBudgetRate = 100
+  , configHeadTimeout = milliseconds 30000
+  , configPingTimeout = milliseconds 1000
+  , configStreamIdleTimeout = milliseconds 300000
+  , configMinRate = 240
+  , configMinRateGrace = milliseconds 5000
   }
 
 -- | What the client's SETTINGS have told us so far. Of QPACK's two
@@ -108,6 +130,8 @@ data Input
   | WantContent !StreamId               -- ^ the handler read with nothing queued
   | Consumed    !StreamId !Int          -- ^ the handler took this much request content
   | HandlerDone !StreamId               -- ^ the handler returned, or could not start
+  | Shutdown                            -- ^ graceful shutdown; given again, nothing more
+  | TimedOut                            -- ^ 'nextDeadline' has passed; before it, nothing
   deriving (Show)
 
 data Output
@@ -127,6 +151,7 @@ data Output
 data AbortReason
   = ResetByClient !ErrorCode
   | ResetByServer !ErrorCode              -- ^ a stream error: the request was malformed, say
+  | StreamTimedOut                        -- ^ the client held the stream up for too long
   | ContentNotAsDeclared                  -- ^ not of the length that @content-length@ gave
   | ConnectionEnded
   deriving (Eq, Show)
@@ -166,18 +191,54 @@ data Conn = Conn
     -- QUIC lets it have no more at once
   , cRequests   :: !(M.Map Word64 Request)
     -- ^ the request streams that are not released
-  , cFinishing  :: !(Set Word64)
+  , cFinishing  :: !(M.Map Word64 Urgency)
     -- ^ those released, all of whose response QUIC has and the client has
     -- not acknowledged
-  , cTouched    :: !(Set Word64)
-    -- ^ within a 'step': the requests that may have something to say to QUIC
-    -- at its end
+  , cTouched    :: !(M.Map Word64 Int)
+    -- ^ within a 'step': the request streams that may have something to say
+    -- to QUIC at its end, and the octets that each has moved
+  , cNow        :: !Time                   -- ^ the latest time that a step was given
+  , cBudget     :: !Word64                 -- ^ nuisance budget left, in thousand-millionths (C10)
+  , cNext       :: !Word64                 -- ^ the first request stream that the client has not opened
+  , cReleased   :: !Word64                 -- ^ how many were released
+  , cHeads      :: !(M.Map Word64 Time)    -- ^ when the head of each that has none is to be whole
+  , cClocks     :: !Clocks                 -- ^ the minimum rate of each
+  , cSignals    :: !Signals                -- ^ what the client has said of priorities
+  , cEnding     :: !Ending
   , cOurControl :: !Bool                   -- ^ our control stream is open
+  , cOurWaiting :: !Bool                   -- ^ QUIC has not answered the last 'Q.Send' on it
+  , cOurKept    :: !ByteString             -- ^ what is still to be sent on it
+  , cOurUnacked :: !Int                    -- ^ octets sent on it that the client has not acknowledged
   , cPeer       :: !PeerSettings
   , cMaxPushId  :: !(Maybe Word64)         -- ^ the client's last MAX_PUSH_ID
   , cPeerGoAway :: !(Maybe Word64)         -- ^ the client's last GOAWAY: a push's identifier
   , cClosed     :: !Bool                   -- ^ we said 'Close'
   }
+
+-- | A stream's priority.
+data Urgency = Urgency
+  { uScheduled :: !Priority        -- ^ the server's parameters over the client's: what QUIC is to use
+  , uClient    :: !Priority        -- ^ the request's, or the latest PRIORITY_UPDATE's (P5, P9, P10)
+  , uServer    :: !PriorityParams  -- ^ the response's @priority@ field (P4)
+  , uTold      :: !Priority        -- ^ what QUIC was told
+  }
+
+-- | What the client has said of priorities.
+data Signals = Signals
+  { gUpdates   :: !(M.Map Word64 PriorityParams)
+    -- ^ the latest PRIORITY_UPDATE for each stream whose head is not whole (P5)
+  , gSignalled :: !Bool            -- ^ it has sent a signal (P9)
+  , gProxied   :: !Bool            -- ^ a request came through a proxy (P10)
+  }
+
+-- | How far a graceful shutdown has come.
+data Ending
+  = Serving
+  | Pinging !Time                  -- ^ the first GOAWAY and a PING sent, then
+  | Crossed !Time                  -- ^ that PING, sent then, is answered: the last GOAWAY is due
+  | Draining !Word64 !Duration !(Maybe Time)
+    -- ^ the last GOAWAY sent, with this stream; how long it is given to
+    -- arrive, and from when, if no request is left
 
 -- | A unidirectional stream of the client's.
 data Uni
@@ -215,6 +276,10 @@ data Request = Request
   , rWrite    :: !Write
   , rWaiting  :: !Bool             -- ^ QUIC has not answered the last 'Q.Send'
   , rSending  :: !Sending
+  , rUnacked  :: !Int              -- ^ octets of QUIC's that the client has not acknowledged
+  , rWanting  :: !Bool             -- ^ the handler waits for content
+  , rCharges  :: !Word64           -- ^ what the last input costs the budget
+  , rUrgency  :: !Urgency
   , rReset    :: !(Maybe ErrorCode) -- ^ to say at the end of the 'step'
   , rStop     :: !(Maybe ErrorCode) -- ^ the same
   }
@@ -262,7 +327,9 @@ newRequest = Request
   , rOwed = 0, rQueued = 0, rLength = Nothing, rReceived = 0
   , rHandler = NoHandler, rExpects = False, rIsHead = False, rConnect = False
   , rResponse = Awaiting, rOut = Seq.empty, rOutLength = 0, rWrite = Answered, rWaiting = False
-  , rSending = Open, rReset = Nothing, rStop = Nothing }
+  , rSending = Open, rUnacked = 0, rWanting = False, rCharges = 0
+  , rUrgency = Urgency defaultPriority defaultPriority noParams defaultPriority
+  , rReset = Nothing, rStop = Nothing }
 
 -- | A connection whose handshake is complete, and a random
 -- seed for the reserved values that we send.
@@ -272,9 +339,20 @@ newConn config seed = Conn
   , cRandom = seed
   , cUnis = M.empty
   , cRequests = M.empty
-  , cFinishing = S.empty
-  , cTouched = S.empty
+  , cFinishing = M.empty
+  , cTouched = M.empty
+  , cNow = Time 0
+  , cBudget = configBudgetBurst config * 1000000000
+  , cNext = 0
+  , cReleased = 0
+  , cHeads = M.empty
+  , cClocks = Clocks.newClocks
+  , cSignals = Signals M.empty False False
+  , cEnding = Serving
   , cOurControl = False
+  , cOurWaiting = False
+  , cOurKept = B.empty
+  , cOurUnacked = 0
   , cPeer = PeerSettings Nothing
   , cMaxPushId = Nothing
   , cPeerGoAway = Nothing
@@ -291,7 +369,21 @@ unisRead = M.size . cUnis
 -- | How many request streams are not released, and how many of the others
 -- are not finished.
 streamsKept :: Conn -> (Int, Int)
-streamsKept c = (M.size (cRequests c), S.size (cFinishing c))
+streamsKept c = (M.size (cRequests c), M.size (cFinishing c))
+
+-- | What is out of step in the timers, between two steps: nothing, ever.
+timerFaults :: Conn -> [String]
+timerFaults c =
+  Clocks.faults (limits (cConfig c)) (cNow c) (cClocks c)
+  ++ [ "a clock for each stream" | not (cClosed c), Clocks.clocksKept (cClocks c) /= M.size (cRequests c) + M.size (cFinishing c) ]
+  ++ [ "a time for each stream without a head" | M.keys (cHeads c) /= [ sid | (sid, r) <- M.toList (cRequests c), ReadingHead <- [rReading r] ] ]
+  -- which is what their order is taken for
+  ++ [ "a later stream whose time is up sooner" | let ts = M.elems (cHeads c), or (zipWith (>) ts (drop 1 ts)) ]
+  ++ [ "an update for a stream that is over" | any (\sid -> sid < cNext c && M.notMember sid (cHeads c)) (M.keys (gUpdates (cSignals c))) ]
+  ++ [ "streams left touched" | not (M.null (cTouched c)) ]
+
+limits :: Config -> Limits
+limits config = Limits (configMinRate config) (configMinRateGrace config) (configStreamIdleTimeout config)
 
 -- | The next of the generator's numbers (SplitMix64). Nobody gains by
 -- guessing them: they only keep clients used to values they do not know.
@@ -315,15 +407,32 @@ random c = (mixed, c { cRandom = s })
 -- one has us stop: the 'Q.Stop' is said all the same, and is how its credit
 -- comes back.
 step :: Time -> [Input] -> Conn -> (Conn, [Output])
-step _now inputs c0 = c `seq` (c, concat (reverse said))
+step now inputs c0 = c `seq` (c, concat (reverse said))
   where
-    (c1, said1) = foldl' one (c0, []) inputs
-    (c, said) | cClosed c1 = (c1, said1)
-              | otherwise = S.foldl' settled (c1 { cTouched = S.empty }, said1) (cTouched c1)
-    one (c', acc) i
+    -- what was moved counts before the time that is up
+    (c, said) = then' windUp (then' late (settled (foldl' (\acc i -> one (input i) acc) (refilled now c0, []) inputs)))
+    late | or [ True | TimedOut <- inputs ] = timedOut
+         | otherwise = \c' -> (c', [])
+    one f (c', acc)
       | cClosed c' = (c', acc)
-      | otherwise = let (c'', outs) = input i c' in (c'', outs : acc)
-    settled (c', acc) sid = let (c'', outs) = settle sid c' in (c'', map ToQuic outs : acc)
+      | otherwise = let (c'', outs) = f c' in (c'', outs : acc)
+    then' f = settled . one f
+    settled (c', acc)
+      | cClosed c' || M.null (cTouched c') = (c', acc)
+      | otherwise = M.foldlWithKey' (\(c1, acc1) sid moved -> let (c2, outs) = settle sid moved c1 in (c2, map ToQuic outs : acc1))
+                      (c' { cTouched = M.empty }, acc) (cTouched c')
+
+-- | The time of a step, which never runs backwards, and the budget refilled
+-- up to it (C10).
+refilled :: Time -> Conn -> Conn
+refilled now c
+  | now <= cNow c = c
+  | otherwise = c { cNow = now, cBudget = min most (cBudget c + min most gained) }
+  where
+    most = configBudgetBurst (cConfig c) * 1000000000
+    Duration e = now `since` cNow c
+    -- no longer than fills it
+    gained = min e most * configBudgetRate (cConfig c)
 
 input :: Input -> Conn -> (Conn, [Output])
 input i = case i of
@@ -337,6 +446,8 @@ input i = case i of
   WantContent (StreamId sid) -> onRequest sid (\_ _ r -> wantContent r)
   Consumed (StreamId sid) n -> onRequest sid (\_ s r -> consumed s n r)
   HandlerDone (StreamId sid) -> onRequest sid (\_ s r -> handlerDone s r)
+  Shutdown                  -> shutdown
+  TimedOut                  -> \c -> (c, [])          -- looked at when all else is done
   where
     -- a stream that is gone: its handler had said that it returned
     onRequest sid f c = case M.lookup sid (cRequests c) of
@@ -351,18 +462,50 @@ data Outcome
 
 put :: Word64 -> Outcome -> Conn -> (Conn, [Output])
 put sid o c = case o of
-  Went r outs -> (with r, outs)
+  Went r outs
+    | rCharges r == 0 -> (with r, outs)
+    | otherwise -> either ((outs ++) <$>) (\c' -> (c', outs)) (charged (rCharges r) (with r { rCharges = 0 }))
   Failed r outs e -> (outs ++) <$> close (with r) e
   Misused m -> (ProtocolMisuse m :) <$> close c InternalError
-  where with r = c { cRequests = M.insert sid r (cRequests c), cTouched = S.insert sid (cTouched c) }
+  where with r = touch sid 0 c { cRequests = M.insert sid r (cRequests c) }
+
+-- | A stream that 'settle' is to look at, and the octets that it has moved.
+touch :: Word64 -> Int -> Conn -> Conn
+touch sid moved c = c { cTouched = M.insertWith (+) sid moved (cTouched c) }
+
+-- | Nuisance budget spent; or the connection closed, when there is none left
+-- (C10).
+charged :: Word64 -> Conn -> Either (Conn, [Output]) Conn
+charged n c = either (Left . close c) Right (spend n c)
+
+spend :: Word64 -> Conn -> Either ErrorCode Conn
+spend n c
+  | cBudget c < n * 1000000000 = Left ExcessiveLoad
+  | otherwise = Right c { cBudget = cBudget c - n * 1000000000 }
+
+-- | What the client did with a request costs it one of the budget.
+fault :: Request -> Request
+fault r = r { rCharges = rCharges r + 1 }
 
 event :: Event -> Conn -> (Conn, [Output])
 event e c = case e of
   Q.Opened (StreamId sid)
     | unidirectional sid -> (c { cUnis = M.insert sid (Untyped B.empty) (cUnis c) }, [])
-    | otherwise -> (c { cRequests = M.insert sid newRequest (cRequests c) }, [])
+    -- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+    -- # Requests or pushes with the indicated identifier or greater are
+    -- # rejected (Section 4.1.1) by the sender of the GOAWAY.
+    | Draining limit _ _ <- cEnding c, sid >= limit ->
+        -- which costs, once the client has that GOAWAY: a shutdown may last
+        put sid (answered (cancel (ResetByServer RequestRejected) RequestRejected sid (if goAwayCame c then fault newRequest else newRequest))) opened
+    | otherwise -> (touch sid 0 opened { cRequests = M.insert sid newRequest (cRequests c)
+                                       , cHeads = M.insert sid (cNow c `addDuration` configHeadTimeout (cConfig c)) (cHeads c) }, [])
+    where opened = c { cNext = max (cNext c) (sid + 4) }
   Q.Arrived (StreamId sid) bs fin
-    | Just r <- M.lookup sid (cRequests c) -> put sid (arrived (cConfig c) sid bs fin r) c
+    | Just r <- M.lookup sid (cRequests c) ->
+        let (c', outs) = put sid (arrived (cConfig c) sid bs fin r) (touch sid (B.length bs) c)
+        in case rReading r of
+             ReadingHead -> (foldl' (prioritised sid) c' [ requestControl h | NewRequest _ h <- outs ], outs)
+             _ -> (c', outs)
     | Just u <- M.lookup sid (cUnis c) -> either (close c) (fmap (map ToQuic)) (uniOctets sid bs fin u c)
     | otherwise -> (c, [])
   Q.WasReset (StreamId sid) code'
@@ -376,23 +519,37 @@ event e c = case e of
     -- # error of type H3_CLOSED_CRITICAL_STREAM.
     | s == ourControl -> close c ClosedCriticalStream
     | Just r <- M.lookup sid (cRequests c) -> put sid (wasStopped sid (ErrorCode code') r) c
-    | otherwise -> (c { cFinishing = S.delete sid (cFinishing c) }, [])
+    | otherwise -> (finished sid c, [])
   Q.PeerAllows Unidirectional n | n > 0, not (cOurControl c) -> map ToQuic <$> openControl c
   Q.PeerAllows _ _ -> (c, [])
-  Q.Writable (StreamId sid) _
+  Q.Writable s@(StreamId sid) _
+    | s == ourControl -> map ToQuic <$> sayControl B.empty c { cOurWaiting = False }
     | Just r <- M.lookup sid (cRequests c) ->
         put sid (Went r { rWaiting = False, rWrite = if rWrite r == Given then Answered else rWrite r }
                       [ Writable (StreamId sid) | rWrite r == Given ]) c
     | otherwise -> (c, [])
-  Q.Acknowledged _ _ -> (c, [])
+  Q.Acknowledged s@(StreamId sid) n
+    | s == ourControl -> (c { cOurUnacked = cOurUnacked c - n }, [])
+    | Just r <- M.lookup sid (cRequests c) -> (touch sid n c { cRequests = M.insert sid r { rUnacked = rUnacked r - n } (cRequests c) }, [])
+    | M.member sid (cFinishing c) -> (touch sid n c, [])
+    | otherwise -> (c, [])
   Q.Finished (StreamId sid)
-    | Just r <- M.lookup sid (cRequests c) -> (c { cRequests = M.insert sid r { rSending = Acked } (cRequests c) }, [])
-    | otherwise -> (c { cFinishing = S.delete sid (cFinishing c) }, [])
-  Q.ProbeCame _ -> (c, [])
+    | Just r <- M.lookup sid (cRequests c) -> (touch sid 0 c { cRequests = M.insert sid r { rSending = Acked } (cRequests c) }, [])
+    | otherwise -> (finished sid c, [])
+  -- the last GOAWAY goes at the next 'TimedOut', which is due now. The
+  -- owner gives it when it has told all that the datagram had: requests that
+  -- came with the answer are served
+  Q.ProbeCame n | n == 1, Pinging sent <- cEnding c -> (c { cEnding = Crossed sent }, [])
+                | otherwise -> (c, [])
+
+-- | A stream that was released, and of whose response nothing is left.
+finished :: Word64 -> Conn -> Conn
+finished sid c = c { cFinishing = M.delete sid (cFinishing c), cClocks = Clocks.forget (limits (cConfig c)) (cNow c) sid (cClocks c) }
 
 -- | A connection error: whoever still waits on a stream hears of it.
 close :: Conn -> ErrorCode -> (Conn, [Output])
-close c e = ( c { cClosed = True, cUnis = M.empty, cRequests = M.empty, cFinishing = S.empty, cTouched = S.empty }
+close c e = ( c { cClosed = True, cUnis = M.empty, cRequests = M.empty, cFinishing = M.empty, cTouched = M.empty
+                , cHeads = M.empty, cClocks = Clocks.newClocks, cSignals = Signals M.empty False False }
             , [ RequestAborted (StreamId sid) ConnectionEnded | (sid, r) <- M.toList (cRequests c), rHandler r == Running ]
               ++ [ToQuic (Q.Close (code e) B.empty)] )
 
@@ -434,7 +591,7 @@ arrived config sid bs0 fin r0 = case rReading r0 of
           Passed d reader rest ->
             let !d' = owned d
                 n = B.length d
-            in go r { rReader = reader, rOwed = rOwed r - n, rQueued = rQueued r + n } (Content stream d' : said) rest
+            in go r { rReader = reader, rOwed = rOwed r - n, rQueued = rQueued r + n, rWanting = False } (Content stream d' : said) rest
     onto outs said = reverse outs ++ said
     -- the octets are used up
     over r said
@@ -450,8 +607,8 @@ arrived config sid bs0 fin r0 = case rReading r0 of
       -- # stream terminates without enough of the HTTP message to provide a
       -- # complete response, the server SHOULD abort its response stream with
       -- # the error code H3_REQUEST_INCOMPLETE.
-      | ReadingHead <- rReading r = after said (cancel (ResetByServer RequestIncomplete) RequestIncomplete sid r)
-      | maybe False (/= rReceived r) (rLength r) = after said (cancel ContentNotAsDeclared MessageError sid r)
+      | ReadingHead <- rReading r = after said (cancel (ResetByServer RequestIncomplete) RequestIncomplete sid (fault r))
+      | maybe False (/= rReceived r) (rLength r) = after said (cancel ContentNotAsDeclared MessageError sid (fault r))
       | otherwise =
           let trailers = case rReading r of { AfterTrailers ts -> ts; _ -> emptyFields }
           in giveBack r { rReading = AllRead, rExpects = False } (RequestEnd stream trailers : said)
@@ -478,7 +635,8 @@ requestHeader config sid ty n r = case ty of
        --
        -- More than it is known before the frame is read.
        -> if maybe False (< received) (rLength r) then cancelled ContentNotAsDeclared MessageError
-          else Went r { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
+          -- one of nothing costs
+          else Went (if n == 0 then fault r else r) { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
        | otherwise -> unexpected
   HEADERS -> case rReading r of
     ReadingHead
@@ -487,7 +645,7 @@ requestHeader config sid ty n r = case ty of
       -- # server that receives a larger header section than it is willing to
       -- # handle can send an HTTP 431 (Request Header Fields Too Large) status
       -- # code ([RFC6585]).
-      | n > longest -> answered (answer tooLarge sid r)
+      | n > longest -> answered (answer tooLarge sid (fault r))
       | otherwise -> Went r { rReader = keep n } []
     -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.4
     -- # Once the CONNECT method has completed, only DATA frames are permitted
@@ -532,7 +690,7 @@ requestHeader config sid ty n r = case ty of
     longest = fromIntegral (configMaxFieldSectionSize config)
     tunnel = rConnect r && rResponse r /= Awaiting
     unexpected = Failed r [] FrameUnexpected
-    cancelled why e = answered (cancel why e sid r)
+    cancelled why e = answered (cancel why e sid (fault r))
 
 answered :: (Request, [Output]) -> Outcome
 answered = uncurry Went
@@ -554,7 +712,7 @@ section config sid payload isLast r = case Qpack.decodeSection (fromIntegral (co
       Qpack.Fields fs -> case trailersFromFields fs of
         Left _ -> cancelled (ResetByServer MessageError) MessageError
         Right ts -> Went r { rReading = AfterTrailers ts } []
-  where cancelled why e = answered (cancel why e sid r)
+  where cancelled why e = answered (cancel why e sid (fault r))
 
 -- | As HTTP/2's core does it: what is malformed is a stream error, and
 -- what HTTP/1.1 would refuse is refused.
@@ -576,8 +734,8 @@ requestHead config sid decoded isLast r = case decoded of
     Left (CD.Refused status _) -> refuse status
     Right rc -> accept rc
   where
-    refuse status = answered (answer status sid r)
-    malformed = answered (cancel (ResetByServer MessageError) MessageError sid r)
+    refuse status = answered (answer status sid (fault r))
+    malformed = answered (cancel (ResetByServer MessageError) MessageError sid (fault r))
     accept rc
       | any (/= "100-continue") expectations = refuse ExpectationFailed
       | isLast, maybe False (/= 0) (controlContentLength rc) = malformed
@@ -604,8 +762,8 @@ requestHead config sid decoded isLast r = case decoded of
 wasReset :: Word64 -> ErrorCode -> Request -> Outcome
 wasReset sid e r0 = case rReading r of
   Dropped -> Went r []                            -- it is the answer to our stop
-  ReadingHead -> answered (cancel (ResetByClient e) RequestRejected sid r)
-  _ | rSending r == Open -> answered (cancel (ResetByClient e) RequestCancelled sid r)
+  ReadingHead -> answered (cancel (ResetByClient e) RequestRejected sid (fault r))
+  _ | rSending r == Open -> answered (cancel (ResetByClient e) RequestCancelled sid (fault r))
     | otherwise -> answered (tell (ResetByClient e) sid (fst (dropped RequestCancelled sid r)))
   -- QUIC has given the credit back
   where r = r0 { rEnded = True, rOwed = 0, rQueued = 0 }
@@ -614,7 +772,7 @@ wasReset sid e r0 = case rReading r of
 wasStopped :: Word64 -> ErrorCode -> Request -> Outcome
 wasStopped sid e r
   | rSending r == Broken = Went r []
-  | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid r in Went r' { rReset = Nothing } outs
+  | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid (if rSending r == Open then fault r else r) in Went r' { rReset = Nothing } outs
 
 ------------------------------------------------------------------------------
 -- Requests: how they end early
@@ -695,8 +853,17 @@ respond h c _ r
   | otherwise = Went (sends (headersFrame fields) r)
       { rResponse = if headerOnly then Complete else Sending (respLength h) 0
       -- only a 2xx makes a tunnel of it
-      , rConnect = rConnect r && statusClass (respStatus h) == Successful } []
+      , rConnect = rConnect r && statusClass (respStatus h) == Successful
+      , rUrgency = if server == noParams then rUrgency r else scheduled (uClient (rUrgency r)) server (rUrgency r) } []
   where
+    -- = https://www.rfc-editor.org/rfc/rfc9218#section-8
+    -- # An origin can use the Priority response header field to indicate its
+    -- # view on how an HTTP response should be prioritized.
+    --
+    -- Its parameters over the client's (P4); the field is sent as it is
+    server = case [ fieldValueBytes v | (n, v) <- fieldsToList (respFields h), fieldNameBytes n == "priority" ] of
+      [] -> noParams
+      ls -> fromMaybe noParams (parsePriorityParams ls)
     headerOnly = not (respHasContent h) || rIsHead r
     fields = responseToFields (respStatus h) (respFields h)
              ++ [("content-length", C.pack (show n)) | Just n <- [respLength h], respHasContent h]
@@ -746,11 +913,13 @@ abort sid r
   | otherwise = Went r []
 
 -- | The handler read with nothing queued: a 100 (Continue) goes, if one is
--- owed and the response has not begun.
+-- owed and the response has not begun. Once it has, the client does not get
+-- one, and is to send its content all the same, or to end the request: the
+-- handler is held up (Fable's review, E1).
 wantContent :: Request -> Outcome
 wantContent r
-  | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False } []
-  | otherwise = Went r []
+  | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False, rWanting = True } []
+  | otherwise = Went r { rWanting = rQueued r == 0 } []
 
 -- | The handler took content: the client may send as much again.
 consumed :: Word64 -> Int -> Request -> Outcome
@@ -784,29 +953,51 @@ largestSend = 65536
 -- 'Q.Reset' or 'Q.Stop', and a 'Q.Release', in this order, as QUIC takes the
 -- other ways round for a misuse. The release is for a stream with no handler,
 -- or none any more, of whose response QUIC has the end.
-settle :: Word64 -> Conn -> (Conn, [Action])
-settle sid c0 = case M.lookup sid (cRequests c0) of
-  Nothing -> (c0, [])
+settle :: Word64 -> Int -> Conn -> (Conn, [Action])
+settle sid moved c0 = case M.lookup sid (cRequests c0) of
+  Nothing -> case M.lookup sid (cFinishing c0) of
+    Just u -> let (u', says) = urged stream u in (clock True True c0 { cFinishing = M.insert sid u' (cFinishing c0) }, says)
+    Nothing -> (c0, [])
   Just r0
-    | released -> ( c1 { cRequests = M.delete sid (cRequests c1)
-                       , cFinishing = if rSending r1 == EndGiven then S.insert sid (cFinishing c1) else cFinishing c1 }
-                  , said ++ [Q.Release stream] )
-    | otherwise -> (c1 { cRequests = M.insert sid r1 { rReset = Nothing, rStop = Nothing } (cRequests c1) }, said)
+    | released ->
+        let c2 = headDone c1 { cRequests = M.delete sid (cRequests c1), cReleased = cReleased c1 + 1 }
+        in ( if rSending r1 == EndGiven then clock True True c2 { cFinishing = M.insert sid (rUrgency r1) (cFinishing c2) }
+             else finished sid c2
+           , said ++ [Q.Release stream] )
+    | otherwise ->
+        let c2 = c1 { cRequests = M.insert sid r1 { rReset = Nothing, rStop = Nothing } (cRequests c1) }
+        in (clock (heldUp r1) False (case rReading r1 of { ReadingHead -> c2; _ -> headDone c2 }), said)
     where
-      (r1, sent) = sendOut stream r0
+      (u0, urgency) = if rSending r0 == Broken then (rUrgency r0, []) else urged stream (rUrgency r0)
+      (r1, sent) = (urgency ++) <$> sendOut stream r0 { rUrgency = u0 }
       (c1, stops) = case rStop r1 of
         Nothing -> (c0, [])
         Just e -> let (e', c') = spoken e c0 in (c', [Q.Stop stream (code e')])
       said = sent ++ [ Q.Reset stream (code e) | Just e <- [rReset r1] ] ++ stops
       released = (rHandler r1 == NoHandler || rHandler r1 == Returned) && rSending r1 /= Open
-  where stream = StreamId sid
+  where
+    stream = StreamId sid
+    clock isHeld joint c = c { cClocks = Clocks.change (limits (cConfig c)) (cNow c) sid (Change isHeld joint moved) (cClocks c) }
+    -- its head is whole, or will not come
+    headDone c = c { cHeads = M.delete sid (cHeads c), cSignals = (cSignals c) { gUpdates = M.delete sid (gUpdates (cSignals c)) } }
+
+-- | Whether the client holds the stream up: it has not acknowledged all that
+-- we have for it, or the handler waits for content. A handler that computes is not timed.
+heldUp :: Request -> Bool
+heldUp r = rSending r /= Broken && (owes || wants)
+  where
+    owes = not (Seq.null (rOut r)) || rUnacked r > 0 || rSending r == EndGiven
+    wants = rWanting r && case rReading r of
+      ReadingContent -> True
+      AfterTrailers _ -> True
+      _ -> False
 
 -- | The next octets for QUIC, unless it has yet to answer for the last.
 sendOut :: StreamId -> Request -> (Request, [Action])
 sendOut stream r
   | rSending r /= Open || rWaiting r || (Seq.null (rOut r) && not ended) = (r, [])
   | otherwise =
-      ( r { rOut = rest, rOutLength = rOutLength r - n, rWaiting = not fin
+      ( r { rOut = rest, rOutLength = rOutLength r - n, rWaiting = not fin, rUnacked = rUnacked r + n
           , rSending = if fin then EndGiven else Open
           , rWrite = case rWrite r of
               Partly k | k > n -> Partly (k - n)
@@ -850,6 +1041,177 @@ spoken e c
     (a, c1) = random c
 
 ------------------------------------------------------------------------------
+-- Priorities (RFC 9218)
+------------------------------------------------------------------------------
+
+-- | The client's priority and the server's parameters over it (P4).
+scheduled :: Priority -> PriorityParams -> Urgency -> Urgency
+scheduled client server u = u { uScheduled = applyParams server client, uClient = client, uServer = server }
+
+-- | What QUIC has to hear of a stream's priority.
+urged :: StreamId -> Urgency -> (Urgency, [Action])
+urged stream u
+  | uScheduled u == uTold u = (u, [])
+  | otherwise = (u { uTold = uScheduled u }, [Q.Prioritise stream (uScheduled u)])
+
+-- | The priority of a request whose head has come, as HTTP/2's core has it.
+prioritised :: Word64 -> Conn -> RequestControl -> Conn
+prioritised sid c rc = c
+  { cRequests = M.adjust (\r -> r { rUrgency = scheduled priority noParams (rUrgency r) }) sid (cRequests c)
+  , cSignals = g { gSignalled = signalled, gProxied = proxied } }
+  where
+    g = cSignals c
+    fields = [ (fieldNameBytes n, fieldValueBytes v) | (n, v) <- fieldsToList (controlFields rc) ]
+    -- = https://www.rfc-editor.org/rfc/rfc9218#section-13.2
+    -- # Backend
+    -- # servers SHOULD only schedule based on client priority information
+    -- # where that information can be scoped to individual end clients.
+    --
+    -- Once a request says it came through a proxy, which multiplexes many
+    -- clients, their priority fields are ignored (P10)
+    proxied = gProxied g || any ((`elem` ["via", "forwarded", "x-forwarded-for"]) . fst) fields
+    update = M.lookup sid (gUpdates g)
+    asked = case [ v | ("priority", v) <- fields ] of
+      [] -> Nothing
+      ls | proxied -> Nothing
+         | otherwise -> parsePriorityParams ls
+    signalled = gSignalled g || isJust asked || isJust update
+    -- = https://www.rfc-editor.org/rfc/rfc9218#section-7
+    -- # To solve this condition, for the purposes of scheduling,
+    -- # the most recently received PRIORITY_UPDATE frame can be considered as
+    -- # the most up-to-date information that overrides any other signal.
+    priority = case (update, asked) of
+      (Just u, _) -> applyParams u defaultPriority
+      (_, Just a) -> applyParams a defaultPriority
+      -- no signal on the connection yet: incremental, so that a client that
+      -- sends none has its responses side by side (P9)
+      _ | signalled -> defaultPriority
+        | otherwise -> fromJust (mkPriority 3 True)
+
+-- | A PRIORITY_UPDATE for a request stream. One for a stream whose head is
+-- not whole is kept until it is, the latest for each (P5).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9218#section-7
+-- # Servers SHOULD buffer the most recently received PRIORITY_UPDATE
+-- # frame and apply it once the referenced stream is opened.
+priorityUpdate :: Word64 -> ByteString -> Conn -> Either ErrorCode Conn
+priorityUpdate sid value c
+  -- = https://www.rfc-editor.org/rfc/rfc9218#section-7.2
+  -- # The
+  -- # stream ID MUST be within the client-initiated bidirectional stream
+  -- # limit.  If a server receives a PRIORITY_UPDATE (type=0xF0700) with a
+  -- # stream ID that is beyond the stream limits, this SHOULD be treated as
+  -- # a connection error of type H3_ID_ERROR.
+  --
+  -- QUIC lets the client open one more for each that is over, which is
+  -- after its release: this is never less than it allows.
+  | sid `div` 4 >= configMaxRequestStreams (cConfig c) + cReleased c = Left IdError
+  | otherwise = case parsePriorityParams [value] of
+      -- = https://www.rfc-editor.org/rfc/rfc9218#section-7
+      -- # Failure to parse the
+      -- # Priority Field Value MAY be treated as a connection error.
+      --
+      -- Not taken (P5): it is ignored, and costs
+      Nothing -> spend 1 c
+      Just params
+        | sid >= cNext c || M.member sid (cHeads c) ->
+            if M.lookup sid (gUpdates g) == Just params then spend 1 c
+            else Right c { cSignals = g { gUpdates = M.insert sid params (gUpdates g), gSignalled = True } }
+        | Just r <- M.lookup sid (cRequests c), rSending r /= Broken, rSending r /= Acked ->
+            anew (rUrgency r) (\u -> signalled { cRequests = M.insert sid r { rUrgency = u } (cRequests c) })
+        | Just u0 <- M.lookup sid (cFinishing c) -> anew u0 (\u -> signalled { cFinishing = M.insert sid u (cFinishing c) })
+        -- nothing more will be sent
+        | otherwise -> spend 1 c
+        where
+          client = applyParams params defaultPriority
+          anew u f | client == uClient u = spend 1 signalled
+                   | otherwise = Right (touch sid 0 (f (scheduled client (uServer u) u)))
+  where
+    g = cSignals c
+    signalled = c { cSignals = g { gSignalled = True } }
+
+------------------------------------------------------------------------------
+-- Shutdown, and time
+------------------------------------------------------------------------------
+
+-- | Graceful shutdown: a GOAWAY that refuses nothing yet, and a PING; when
+-- that is answered, or its time is up, the GOAWAY that does ('drain').
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+-- # An endpoint that is attempting to gracefully shut down a connection
+-- # can send a GOAWAY frame with a value set to the maximum possible value
+-- # (2^62-4 for servers, 2^62-1 for clients).  This ensures that the peer
+-- # stops creating new requests or pushes.  After allowing time for any
+-- # in-flight requests or pushes to arrive, the endpoint can send another
+-- # GOAWAY frame indicating which requests or pushes it might accept
+-- # before the end of the connection.
+shutdown :: Conn -> (Conn, [Output])
+shutdown c = case cEnding c of
+  Serving -> (\outs -> map ToQuic (outs ++ [Q.Ping 1])) <$> sayControl (goAwayFrame 0x3ffffffffffffffc) c { cEnding = Pinging (cNow c) }
+  _ -> (c, [])
+
+-- | The last GOAWAY, with the first stream that the client has not opened;
+-- the PING was sent then. What it is given to arrive, when no request is
+-- left, is four times what the PING took, and a second at least.
+drain :: Time -> Conn -> (Conn, [Output])
+drain sent c = map ToQuic <$> sayControl (goAwayFrame (cNext c)) c { cEnding = Draining (cNext c) (Duration (max 1000000000 (4 * took))) Nothing }
+  where Duration took = cNow c `since` sent
+
+-- | The end of every step: a client that said GOAWAY and has no requests
+-- left is done with the connection; and a shutdown closes it once no request
+-- is left and the client has our GOAWAY, or its time is up. Closing drops
+-- what QUIC has not sent, and a client that has not heard which requests
+-- were refused cannot tell that they may be sent again.
+windUp :: Conn -> (Conn, [Output])
+windUp c = case cEnding c of
+  Serving | isJust (cPeerGoAway c), idle -> shutdown c
+  Draining limit wait from
+    | not idle -> (if isJust from then c { cEnding = Draining limit wait Nothing } else c, [])
+    | goAwayCame c || maybe False (\t -> t `addDuration` wait <= cNow c) from -> let (e, c') = spoken NoError c in close c' e
+    | otherwise -> (if isJust from then c else c { cEnding = Draining limit wait (Just (cNow c)) }, [])
+  _ -> (c, [])
+  where
+    idle = M.null (cRequests c) && M.null (cFinishing c)
+
+-- | The client has all that we said on our control stream. What is kept may
+-- be waiting for the stream to be allowed.
+goAwayCame :: Conn -> Bool
+goAwayCame c = B.null (cOurKept c) && cOurUnacked c == 0
+
+-- | When 'TimedOut' is next to be given. It may come to nothing then, as
+-- what has moved since puts a stream's time off without a word; and a
+-- shutdown's close may come at any step.
+nextDeadline :: Conn -> Maybe Time
+nextDeadline c
+  | null ts = Nothing
+  | otherwise = Just $! minimum ts
+  where
+    ts = [ t | not (cClosed c), Just t <- [snd <$> M.lookupMin (cHeads c), Clocks.deadline (limits (cConfig c)) (cClocks c), ending] ]
+    ending = case cEnding c of
+      Pinging sent -> Just (sent `addDuration` configPingTimeout (cConfig c))
+      Crossed _ -> Just (cNow c)
+      Draining _ wait (Just t) -> Just (t `addDuration` wait)
+      _ -> Nothing
+
+timedOut :: Conn -> (Conn, [Output])
+timedOut c0 = (c3, concat heads ++ pinged ++ concat slow)
+  where
+    now = cNow c0
+    -- the streams in the order that they were opened in, which is that of
+    -- their times
+    (c1, heads) = mapAccumL (\c sid -> over (ResetByServer RequestRejected) RequestRejected sid c) c0 [ sid | (sid, _) <- takeWhile ((<= now) . snd) (M.toAscList (cHeads c0)) ]
+    (c2, pinged) = case cEnding c1 of
+      Pinging sent | sent `addDuration` configPingTimeout (cConfig c1) <= now -> drain sent c1
+      Crossed sent -> drain sent c1
+      _ -> (c1, [])
+    (sids, clocks) = Clocks.expire (limits (cConfig c2)) now (cClocks c2)
+    (c3, slow) = mapAccumL (\c sid -> over StreamTimedOut RequestCancelled sid c) c2 { cClocks = clocks } sids
+    -- a stream's time is up, which costs the client nothing else
+    over why e sid c
+      | Just r <- M.lookup sid (cRequests c) = put sid (answered (cancel why e sid r)) c
+      | otherwise = (finished sid c, [ ToQuic (Q.Reset (StreamId sid) (code e)) | M.member sid (cFinishing c) ])
+
+------------------------------------------------------------------------------
 -- Our control stream
 ------------------------------------------------------------------------------
 
@@ -876,8 +1238,9 @@ ourControl = StreamId 3
 -- QUIC hears of the stream's priority after the 'Q.Send' that opens it: a
 -- priority for a stream that is not open yet is a misuse, or ignored.
 openControl :: Conn -> (Conn, [Action])
-openControl c0 = (c2 { cOurControl = True }, [Q.Send ourControl [B.cons 0x00 (settingsFrame settings)] False, Q.Prioritise ourControl first])
+openControl c0 = (c2 { cOurControl = True, cOurWaiting = True, cOurKept = B.empty, cOurUnacked = B.length said }, [Q.Send ourControl [said] False, Q.Prioritise ourControl first])
   where
+    said = B.cons 0x00 (settingsFrame settings) <> cOurKept c0
     (r1, c1) = random c0
     (r2, c2) = random c1
     -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.1
@@ -887,6 +1250,14 @@ openControl c0 = (c2 { cOurControl = True }, [Q.Send ourControl [B.cons 0x00 (se
     -- QPACK's two settings are 0, which is their default.
     settings = [ (maxFieldSectionSize, fromIntegral (configMaxFieldSectionSize (cConfig c0)))
                , (reserved r1, r2 .&. 0x3fffffff) ]
+
+-- | Said on our control stream, now or when it is open and QUIC has answered
+-- for what was said before.
+sayControl :: ByteString -> Conn -> (Conn, [Action])
+sayControl bs c
+  | B.null kept || not (cOurControl c) || cOurWaiting c = (c { cOurKept = kept }, [])
+  | otherwise = (c { cOurWaiting = True, cOurKept = B.empty, cOurUnacked = cOurUnacked c + B.length kept }, [Q.Send ourControl [kept] False])
+  where kept = cOurKept c <> bs
 
 -- | Before any response.
 first :: Priority
@@ -942,7 +1313,7 @@ uniOctets sid bs fin u0 c0 = do
 -- # connection error of type H3_CLOSED_CRITICAL_STREAM.
 uniOver :: Word64 -> Uni -> Conn -> Either ErrorCode Conn
 uniOver sid u c = case u of
-  Untyped _ -> Right c { cUnis = M.delete sid (cUnis c) }
+  Untyped _ -> spend 1 c { cUnis = M.delete sid (cUnis c) }
   _ -> Left ClosedCriticalStream
 
 -- | Read on. Nothing for a stream of a type that we do not know.
@@ -1107,7 +1478,9 @@ controlPayload ty payload c = case ty of
   -- # push ID is no greater than any previously sent value.
   GOAWAY -> do
     pushId <- identifier
-    if maybe False (pushId >) (cPeerGoAway c) then Left IdError else Right c { cPeerGoAway = Just pushId }
+    if maybe False (pushId >) (cPeerGoAway c) then Left IdError
+      -- the same again costs
+      else if cPeerGoAway c == Just pushId then spend 1 c else Right c { cPeerGoAway = Just pushId }
   -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
   -- # A MAX_PUSH_ID frame cannot reduce the maximum push
   -- # ID; receipt of a MAX_PUSH_ID frame that contains a smaller value than
@@ -1115,7 +1488,8 @@ controlPayload ty payload c = case ty of
   -- # H3_ID_ERROR.
   MAX_PUSH_ID -> do
     pushId <- identifier
-    if maybe False (pushId <) (cMaxPushId c) then Left IdError else Right c { cMaxPushId = Just pushId }
+    if maybe False (pushId <) (cMaxPushId c) then Left IdError
+      else if cMaxPushId c == Just pushId then spend 1 c else Right c { cMaxPushId = Just pushId }
   -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
   -- # If a server receives a CANCEL_PUSH frame for a push
   -- # ID that has not yet been mentioned by a PUSH_PROMISE frame, this MUST
@@ -1127,8 +1501,7 @@ controlPayload ty payload c = case ty of
   -- # MUST be treated as a connection error of type H3_ID_ERROR.
   PRIORITY_UPDATE_REQUEST -> case readPriorityUpdate payload of
     Nothing -> Left FrameError
-    -- what it says is used in 7d
-    Just (sid, _) | sid .&. 3 == 0 -> Right c
-                  | otherwise -> Left IdError
+    Just (sid, value) | sid .&. 3 == 0 -> priorityUpdate sid value c
+                      | otherwise -> Left IdError
   _ -> Right c
   where identifier = maybe (Left FrameError) Right (readId payload)

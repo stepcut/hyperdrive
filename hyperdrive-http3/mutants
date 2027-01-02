@@ -309,16 +309,16 @@ why: the reserved values differ, from one to the next
 + mixed = b * 0
 
 why: the stream's priority is said after the Send that opens it
-- openControl c0 = (c2 { cOurControl = True }, [Q.Send ourControl [B.cons 0x00 (settingsFrame settings)] False, Q.Prioritise ourControl first])
-+ openControl c0 = (c2 { cOurControl = True }, [Q.Prioritise ourControl first, Send ourControl [B.cons 0x00 (settingsFrame settings)] False])
+- openControl c0 = (c2 { cOurControl = True, cOurWaiting = True, cOurKept = B.empty, cOurUnacked = B.length said }, [Q.Send ourControl [said] False, Q.Prioritise ourControl first])
++ openControl c0 = (c2 { cOurControl = True, cOurWaiting = True, cOurKept = B.empty, cOurUnacked = B.length said }, [Q.Prioritise ourControl first, Q.Send ourControl [said] False])
 
 why: our control stream goes before all others
 - first = fromJust (mkPriority 0 False)
 + first = fromJust (mkPriority 3 False)
 
 why: our control stream is never ended (Section 6.2.1)
-- openControl c0 = (c2 { cOurControl = True }, [Q.Send ourControl [B.cons 0x00 (settingsFrame settings)] False, Q.Prioritise ourControl first])
-+ openControl c0 = (c2 { cOurControl = True }, [Q.Send ourControl [B.cons 0x00 (settingsFrame settings)] True, Q.Prioritise ourControl first])
+- openControl c0 = (c2 { cOurControl = True, cOurWaiting = True, cOurKept = B.empty, cOurUnacked = B.length said }, [Q.Send ourControl [said] False, Q.Prioritise ourControl first])
++ openControl c0 = (c2 { cOurControl = True, cOurWaiting = True, cOurKept = B.empty, cOurUnacked = B.length said }, [Q.Send ourControl [said] True, Q.Prioritise ourControl first])
 
 why: our control stream is opened once
 - Q.PeerAllows Unidirectional n | n > 0, not (cOurControl c) -> map ToQuic <$> openControl c
@@ -345,7 +345,7 @@ why: a stream that is unknown is stopped, and so its credit given back (Section 
 + , if fin then credit else [] )
 
 why: a stream may end before its type (Section 6.2)
-- Untyped _ -> Right c { cUnis = M.delete sid (cUnis c) }
+- Untyped _ -> spend 1 c { cUnis = M.delete sid (cUnis c) }
 + Untyped _ -> Left StreamCreationError
 
 why: a control or QPACK stream that ends closes the connection
@@ -365,8 +365,8 @@ why: a stream that we stop is forgotten
 + Nothing -> Right ( c1
 
 why: a stream that ended before its type is forgotten
-- Untyped _ -> Right c { cUnis = M.delete sid (cUnis c) }
-+ Untyped _ -> Right c
+- Untyped _ -> spend 1 c { cUnis = M.delete sid (cUnis c) }
++ Untyped _ -> spend 1 c
 
 why: what follows a type that was cut is read from the right octet
 - maybe (Right (c, Nothing)) (\u' -> uniRead (B.drop (i - B.length before) bs) u' c) typed
@@ -481,24 +481,24 @@ why: the client's limit is kept
 + Right _ -> Right c
 
 why: a GOAWAY is no larger than the last (Section 5.2)
-- if maybe False (pushId >) (cPeerGoAway c) then Left IdError else Right c { cPeerGoAway = Just pushId }
-+ if maybe False (pushId >=) (cPeerGoAway c) then Left IdError else Right c { cPeerGoAway = Just pushId }
+- if maybe False (pushId >) (cPeerGoAway c) then Left IdError
++ if maybe False (pushId >=) (cPeerGoAway c) then Left IdError
 
 why: the last GOAWAY counts, not the first
-- if maybe False (pushId >) (cPeerGoAway c) then Left IdError else Right c { cPeerGoAway = Just pushId }
-+ if maybe False (pushId >) (cPeerGoAway c) then Left IdError else Right c { cPeerGoAway = Just (maybe pushId id (cPeerGoAway c)) }
+- else if cPeerGoAway c == Just pushId then spend 1 c else Right c { cPeerGoAway = Just pushId }
++ else if cPeerGoAway c == Just pushId then spend 1 c else Right c { cPeerGoAway = Just (maybe pushId id (cPeerGoAway c)) }
 
 why: a MAX_PUSH_ID is no smaller than the last (Section 7.2.7)
-- if maybe False (pushId <) (cMaxPushId c) then Left IdError else Right c { cMaxPushId = Just pushId }
-+ if maybe False (pushId <=) (cMaxPushId c) then Left IdError else Right c { cMaxPushId = Just pushId }
+- if maybe False (pushId <) (cMaxPushId c) then Left IdError
++ if maybe False (pushId <=) (cMaxPushId c) then Left IdError
 
 why: nothing was promised that could be cancelled (Section 7.2.3)
 - CANCEL_PUSH -> identifier >> Left IdError
 + CANCEL_PUSH -> identifier >> Right c
 
 why: a PRIORITY_UPDATE names a request stream (RFC 9218, Section 7.2)
-- Just (sid, _) | sid .&. 3 == 0 -> Right c
-+ Just (sid, _) | sid .&. 1 == 0 -> Right c
+- Just (sid, value) | sid .&. 3 == 0 -> priorityUpdate sid value c
++ Just (sid, value) | sid .&. 1 == 0 -> priorityUpdate sid value c
 
 why: SETTINGS are marked as come
 - controlRead rest ctl { ctlSettings = True, ctlReader = newReader } c'
@@ -513,20 +513,20 @@ why: a field section that is not whole keeps its credit
 + | rOwed r == 0 = Went r (reverse said)
 
 why: content is not given back before the handler takes it
-- in go r { rReader = reader, rOwed = rOwed r - n, rQueued = rQueued r + n } (Content stream d' : said) rest
-+ in go r { rReader = reader, rQueued = rQueued r + n } (Content stream d' : said) rest
+- in go r { rReader = reader, rOwed = rOwed r - n, rQueued = rQueued r + n, rWanting = False } (Content stream d' : said) rest
++ in go r { rReader = reader, rQueued = rQueued r + n, rWanting = False } (Content stream d' : said) rest
 
 why: a stream does not end inside a frame (Section 7.1)
 - | not (betweenFrames (rReader r)) = Failed r (reverse said) FrameError
 + | False = Failed r (reverse said) FrameError
 
 why: a request without its head is incomplete (Section 4.1)
-- | ReadingHead <- rReading r = after said (cancel (ResetByServer RequestIncomplete) RequestIncomplete sid r)
-+ | ReadingHead <- rReading r = after said (cancel (ResetByServer RequestIncomplete) RequestCancelled sid r)
+- | ReadingHead <- rReading r = after said (cancel (ResetByServer RequestIncomplete) RequestIncomplete sid (fault r))
++ | ReadingHead <- rReading r = after said (cancel (ResetByServer RequestIncomplete) RequestCancelled sid (fault r))
 
 why: content is as long as was declared (Section 4.1.2)
-- | maybe False (/= rReceived r) (rLength r) = after said (cancel ContentNotAsDeclared MessageError sid r)
-+ | False = after said (cancel ContentNotAsDeclared MessageError sid r)
+- | maybe False (/= rReceived r) (rLength r) = after said (cancel ContentNotAsDeclared MessageError sid (fault r))
++ | False = after said (cancel ContentNotAsDeclared MessageError sid (fault r))
 
 why: the trailers are passed on
 - let trailers = case rReading r of { AfterTrailers ts -> ts; _ -> emptyFields }
@@ -541,16 +541,16 @@ why: no more content than was declared, before it is read
 + -> if False then cancelled ContentNotAsDeclared MessageError
 
 why: content means that no 100 is owed
-- else Went r { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
-+ else Went r { rReceived = received, rReader = pass n } []
+- else Went (if n == 0 then fault r else r) { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
++ else Went (if n == 0 then fault r else r) { rReceived = received, rReader = pass n } []
 
 why: a DATA frame of nothing is no content
-- else Went r { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
-+ else Went r { rReceived = received, rReader = pass n, rExpects = False } []
+- else Went (if n == 0 then fault r else r) { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
++ else Went (if n == 0 then fault r else r) { rReceived = received, rReader = pass n, rExpects = False } []
 
 why: a head that is too long is refused before it is read
-- | n > longest -> answered (answer tooLarge sid r)
-+ | n >= longest -> answered (answer tooLarge sid r)
+- | n > longest -> answered (answer tooLarge sid (fault r))
++ | n >= longest -> answered (answer tooLarge sid (fault r))
 
 why: a tunnel has only DATA (Section 4.4)
 - | tunnel -> unexpected
@@ -645,16 +645,16 @@ why: whether content may come
 + } [NewRequest (StreamId sid) (RequestHead rc True)]
 
 why: a reset before the head is whole rejects the request
-- ReadingHead -> answered (cancel (ResetByClient e) RequestRejected sid r)
-+ ReadingHead -> answered (cancel (ResetByClient e) RequestCancelled sid r)
+- ReadingHead -> answered (cancel (ResetByClient e) RequestRejected sid (fault r))
++ ReadingHead -> answered (cancel (ResetByClient e) RequestCancelled sid (fault r))
 
 why: a client that answers our stop with a reset still gets the response
 - Dropped -> Went r []                            -- it is the answer to our stop
 + Dropped -> answered (cancel (ResetByClient e) RequestCancelled sid r)
 
 why: a response that QUIC has whole is not reset for the client's reset
-- _ | rSending r == Open -> answered (cancel (ResetByClient e) RequestCancelled sid r)
-+ _ | True -> answered (cancel (ResetByClient e) RequestCancelled sid r)
+- _ | rSending r == Open -> answered (cancel (ResetByClient e) RequestCancelled sid (fault r))
++ _ | True -> answered (cancel (ResetByClient e) RequestCancelled sid (fault r))
 
 why: a handler that still reads hears of the reset
 - | otherwise -> answered (tell (ResetByClient e) sid (fst (dropped RequestCancelled sid r)))
@@ -665,8 +665,8 @@ why: a client that reset its request is not asked to stop
 + where r = r0 { rOwed = 0, rQueued = 0 }
 
 why: QUIC has reset a part that the client stopped
-- | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid r in Went r' { rReset = Nothing } outs
-+ | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid r in Went r' { rReset = Nothing, rSending = Open } outs
+- | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid (if rSending r == Open then fault r else r) in Went r' { rReset = Nothing } outs
++ | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid (if rSending r == Open then fault r else r) in Went r' { rReset = Nothing, rSending = Open } outs
 
 why: a handler hears of an abort once
 - | rHandler r == Running = (r { rHandler = Told }, [RequestAborted (StreamId sid) why])
@@ -749,12 +749,12 @@ why: it is released after the client's STOP_SENDING
 + released = (rHandler r1 == NoHandler || rHandler r1 == Returned) && (rSending r1 == EndGiven || rReset r1 /= Nothing)
 
 why: a 100 goes before the response, not within it
-- | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False } []
-+ | rExpects r = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False } []
+- | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False, rWanting = True } []
++ | rExpects r = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False, rWanting = True } []
 
 why: one 100
-- | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False } []
-+ | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) []
+- | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False, rWanting = True } []
++ | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rWanting = True } []
 
 why: a handler takes no more than it was given
 - _ | n < 0 || n > rQueued r -> Misused ConsumedMoreThanQueued
@@ -809,19 +809,19 @@ why: a reset goes after what was sent, and the stop is no less than it
 + said = sent ++ [ Q.Reset stream (code e) | Just e <- [rReset r1] ]
 
 why: what was said once is not said again
-- | otherwise -> (c1 { cRequests = M.insert sid r1 { rReset = Nothing, rStop = Nothing } (cRequests c1) }, said)
-+ | otherwise -> (c1 { cRequests = M.insert sid r1 (cRequests c1) }, said)
+- let c2 = c1 { cRequests = M.insert sid r1 { rReset = Nothing, rStop = Nothing } (cRequests c1) }
++ let c2 = c1 { cRequests = M.insert sid r1 (cRequests c1) }
 
 why: a stream whose response is under way is remembered
-- , cFinishing = if rSending r1 == EndGiven then S.insert sid (cFinishing c1) else cFinishing c1 }
-+ , cFinishing = cFinishing c1 }
+- in ( if rSending r1 == EndGiven then clock True True c2 { cFinishing = M.insert sid (rUrgency r1) (cFinishing c2) }
++ in ( if rSending r1 == EndGiven then clock True True c2
 
 why: and one that was reset is not
-- , cFinishing = if rSending r1 == EndGiven then S.insert sid (cFinishing c1) else cFinishing c1 }
-+ , cFinishing = S.insert sid (cFinishing c1) }
+- in ( if rSending r1 == EndGiven then clock True True c2 { cFinishing = M.insert sid (rUrgency r1) (cFinishing c2) }
++ in ( if True then clock True True c2 { cFinishing = M.insert sid (rUrgency r1) (cFinishing c2) }
 
 why: one that is acknowledged before the handler returns is over then
-- | Just r <- M.lookup sid (cRequests c) -> (c { cRequests = M.insert sid r { rSending = Acked } (cRequests c) }, [])
+- | Just r <- M.lookup sid (cRequests c) -> (touch sid 0 c { cRequests = M.insert sid r { rSending = Acked } (cRequests c) }, [])
 + | Just _ <- M.lookup sid (cRequests c) -> (c, [])
 
 why: handlers hear of the connection's end
@@ -857,9 +857,507 @@ why: a slice of a quarter is kept, and a smaller one copied
 file: src/Hyperdrive/HTTP3/Connection.hs
 
 why: a tunnel needs a 2xx (Section 4.4)
-- , rConnect = rConnect r && statusClass (respStatus h) == Successful } []
-+ , rConnect = rConnect r } []
+- , rConnect = rConnect r && statusClass (respStatus h) == Successful
++ , rConnect = rConnect r
 
 why: a request has an authority of its own (Section 4.3.1)
 - (configTarget config) { contextDefaultAuthority = Nothing } fs of
 + (configTarget config) fs of
+
+why: shutting down: the first GOAWAY refuses nothing
+- Serving -> (\outs -> map ToQuic (outs ++ [Q.Ping 1])) <$> sayControl (goAwayFrame 0x3ffffffffffffffc) c { cEnding = Pinging (cNow c) }
++ Serving -> (\outs -> map ToQuic (outs ++ [Q.Ping 1])) <$> sayControl (goAwayFrame (cNext c)) c { cEnding = Pinging (cNow c) }
+
+why: shutting down: a PING goes with it
+- Serving -> (\outs -> map ToQuic (outs ++ [Q.Ping 1])) <$> sayControl (goAwayFrame 0x3ffffffffffffffc) c { cEnding = Pinging (cNow c) }
++ Serving -> (\outs -> map ToQuic (outs)) <$> sayControl (goAwayFrame 0x3ffffffffffffffc) c { cEnding = Pinging (cNow c) }
+
+why: shutting down: the PING's answer brings the last GOAWAY
+- Q.ProbeCame n | n == 1, Pinging sent <- cEnding c -> (c { cEnding = Crossed sent }, [])
++ Q.ProbeCame n | n == 1, Pinging sent <- cEnding c -> (c, [])
+
+why: shutting down: it waits a second for the PING
+- Pinging sent | sent `addDuration` configPingTimeout (cConfig c1) <= now -> drain sent c1
++ Pinging sent | sent `addDuration` Duration 0 <= now -> drain sent c1
+
+why: shutting down: and no longer
+- Pinging sent -> Just (sent `addDuration` configPingTimeout (cConfig c))
++ Pinging sent -> Nothing
+
+why: shutting down: the last names the first stream not opened
+- drain sent c = map ToQuic <$> sayControl (goAwayFrame (cNext c)) c { cEnding = Draining (cNext c) (Duration (max 1000000000 (4 * took))) Nothing }
++ drain sent c = map ToQuic <$> sayControl (goAwayFrame (cNext c + 4)) c { cEnding = Draining (cNext c) (Duration (max 1000000000 (4 * took))) Nothing }
+
+why: shutting down: a stream at the last GOAWAY is rejected
+- | Draining limit _ _ <- cEnding c, sid >= limit ->
++ | Draining limit _ _ <- cEnding c, sid > limit ->
+
+why: shutting down: with the code that lets the client try again
+- put sid (answered (cancel (ResetByServer RequestRejected) RequestRejected sid (if goAwayCame c then fault newRequest else newRequest))) opened
++ put sid (answered (cancel (ResetByServer RequestRejected) RequestCancelled sid (if goAwayCame c then fault newRequest else newRequest))) opened
+
+why: shutting down: which costs nothing before it is acknowledged
+- put sid (answered (cancel (ResetByServer RequestRejected) RequestRejected sid (if goAwayCame c then fault newRequest else newRequest))) opened
++ put sid (answered (cancel (ResetByServer RequestRejected) RequestRejected sid (fault newRequest))) opened
+
+why: shutting down: no close while a request is open
+- idle = M.null (cRequests c) && M.null (cFinishing c)
++ idle = M.null (cFinishing c)
+
+why: shutting down: nor while a response is on its way
+- idle = M.null (cRequests c) && M.null (cFinishing c)
++ idle = M.null (cRequests c)
+
+why: shutting down: the close waits for what QUIC has of our control stream
+- goAwayCame c = B.null (cOurKept c) && cOurUnacked c == 0
++ goAwayCame c = B.null (cOurKept c)
+
+why: shutting down: and for what it has not
+- goAwayCame c = B.null (cOurKept c) && cOurUnacked c == 0
++ goAwayCame c = cOurUnacked c == 0
+
+why: shutting down: what is acknowledged of it is counted
+- | s == ourControl -> (c { cOurUnacked = cOurUnacked c - n }, [])
++ | s == ourControl -> (c { cOurUnacked = cOurUnacked c - 1 }, [])
+
+why: shutting down: the wait is a second at least
+- drain sent c = map ToQuic <$> sayControl (goAwayFrame (cNext c)) c { cEnding = Draining (cNext c) (Duration (max 1000000000 (4 * took))) Nothing }
++ drain sent c = map ToQuic <$> sayControl (goAwayFrame (cNext c)) c { cEnding = Draining (cNext c) (Duration (max 1 (4 * took))) Nothing }
+
+why: shutting down: and four times what the PING took
+- drain sent c = map ToQuic <$> sayControl (goAwayFrame (cNext c)) c { cEnding = Draining (cNext c) (Duration (max 1000000000 (4 * took))) Nothing }
++ drain sent c = map ToQuic <$> sayControl (goAwayFrame (cNext c)) c { cEnding = Draining (cNext c) (Duration (max 1000000000 (2 * took))) Nothing }
+
+why: shutting down: it runs from the end of the last request
+- | not idle -> (if isJust from then c { cEnding = Draining limit wait Nothing } else c, [])
++ | False -> (if isJust from then c { cEnding = Draining limit wait Nothing } else c, [])
+
+why: shutting down: and has an end
+- Draining _ wait (Just t) -> Just (t `addDuration` wait)
++ Draining _ wait (Just t) -> Nothing
+
+why: shutting down: the client's GOAWAY is an end too, without requests
+- Serving | isJust (cPeerGoAway c), idle -> shutdown c
++ Serving | isJust (cPeerGoAway c) -> shutdown c
+
+why: shutting down: and with none left is one
+- Serving | isJust (cPeerGoAway c), idle -> shutdown c
++ Serving | False, idle -> shutdown c
+
+why: what is said on our control stream waits for QUIC's answer
+- | B.null kept || not (cOurControl c) || cOurWaiting c = (c { cOurKept = kept }, [])
++ | B.null kept || not (cOurControl c) = (c { cOurKept = kept }, [])
+
+why: and for the stream
+- | B.null kept || not (cOurControl c) || cOurWaiting c = (c { cOurKept = kept }, [])
++ | B.null kept || cOurWaiting c = (c { cOurKept = kept }, [])
+
+why: what waited for the stream goes with its opening
+- said = B.cons 0x00 (settingsFrame settings) <> cOurKept c0
++ said = B.cons 0x00 (settingsFrame settings)
+
+why: shutting down: and no other's
+- Q.ProbeCame n | n == 1, Pinging sent <- cEnding c -> (c { cEnding = Crossed sent }, [])
++ Q.ProbeCame n | Pinging sent <- cEnding c -> (c { cEnding = Crossed sent }, [])
+
+why: shutting down: at once
+- Crossed _ -> Just (cNow c)
++ Crossed _ -> Nothing
+
+why: shutting down: but after all that came with it
+- Crossed sent -> drain sent c1
++ Crossed sent -> (c1, [])
+
+why: shutting down: and one after
+- put sid (answered (cancel (ResetByServer RequestRejected) RequestRejected sid (if goAwayCame c then fault newRequest else newRequest))) opened
++ put sid (answered (cancel (ResetByServer RequestRejected) RequestRejected sid (newRequest))) opened
+
+why: priorities: one that QUIC was told is not told again
+- | otherwise = (u { uTold = uScheduled u }, [Q.Prioritise stream (uScheduled u)])
++ | otherwise = (u, [Q.Prioritise stream (uScheduled u)])
+
+why: priorities: one that did not change is not told
+- | uScheduled u == uTold u = (u, [])
++ | False = (u, [])
+
+why: priorities: the server's goes over the client's
+- scheduled client server u = u { uScheduled = applyParams server client, uClient = client, uServer = server }
++ scheduled client server u = u { uScheduled = client, uClient = client, uServer = server }
+
+why: priorities: the client's next leaves the server's
+- | otherwise = Right (touch sid 0 (f (scheduled client (uServer u) u)))
++ | otherwise = Right (touch sid 0 (f (scheduled client noParams u)))
+
+why: priorities: what an update leaves out is the default
+- client = applyParams params defaultPriority
++ client = applyParams params (maybe defaultPriority (uClient . rUrgency) (M.lookup sid (cRequests c)))
+
+why: priorities: a field through a proxy counts for nothing
+- ls | proxied -> Nothing
++ ls | False -> Nothing
+
+why: priorities: nor does a later one
+- proxied = gProxied g || any ((`elem` ["via", "forwarded", "x-forwarded-for"]) . fst) fields
++ proxied = any ((`elem` ["via", "forwarded", "x-forwarded-for"]) . fst) fields
+
+why: priorities: each name of a proxy's field
+- proxied = gProxied g || any ((`elem` ["via", "forwarded", "x-forwarded-for"]) . fst) fields
++ proxied = gProxied g || any ((`elem` ["forwarded", "x-forwarded-for"]) . fst) fields
+
+why: priorities: a field is a signal
+- signalled = gSignalled g || isJust asked || isJust update
++ signalled = gSignalled g || isJust update
+
+why: priorities: which stays
+- signalled = gSignalled g || isJust asked || isJust update
++ signalled = isJust asked || isJust update
+
+why: priorities: an update goes over the field
+- (Just u, _) -> applyParams u defaultPriority
++ (Just u, Nothing) -> applyParams u defaultPriority
+
+why: priorities: without a signal, side by side
+- | otherwise -> fromJust (mkPriority 3 True)
++ | otherwise -> fromJust (mkPriority 3 False)
+
+why: priorities: after one, as the RFC has it
+- _ | signalled -> defaultPriority
++ _ | False -> defaultPriority
+
+why: priorities: the client's limit
+- | sid `div` 4 >= configMaxRequestStreams (cConfig c) + cReleased c = Left IdError
++ | sid `div` 4 > configMaxRequestStreams (cConfig c) + cReleased c = Left IdError
+
+why: priorities: which grows with each stream that is over
+- | sid `div` 4 >= configMaxRequestStreams (cConfig c) + cReleased c = Left IdError
++ | sid `div` 4 >= configMaxRequestStreams (cConfig c) = Left IdError
+
+why: priorities: an update is kept until the head is whole
+- | sid >= cNext c || M.member sid (cHeads c) ->
++ | sid >= cNext c ->
+
+why: priorities: or the stream is open
+- | sid >= cNext c || M.member sid (cHeads c) ->
++ | M.member sid (cHeads c) ->
+
+why: priorities: an update to come is a signal
+- else Right c { cSignals = g { gUpdates = M.insert sid params (gUpdates g), gSignalled = True } }
++ else Right c { cSignals = g { gUpdates = M.insert sid params (gUpdates g), gSignalled = gSignalled g } }
+
+why: priorities: one for a response whose handler has returned
+- | Just u0 <- M.lookup sid (cFinishing c) -> anew u0 (\u -> signalled { cFinishing = M.insert sid u (cFinishing c) })
++ | Just u0 <- Nothing -> anew u0 (\u -> signalled { cFinishing = M.insert sid u (cFinishing c) })
+
+why: priorities: what was kept goes with the head
+- headDone c = c { cHeads = M.delete sid (cHeads c), cSignals = (cSignals c) { gUpdates = M.delete sid (gUpdates (cSignals c)) } }
++ headDone c = c { cHeads = M.delete sid (cHeads c) }
+
+why: priorities: none for a stream that is reset
+- (u0, urgency) = if rSending r0 == Broken then (rUrgency r0, []) else urged stream (rUrgency r0)
++ (u0, urgency) = if False then (rUrgency r0, []) else urged stream (rUrgency r0)
+
+why: what costs: what a step of a request cost
+- | rCharges r == 0 -> (with r, outs)
++ | True -> (with r, outs)
+
+why: what costs: once
+- | otherwise -> either ((outs ++) <$>) (\c' -> (c', outs)) (charged (rCharges r) (with r { rCharges = 0 }))
++ | otherwise -> either ((outs ++) <$>) (\c' -> (c', outs)) (charged (rCharges r) (with r))
+
+why: what costs: the budget's end
+- | cBudget c < n * 1000000000 = Left ExcessiveLoad
++ | cBudget c <= n * 1000000000 = Left ExcessiveLoad
+
+why: what costs: it is refilled
+- gained = min e most * configBudgetRate (cConfig c)
++ gained = 0
+
+why: what costs: to no more than the burst
+- | otherwise = c { cNow = now, cBudget = min most (cBudget c + min most gained) }
++ | otherwise = c { cNow = now, cBudget = (cBudget c + gained) }
+
+why: what costs: a request without a head
+- | ReadingHead <- rReading r = after said (cancel (ResetByServer RequestIncomplete) RequestIncomplete sid (fault r))
++ | ReadingHead <- rReading r = after said (cancel (ResetByServer RequestIncomplete) RequestIncomplete sid r)
+
+why: what costs: content not as declared, at its end
+- | maybe False (/= rReceived r) (rLength r) = after said (cancel ContentNotAsDeclared MessageError sid (fault r))
++ | maybe False (/= rReceived r) (rLength r) = after said (cancel ContentNotAsDeclared MessageError sid r)
+
+why: what costs: an empty DATA frame
+- else Went (if n == 0 then fault r else r) { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
++ else Went (r) { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
+
+why: what costs: only that
+- else Went (if n == 0 then fault r else r) { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
++ else Went (fault r) { rReceived = received, rReader = pass n, rExpects = rExpects r && n == 0 } []
+
+why: what costs: a head that is too long
+- | n > longest -> answered (answer tooLarge sid (fault r))
++ | n > longest -> answered (answer tooLarge sid r)
+
+why: what costs: a request refused
+- refuse status = answered (answer status sid (fault r))
++ refuse status = answered (answer status sid r)
+
+why: what costs: a malformed one
+- malformed = answered (cancel (ResetByServer MessageError) MessageError sid (fault r))
++ malformed = answered (cancel (ResetByServer MessageError) MessageError sid r)
+
+why: what costs: a reset before the head
+- ReadingHead -> answered (cancel (ResetByClient e) RequestRejected sid (fault r))
++ ReadingHead -> answered (cancel (ResetByClient e) RequestRejected sid r)
+
+why: what costs: a reset within the response
+- _ | rSending r == Open -> answered (cancel (ResetByClient e) RequestCancelled sid (fault r))
++ _ | rSending r == Open -> answered (cancel (ResetByClient e) RequestCancelled sid r)
+
+why: what costs: a stop
+- | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid (if rSending r == Open then fault r else r) in Went r' { rReset = Nothing } outs
++ | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid (r) in Went r' { rReset = Nothing } outs
+
+why: what costs: not a stop of what is whole in QUIC
+- | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid (if rSending r == Open then fault r else r) in Went r' { rReset = Nothing } outs
++ | otherwise = let (r', outs) = cancel (ResetByClient e) RequestCancelled sid (fault r) in Went r' { rReset = Nothing } outs
+
+why: what costs: a stream that ends before its type
+- Untyped _ -> spend 1 c { cUnis = M.delete sid (cUnis c) }
++ Untyped _ -> Right c { cUnis = M.delete sid (cUnis c) }
+
+why: what costs: the same GOAWAY again
+- else if cPeerGoAway c == Just pushId then spend 1 c else Right c { cPeerGoAway = Just pushId }
++ else if cPeerGoAway c == Just pushId then Right c else Right c { cPeerGoAway = Just pushId }
+
+why: what costs: the same MAX_PUSH_ID again
+- else if cMaxPushId c == Just pushId then spend 1 c else Right c { cMaxPushId = Just pushId }
++ else if cMaxPushId c == Just pushId then Right c else Right c { cMaxPushId = Just pushId }
+
+why: what costs: an update that cannot be read
+- Nothing -> spend 1 c
++ Nothing -> Right c
+
+why: what costs: one for a stream to come that changes nothing
+- if M.lookup sid (gUpdates g) == Just params then spend 1 c
++ if M.lookup sid (gUpdates g) == Just params then Right c
+
+why: what costs: one for a stream that is over
+- | otherwise -> spend 1 c
++ | otherwise -> Right c
+
+why: what costs: one for an open stream that changes nothing
+- anew u f | client == uClient u = spend 1 signalled
++ anew u f | client == uClient u = Right signalled
+
+why: time: a head has 30 s
+- , cHeads = M.insert sid (cNow c `addDuration` configHeadTimeout (cConfig c)) (cHeads c) }, [])
++ , cHeads = M.insert sid (cNow c `addDuration` Duration 0) (cHeads c) }, [])
+
+why: time: from its stream's start, whatever comes
+- in (clock (heldUp r1) False (case rReading r1 of { ReadingHead -> c2; _ -> headDone c2 }), said)
++ in (clock (heldUp r1) False (headDone c2), said)
+
+why: time: to the nanosecond, and with the same one
+- (c1, heads) = mapAccumL (\c sid -> over (ResetByServer RequestRejected) RequestRejected sid c) c0 [ sid | (sid, _) <- takeWhile ((<= now) . snd) (M.toAscList (cHeads c0)) ]
++ (c1, heads) = mapAccumL (\c sid -> over (ResetByServer RequestRejected) RequestRejected sid c) c0 [ sid | (sid, _) <- takeWhile ((< now) . snd) (M.toAscList (cHeads c0)) ]
+
+why: time: the reset for it lets the client try again
+- (c1, heads) = mapAccumL (\c sid -> over (ResetByServer RequestRejected) RequestRejected sid c) c0 [ sid | (sid, _) <- takeWhile ((<= now) . snd) (M.toAscList (cHeads c0)) ]
++ (c1, heads) = mapAccumL (\c sid -> over (ResetByServer RequestRejected) RequestCancelled sid c) c0 [ sid | (sid, _) <- takeWhile ((<= now) . snd) (M.toAscList (cHeads c0)) ]
+
+why: time: a stream that is too slow is cancelled
+- (c3, slow) = mapAccumL (\c sid -> over StreamTimedOut RequestCancelled sid c) c2 { cClocks = clocks } sids
++ (c3, slow) = mapAccumL (\c sid -> over StreamTimedOut RequestRejected sid c) c2 { cClocks = clocks } sids
+
+why: time: one whose handler has returned too
+- | otherwise = (finished sid c, [ ToQuic (Q.Reset (StreamId sid) (code e)) | M.member sid (cFinishing c) ])
++ | otherwise = (finished sid c, [ ToQuic (Q.Reset (StreamId sid) (code e)) | False ])
+
+why: time: and is over then
+- | otherwise = (finished sid c, [ ToQuic (Q.Reset (StreamId sid) (code e)) | M.member sid (cFinishing c) ])
++ | otherwise = (c, [ ToQuic (Q.Reset (StreamId sid) (code e)) | M.member sid (cFinishing c) ])
+
+why: time: is asked for again
+- ts = [ t | not (cClosed c), Just t <- [snd <$> M.lookupMin (cHeads c), Clocks.deadline (limits (cConfig c)) (cClocks c), ending] ]
++ ts = [ t | not (cClosed c), Just t <- [snd <$> M.lookupMin (cHeads c), ending] ]
+
+why: time: for heads
+- ts = [ t | not (cClosed c), Just t <- [snd <$> M.lookupMin (cHeads c), Clocks.deadline (limits (cConfig c)) (cClocks c), ending] ]
++ ts = [ t | not (cClosed c), Just t <- [Clocks.deadline (limits (cConfig c)) (cClocks c), ending] ]
+
+why: time: a closed connection has none
+- ts = [ t | not (cClosed c), Just t <- [snd <$> M.lookupMin (cHeads c), Clocks.deadline (limits (cConfig c)) (cClocks c), ending] ]
++ ts = [ t | Just t <- [snd <$> M.lookupMin (cHeads c), Clocks.deadline (limits (cConfig c)) (cClocks c), ending] ]
+
+why: time: what moved counts before the time that is up
+- (c, said) = then' windUp (then' late (settled (foldl' (\acc i -> one (input i) acc) (refilled now c0, []) inputs)))
++ (c, said) = then' windUp (settled (then' late (foldl' (\acc i -> one (input i) acc) (refilled now c0, []) inputs)))
+
+why: time: octets not acknowledged hold a stream up
+- owes = not (Seq.null (rOut r)) || rUnacked r > 0 || rSending r == EndGiven
++ owes = not (Seq.null (rOut r)) || rSending r == EndGiven
+
+why: time: and those not given to QUIC
+- owes = not (Seq.null (rOut r)) || rUnacked r > 0 || rSending r == EndGiven
++ owes = rUnacked r > 0 || rSending r == EndGiven
+
+why: time: and the end
+- owes = not (Seq.null (rOut r)) || rUnacked r > 0 || rSending r == EndGiven
++ owes = not (Seq.null (rOut r)) || rUnacked r > 0
+
+why: time: a handler that waits does
+- heldUp r = rSending r /= Broken && (owes || wants)
++ heldUp r = rSending r /= Broken && (owes)
+
+why: time: whether or not a 100 was to come
+- wants = rWanting r && case rReading r of
++ wants = rWanting r && not (rExpects r) && case rReading r of
+
+why: time: or when content is there
+- | otherwise = Went r { rWanting = rQueued r == 0 } []
++ | otherwise = Went r { rWanting = True } []
+
+why: time: what comes ends the wait
+- in go r { rReader = reader, rOwed = rOwed r - n, rQueued = rQueued r + n, rWanting = False } (Content stream d' : said) rest
++ in go r { rReader = reader, rOwed = rOwed r - n, rQueued = rQueued r + n } (Content stream d' : said) rest
+
+why: time: a 100 that was sent leaves the client to go on
+- | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False, rWanting = True } []
++ | rExpects r, rResponse r == Awaiting = Went (sends (headersFrame [(":status", "100")]) r) { rExpects = False, rWanting = False } []
+
+why: time: what the client sends was moved
+- let (c', outs) = put sid (arrived (cConfig c) sid bs fin r) (touch sid (B.length bs) c)
++ let (c', outs) = put sid (arrived (cConfig c) sid bs fin r) c
+
+why: time: what it acknowledges was
+- | Just r <- M.lookup sid (cRequests c) -> (touch sid n c { cRequests = M.insert sid r { rUnacked = rUnacked r - n } (cRequests c) }, [])
++ | Just r <- M.lookup sid (cRequests c) -> (touch sid 0 c { cRequests = M.insert sid r { rUnacked = rUnacked r - n } (cRequests c) }, [])
+
+why: time: and is not waited for any more
+- | Just r <- M.lookup sid (cRequests c) -> (touch sid n c { cRequests = M.insert sid r { rUnacked = rUnacked r - n } (cRequests c) }, [])
++ | Just r <- M.lookup sid (cRequests c) -> (touch sid n c { cRequests = M.insert sid r { rUnacked = rUnacked r } (cRequests c) }, [])
+
+why: time: what it acknowledges when the handler has returned was
+- | M.member sid (cFinishing c) -> (touch sid n c, [])
++ | M.member sid (cFinishing c) -> (c, [])
+
+why: time: streams whose handler has returned draw as one
+- in ( if rSending r1 == EndGiven then clock True True c2 { cFinishing = M.insert sid (rUrgency r1) (cFinishing c2) }
++ in ( if rSending r1 == EndGiven then clock True False c2 { cFinishing = M.insert sid (rUrgency r1) (cFinishing c2) }
+
+why: time: no clock is left behind
+- finished sid c = c { cFinishing = M.delete sid (cFinishing c), cClocks = Clocks.forget (limits (cConfig c)) (cNow c) sid (cClocks c) }
++ finished sid c = c { cFinishing = M.delete sid (cFinishing c) }
+
+file: src/Hyperdrive/HTTP3/Clocks.hs
+
+why: the clocks: the first allowance is the grace's
+- k0 = M.findWithDefault (Clock False False now (limitRate l * nanoseconds (limitGrace l)) (limitIdle l) Nothing) sid (csStreams cs1)
++ k0 = M.findWithDefault (Clock False False now (limitRate l * nanoseconds (limitIdle l)) (limitIdle l) Nothing) sid (csStreams cs1)
+
+why: the clocks: what a stream moves is added to its own
+- k2 | moved > 0 = k1 { kAllowance = min (most l) (kAllowance k1 + second * fromIntegral moved), kIdleLeft = limitIdle l }
++ k2 | moved > 0 = k1 { kAllowance = min (most l) (kAllowance k1), kIdleLeft = limitIdle l }
+
+why: the clocks: to no more than the idle timeout's worth
+- k2 | moved > 0 = k1 { kAllowance = min (most l) (kAllowance k1 + second * fromIntegral moved), kIdleLeft = limitIdle l }
++ k2 | moved > 0 = k1 { kAllowance = (kAllowance k1 + second * fromIntegral moved), kIdleLeft = limitIdle l }
+
+why: the clocks: and begins the idle timeout anew
+- k2 | moved > 0 = k1 { kAllowance = min (most l) (kAllowance k1 + second * fromIntegral moved), kIdleLeft = limitIdle l }
++ k2 | moved > 0 = k1 { kAllowance = min (most l) (kAllowance k1 + second * fromIntegral moved) }
+
+why: the clocks: and to the reserve
+- cs1 = (if moved > 0 then credit l now moved else id) (draw l now cs0)
++ cs1 = (if False then credit l now moved else id) (draw l now cs0)
+
+why: the clocks: which has the same limit
+- !reserve = min (most l) (csReserve cs + second * n)
++ !reserve = (csReserve cs + second * n)
+
+why: the clocks: a stream that moved octets draws no more
+- stops = draws sid cs1 && (moved > 0 || not isHeld || joint /= kJoint k0)
++ stops = draws sid cs1 && (not isHeld || joint /= kJoint k0)
+
+why: the clocks: nor one that is not held up
+- stops = draws sid cs1 && (moved > 0 || not isHeld || joint /= kJoint k0)
++ stops = draws sid cs1 && (moved > 0 || joint /= kJoint k0)
+
+why: the clocks: one that becomes joint draws with the others
+- stops = draws sid cs1 && (moved > 0 || not isHeld || joint /= kJoint k0)
++ stops = draws sid cs1 && (moved > 0 || not isHeld)
+
+why: the clocks: a clock that does not run takes nothing
+- | kHeld k = k { kSince = now, kAllowance = kAllowance k - min (kAllowance k) (limitRate l * e), kIdleLeft = Duration (left - min left e) }
++ | True = k { kSince = now, kAllowance = kAllowance k - min (kAllowance k) (limitRate l * e), kIdleLeft = Duration (left - min left e) }
+
+why: the clocks: joint ones have no idle timeout
+- | kJoint k || nanoseconds (limitIdle l) == 0 = Nothing
++ | nanoseconds (limitIdle l) == 0 = Nothing
+
+why: the clocks: an idle timeout of 0 is none
+- | kJoint k || nanoseconds (limitIdle l) == 0 = Nothing
++ | kJoint k = Nothing
+
+why: the clocks: the joint ones are one
+- drawers cs = M.size (csDrawing cs) + (if S.null (csJoint cs) then 0 else 1)
++ drawers cs = M.size (csDrawing cs) + S.size (csJoint cs)
+
+why: the clocks: the entry is for the sooner of the two
+- | Just t <- allowanceEnd l k, t > now = stored (Just $! maybe t (min t) idle) cs
++ | Just t <- allowanceEnd l k, t > now = stored (Just $! maybe t (max t) idle) cs
+
+why: the clocks: an empty reserve is looked at each second
+- again = cs { csNext = now `addDuration` Duration second }
++ again = cs { csNext = now `addDuration` Duration 1 }
+
+why: the clocks: the joint ones go if less than one is carried
+- | M.null own, kept == 0 = (S.toList (csJoint cs), again)
++ | M.null own, kept >= 0 = (S.toList (csJoint cs), again)
+
+why: the clocks: and only when no other draws
+- | M.null own, kept == 0 = (S.toList (csJoint cs), again)
++ | kept == 0 = (S.toList (csJoint cs), again)
+
+why: the clocks: they take one's share
+- | otherwise = (take (M.size own - max 0 (kept - joint)) longest, again)
++ | otherwise = (take (M.size own - max 0 (kept)) longest, again)
+
+why: the clocks: six fifths of what was moved
+- kept = fromIntegral (movedLately now cs * 1200 `div` (limitRate l * (5000 + at `div` 1000000 `mod` 1000))) :: Int
++ kept = fromIntegral (movedLately now cs * 1000 `div` (limitRate l * (5000 + at `div` 1000000 `mod` 1000))) :: Int
+
+why: the clocks: over the time that it took
+- kept = fromIntegral (movedLately now cs * 1200 `div` (limitRate l * (5000 + at `div` 1000000 `mod` 1000))) :: Int
++ kept = fromIntegral (movedLately now cs * 1200 `div` (limitRate l * (5000))) :: Int
+
+why: the clocks: those that drew the longest go first
+- longest = map fst (sortOn (\(sid, from) -> (from, Down sid)) (M.toList own))
++ longest = map fst (sortOn (\(sid, from) -> (Down from, Down sid)) (M.toList own))
+
+why: the clocks: of equals the latest opened
+- longest = map fst (sortOn (\(sid, from) -> (from, Down sid)) (M.toList own))
++ longest = map fst (sortOn (\(sid, from) -> (from, sid)) (M.toList own))
+
+why: the clocks: octets of a second long past do not count
+- where gone = fromIntegral (min 6 (now `div` second - csSecond cs))
++ where gone = fromIntegral ((0 :: Word64))
+
+why: the clocks: nor in the counts
+- let gone = fromIntegral (min 6 (this - csSecond cs))
++ let gone = fromIntegral ((1 :: Word64))
+
+why: the clocks: five seconds are kept
+- before = take 5 (replicate (gone - 1) 0 ++ csMoved cs : csBefore cs)
++ before = take 4 (replicate (gone - 1) 0 ++ csMoved cs : csBefore cs)
+
+why: the clocks: no thunk is kept
+- in sum before `seq` cs { csReserve = reserve, csSecond = this, csMoved = n, csBefore = before }
++ in cs { csReserve = reserve, csSecond = this, csMoved = n, csBefore = before }
+
+why: the clocks: a stream that timed out as idle is not counted among those that draw
+- (empties, cs2) = emptied l now (S.fromList idles) cs1
++ (empties, cs2) = emptied l now (S.empty) cs1
+
+why: the clocks: the idle timeout's end
+- in if maybe False (<= now) (idleEnd l k) then timers (sid : over) c
++ in if maybe False (< now) (idleEnd l k) then timers (sid : over) c

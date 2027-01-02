@@ -21,12 +21,17 @@ module Below
   , silently
   , says
   , drive
+  , later
+  , ping
   , allow
+  , overLink
+  , Link(..)
   , Outcome(..)
   , outcome
   , misuses
   , octetsSent
   , ended
+  , packetsOf
   , resets
   , stops
   , heard
@@ -143,10 +148,14 @@ toInput a = case a of
   Hyperdrive.QUIC.Application.Ping n -> Probe n
   Close e why      -> Shutdown e why
 
+-- | The owner looks at HTTP/3's deadline when a datagram is dealt with.
+ticked :: World -> World
+ticked w = if maybe False (<= wNow w) (H.nextDeadline (wHttp w)) then says [H.TimedOut] w else w
+
 -- | A packet of the client's with these frames, a millisecond after the one
 -- before. It acknowledges all that it was sent, if it does at all.
 frames :: [Frame] -> World -> World
-frames fs w = settle outs w { wQuic = q, wNow = now, wPacket = wPacket w + 1 }
+frames fs w = ticked $ settle outs w { wQuic = q, wNow = now, wPacket = wPacket w + 1 }
   where
     now = addDuration (wNow w) (milliseconds 1)
     path = PathInfo (Address (IPv4 0x7f000001) 4433) (Address (IPv4 0x7f000001) 50000)
@@ -158,6 +167,26 @@ frames fs w = settle outs w { wQuic = q, wNow = now, wPacket = wPacket w + 1 }
 -- | While the client does this, it acknowledges nothing.
 silently :: (World -> World) -> World -> World
 silently f w = (f w { wAcks = False }) { wAcks = wAcks w }
+
+-- | This many milliseconds go by, in which the client sends a PING every 10
+-- seconds, and each deadline of QUIC's and of HTTP/3's is met.
+later :: Word64 -> World -> World
+later ms w0 = go (1000 :: Int) (wNow w0 `addDuration` milliseconds 10000) w0
+  where
+    end = wNow w0 `addDuration` milliseconds ms
+    -- deadlines one after another at the same time
+    go 0 _ w = error ("a deadline that does not move on: " ++ show (wNow w))
+    go n next w = case minimum (next : [ t | Just t <- [quic, http] ]) of
+      t | t > end || outcome w /= Going -> w { wNow = max end (wNow w) }
+        | http == Just t -> go (if t > wNow w then 1000 else n - 1) next (says [H.TimedOut] (at t))
+        | quic == Just t -> let (q, outs) = feed (wNow (at t)) [Timeout] (wQuic w) in go (if t > wNow w then 1000 else n - 1) next (settle outs (at t) { wQuic = q, wOutputs = [ o | o <- wOutputs w, not (deadline o) ] })
+        | otherwise -> go n (t `addDuration` milliseconds 10000) (ping (at t))
+      where
+        at t = w { wNow = max t (wNow w) }
+        -- what QUIC says at its deadline has the next, or there is none
+        deadline o = case o of { Deadline _ -> True; _ -> False }
+        http = H.nextDeadline (wHttp w)
+        quic = case [ t | Deadline t <- wOutputs w ] of { t : _ -> Just t; [] -> Nothing }
 
 -- | The client acknowledges until nothing more is sent on any stream.
 drive :: World -> World
@@ -174,6 +203,57 @@ packetsSent outs = [ p | Transmit _ ds <- outs, OutDatagram ps <- reverse ds, p 
 -- | The client lets us open this many unidirectional streams.
 allow :: Word64 -> World -> World
 allow n = frames [MaxStreams Unidirectional n]
+
+-- | A slow link to a client that acknowledges what comes.
+data Link s = Link
+  { lWorld  :: !World
+  , lState  :: !s                     -- ^ the handlers'
+  , lOnWay  :: ![(Word64, Int)]       -- ^ packets, and their lengths, the oldest first
+  , lBudget :: !Int                   -- ^ octets that the link may pass on
+  , lGot    :: ![(Word64, Word64)]    -- ^ the packets that came, in ranges, the latest first
+  , lLost   :: !Int                   -- ^ how many did not
+  , lResets :: ![(Word64, Word64)]    -- ^ what we reset, and when in milliseconds, the latest first
+  , lDone   :: ![Word64]              -- ^ the streams whose end the client acknowledged
+  }
+
+-- | So many octets a second, with a queue of 32 packets, which drops what
+-- does not fit, and every 80 ms what came is acknowledged, for this many
+-- milliseconds. What handlers do when they hear a thing; and what the client
+-- does at a time.
+overLink :: Int -> Word64 -> (s -> H.Output -> (s, [H.Input])) -> (Word64 -> World -> World) -> s -> World -> Link s
+overLink rate end handlers client s0 w0 = go 0 (taken 0 (Link w0 { wAcks = False } s0 [] 0 [] 0 [] []))
+  where
+    go t l | t >= end || outcome (lWorld l) /= Going = l
+           | otherwise = go (t + 80) (taken t (arrive (taken t l { lWorld = client t (alive t (later 79 (lWorld l))), lBudget = min 4000 (lBudget l) + rate * 80 `div` 1000 })))
+    -- so that QUIC does not take it for idle
+    alive t = if t `mod` 8000 == 0 then ping else id
+    arrive l = case came (lBudget l) (lOnWay l) of
+      ([], _, _) -> l
+      (ps, rest, budget) ->
+        let got = foldl' (flip add) (lGot l) ps
+        in l { lWorld = case take 32 got of
+                 rs@((_, top) : _) -> frames [Ack top 0 rs Nothing] (lWorld l)
+                 [] -> lWorld l
+             , lOnWay = rest, lBudget = budget, lGot = got }
+    came b ((n, size) : rest) | size <= b = let (ns, more, b') = came (b - size) rest in (n : ns, more, b')
+    came b rest = ([], rest, b)
+    add n ((lo, hi) : rest) | n == hi + 1 = (lo, n) : rest
+    add n rs = (n, n) : rs
+    -- what was said since is dealt with, and forgotten
+    taken t l
+      | null (wSaid w) && length (wOutputs w) == length kept = l
+      | otherwise = taken t l
+          { lWorld = if null inputs then w' else says inputs w', lState = s
+          , lOnWay = lOnWay l ++ fits, lLost = lLost l + length lost
+          , lResets = [ (t, sid) | H.ToQuic (Reset (StreamId sid) _) <- wSaid w ] ++ lResets l
+          , lDone = [ sid | StreamFinished (StreamId sid) <- wOutputs w ] ++ lDone l }
+      where
+        w = lWorld l
+        new = [ (outNumber p, B.length (outPayload p) + 30) | p <- packetsSent (wOutputs w) ]
+        (fits, lost) = splitAt (32 - length (lOnWay l)) (reverse new)
+        (s, inputs) = foldl' (\(s', is) o -> let (s'', more) = handlers s' o in (s'', is ++ more)) (lState l, []) (reverse (wSaid w))
+        w' = w { wSaid = [], wOutputs = kept }
+        kept = take 1 [ o | o@(Deadline _) <- wOutputs w ] ++ [ o | o@(ClosingUntil _ _) <- wOutputs w ]
 
 data Sent
   = Octets ByteString        -- ^ some of a stream's
@@ -226,6 +306,10 @@ framesSent = sentIn . wOutputs
 sentIn :: [Q.Output] -> [Frame]
 sentIn outs = concat [ fs | p <- reverse (packetsSent outs), Right fs <- [decodeFrames OneRtt (outPayload p)] ]
 
+-- | The packets that we sent, and what is in each.
+packetsOf :: World -> [(Word64, [Frame])]
+packetsOf w = [ (outNumber p, fs) | p <- reverse (packetsSent (wOutputs w)), Right fs <- [decodeFrames OneRtt (outPayload p)] ]
+
 -- | Whether we sent a stream's end, and with which codes we reset streams
 -- and asked the client to stop them.
 ended :: Word64 -> World -> Bool
@@ -237,5 +321,9 @@ stops w = [ (s, e) | F.StopSending s e <- framesSent w ]
 
 -- | What we sent on a stream, put together.
 octetsSent :: Word64 -> World -> ByteString
-octetsSent sid w = B.concat (map snd (sortOn fst (M.toList pieces)))
-  where pieces = M.fromList [ (off, d) | p <- packetsSent (wOutputs w), Right fs <- [decodeFrames OneRtt (outPayload p)], Stream s off d _ <- fs, s == sid ]
+octetsSent sid w = B.concat (joined 0 (sortOn fst pieces))
+  where
+    pieces = [ (off, d) | p <- packetsSent (wOutputs w), Right fs <- [decodeFrames OneRtt (outPayload p)], Stream s off d _ <- fs, s == sid ]
+    -- what is sent again may be cut otherwise
+    joined at ((off, d) : rest) | off <= at = let new = B.drop (fromIntegral (at - off)) d in new : joined (at + fromIntegral (B.length new)) rest
+    joined _ _ = []
