@@ -86,6 +86,11 @@ class Podman:
         os.makedirs(config, exist_ok=True)
         os.makedirs(self.runtime, mode=0o700, exist_ok=True)
         for name, text in {
+                # where a machine's own /etc/containers/storage.conf would have
+                # them in root's directories, as GitHub's does
+                "storage.conf": '[storage]\ndriver = "overlay"\ngraphroot = "%s"\nrunroot = "%s"\n' % (
+                    os.path.join(self.home, ".local", "share", "containers", "storage"),
+                    os.path.join(self.runtime, "containers")),
                 "policy.json": '{"default": [{"type": "insecureAcceptAnything"}]}',
                 "registries.conf": "unqualified-search-registries = []\n",
                 # locks in files, as those in shared memory would be one set for
@@ -96,6 +101,9 @@ class Podman:
         self.socket = os.path.join(self.runtime, "podman.sock")
         self.env = {k: v for k, v in os.environ.items() if k not in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "DOCKER_CONTEXT"]}
         self.env.update(HOME=self.home, XDG_RUNTIME_DIR=self.runtime, DOCKER_HOST="unix://" + self.socket,
+                        CONTAINERS_STORAGE_CONF=os.path.join(config, "storage.conf"),
+                        CONTAINERS_CONF=os.path.join(config, "containers.conf"),
+                        CONTAINERS_REGISTRIES_CONF=os.path.join(config, "registries.conf"),
                         # networks that another project's name left would be in the way
                         COMPOSE_PROJECT_NAME="interop")
         self.service = None
