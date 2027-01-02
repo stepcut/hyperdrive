@@ -32,3 +32,13 @@ the value of the :authority pseudo-header field.
 reason = '''
 Applies to proxies, gateways and tunnels; hyperdrive is an origin server.
 '''
+
+[[exception]]
+quote = '''
+If the scheme does not have a mandatory authority component and none
+is provided in the request target, the request MUST NOT contain the
+:authority pseudo-header or Host header fields.
+'''
+reason = '''
+Applies to requests of schemes other than http and https, which hyperdrive does not serve: it answers them 421, whatever their authority (Hyperdrive.Semantics.ControlData).
+'''

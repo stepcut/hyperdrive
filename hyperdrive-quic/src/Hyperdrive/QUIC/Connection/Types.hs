@@ -186,8 +186,29 @@ defaultConnSettings = ConnSettings
       , tpInitialMaxData = 1048576
       , tpInitialMaxStreamDataBidiLocal = 1048576
       , tpInitialMaxStreamDataBidiRemote = 1048576
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+      -- # These transport parameters SHOULD also provide at least 1,024
+      -- # bytes of flow-control credit to each unidirectional stream.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
+      -- # Because the contents of the control stream are used to manage the
+      -- # behavior of other streams, endpoints SHOULD provide enough
+      -- # flow-control credit to keep the peer's control stream from
+      -- # becoming blocked.
       , tpInitialMaxStreamDataUni = 4096
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.1
+      -- # In order to permit these streams to open, an HTTP/3 server SHOULD
+      -- # configure non-zero minimum values for the number of permitted
+      -- # streams and the initial stream flow-control window.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.1
+      -- # So as to not unnecessarily limit parallelism, at least 100 request
+      -- # streams SHOULD be permitted at a time.
       , tpInitialMaxStreamsBidi = 100
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+      -- # Therefore, the transport parameters sent by both clients and
+      -- # servers MUST allow the peer to create at least three
+      -- # unidirectional streams.
       , tpInitialMaxStreamsUni = 8
       , tpActiveConnectionIdLimit = 4 }
   , csBufferedMax = 10

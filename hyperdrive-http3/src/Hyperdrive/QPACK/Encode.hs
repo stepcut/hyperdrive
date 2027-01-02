@@ -45,6 +45,9 @@ str s
   | otherwise = Str False (B.length s) s
   where h = huffmanLength s
 
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-4.5.4
+-- # When the 'N' bit is set, the encoded field line MUST always be encoded
+-- # with a literal representation.
 line :: (ByteString, ByteString) -> Line
 line (n, v)
   | not never, Just i <- findField n v = Indexed i
@@ -62,6 +65,15 @@ strLength prefix (Str _ len _) = integerLength prefix len + len
 
 -- | Encode a field list as one section, in its order. It refers to no
 -- dynamic table, so its prefix is a Required Insert Count and a Base of 0.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-2.1
+-- # An encoder MUST emit field representations in the order they appear in
+-- # the input field section.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-3.2.3
+-- # When the maximum table capacity is zero, the encoder MUST NOT insert
+-- # entries into the dynamic table and MUST NOT send any encoder
+-- # instructions on the encoder stream.
 encodeSection :: [(ByteString, ByteString)] -> ByteString
 encodeSection fields = BI.unsafeCreate (2 + sum (map lineLength ls)) $ \p -> do
   poke p (0 :: Word8)

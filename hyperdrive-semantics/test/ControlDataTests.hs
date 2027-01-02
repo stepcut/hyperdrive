@@ -210,6 +210,73 @@ refused = Just . Refused BadRequest
 -- = https://www.rfc-editor.org/rfc/rfc9113#section-8.5
 -- # A CONNECT request that does not conform to these restrictions is
 -- # malformed (Section 8.1.1).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-10.3
+-- # Requests or responses containing invalid field names MUST be treated as
+-- # malformed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-10.3
+-- # Any request or response that contains a character not permitted in a
+-- # field value MUST be treated as malformed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.2
+-- # A request or response containing uppercase characters in field names
+-- # MUST be treated as malformed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+-- # Transfer codings (see Section 7 of [HTTP/1.1]) are not defined for
+-- # HTTP/3; the Transfer-Encoding header field MUST NOT be used.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.2
+-- # An endpoint MUST NOT generate an HTTP/3 field section containing
+-- # connection-specific fields; any message containing connection-specific
+-- # fields MUST be treated as malformed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # The authority MUST NOT include the deprecated userinfo subcomponent for
+-- # URIs of scheme "http" or "https".
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # This pseudo-header field MUST NOT be empty for "http" or "https" URIs;
+-- # "http" or "https" URIs that do not contain a path component MUST include
+-- # a value of / (ASCII 0x2f).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # All HTTP/3 requests MUST include exactly one value for the :method,
+-- # :scheme, and :path pseudo-header fields, unless the request is a CONNECT
+-- # request; see Section 4.4.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # If the :scheme pseudo-header field identifies a scheme that has a
+-- # mandatory authority component (including "http" and "https"), the
+-- # request MUST contain either an :authority pseudo-header field or a Host
+-- # header field.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # If these fields are present, they MUST NOT be empty.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # If both fields are present, they MUST contain the same value.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+-- # Pseudo-header fields defined for requests MUST NOT appear in responses;
+-- # pseudo-header fields defined for responses MUST NOT appear in requests.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+-- # Endpoints MUST treat a request or response that contains undefined or
+-- # invalid pseudo-header fields as malformed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+-- # All pseudo-header fields MUST appear in the header section before
+-- # regular header fields.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+-- # Any request or response that contains a pseudo-header field that appears
+-- # in a header section after a regular header field MUST be treated as
+-- # malformed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.4
+-- # A CONNECT request MUST be constructed as follows:
 nearMisses :: [(String, TargetContext, [(ByteString, ByteString)], Maybe ControlDataError)]
 nearMisses =
   [ ("valid", secured, base, Nothing)
@@ -290,6 +357,12 @@ prop_nearMisses = once $ conjoin
   [ counterexample name $ either Just (const Nothing) (requestFromFields AllowUnderscores ctx list) === expected
   | (name, ctx, list, expected) <- nearMisses ]
 
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.2.1
+-- # If a decompressed field section contains multiple cookie field lines,
+-- # these MUST be concatenated into a single byte string using the two-byte
+-- # delimiter of "; " (ASCII 0x3b, 0x20) before being passed into a context
+-- # other than HTTP/2 or HTTP/3, such as an HTTP/1.1 connection, or a
+-- # generic HTTP server application.
 prop_cookieExample :: Property
 prop_cookieExample = once $
   fmap (fieldsToList . controlFields)
@@ -360,6 +433,9 @@ prop_underscores = once $ conjoin
 -- # include pseudo-header fields (Section 8.3).  An endpoint that
 -- # receives pseudo-header fields in trailers MUST treat the request or
 -- # response as malformed (Section 8.1.1).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+-- # Pseudo-header fields MUST NOT appear in trailer sections.
 prop_trailers :: Property
 prop_trailers = once $ conjoin
   [ fmap fieldsToList (trailersFromFields [("x-sum", "abc"), ("x-n", "1")])
@@ -377,6 +453,17 @@ prop_trailers = once $ conjoin
       Left e' -> e' === e
       Right _ -> counterexample "accepted" False
 
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.2
+-- # This pseudo-header field MUST be included in all responses; otherwise,
+-- # the response is malformed (see Section 4.1.2).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+-- # Endpoints MUST NOT generate pseudo-header fields other than those
+-- # defined in this document.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.2
+-- # Characters in field names MUST be converted to lowercase prior to their
+-- # encoding.
 prop_response :: Property
 prop_response = once $ conjoin
   [ responseToFields OK (fields [("content-type", "text/html"), ("x", "1")])

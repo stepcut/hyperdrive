@@ -32,8 +32,7 @@ of bc54935. The status is that of the class, not of each advisory tried in turn.
 
 | Status | Classes (rows) | Advisory IDs |
 |---|---|---|
-| defended and tested | 62 | 477 |
-| to be built: step 7 (HTTP/3) | 5 | 43 |
+| defended and tested | 67 | 520 |
 | to be built: later (0-RTT) | 1 | 2 |
 | not applicable | 17 | 438 |
 | total | 85 | 960 |
@@ -167,11 +166,11 @@ of that commit.
 | D6 | Connection table: hash collisions on client-chosen IDs, IDs used before they are routed, entries never evicted | defended and tested | The core is defended and tested: first IDs in an ordered map keyed by address and ID, ours apart (QUIC/Endpoint.hs:334-343); all of a connection's keys taken out when it ends (`closed`, :682), which it does also when no close can be built (`enterClosing`, QUIC/Connection.hs:1192), and at 10 s without a handshake. Tests EndpointTests "random datagrams and events: as the model, and nothing left at the end", "its original ID routes Initials only, from its address only"; ClosingTests "at three PTOs: Closed and ConnClosed once, every key gone", "expiry closes silently". Mutants quic 673, 689, 865, 1129, 1137, 1367, 4563, 4567, 4831, 4847, 4851, 4855, 4859, 4863, 4935 (CAUGHT). The driver has no table keyed by what a client chooses, and no queue of connections to be accepted. It has one receive buffer for the socket's life, copies what it keeps (147412), and drops one datagram for a throw (Server/QUIC/Dispatcher.hs). A connection may end before its owner's thread, its shell or the application's object exists (158572, 84988; `startOwnerWith` and `life`, Server/QUIC/Owner.hs). Tests QuicTests "a throw at a datagram drops that one, and is reported, at most once a second", "with connections beginning", "connections that have ended leave nothing"; OwnerTests "the shell's making", "the fork", "the start: no end is told, and its handlers are killed"; HostileTests. | lsquic: [CVE-2024-25678](https://nvd.nist.gov/vuln/detail/CVE-2024-25678) 2024-02-09, [CVE-2025-24947](https://nvd.nist.gov/vuln/detail/CVE-2025-24947) 2025-02-20, [CVE-2025-54939](https://nvd.nist.gov/vuln/detail/CVE-2025-54939) 2025-08-01; picoquic: [CVE-2025-24946](https://nvd.nist.gov/vuln/detail/CVE-2025-24946) 2025-02-20; Netty: [CVE-2025-29908](https://nvd.nist.gov/vuln/detail/CVE-2025-29908) 2025-03-31, [CVE-2026-147412](https://nvd.nist.gov/vuln/detail/CVE-2026-147412) 2026-12-10; mqvpn: [CVE-2026-84988](https://nvd.nist.gov/vuln/detail/CVE-2026-84988) 2026-12-10; Knot: [CVE-2026-156851](https://nvd.nist.gov/vuln/detail/CVE-2026-156851) 2026-12-21; HAProxy: [CVE-2026-158572](https://nvd.nist.gov/vuln/detail/CVE-2026-158572) 2026-12-23, [CVE-2026-158573](https://nvd.nist.gov/vuln/detail/CVE-2026-158573) 2026-12-23 |
 | D7 | Empty, truncated or oversized datagrams stop or spin the receive loop; the peer address is read uninitialised | defended and tested | A datagram of no octets, one too long, one whose control messages were cut and one from port 0 are refused, and the loop goes on; the address is zeroed first (hyperdrive-server/cbits/hd_udp.c). Other errors of receiving pause it for 1 to 100 ms, and end the server, reported, after 10 s (Server/QUIC/Dispatcher.hs). Tests UDPTests "no octets and too many are refused, and what follows is received", "a datagram whose control messages were cut is refused"; QuicTests, the errors of receiving; HostileTests. Mutants server 717-741. | s2n-quic: [GHSA-hxq4-mx37-fqvg](https://github.com/aws/s2n-quic/security/advisories/GHSA-hxq4-mx37-fqvg) 2023-06-30; curl: [CVE-2026-11352](https://nvd.nist.gov/vuln/detail/CVE-2026-11352) 2026-07-03; quinn: [GHSA-6pp4-4cxf-xf88](https://github.com/quinn-rs/quinn/security/advisories/GHSA-6pp4-4cxf-xf88) 2026-09-30; OpenSSL: [CVE-2026-88822](https://nvd.nist.gov/vuln/detail/CVE-2026-88822) 2026-11-10; msquic: [CVE-2026-145708](https://github.com/microsoft/msquic/security/advisories/GHSA-4m4m-6h69-x3g6) 2026-12-08 |
 | D8 | Forged ICMP Packet Too Big shrinks the path MTU | defended and tested | The search takes no ICMP input at all (PathMtu.hs; PathMtuShellTests:32-35), and the socket is set to IP_PMTUDISC_PROBE, and to IPv6's, so that the kernel does not act on it either (hyperdrive-server/cbits/hd_udp.c). Tests UDPTests "a forged ICMP message does not change what may be sent" (in a network namespace, beside a socket that does believe it), "each option is set, as the system reads it back". Mutants server 685, 689. | quic-go: [CVE-2024-53259](https://github.com/quic-go/quic-go/security/advisories/GHSA-px8v-pp82-rcvr) 2024-12-02 |
-| D9 | No time limit on a request that never ends, or a stream slot starved in the send order | to be built: step 7 (HTTP/3) | Design: Q13, a minimum rate a stream. The idle timeout and the 10 s for a handshake are in the core. | CoreDNS: [CVE-2025-47950](https://nvd.nist.gov/vuln/detail/CVE-2025-47950) 2025-06-06, [CVE-2026-32934](https://nvd.nist.gov/vuln/detail/CVE-2026-32934) 2026-05-05; Hickory: [CVE-2026-123589](https://nvd.nist.gov/vuln/detail/CVE-2026-123589) 2026-11-08; HAProxy: [CVE-2026-155439](https://nvd.nist.gov/vuln/detail/CVE-2026-155439) 2026-12-18 |
-| D10 | HTTP/3: a declared frame, field or string length buffered or allocated before it is checked; unknown frames and streams | to be built: step 7 (HTTP/3) | Design: Q17 (sizes checked before buffering, nothing allocated from a declared length). | neqo: [GHSA-mj42-367w-cf98](https://github.com/mozilla/neqo/security/advisories/GHSA-mj42-367w-cf98) 2025-12-16; CoreDNS: [CVE-2025-68151](https://nvd.nist.gov/vuln/detail/CVE-2025-68151) 2026-01-08; PowerDNS: [CVE-2026-24030](https://nvd.nist.gov/vuln/detail/CVE-2026-24030) 2026-03-31; Netty: [CVE-2026-44892](https://nvd.nist.gov/vuln/detail/CVE-2026-44892) 2026-06-12, [CVE-2026-56816](https://nvd.nist.gov/vuln/detail/CVE-2026-56816) 2026-07-21; h2o: [CVE-2026-55213](https://github.com/h2o/h2o/security/advisories/GHSA-432c-8xmj-frmq) 2026-07-10, [CVE-2026-44453](https://github.com/h2o/h2o/security/advisories/GHSA-rf9v-m59p-mq84) 2026-07-16; quiche: [CVE-2026-12523](https://github.com/cloudflare/quiche/security/advisories/GHSA-4fgf-9xrr-88gf) 2026-07-14; aioquic: [GHSA-9hhx-9x9j-wqhp](https://github.com/aiortc/aioquic/security/advisories/GHSA-9hhx-9x9j-wqhp) 2026-10-14; mvfst/proxygen: [CVE-2026-119233](https://nvd.nist.gov/vuln/detail/CVE-2026-119233) 2026-11-11, [CVE-2026-119235](https://nvd.nist.gov/vuln/detail/CVE-2026-119235) 2026-11-11 |
-| D11 | QPACK expansion, blocked streams, dynamic table sizes and indexing | to be built: step 7 (HTTP/3) | Design: Q17, capacity 0 and no blocked streams, so the dynamic table bugs cannot arise until step 9; the field-section limit is enforced while decoding, trailers too. | lsquic: [CVE-2022-30592](https://nvd.nist.gov/vuln/detail/CVE-2022-30592) 2022-05-11, [CVE-2026-115482](https://nvd.nist.gov/vuln/detail/CVE-2026-115482) 2026-10-22; quic-go: [CVE-2025-64702](https://github.com/quic-go/quic-go/security/advisories/GHSA-g754-hx8w-x2g6) 2025-12-11, [CVE-2026-40898](https://github.com/quic-go/quic-go/security/advisories/GHSA-vvgj-x9jq-8cj9) 2026-06-04; neqo: [GHSA-6w86-wgwq-rgq8](https://github.com/mozilla/neqo/security/advisories/GHSA-6w86-wgwq-rgq8) 2026-03-03; .NET: [CVE-2026-25667](https://nvd.nist.gov/vuln/detail/CVE-2026-25667) 2026-03-19; Netty: [CVE-2026-48748](https://nvd.nist.gov/vuln/detail/CVE-2026-48748) 2026-06-12, [CVE-2026-100661](https://nvd.nist.gov/vuln/detail/CVE-2026-100661) 2026-09-26, [CVE-2026-142453](https://nvd.nist.gov/vuln/detail/CVE-2026-142453) 2026-12-02, [CVE-2026-147408](https://nvd.nist.gov/vuln/detail/CVE-2026-147408) 2026-12-10; mvfst/proxygen: [CVE-2026-119237](https://nvd.nist.gov/vuln/detail/CVE-2026-119237) 2026-11-11; aioquic: [CVE-2026-152633](https://nvd.nist.gov/vuln/detail/CVE-2026-152633) 2026-12-15 |
-| D12 | HTTP/3 requests that turn into smuggling: FIN with a content-length not met, CR/LF or control characters in fields, :authority with userinfo | to be built: step 7 (HTTP/3) | Design: Resolutions (incomplete request, content-length mismatch). The field rules are ready in ControlData.hs and tested (:227, :260, :263); HTTP/3 must call them. | Mozilla: [CVE-2021-29991](https://nvd.nist.gov/vuln/detail/CVE-2021-29991) 2021-11-03; Chromium: [CVE-2022-4925](https://nvd.nist.gov/vuln/detail/CVE-2022-4925) 2023-07-29; HAProxy: [CVE-2026-33555](https://nvd.nist.gov/vuln/detail/CVE-2026-33555) 2026-04-13, [CVE-2026-90678](https://nvd.nist.gov/vuln/detail/CVE-2026-90678) 2026-09-13; Envoy: [CVE-2026-48743](https://nvd.nist.gov/vuln/detail/CVE-2026-48743) 2026-06-26; Netty: [CVE-2026-100659](https://nvd.nist.gov/vuln/detail/CVE-2026-100659) 2026-09-26, [CVE-2026-147430](https://nvd.nist.gov/vuln/detail/CVE-2026-147430) 2026-12-09 |
-| D13 | HTTP/3 stream state kept after the stream is finished or cancelled, or a race between closing and writing | to be built: step 7 (HTTP/3) | Design: Q9, Q17. **Not said, and new here:** in-order STREAM data goes to the application at once, one `StreamData` a frame (Connection.hs:1656), so `piecesHeld` does not bound it; an HTTP/3 box built as the HTTP/2 one would repeat "Found and fixed", 1. | Envoy: [CVE-2024-32974](https://nvd.nist.gov/vuln/detail/CVE-2024-32974) 2024-06-04; aspnetcore: [CVE-2024-38229](https://nvd.nist.gov/vuln/detail/CVE-2024-38229) 2024-10-08; .NET: [CVE-2025-36854](https://nvd.nist.gov/vuln/detail/CVE-2025-36854) 2025-09-08; mvfst/proxygen: [CVE-2025-55181](https://nvd.nist.gov/vuln/detail/CVE-2025-55181) 2025-12-02; PowerDNS: [CVE-2026-40211](https://nvd.nist.gov/vuln/detail/CVE-2026-40211) 2026-06-25, [CVE-2026-85564](https://nvd.nist.gov/vuln/detail/CVE-2026-85564) 2026-11-27; Unbound: [CVE-2026-41637](https://nvd.nist.gov/vuln/detail/CVE-2026-41637) 2026-07-22; Netty: [CVE-2026-100660](https://nvd.nist.gov/vuln/detail/CVE-2026-100660) 2026-09-26; aioquic: [GHSA-jcfp-h9cf-vwp4](https://github.com/aiortc/aioquic/security/advisories/GHSA-jcfp-h9cf-vwp4) 2026-10-16 |
+| D9 | No time limit on a request that never ends, or a stream slot starved in the send order | defended and tested | The head of a request has 30 s in all (`cHeads`), and a stream that the client holds up, either way, must keep a minimum rate (HTTP3/Connection.hs `heldUp`, Hyperdrive.HTTP3.Clocks); one that waits only for its turn is not charged. Tests H3AttackTests "a head that never ends, and content that never does", "a client that reads no more: the minimum rate", and "the idle limit"; TimeTests "a head has 30 s", "a stream that the client holds up", "slow links"; ClocksTests. What moves an octet earns time, so a client that reads slowly enough is held by the idle limit of five minutes. | CoreDNS: [CVE-2025-47950](https://nvd.nist.gov/vuln/detail/CVE-2025-47950) 2025-06-06, [CVE-2026-32934](https://nvd.nist.gov/vuln/detail/CVE-2026-32934) 2026-05-05; Hickory: [CVE-2026-123589](https://nvd.nist.gov/vuln/detail/CVE-2026-123589) 2026-11-08 |
+| D10 | HTTP/3: a declared frame, field or string length buffered or allocated before it is checked; unknown frames and streams | defended and tested | A frame's length is judged at its header, before any of its payload is kept; only what has come is kept; DATA is passed on and unknown frames are passed over (HTTP3/Frame.hs `readFrame`, HTTP3/Connection.hs `requestHeader`, `controlHeader`); streams of unknown types are stopped. Tests H3AttackTests "frames of 2^62 octets", "unidirectional streams without end", "unidirectional streams of types we do not know, 2,000 one after another"; QpackTests "a declared length of 2^62 - 1 allocates nothing"; FrameTests "a payload that comes an octet at a time is held in few pieces, and holds no datagram". | neqo: [GHSA-mj42-367w-cf98](https://github.com/mozilla/neqo/security/advisories/GHSA-mj42-367w-cf98) 2025-12-16; CoreDNS: [CVE-2025-68151](https://nvd.nist.gov/vuln/detail/CVE-2025-68151) 2026-01-08; PowerDNS: [CVE-2026-24030](https://nvd.nist.gov/vuln/detail/CVE-2026-24030) 2026-03-31; Netty: [CVE-2026-44892](https://nvd.nist.gov/vuln/detail/CVE-2026-44892) 2026-06-12, [CVE-2026-56816](https://nvd.nist.gov/vuln/detail/CVE-2026-56816) 2026-07-21; h2o: [CVE-2026-55213](https://github.com/h2o/h2o/security/advisories/GHSA-432c-8xmj-frmq) 2026-07-10, [CVE-2026-44453](https://github.com/h2o/h2o/security/advisories/GHSA-rf9v-m59p-mq84) 2026-07-16; quiche: [CVE-2026-12523](https://github.com/cloudflare/quiche/security/advisories/GHSA-4fgf-9xrr-88gf) 2026-07-14; aioquic: [GHSA-9hhx-9x9j-wqhp](https://github.com/aiortc/aioquic/security/advisories/GHSA-9hhx-9x9j-wqhp) 2026-10-14; mvfst/proxygen: [CVE-2026-119233](https://nvd.nist.gov/vuln/detail/CVE-2026-119233) 2026-11-11, [CVE-2026-119235](https://nvd.nist.gov/vuln/detail/CVE-2026-119235) 2026-11-11 |
+| D11 | QPACK expansion, blocked streams, dynamic table sizes and indexing | defended and tested | Capacity 0 and no blocked streams, so a reference to the dynamic table is an error and no stream waits (the bugs of a dynamic table come back into question with step 9); the size and the number of fields are limited while decoding (QPACK/Decode.hs `fieldLines`), trailers too. Tests QpackTests "a size and a number of fields at the limit, and one over", "nothing after the limits is looked at", "what 32 KiB of the shortest lines allocates"; H3AttackTests "fields that decode to more than they are, and more than we take". | lsquic: [CVE-2022-30592](https://nvd.nist.gov/vuln/detail/CVE-2022-30592) 2022-05-11, [CVE-2026-115482](https://nvd.nist.gov/vuln/detail/CVE-2026-115482) 2026-10-22; quic-go: [CVE-2025-64702](https://github.com/quic-go/quic-go/security/advisories/GHSA-g754-hx8w-x2g6) 2025-12-11, [CVE-2026-40898](https://github.com/quic-go/quic-go/security/advisories/GHSA-vvgj-x9jq-8cj9) 2026-06-04; neqo: [GHSA-6w86-wgwq-rgq8](https://github.com/mozilla/neqo/security/advisories/GHSA-6w86-wgwq-rgq8) 2026-03-03; .NET: [CVE-2026-25667](https://nvd.nist.gov/vuln/detail/CVE-2026-25667) 2026-03-19; Netty: [CVE-2026-48748](https://nvd.nist.gov/vuln/detail/CVE-2026-48748) 2026-06-12, [CVE-2026-100661](https://nvd.nist.gov/vuln/detail/CVE-2026-100661) 2026-09-26, [CVE-2026-142453](https://nvd.nist.gov/vuln/detail/CVE-2026-142453) 2026-12-02, [CVE-2026-147408](https://nvd.nist.gov/vuln/detail/CVE-2026-147408) 2026-12-10; mvfst/proxygen: [CVE-2026-119237](https://nvd.nist.gov/vuln/detail/CVE-2026-119237) 2026-11-11; aioquic: [CVE-2026-152633](https://nvd.nist.gov/vuln/detail/CVE-2026-152633) 2026-12-15 |
+| D12 | HTTP/3 requests that turn into smuggling: FIN with a content-length not met, CR/LF or control characters in fields, :authority with userinfo | defended and tested | Content is counted against `content-length` as it comes and at the fin (HTTP3/Connection.hs `arrived`), names, values and the authority are checked in ControlData.hs, and a request that fails is answered 400 or reset before any handler has it. Tests H3AttackTests "requests that would be another's: no handler sees them"; RequestTests "what becomes of a request, at every cut", "an authority is the request's own"; H3Tests "content shorter than declared: the handler's read throws IncompleteBody". | Mozilla: [CVE-2021-29991](https://nvd.nist.gov/vuln/detail/CVE-2021-29991) 2021-11-03; Chromium: [CVE-2022-4925](https://nvd.nist.gov/vuln/detail/CVE-2022-4925) 2023-07-29; HAProxy: [CVE-2026-33555](https://nvd.nist.gov/vuln/detail/CVE-2026-33555) 2026-04-13, [CVE-2026-90678](https://nvd.nist.gov/vuln/detail/CVE-2026-90678) 2026-09-13; Envoy: [CVE-2026-48743](https://nvd.nist.gov/vuln/detail/CVE-2026-48743) 2026-06-26; Netty: [CVE-2026-100659](https://nvd.nist.gov/vuln/detail/CVE-2026-100659) 2026-09-26, [CVE-2026-147430](https://nvd.nist.gov/vuln/detail/CVE-2026-147430) 2026-12-09 |
+| D13 | HTTP/3 stream state kept after the stream is finished or cancelled, or a race between closing and writing | defended and tested | A stream is released once, and its state goes when its response is acknowledged or broken off (HTTP3/Connection.hs `settle`, `finished`); the driver's map loses it when its handler is done; a handler's box joins small pieces. Tests H3AttackTests "streams that end and are cancelled at once", "resets faster than handlers end"; RequestTests "any client with any handlers: no misuse, and nothing is left"; H3Tests "requests that are over leave nothing in their connection", "content in frames of one octet: all of it, and little is held while it waits"; interop-clients `http3-refused`, where a client stops a stream that still has data to send. | Envoy: [CVE-2024-32974](https://nvd.nist.gov/vuln/detail/CVE-2024-32974) 2024-06-04; aspnetcore: [CVE-2024-38229](https://nvd.nist.gov/vuln/detail/CVE-2024-38229) 2024-10-08; .NET: [CVE-2025-36854](https://nvd.nist.gov/vuln/detail/CVE-2025-36854) 2025-09-08; mvfst/proxygen: [CVE-2025-55181](https://nvd.nist.gov/vuln/detail/CVE-2025-55181) 2025-12-02; PowerDNS: [CVE-2026-40211](https://nvd.nist.gov/vuln/detail/CVE-2026-40211) 2026-06-25, [CVE-2026-85564](https://nvd.nist.gov/vuln/detail/CVE-2026-85564) 2026-11-27; Unbound: [CVE-2026-41637](https://nvd.nist.gov/vuln/detail/CVE-2026-41637) 2026-07-22; Netty: [CVE-2026-100660](https://nvd.nist.gov/vuln/detail/CVE-2026-100660) 2026-09-26; aioquic: [GHSA-jcfp-h9cf-vwp4](https://github.com/aiortc/aioquic/security/advisories/GHSA-jcfp-h9cf-vwp4) 2026-10-16; HAProxy: [CVE-2026-155439](https://nvd.nist.gov/vuln/detail/CVE-2026-155439) 2026-12-18 |
 | D14 | 0-RTT: replay, or a request handled before the address is validated | to be built: later (0-RTT) | Design: 0-RTT is later work; its text must add 49214 and 45397 when it is taken up. | h2o: [CVE-2024-45397](https://github.com/h2o/h2o/security/advisories/GHSA-jf2c-xjcp-wg4c) 2024-10-11; HAProxy: [CVE-2024-49214](https://nvd.nist.gov/vuln/detail/CVE-2024-49214) 2024-10-14 |
 
 ### E. Our dependencies
@@ -213,21 +212,23 @@ the order of work from this audit:**
 - **Step 6, UDP driver:** its obligations are met (rows D1, D3 and D6 to D8).
   The clock is monotonic (Unbound CVE-2026-14586; Server/QUIC/Clock.hs), and a
   closed connection leaves the scheduler at once (Server/QUIC/Dispatcher.hs).
-- **Step 7, HTTP/3.**
-  - Stream data that comes in order is handed to the application at once, one
-    `StreamData` a frame (QUIC/Connection.hs:1656), so the cap on pieces does not
-    bound it. A box like HTTP/2's would repeat "Found and fixed", 1. This is
-    inferred from the code; there is nothing yet to test. The box can use the
-    same `addPiece`.
-  - The driver's own map of streams is freed as the core's is (OpenSSL
-    CVE-2026-124709).
-  - A minimum rate, and a time limit on a request that never ends (row D9), for
-    HTTP/3 as for the others (Caddy GHSA-vcm3-56cf-hwwg).
-  - Every unidirectional stream is accepted or cancelled (dnsproxy
-    GHSA-w6v6-f44j-3rj2).
-  - Credit for a stream or its data is given back when it is freed, not when it
-    is accepted, nor while its header block waits for QPACK (OpenSSL
-    CVE-2026-157340, Envoy GHSA-p7c7-7c47-pwch).
+- **Step 7, HTTP/3:** its obligations are met (2027-01-02; rows D9 to D13).
+  - A handler's box joins small pieces, as HTTP/2's does (it is the same one,
+    Server/Handler.hs). Test: H3Tests "content in frames of one octet".
+  - The driver's map of streams is freed as the core's is (OpenSSL
+    CVE-2026-124709). Test: H3Tests "requests that are over leave nothing in
+    their connection".
+  - A minimum rate, and 30 s for a request's head (row D9; Caddy
+    GHSA-vcm3-56cf-hwwg).
+  - Every unidirectional stream is read or stopped (dnsproxy
+    GHSA-w6v6-f44j-3rj2). Tests: ConnectionTests "a stream of a type we do not
+    know is stopped once, unless it has ended", H3AttackTests "unidirectional
+    streams without end".
+  - Credit for a head comes back when it is whole, and for content when the
+    handler takes it; no head waits for QPACK (OpenSSL CVE-2026-157340, Envoy
+    GHSA-p7c7-7c47-pwch). Tests: RequestTests "heads that are not whole keep
+    their credit", "the credit for all that came goes back, however the request
+    ended".
 - **0-RTT, if it is taken up**: HAProxy CVE-2024-49214 and h2o CVE-2024-45397
   (early data trusted before the address is validated); and a list of the frames
   allowed there (msquic GHSA-67g9-c3p9-jmv7).
@@ -289,7 +290,7 @@ Weaknesses:
 |---|---|---|---|---|
 | 2026-12-02 | [CVE-2026-142251](https://nvd.nist.gov/vuln/detail/CVE-2026-142251) | Sanic | B10 | defended and tested |
 | 2026-12-02 | [CVE-2026-142450](https://nvd.nist.gov/vuln/detail/CVE-2026-142450) | Netty | A19 | defended and tested |
-| 2026-12-02 | [CVE-2026-142453](https://nvd.nist.gov/vuln/detail/CVE-2026-142453) | Netty | D11 | to be built: step 7 (HTTP/3) |
+| 2026-12-02 | [CVE-2026-142453](https://nvd.nist.gov/vuln/detail/CVE-2026-142453) | Netty | D11 | defended and tested; cannot arise without a dynamic table, to be read again at step 9 |
 | 2026-12-02 | [CVE-2026-142454](https://nvd.nist.gov/vuln/detail/CVE-2026-142454) | Netty | B10 | defended and tested |
 | 2026-12-08 | [CVE-2026-135352](https://github.com/microsoft/msquic/security/advisories/GHSA-4jrm-58g5-fxfv) | msquic | D1 | defended and tested |
 | 2026-12-08 | [CVE-2026-139922](https://github.com/microsoft/msquic/security/advisories/GHSA-cq3q-3qc2-2cpx) | msquic | D3 | defended and tested |
@@ -303,9 +304,9 @@ Weaknesses:
 | 2026-12-09 | [CVE-2026-147419](https://nvd.nist.gov/vuln/detail/CVE-2026-147419) | Netty | B17 | defended and tested |
 | 2026-12-09 | [CVE-2026-147420](https://nvd.nist.gov/vuln/detail/CVE-2026-147420) | Netty | B13 | defended and tested |
 | 2026-12-09 | [CVE-2026-147423](https://nvd.nist.gov/vuln/detail/CVE-2026-147423) | Netty | A19 | defended and tested |
-| 2026-12-09 | [CVE-2026-147430](https://nvd.nist.gov/vuln/detail/CVE-2026-147430) | Netty | D12 | to be built: step 7 (HTTP/3) |
+| 2026-12-09 | [CVE-2026-147430](https://nvd.nist.gov/vuln/detail/CVE-2026-147430) | Netty | D12 | defended and tested |
 | 2026-12-09 | [CVE-2026-147431](https://nvd.nist.gov/vuln/detail/CVE-2026-147431) | Netty | A16 | defended and tested |
-| 2026-12-10 | [CVE-2026-147408](https://nvd.nist.gov/vuln/detail/CVE-2026-147408) | Netty | D11 | to be built: step 7 (HTTP/3) |
+| 2026-12-10 | [CVE-2026-147408](https://nvd.nist.gov/vuln/detail/CVE-2026-147408) | Netty | D11 | defended and tested; cannot arise without a dynamic table, to be read again at step 9 |
 | 2026-12-10 | [CVE-2026-147412](https://nvd.nist.gov/vuln/detail/CVE-2026-147412) | Netty | D6 | defended and tested |
 | 2026-12-10 | [CVE-2026-147418](https://nvd.nist.gov/vuln/detail/CVE-2026-147418) | Netty | A5 | defended and tested |
 | 2026-12-10 | [CVE-2026-84988](https://nvd.nist.gov/vuln/detail/CVE-2026-84988) | mqvpn | D6 | defended and tested |
@@ -317,7 +318,7 @@ Weaknesses:
 | 2026-12-11 | [CVE-2026-150127](https://github.com/aws/s2n-quic/security/advisories/GHSA-9g5v-63jp-xm85) | s2n-quic | C2 | defended and tested |
 | 2026-12-11 | [CVE-2026-150303](https://nvd.nist.gov/vuln/detail/CVE-2026-150303) | actix | B9 | defended and tested |
 | 2026-12-15 | [CVE-2026-136767](https://nvd.nist.gov/vuln/detail/CVE-2026-136767) | Tomcat | B9 | defended and tested |
-| 2026-12-15 | [CVE-2026-152633](https://nvd.nist.gov/vuln/detail/CVE-2026-152633) | aioquic | D11 | to be built: step 7 (HTTP/3) |
+| 2026-12-15 | [CVE-2026-152633](https://nvd.nist.gov/vuln/detail/CVE-2026-152633) | aioquic | D11 | defended and tested |
 | 2026-12-16 | [CVE-2026-104655](https://nvd.nist.gov/vuln/detail/CVE-2026-104655) | Grizzly | A5 | defended and tested |
 | 2026-12-16 | [CVE-2026-140986](https://nvd.nist.gov/vuln/detail/CVE-2026-140986) | Grizzly | A20 | defended and tested |
 | 2026-12-16 | [CVE-2026-152008](https://nvd.nist.gov/vuln/detail/CVE-2026-152008) | Pekko HTTP | B18 | defended and tested |
@@ -329,7 +330,7 @@ Weaknesses:
 | 2026-12-17 | [CVE-2026-150536](https://nvd.nist.gov/vuln/detail/CVE-2026-150536) | Apache Traffic Server | B10 | defended and tested |
 | 2026-12-17 | [CVE-2026-150577](https://nvd.nist.gov/vuln/detail/CVE-2026-150577) | Apache Traffic Server | B4 | defended and tested |
 | 2026-12-18 | [CVE-2026-154219](https://nvd.nist.gov/vuln/detail/CVE-2026-154219) | Grizzly | A2 | defended and tested |
-| 2026-12-18 | [CVE-2026-155439](https://nvd.nist.gov/vuln/detail/CVE-2026-155439) | HAProxy | D9 | to be built: step 7 (HTTP/3) |
+| 2026-12-18 | [CVE-2026-155439](https://nvd.nist.gov/vuln/detail/CVE-2026-155439) | HAProxy | D13 | defended and tested |
 | 2026-12-18 | [CVE-2026-155440](https://nvd.nist.gov/vuln/detail/CVE-2026-155440) | HAProxy | A12 | defended and tested |
 | 2026-12-18 | [CVE-2026-155891](https://nvd.nist.gov/vuln/detail/CVE-2026-155891) | Grav | A4 | defended and tested |
 | 2026-12-18 | [CVE-2026-155892](https://nvd.nist.gov/vuln/detail/CVE-2026-155892) | Grav | A19 | defended and tested |
@@ -349,8 +350,8 @@ Since the first audit:
 
 | Published | Advisory | Implementation | Row | Status |
 |---|---|---|---|---|
-| 2026-12-27 | [CVE-2026-145734](https://nvd.nist.gov/vuln/detail/CVE-2026-145734) | HAProxy | D12 | to be built: step 7 (HTTP/3) |
-| 2026-12-27 | [CVE-2026-145756](https://nvd.nist.gov/vuln/detail/CVE-2026-145756) | HAProxy | D13 | to be built: step 7 (HTTP/3) |
+| 2026-12-27 | [CVE-2026-145734](https://nvd.nist.gov/vuln/detail/CVE-2026-145734) | HAProxy | D12 | defended and tested |
+| 2026-12-27 | [CVE-2026-145756](https://nvd.nist.gov/vuln/detail/CVE-2026-145756) | HAProxy | D13 | defended and tested; no buffer is reserved for trailers, so it cannot arise |
 | 2026-12-27 | [CVE-2026-145758](https://nvd.nist.gov/vuln/detail/CVE-2026-145758) | HAProxy | A17 | defended and tested |
 | 2026-12-27 | [CVE-2026-145759](https://nvd.nist.gov/vuln/detail/CVE-2026-145759) | HAProxy | A4 | defended and tested |
 | 2026-12-28 | [CVE-2026-160653](https://nvd.nist.gov/vuln/detail/CVE-2026-160653) | go-libp2p | F6 | not applicable |
@@ -365,7 +366,7 @@ Published earlier, and in neither the first audit's index nor its table:
 
 | Published | Advisory | Implementation | Row | Status |
 |---|---|---|---|---|
-| 2022-07-06 | [CVE-2022-30591](https://nvd.nist.gov/vuln/detail/CVE-2022-30591) | quic-go | D9 | to be built: step 7 (HTTP/3) |
+| 2022-07-06 | [CVE-2022-30591](https://nvd.nist.gov/vuln/detail/CVE-2022-30591) | quic-go | D9 | defended and tested |
 | 2026-05-13 | [CVE-2026-40460](https://nvd.nist.gov/vuln/detail/CVE-2026-40460) | nginx | D3 | defended and tested |
 | 2026-06-12 | [CVE-2026-44894](https://nvd.nist.gov/vuln/detail/CVE-2026-44894) | Netty | D4 | defended and tested |
 | 2026-07-21 | [CVE-2026-16317](https://nvd.nist.gov/vuln/detail/CVE-2026-16317) | s2n-tls | none fits: TLS library | defended by AWS-LC |
@@ -373,16 +374,16 @@ Published earlier, and in neither the first audit's index nor its table:
 | 2026-07-22 | [CVE-2026-55991](https://nvd.nist.gov/vuln/detail/CVE-2026-55991) | Unbound | none fits: close code over 2^62 - 1 | defended (`CodeTooLarge`) |
 | 2026-09-15 | [CVE-2026-61544](https://nvd.nist.gov/vuln/detail/CVE-2026-61544) | rust-libp2p | F6 | not applicable |
 | 2026-09-16 | [CVE-2026-78227](https://nvd.nist.gov/vuln/detail/CVE-2026-78227) | Unbound | F1 | not applicable |
-| 2026-09-26 | [CVE-2026-100662](https://nvd.nist.gov/vuln/detail/CVE-2026-100662) | Netty | D10 | to be built: step 7 (HTTP/3) |
+| 2026-09-26 | [CVE-2026-100662](https://nvd.nist.gov/vuln/detail/CVE-2026-100662) | Netty | D10 | defended and tested |
 | 2026-12-02 | [CVE-2026-142232](https://nvd.nist.gov/vuln/detail/CVE-2026-142232) | quinn | C2 | defended and tested |
 | 2026-12-09 | [CVE-2026-133569](https://nvd.nist.gov/vuln/detail/CVE-2026-133569) | Unbound | F1 | not applicable |
-| 2026-12-10 | [CVE-2026-147414](https://nvd.nist.gov/vuln/detail/CVE-2026-147414) | Netty | D11 | to be built: step 7 (HTTP/3) |
-| 2026-12-10 | [CVE-2026-147415](https://nvd.nist.gov/vuln/detail/CVE-2026-147415) | Netty | D11 | to be built: step 7 (HTTP/3) |
+| 2026-12-10 | [CVE-2026-147414](https://nvd.nist.gov/vuln/detail/CVE-2026-147414) | Netty | D11 | defended and tested; cannot arise without a dynamic table, to be read again at step 9 |
+| 2026-12-10 | [CVE-2026-147415](https://nvd.nist.gov/vuln/detail/CVE-2026-147415) | Netty | D11 | defended and tested |
 | 2026-12-15 | [CVE-2026-147405](https://nvd.nist.gov/vuln/detail/CVE-2026-147405) | Netty | none fits: TLS library | defended by AWS-LC |
 | 2026-12-17 | [CVE-2026-150545](https://nvd.nist.gov/vuln/detail/CVE-2026-150545) | Apache Traffic Server | A10 | defended |
 | 2026-12-23 | [CVE-2026-47776](https://nvd.nist.gov/vuln/detail/CVE-2026-47776) | Envoy | F5 | not applicable |
 
-nginx: CVE-2026-95101 (body injected into an HTTP/3 request) is D12, step 7.
+nginx: CVE-2026-95101 (body injected into an HTTP/3 request) is D12.
 CVE-2024-24989, 24990, 31079, 32760, 34161, 35200 and CVE-2026-42530, 90439,
 121810, 141135 are memory safety in C, by their one-line descriptions: not
 applicable.
@@ -396,16 +397,16 @@ earlier that neither reading had.
 |---|---|---|---|---|
 | 2026-12-21 | [GHSA-3w36-v2mx-qw5j](https://github.com/libp2p/go-libp2p/security/advisories/GHSA-3w36-v2mx-qw5j) | go-libp2p | none fits: limits given back early | defended and tested |
 | 2026-12-22 | [CVE-2026-155823](https://nvd.nist.gov/vuln/detail/CVE-2026-155823) | MMDVM-Host (not QUIC) | D7 | defended and tested |
-| 2026-12-24 | [GHSA-vcm3-56cf-hwwg](https://github.com/caddyserver/caddy/security/advisories/GHSA-vcm3-56cf-hwwg) | Caddy | D9 | to be built: step 7 (HTTP/3) |
+| 2026-12-24 | [GHSA-vcm3-56cf-hwwg](https://github.com/caddyserver/caddy/security/advisories/GHSA-vcm3-56cf-hwwg) | Caddy | D9 | defended and tested |
 | 2026-12-26 | [CVE-2026-157340](https://github.com/openssl/openssl/pull/34718) (named in the pull request; not in NVD) | OpenSSL | C5 | defended and tested |
 | 2026-12-27 | [GHSA-xfg3-8wcf-j7w3](https://github.com/libp2p/go-libp2p/security/advisories/GHSA-xfg3-8wcf-j7w3) | go-libp2p | none fits: work before any limit | defended |
 | 2026-12-28 | [CVE-2026-160889](https://nvd.nist.gov/vuln/detail/CVE-2026-160889) | Gately | none fits: work before any limit | defended |
 | 2026-12-29 | [CVE-2026-155693](https://nvd.nist.gov/vuln/detail/CVE-2026-155693) | proxygen | F1 | not applicable |
 | 2026-12-29 | [CVE-2026-146434](https://github.com/openssl/openssl/pull/34807) (named in the pull request; not in NVD) | OpenSSL | F1 | not applicable |
 | 2020-12-17 | [CVE-2020-35471](https://nvd.nist.gov/vuln/detail/CVE-2020-35471) | Envoy | D7 | defended and tested |
-| 2026-06-23 | [GHSA-p7c7-7c47-pwch](https://github.com/envoyproxy/envoy/security/advisories/GHSA-p7c7-7c47-pwch) | Envoy | D11 | to be built: step 7 (HTTP/3) |
+| 2026-06-23 | [GHSA-p7c7-7c47-pwch](https://github.com/envoyproxy/envoy/security/advisories/GHSA-p7c7-7c47-pwch) | Envoy | D11 | defended and tested |
 | 2026-07-13 | [GHSA-73vv-3434-p64c](https://github.com/AdguardTeam/AdGuardHome/security/advisories/GHSA-73vv-3434-p64c) | AdGuard Home | none fits: a budget shared by protocols | defended |
-| 2026-08-18 | [GHSA-w6v6-f44j-3rj2](https://github.com/AdguardTeam/dnsproxy/security/advisories/GHSA-w6v6-f44j-3rj2) | dnsproxy | C5 | defended and tested; step 7 must accept or cancel each |
+| 2026-08-18 | [GHSA-w6v6-f44j-3rj2](https://github.com/AdguardTeam/dnsproxy/security/advisories/GHSA-w6v6-f44j-3rj2) | dnsproxy | C5 | defended and tested |
 | 2026-09-03 | [GHSA-v44v-c8m4-gc43](https://github.com/hickory-dns/hickory-dns/security/advisories/GHSA-v44v-c8m4-gc43) | Hickory | D7 | defended and tested |
 | 2026-11-19 | [GHSA-2gf7-pq49-93p2](https://github.com/n0-computer/iroh/security/advisories/GHSA-2gf7-pq49-93p2) | iroh | none fits: shutdown without a limit | defended and tested |
 | 2026-11-19 | [GHSA-9cgq-f6jg-g7w6](https://github.com/n0-computer/iroh/security/advisories/GHSA-9cgq-f6jg-g7w6) | iroh | none fits: shutdown without a limit | defended and tested |

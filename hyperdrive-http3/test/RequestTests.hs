@@ -188,16 +188,48 @@ requests = conjoin $
       , ("unknown frames everywhere", [Last (frame grease "ab" <> p <> frame grease "" <> body 1 <> frame grease "c" <> headers [("x", "y")] <> frame grease "d")]
         , served [began, Got "a", Over [("x", "y")]])
       -- the order of frames (Section 4.1)
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+      -- # Receipt of an invalid sequence of frames MUST be treated as a
+      -- # connection error of type H3_FRAME_UNEXPECTED.
       , ("content first", [Octets (body 1)], Left FrameUnexpected)
       , ("HEADERS after the trailers", [Octets (p <> headers [("x", "y")] <> headers [("x", "y")])], Left FrameUnexpected)
       , ("DATA after the trailers", [Octets (p <> headers [("x", "y")] <> body 1)], Left FrameUnexpected) ] ++
       concat [ [ (show ty ++ " first", [Octets (frame ty "")], Left FrameUnexpected)
+               -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+               -- # If an endpoint receives a SETTINGS frame on a different
+               -- # stream, the endpoint MUST respond with a connection error
+               -- # of type H3_FRAME_UNEXPECTED.
+               --
+               -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+               -- # Receiving a CANCEL_PUSH frame on a stream other than the
+               -- # control stream MUST be treated as a connection error of
+               -- # type H3_FRAME_UNEXPECTED.
+               --
+               -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
+               -- # Receipt of a MAX_PUSH_ID frame on any other stream MUST
+               -- # be treated as a connection error of type
+               -- # H3_FRAME_UNEXPECTED.
+               --
+               -- = https://www.rfc-editor.org/rfc/rfc9218#section-7.2
+               -- # Receiving a PRIORITY_UPDATE frame on a stream other than
+               -- # the client control stream MUST be treated as a connection
+               -- # error of type H3_FRAME_UNEXPECTED.
                , (show ty ++ " after the head", [Octets (p <> frame ty "")], Left FrameUnexpected) ]
              | ty <- [SETTINGS, CANCEL_PUSH, PUSH_PROMISE, GOAWAY, MAX_PUSH_ID, PRIORITY_UPDATE_REQUEST, PRIORITY_UPDATE_PUSH]
                      ++ map FrameType [0x02, 0x06, 0x08, 0x09] ] ++
       -- ends (Sections 4.1 and 7.1)
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+      -- # If a client-initiated stream terminates without enough of the HTTP
+      -- # message to provide a complete response, the server SHOULD abort
+      -- # its response stream with the error code H3_REQUEST_INCOMPLETE.
       [ ("no frame at all", [End], reset RequestIncomplete [])
       , ("only an unknown one", [Last (frame grease "ab")], reset RequestIncomplete [])
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.1
+      -- # When a stream terminates cleanly, if the last frame on the stream
+      -- # was truncated, this MUST be treated as a connection error of type
+      -- # H3_FRAME_ERROR.
       , ("the end in a frame's header", [Octets (p <> "\x00"), End], Left FrameError)
       , ("in an unknown frame", [Octets (p <> frameHeader grease 3 <> "ab"), End], Left FrameError)
       , ("in the head", [Octets (B.init p), End], Left FrameError)
@@ -207,6 +239,10 @@ requests = conjoin $
       -- content-length
       , ("as long as it says", [Last (with 7 <> body 5 <> body 2)], served [began, Got "aaaaaaa", Over []])
       , ("nothing, as it says", [Octets (with 0), End], served [began, Over []])
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+      -- # Because some messages are large or unbounded, endpoints SHOULD
+      -- # begin processing partial HTTP messages once enough of the message
+      -- # has been received to make progress.
       , ("longer", [Octets (with 7 <> body 5), Octets (frameHeader DATA 3)], broken MessageError [began, Got "aaaaa", Aborted ContentNotAsDeclared])
       , ("shorter", [Octets (with 7 <> body 5), End], reset MessageError [began, Got "aaaaa", Aborted ContentNotAsDeclared])
       , ("shorter, with trailers", [Octets (with 7 <> body 5 <> headers [("x", "y")]), End], reset MessageError [began, Got "aaaaa", Aborted ContentNotAsDeclared])
@@ -215,18 +251,42 @@ requests = conjoin $
       , ("its trailers, before there is a tunnel", [Octets (headers [(":method", "CONNECT"), (":authority", "a.example:443")] <> headers [("x", "y")])], served [Began "Method \"CONNECT\"" True])
       , ("a length, and the end with the head", [Last (with 7)], reset MessageError [])
       -- refused
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+      -- # The error code H3_NO_ERROR SHOULD be used when requesting that the
+      -- # client stop sending on the request stream.
       , ("an expectation that we do not know", [Octets (headers (post ++ [("expect", "x")]))], answered "417" False)
       , ("it does not depend on case", [Octets (headers (post ++ [("expect", "100-Continue")]))], served [began])
       , ("two hosts", [Octets (headers (post ++ [("host", "a.example"), ("host", "a.example")]))], answered "400" False)
       , ("too many fields", [Octets (headers (post ++ replicate 97 ("x", "y")))], answered "431" False)
       , ("as many as may be", [Octets (headers (post ++ replicate 96 ("x", "y")))], served [began])
       -- malformed
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
+      -- # Malformed requests or responses that are detected MUST be treated
+      -- # as a stream error of type H3_MESSAGE_ERROR.
       , ("no path", [Octets (headers (take 3 post))], broken MessageError [])
       , ("an upper-case name", [Octets (headers (post ++ [("X", "y")]))], broken MessageError [])
       , ("a field of a connection", [Octets (headers (post ++ [("connection", "close")]))], broken MessageError [])
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+      -- # On a given stream, receipt of multiple requests or receipt of an
+      -- # additional HTTP response following a final HTTP response MUST be
+      -- # treated as malformed.
       , ("a pseudo-header field among the trailers", [Octets (p <> headers [(":path", "/")])], broken MessageError [began, Aborted (ResetByServer MessageError)])
       -- QPACK
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-2.2.3
+      -- # If the decoder encounters a reference in a field line
+      -- # representation to a dynamic table entry that has already been
+      -- # evicted or that has an absolute index greater than or equal to the
+      -- # declared Required Insert Count (Section 4.5.1), it MUST treat this
+      -- # as a connection error of type QPACK_DECOMPRESSION_FAILED.
       , ("a dynamic reference", [Octets (frame HEADERS "\0\0\x80")], Left DecompressionFailed)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-7.4
+      -- # If an implementation encounters a value larger than it is able to
+      -- # decode, this MUST be treated as a stream error of type
+      -- # QPACK_DECOMPRESSION_FAILED if on a request stream or a connection
+      -- # error of the appropriate type if on the encoder or decoder stream.
       , ("an integer that is too large", [Octets (frame HEADERS ("\0\0\xff" <> B.replicate 10 0xff <> "\x01"))], broken DecompressionFailed [])
       , ("a section of nothing", [Octets (frame HEADERS "")], Left DecompressionFailed)
       , ("in the trailers, a dynamic reference", [Octets (p <> frame HEADERS "\0\0\x80")], Left DecompressionFailed)
@@ -322,6 +382,12 @@ chop b | B.null b = pure []
 asked :: [(ByteString, ByteString)] -> World
 asked fs = after [Last (headers fs)]
 
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+-- # After sending a final response, the server MUST close the stream for
+-- # sending.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.1
+-- # DATA frames MUST be associated with an HTTP request or response.
 responses :: Property
 responses = conjoin
   [ counterexample why (sees 0 w === s .&&. fine w .&&. outcome w === Going .&&. gone w)
@@ -341,10 +407,18 @@ responses = conjoin
       , ("more", get', [Respond sid (made 200 [] True (Just 4)), WriteBody sid "hello", HandlerDone sid], Seen [] False [0x10c] [])
       , ("less", get', [Respond sid (made 200 [] True (Just 6)), WriteBody sid "hello", EndBody sid emptyFields, HandlerDone sid], Seen [] False [0x10c] [])
       , ("no end", get', [Respond sid ok, WriteBody sid "hello", HandlerDone sid], Seen [] False [0x10c] [])
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1
+      -- # When a server abandons a response after partial processing, it
+      -- # SHOULD abort its response stream with the error code
+      -- # H3_REQUEST_CANCELLED.
       , ("an abort", get', [Respond sid ok, WriteBody sid "hello", Abort sid, HandlerDone sid], Seen [] False [0x10c] [])
       , ("trailers", get', [Respond sid ok, WriteBody sid "hello", EndBody sid (fieldsOf [("x", "y")]), HandlerDone sid]
         , whole [Headers [(":status", "200")], Data "hello", Headers [("x", "y")]])
       , ("nothing but the head and the end", get', [Respond sid ok, WriteBody sid "", EndBody sid emptyFields, HandlerDone sid], whole [Headers [(":status", "200")]])
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1
+      -- # When possible, it is RECOMMENDED that servers send an HTTP
+      -- # response with an appropriate status code rather than cancelling a
+      -- # request it has already begun processing.
       , ("a handler that fails before it", get', [HandlerDone sid], whole [status "500"]) ]
       ++ [ ("a write of " ++ show n, get', [Respond sid ok, WriteBody sid (B.replicate n 7), EndBody sid emptyFields, HandlerDone sid]
            , whole [Headers [(":status", "200")], Data (B.replicate n 7)]) | n <- [1, 63, 64, 1023, 1024, 1025, 16383, 16384, 65535, 65536, 200000] ]
@@ -370,16 +444,30 @@ continues = conjoin
 
 -- | The client's SETTINGS_MAX_FIELD_SECTION_SIZE: a head past it is a 500, and
 -- trailers past it break the response off. ":status: 200" is 42.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
+-- # An implementation that has received this parameter SHOULD NOT send an
+-- # HTTP message header that exceeds the indicated size, as the peer will
+-- # likely refuse to process it.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2
+-- # An HTTP implementation MUST NOT send frames or requests that would be
+-- # invalid based on its current understanding of the peer's settings.
 clientsLimit :: Property
 clientsLimit = conjoin
   [ counterexample "as large" $ said 42 (small 4) === Seen [Headers [(":status", "200")], Data "hello"] True [] []
   , counterexample "larger" $ said 41 (small 4) === Seen [status "500"] True [] []
   , counterexample "trailers as large" $ said 42 (trailing 7) === Seen [Headers [(":status", "200")], Headers [("xyz", "1234567")]] True [] []
-  , counterexample "larger trailers" $ said 42 (trailing 8) === Seen [] False [0x10c] [] ]
+  , counterexample "larger trailers" $ said 42 (trailing 8) === Seen [] False [0x10c] []
+  , counterexample "it is said, for a log" $ map logged [(42, small 4), (41, small 4), (42, trailing 7), (42, trailing 8)] === [0, 1, 0, 1]
+  , counterexample "but not of a response that the client has broken off" $
+      [ () | TooLargeForClient _ <- heard (says (drop 1 (trailing 8)) (send 4 Halt (after' 42 (take 1 (trailing 8))))) ] === [] ]
   where
     sid = StreamId 4
     trailing n = [Respond sid ok, EndBody sid (fieldsOf [("xyz", C.take n "12345678")]), HandlerDone sid]
-    said limit inputs = sees 4 (says inputs (send 4 (Last (headers get')) (send 2 (Octets (B.cons 0 (settingsFrame [(0x06, limit)]))) (start 3))))
+    logged (limit, inputs) = length [ () | TooLargeForClient s <- heard (after' limit inputs), s == sid ]
+    said limit inputs = sees 4 (after' limit inputs)
+    after' limit inputs = says inputs (send 4 (Last (headers get')) (send 2 (Octets (B.cons 0 (settingsFrame [(0x06, limit)]))) (start 3)))
 
 -- | What QUIC is told of the stream 0, in order.
 told :: World -> [String]
@@ -434,6 +522,10 @@ order = conjoin
 
 -- | The client resets its request, or stops our response, at each point of the
 -- exchange.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1
+-- # Implementations SHOULD cancel requests by abruptly terminating any
+-- # directions of a stream that are still open.
 breaks :: Property
 breaks = conjoin
   [ counterexample why (hears' w === hs .&&. sees' w === (rs, ss) .&&. fine w .&&. outcome w === Going .&&. gone (says [HandlerDone sid] w))
@@ -729,6 +821,9 @@ kept = ioProperty $ do
     -- the middle of a sequence is lazy by design
     lazySeq path = any (`elem` ["Deep#1", "Deep#2"]) (take 1 (reverse path))
 
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-8.1
+-- # Implementations SHOULD select an error code from this space with some
+-- # probability when they would have sent H3_NO_ERROR.
 reservedCodes :: Property
 reservedCodes = conjoin
   [ counterexample "none" $ codesOf 0 === replicate 200 0x100

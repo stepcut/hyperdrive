@@ -10,7 +10,6 @@
 
 resumption           *  unsupported  no session is resumed
 zerortt              *  unsupported  nor is there 0-RTT
-http3                *  unsupported  step 7
 ecn                  *  unsupported  no ECN yet (step 9)
 v2                   *  unsupported  only version 1
 connectionmigration  *  unsupported  we send no preferred_address

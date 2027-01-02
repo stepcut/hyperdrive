@@ -181,6 +181,10 @@ data ServerError
   | HTTP2DriverBug !H2.Misuse             -- ^ the same, for the HTTP/2 core
   | HTTP3DriverBug !H3.Misuse             -- ^ the same, for the HTTP/3 core
   | QUICDriverBug !QUIC.Misuse            -- ^ the same, for a QUIC connection: the protocol above it did
+  | ResponseTooLargeForClient
+    -- ^ a response's head or trailers are larger than an HTTP\/3 client said
+    -- that it takes: it was sent a 500, or the response was broken off.
+    -- Once for a connection
   | InvalidRequestFromCore !RequestError  -- ^ the core handed over a head 'mkRequest' rejects
   | InvalidResponse !ResponseError        -- ^ the response is not allowed for the request
   | InvalidTrailers !TrailerError         -- ^ a stream returned trailers it may not send

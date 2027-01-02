@@ -685,7 +685,7 @@ why: our own response is the whole of it
 + (sends (headersFrame [(":status", C.pack (show (statusCode status))), ("content-length", "0")]) r)
 
 why: no head larger than the client wants (Section 4.2.2)
-- | tooLong c fields = Went (ownResponse InternalServerError r) []
+- | tooLong c fields = Went (ownResponse InternalServerError r) [TooLargeForClient (StreamId sid)]
 + | False = Went (ownResponse InternalServerError r) []
 
 why: the limit itself is allowed
@@ -729,12 +729,20 @@ why: a small slice of a large buffer is copied
 + | otherwise = sends d (sends header r)
 
 why: no less than was declared
-- | maybe False (/= written) declared || tooLong c fields -> abort sid r
-+ | tooLong c fields -> abort sid r
+- | maybe False (/= written) declared -> abort sid r
++ | False -> abort sid r
 
 why: no trailers larger than the client wants
-- | maybe False (/= written) declared || tooLong c fields -> abort sid r
-+ | maybe False (/= written) declared -> abort sid r
+- | tooLong c fields -> answered ((TooLargeForClient (StreamId sid) :) <$> cancel (ResetByServer RequestCancelled) RequestCancelled sid r)
++ | False -> Misused BodyBeforeRespond
+
+why: a head that is too large is said, for a log
+- | tooLong c fields = Went (ownResponse InternalServerError r) [TooLargeForClient (StreamId sid)]
++ | tooLong c fields = Went (ownResponse InternalServerError r) []
+
+why: and so are trailers
+- | tooLong c fields -> answered ((TooLargeForClient (StreamId sid) :) <$> cancel (ResetByServer RequestCancelled) RequestCancelled sid r)
++ | tooLong c fields -> abort sid r
 
 why: a response is not released at EndBody, only with the handler
 - released = (rHandler r1 == NoHandler || rHandler r1 == Returned) && rSending r1 /= Open

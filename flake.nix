@@ -76,7 +76,8 @@
 
       # what scripts/interop-clients runs
       interopClients = pkgs: let p = self.packages.${pkgs.stdenv.hostPlatform.system}; in
-        [ p.ngtcp2-hq-client p.h3spec-released pkgs.python3 pkgs.util-linux pkgs.iproute2 ];
+        [ p.ngtcp2-hq-client p.ngtcp2-h3-client p.h3spec-released (pkgs.curl.override { http3Support = true; })
+          (aioquicPython pkgs) pkgs.util-linux pkgs.iproute2 ];
 
       benchTools = pkgs: [
         (haskellPackages pkgs).hyperdrive-bench
@@ -126,6 +127,7 @@
             -outputdir objects -i${./hyperdrive-server/hq} ${./hyperdrive-server/hq}/Serve.hs -o $out/bin/hyperdrive-hq
         '';
         ngtcp2-hq-client = pkgs.callPackage ./nix/ngtcp2-hq-client.nix { };
+        ngtcp2-h3-client = pkgs.callPackage ./nix/ngtcp2-hq-client.nix { http3 = true; };
         h3spec-released = pkgs.callPackage ./nix/h3spec.nix { };
         # for scripts/interop-runner: the server as the
         # quic-interop-runner wants it, and the runner
@@ -178,6 +180,7 @@
           mkdir -p hyperdrive-server/test scripts
           cp -r ${./hyperdrive-server/test/data} hyperdrive-server/test/data
           cp ${./scripts/interop-clients} scripts/interop-clients
+          cp ${./scripts/aioquic-h3} scripts/aioquic-h3
           export HYPERDRIVE_HQ=${self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-hq}/bin/hyperdrive-hq
           python3 scripts/interop-clients
           touch $out

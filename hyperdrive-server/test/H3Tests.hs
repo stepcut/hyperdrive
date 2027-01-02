@@ -2,7 +2,11 @@
 -- | The HTTP/3 driver (docs/quic-design.md, step 7, "The driver"), over
 -- loopback with the client of "H3Client": the same application as HTTP/2's
 -- tests, with the same results.
-module H3Tests (h3Tests, h3MemoryTests) where
+module H3Tests
+  ( h3Tests, h3MemoryTests
+    -- * For the attacks (H3AttackTests)
+  , withH3Config, request, status, code, answer, hello
+  ) where
 
 import Control.Concurrent
 import Control.Concurrent.STM
@@ -48,7 +52,7 @@ import Hyperdrive.Server.UDP (Received(..))
 import Network.Socket (PortNumber, SockAddr(..))
 import qualified Network.Socket as S
 import OwnerTests (soon)
-import QuicTests (Client(..), Clients(..), Net(..), Place(..), arrive, at, clientAt, netSocket, newNet, quiet, serving, untilIO, withPlace, says, served, withClients)
+import QuicTests (Client(..), Clients(..), Net(..), Place(..), arrive, at, clientAt, clientTo, netSocket, newNet, quiet, serving, untilIO, withPlace, says, served, withClients)
 import System.Mem (performMajorGC)
 import System.IO.Error (isAlreadyInUseError)
 import System.Timeout (timeout)
@@ -64,6 +68,7 @@ h3Tests = testGroup "HTTP/3 over loopback" $ beside :
   , testProperty "a client's reset: the handler's read throws ConnectionClosed; the connection goes on" (once resets)
   , testProperty "the handler time limit: 503, or a reset once started, on that stream alone" (once timeLimit)
   , testProperty "content shorter than declared: the handler's read throws IncompleteBody" (once shortContent)
+  , testProperty "a response larger than the client takes: 500, and reported once" (once tooLargeForClient)
   , testProperty "by hand: a request's deadline is said, and is over at its time" (once atDeadline)
   , testProperty "by hand: a handler that cannot start is reported, and its request answered with 500" (once cannotFork)
   , testProperty "what a handler is told of the connection" (once contexts)
@@ -334,11 +339,14 @@ failsWhileBusy = conjoin [ counterexample (show fails) (ioProperty (one fails)) 
 
 -- | A server with an application, and what it reported.
 withH3 :: (Settings -> Settings) -> Application -> (QuicServer -> IO Client3 -> IORef [SomeException] -> IO a) -> IO a
-withH3 adjust application act = do
+withH3 = withH3Config id
+
+withH3Config :: (H3.Config -> H3.Config) -> (Settings -> Settings) -> Application -> (QuicServer -> IO Client3 -> IORef [SomeException] -> IO a) -> IO a
+withH3Config config adjust application act = do
   errs <- newIORef []
   withTimers 10000 $ \timers -> withClients timers $ \cs -> do
     let settings = adjust served { settingsOnException = \e -> atomicModifyIORef' errs (\es -> (e : es, ())) }
-    withQuic settings quiet (http3 settings H3.defaultConfig { H3.configReservedCodes = 0 } (timersDateNow timers) application) $ \server ->
+    withQuic settings quiet (http3 settings (config H3.defaultConfig { H3.configReservedCodes = 0 }) (timersDateNow timers) application) $ \server ->
       act server (connect3 cs (quicPort server)) errs
 
 -- | And with the application of HTTP/2's tests.
@@ -420,6 +428,18 @@ timeLimit = ioProperty $ do
   pure $ counterexample (show rs) $ conjoin
     [ status (rs M.! 0) === Just "503", property (isJust (lookup "date" (res3Headers (rs M.! 0))))
     , res3Reset (rs M.! 4) === Just (code RequestCancelled), res3Body (rs M.! 8) === "hello" ]
+
+tooLargeForClient :: Property
+tooLargeForClient = ioProperty $ do
+  errs <- newIORef []
+  withTimers 10000 $ \timers -> withClients timers $ \cs -> do
+    let settings = served { settingsOnException = \e -> atomicModifyIORef' errs (\es -> (e : es, ())) }
+    withQuic settings quiet (http3 settings H3.defaultConfig (timersDateNow timers) (\_ _ -> pure hello)) $ \server -> do
+      c <- clientTo cs (quicPort server) >>= over3With [(0x06, 50)]
+      forM_ [0, 4, 8] $ \n -> request3 c n (request "GET" "/") ""
+      rs <- results3 c [0, 4, 8]
+      es <- readIORef errs
+      pure (map status (M.elems rs) === replicate 3 (Just "500") .&&. map show es === ["ResponseTooLargeForClient"])
 
 shortContent :: Property
 shortContent = ioProperty $ do

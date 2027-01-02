@@ -90,7 +90,9 @@ executable hyperdrive-hq
                   , bytestring
                   , containers
                   , directory
+                  , hyperdrive-http3
                   , hyperdrive-quic
+                  , hyperdrive-semantics
                   , hyperdrive-server
                   , stm
                   , unix
@@ -102,6 +104,7 @@ test-suite hyperdrive-server-tests
   main-is:          Main.hs
   other-modules:    H2Client
                     H2Tests
+                    H3AttackTests
                     H3Client
                     H3Tests
                     HTTP09

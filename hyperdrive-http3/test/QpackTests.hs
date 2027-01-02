@@ -102,6 +102,9 @@ damaged b = oneof
        x <- arbitrary
        pure (B.take i b <> B.singleton x <> B.drop (i + 1) b) ]
 
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-2.2
+-- # The decoder MUST emit field lines in the order their representations
+-- # appear in the encoded field section.
 prop_decodes :: Property
 prop_decodes = forAll genLines $ \ls -> forAll prefix $ \p ->
   decode (p <> B.drop 2 (section ls)) === Right (Fields (map fieldOf ls))
@@ -126,9 +129,30 @@ prop_errors = once $ conjoin
   | (bytes, e', s) <-
       [ ([], Truncated, ConnectionScope)
       , ([0], Truncated, ConnectionScope)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.1
+      -- # If the decoder encounters a value of EncodedInsertCount that could
+      -- # not have been produced by a conformant encoder, it MUST treat this
+      -- # as a connection error of type QPACK_DECOMPRESSION_FAILED.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-2.2.1
+      -- # If it encounters a Required Insert Count smaller than expected, it
+      -- # MUST treat this as a connection error of type
+      -- # QPACK_DECOMPRESSION_FAILED; see Section 2.2.3.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-2.1.2
+      -- # If a decoder encounters more blocked streams than it promised to
+      -- # support, it MUST treat this as a connection error of type
+      -- # QPACK_DECOMPRESSION_FAILED.
       , ([1, 0], InsertCountNotZero, ConnectionScope)
       , ([0x80, 0], InsertCountNotZero, ConnectionScope)
       , ([0xFF, 0, 0], InsertCountNotZero, ConnectionScope)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.2
+      -- # An endpoint MUST treat a field block with a Sign bit of 1 as
+      -- # invalid if the value of Required Insert Count is less than or
+      -- # equal to the value of Delta Base.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.2
+      -- # The value of Base MUST NOT be negative.
       , ([0, 0x80], BaseNegative, ConnectionScope)
       , ([0, 0x85], BaseNegative, ConnectionScope)
       -- dynamic table: indexed, name reference, and the two post-Base
@@ -138,6 +162,11 @@ prop_errors = once $ conjoin
       , ([0, 0, 0x10], DynamicReference, ConnectionScope)
       , ([0, 0, 0x00, 0], DynamicReference, ConnectionScope)
       -- 99: one past the static table
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-3.1
+      -- # When the decoder encounters an invalid static table index in a
+      -- # field line representation, it MUST treat this as a connection
+      -- # error of type QPACK_DECOMPRESSION_FAILED.
       , ([0, 0, 0xFF, 36], StaticIndexOutOfRange 99, ConnectionScope)
       , ([0, 0, 0x5F, 84, 0], StaticIndexOutOfRange 99, ConnectionScope)
       , ([0, 0, 0x51, 0x81, 0x00], BadHuffman PaddingNotEOS, ConnectionScope)
@@ -197,6 +226,14 @@ prop_roundTrip :: Property
 prop_roundTrip = forAll genFields $ \fs -> decode (encodeSection fs) === Right (Fields fs)
 
 -- each field's octets, by the rules written out again
+--
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-2.1
+-- # An encoder MUST emit field representations in the order they appear in
+-- # the input field section.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-4.5.4
+-- # When the 'N' bit is set, the encoded field line MUST always be encoded
+-- # with a literal representation.
 prop_choices :: Property
 prop_choices = forAll genFields $ \fs -> encodeSection fs === section (map choice fs)
   where

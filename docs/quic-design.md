@@ -15397,7 +15397,8 @@ wrong one to name, and nothing would show it: browsers try, fail, and stay with 
     up to two seconds later; `startServer` masks itself; the retry with another port is tested on the
     server itself. Left as it was: a TCP connection accepted in the moment of an interrupted stop may not be in
     the list of those to kill, and ends by itself at its next idle moment.
-  - Left for 7f: a log line for a response head that became a 500, and H3_CONNECT_ERROR from a tunnel.
+  - Left for 7f: a log line for a response head that became a 500, and H3_CONNECT_ERROR from a tunnel
+    (the first is built there, the second waits for tunnels).
 - **7f, other people's clients, and attacks.** In `scripts/interop-clients`: ngtcp2's
   HTTP/3 client, curl (8.23 with HTTP/3 is in nixpkgs), aioquic, and h3spec's cases for
   HTTP/3 servers. In the interop runner: `http3`, for each client that has it. Browsers
@@ -15410,6 +15411,34 @@ wrong one to name, and nothing would show it: browsers try, fail, and stay with 
   without end. duvet for RFCs 9114, 9204 and 9218's HTTP/3 parts is closed here; each
   part before cites what it builds. `InterfaceTests`
   gets HTTP/3's rows, and `quic-interface.hs` the types above.
+  *As built (2027-01-02):*
+  - `scripts/interop-clients` has six cases for HTTP/3: ngtcp2's client and aioquic over links that delay and
+    lose, curl by itself and from HTTP/2 by `Alt-Svc`, curl's large POST that is answered 413 at once, and h3spec.
+    All pass. Of h3spec's 42 HTTP/3 examples three expect something else than we do, and are listed in the script with why:
+    a request without an authority is answered 400, a GOAWAY of 2^30 octets is H3_FRAME_ERROR, and
+    an encoder stream that is cut short is QPACK_ENCODER_STREAM_ERROR.
+  - In the interop runner `http3` passes with ngtcp2, picoquic, aioquic, kwik, rama and quic-go.
+  - The attacks by name are in `test/H3AttackTests.hs`, not in `HostileTests`, which attacks QUIC itself; with them
+    clients that do anything, 40 rounds in the suite and 1,000 by hand, once.
+  - h3spec found one fault, in step 6's dispatcher: a server that stopped did so before it had heard that its last
+    connections were over, so `countConnections` was not 0 at the end.
+  - A response larger than the client takes (`SETTINGS_MAX_FIELD_SECTION_SIZE`) is reported to `settingsOnException` as
+    `ResponseTooLargeForClient`, once for a connection, or a client that takes next to nothing could fill the log.
+    The core says it for each (`TooLargeForClient`), for a head and for trailers.
+  - Tunnels are not built for any version (`TunnelNotSupported`), so nothing can say H3_CONNECT_ERROR yet. It is
+    to come with them.
+  - HTTP/3's rows of "the interface, checked" are in hyperdrive-http3's own `InterfaceTests`, as
+    hyperdrive-quic-shell does not know that package: the core says each of its outputs, each reason for an abort and each
+    action, and QUIC tells it each event.
+  - duvet: every MUST and SHOULD for HTTP/3 of RFCs 9114, 9204 and 9218 is cited or has a written exception. Some have
+    a citation in the source and none in a test. The exceptions of RFC 9218 had named a local file as their
+    target and did not count; they do now.
+  - The citations of RFC 9204 Sections 2.2.3, 3.1 and 3.2.2 are at the line that refuses every encoder instruction. That
+    does what they ask while the table's capacity is 0: step 9 has to cite them anew.
+  - Fable's review (`step7f-review.md`) found no error. From it: the slow reader's test had two defences in force at
+    once and is two tests now; HAProxy's CVE-2026-155439 is of row D13 and not D9; 2,000 streams of unknown types
+    on a whole server; `Server/HTTP3.hs` does not compile if it leaves out one of the core's outputs.
+  - Left: the browsers, by hand with the user.
 
 Fable reviews each part; then the advisories are read once more for HTTP/3's sake, as
 after steps 4 to 6. 7a and 7b do not depend on each other, and 7e-i on none of the others.

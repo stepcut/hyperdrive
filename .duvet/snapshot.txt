@@ -6761,9 +6761,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MAY,exception]: Support for
     TEXT[!MAY,exception]:    other application-layer protocols MAY be offered in the same
     TEXT[!MAY,exception]:    handshake.
-    TEXT[!MUST]: After the QUIC connection is
-    TEXT[!MUST]:    established, a SETTINGS frame MUST be sent by each endpoint as the
-    TEXT[!MUST]:    initial frame of their respective HTTP control stream.
+    TEXT[!MUST,implementation,test]: After the QUIC connection is
+    TEXT[!MUST,implementation,test]:    established, a SETTINGS frame MUST be sent by each endpoint as the
+    TEXT[!MUST,implementation,test]:    initial frame of their respective HTTP control stream.
 
   SECTION: [Connection Reuse](#section-3.3)
     TEXT[!MAY,exception]:    Once a connection to a server endpoint exists, this connection MAY be
@@ -6786,19 +6786,19 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!SHOULD,exception]:    multiple HTTP/3 connections to the same IP address and UDP port using
     TEXT[!SHOULD,exception]:    different transport or TLS configurations but SHOULD avoid creating
     TEXT[!SHOULD,exception]:    multiple connections with the same configuration.
-    TEXT[!SHOULD]: When either endpoint chooses to close the HTTP/3
-    TEXT[!SHOULD]:    connection, the terminating endpoint SHOULD first send a GOAWAY frame
-    TEXT[!SHOULD]:    (Section 5.2) so that both endpoints can reliably determine whether
-    TEXT[!SHOULD]:    previously sent frames have been processed and gracefully complete or
-    TEXT[!SHOULD]:    terminate any necessary remaining tasks.
+    TEXT[!SHOULD,implementation,test]: When either endpoint chooses to close the HTTP/3
+    TEXT[!SHOULD,implementation,test]:    connection, the terminating endpoint SHOULD first send a GOAWAY frame
+    TEXT[!SHOULD,implementation,test]:    (Section 5.2) so that both endpoints can reliably determine whether
+    TEXT[!SHOULD,implementation,test]:    previously sent frames have been processed and gracefully complete or
+    TEXT[!SHOULD,implementation,test]:    terminate any necessary remaining tasks.
 
   SECTION: [HTTP Message Framing](#section-4.1)
     TEXT[!MUST,exception]:    client MUST send only a single request on a given stream.
-    TEXT[!MUST]:    On a given stream, receipt of multiple requests or receipt of an
-    TEXT[!MUST]:    additional HTTP response following a final HTTP response MUST be
-    TEXT[!MUST]:    treated as malformed.
-    TEXT[!MUST,implementation]:    Receipt of an invalid sequence of frames MUST be treated as a
-    TEXT[!MUST,implementation]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation,test]:    On a given stream, receipt of multiple requests or receipt of an
+    TEXT[!MUST,implementation,test]:    additional HTTP response following a final HTTP response MUST be
+    TEXT[!MUST,implementation,test]:    treated as malformed.
+    TEXT[!MUST,implementation,test]:    Receipt of an invalid sequence of frames MUST be treated as a
+    TEXT[!MUST,implementation,test]:    connection error of type H3_FRAME_UNEXPECTED.
     TEXT[implementation]:   In particular, a DATA
     TEXT[implementation]:    frame before any HEADERS frame, or a HEADERS or DATA frame after the
     TEXT[implementation]:    trailing HEADERS frame, is considered invalid.
@@ -6810,8 +6810,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MAY]:    Frames of unknown types (Section 9), including reserved frames
     TEXT[!MAY]:    (Section 7.2.8) MAY be sent on a request or push stream before,
     TEXT[!MAY]:    after, or interleaved with other frames described in this section.
-    TEXT[!MUST]:    Transfer codings (see Section 7 of [HTTP/1.1]) are not defined for
-    TEXT[!MUST]:    HTTP/3; the Transfer-Encoding header field MUST NOT be used.
+    TEXT[!MUST,implementation,test]:    Transfer codings (see Section 7 of [HTTP/1.1]) are not defined for
+    TEXT[!MUST,implementation,test]:    HTTP/3; the Transfer-Encoding header field MUST NOT be used.
     TEXT[!MAY]:    A response MAY consist of multiple messages when and only when one or
     TEXT[!MAY]:    more interim responses (1xx; see Section 15.2 of [HTTP]) precede a
     TEXT[!MAY]:    final response to the same request.
@@ -6820,22 +6820,22 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,exception]: Unless using the CONNECT method (see
     TEXT[!MUST,exception]:    Section 4.4), clients MUST NOT make stream closure dependent on
     TEXT[!MUST,exception]:    receiving a response to their request.
-    TEXT[!MUST]: After sending a final
-    TEXT[!MUST]:    response, the server MUST close the stream for sending.
-    TEXT[!SHOULD]: Because some messages are large or unbounded, endpoints
-    TEXT[!SHOULD]:    SHOULD begin processing partial HTTP messages once enough of the
-    TEXT[!SHOULD]:    message has been received to make progress.
-    TEXT[!SHOULD,implementation]: If a client-initiated
-    TEXT[!SHOULD,implementation]:    stream terminates without enough of the HTTP message to provide a
-    TEXT[!SHOULD,implementation]:    complete response, the server SHOULD abort its response stream with
-    TEXT[!SHOULD,implementation]:    the error code H3_REQUEST_INCOMPLETE.
+    TEXT[!MUST,implementation,test]: After sending a final
+    TEXT[!MUST,implementation,test]:    response, the server MUST close the stream for sending.
+    TEXT[!SHOULD,implementation,test]: Because some messages are large or unbounded, endpoints
+    TEXT[!SHOULD,implementation,test]:    SHOULD begin processing partial HTTP messages once enough of the
+    TEXT[!SHOULD,implementation,test]:    message has been received to make progress.
+    TEXT[!SHOULD,implementation,test]: If a client-initiated
+    TEXT[!SHOULD,implementation,test]:    stream terminates without enough of the HTTP message to provide a
+    TEXT[!SHOULD,implementation,test]:    complete response, the server SHOULD abort its response stream with
+    TEXT[!SHOULD,implementation,test]:    the error code H3_REQUEST_INCOMPLETE.
     TEXT[!MAY]: When the server does
     TEXT[!MAY]:    not need to receive the remainder of the request, it MAY abort
     TEXT[!MAY]:    reading the request stream, send a complete response, and cleanly
     TEXT[!MAY]:    close the sending part of the stream.
-    TEXT[!SHOULD,implementation]: The error code H3_NO_ERROR
-    TEXT[!SHOULD,implementation]:    SHOULD be used when requesting that the client stop sending on the
-    TEXT[!SHOULD,implementation]:    request stream.
+    TEXT[!SHOULD,implementation,test]: The error code H3_NO_ERROR
+    TEXT[!SHOULD,implementation,test]:    SHOULD be used when requesting that the client stop sending on the
+    TEXT[!SHOULD,implementation,test]:    request stream.
     TEXT[!MUST,exception]: Clients MUST NOT discard complete responses as a
     TEXT[!MUST,exception]:    result of having their request terminated abruptly, though clients
     TEXT[!MUST,exception]:    can always discard responses at their discretion for other reasons.
@@ -6846,22 +6846,22 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
   SECTION: [Request Cancellation and Rejection](#section-4.1.1)
     TEXT[!MAY]:    Once a request stream has been opened, the request MAY be cancelled
     TEXT[!MAY]:    by either endpoint.
-    TEXT[!SHOULD]: When possible, it is RECOMMENDED that servers
-    TEXT[!SHOULD]:    send an HTTP response with an appropriate status code rather than
-    TEXT[!SHOULD]:    cancelling a request it has already begun processing.
-    TEXT[!SHOULD,implementation]:    Implementations SHOULD cancel requests by abruptly terminating any
-    TEXT[!SHOULD,implementation]:    directions of a stream that are still open.
+    TEXT[!SHOULD,implementation,test]: When possible, it is RECOMMENDED that servers
+    TEXT[!SHOULD,implementation,test]:    send an HTTP response with an appropriate status code rather than
+    TEXT[!SHOULD,implementation,test]:    cancelling a request it has already begun processing.
+    TEXT[!SHOULD,implementation,test]:    Implementations SHOULD cancel requests by abruptly terminating any
+    TEXT[!SHOULD,implementation,test]:    directions of a stream that are still open.
     TEXT[implementation]:   To do so, an
     TEXT[implementation]:    implementation resets the sending parts of streams and aborts reading
     TEXT[implementation]:    on the receiving parts of streams; see Section 2.4 of
     TEXT[implementation]:    [QUIC-TRANSPORT].
-    TEXT[!SHOULD]: The server SHOULD
-    TEXT[!SHOULD]:    abort its response stream with the error code H3_REQUEST_REJECTED.
-    TEXT[!MUST]:    Servers MUST NOT use the H3_REQUEST_REJECTED error code for requests
-    TEXT[!MUST]:    that were partially or fully processed.
-    TEXT[!SHOULD]: When a server abandons a
-    TEXT[!SHOULD]:    response after partial processing, it SHOULD abort its response
-    TEXT[!SHOULD]:    stream with the error code H3_REQUEST_CANCELLED.
+    TEXT[!SHOULD,implementation,test]: The server SHOULD
+    TEXT[!SHOULD,implementation,test]:    abort its response stream with the error code H3_REQUEST_REJECTED.
+    TEXT[!MUST,implementation]:    Servers MUST NOT use the H3_REQUEST_REJECTED error code for requests
+    TEXT[!MUST,implementation]:    that were partially or fully processed.
+    TEXT[!SHOULD,implementation,test]: When a server abandons a
+    TEXT[!SHOULD,implementation,test]:    response after partial processing, it SHOULD abort its response
+    TEXT[!SHOULD,implementation,test]:    stream with the error code H3_REQUEST_CANCELLED.
     TEXT[!SHOULD,exception]:    Client SHOULD use the error code H3_REQUEST_CANCELLED to cancel
     TEXT[!SHOULD,exception]:    requests.
     TEXT[!MAY,implementation]: Upon receipt of this error code, a server MAY abruptly
@@ -6890,23 +6890,23 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,exception]:    Intermediaries that process HTTP requests or responses (i.e., any
     TEXT[!MUST,exception]:    intermediary not acting as a tunnel) MUST NOT forward a malformed
     TEXT[!MUST,exception]:    request or response.
-    TEXT[!MUST,implementation]: Malformed requests or responses that are
-    TEXT[!MUST,implementation]:    detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
+    TEXT[!MUST,implementation,test]: Malformed requests or responses that are
+    TEXT[!MUST,implementation,test]:    detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
     TEXT[!MAY]:    For malformed requests, a server MAY send an HTTP response indicating
     TEXT[!MAY]:    the error prior to closing or resetting the stream.
     TEXT[!MUST,exception]: Clients MUST NOT
     TEXT[!MUST,exception]:    accept a malformed response.
 
   SECTION: [HTTP Fields](#section-4.2)
-    TEXT[!MUST]: Characters in field names MUST be
-    TEXT[!MUST]:    converted to lowercase prior to their encoding.
-    TEXT[!MUST]: A request or
-    TEXT[!MUST]:    response containing uppercase characters in field names MUST be
-    TEXT[!MUST]:    treated as malformed.
-    TEXT[!MUST]: An endpoint MUST NOT generate
-    TEXT[!MUST]:    an HTTP/3 field section containing connection-specific fields; any
-    TEXT[!MUST]:    message containing connection-specific fields MUST be treated as
-    TEXT[!MUST]:    malformed.
+    TEXT[!MUST,implementation,test]: Characters in field names MUST be
+    TEXT[!MUST,implementation,test]:    converted to lowercase prior to their encoding.
+    TEXT[!MUST,implementation,test]: A request or
+    TEXT[!MUST,implementation,test]:    response containing uppercase characters in field names MUST be
+    TEXT[!MUST,implementation,test]:    treated as malformed.
+    TEXT[!MUST,implementation,test]: An endpoint MUST NOT generate
+    TEXT[!MUST,implementation,test]:    an HTTP/3 field section containing connection-specific fields; any
+    TEXT[!MUST,implementation,test]:    message containing connection-specific fields MUST be treated as
+    TEXT[!MUST,implementation,test]:    malformed.
     TEXT[!MUST]:    The only exception to this is the TE header field, which MAY be
     TEXT[!MUST]:    present in an HTTP/3 request header; when it is, it MUST NOT contain
     TEXT[!MUST]:    any value other than "trailers".
@@ -6919,12 +6919,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MAY,exception]:    To allow for better compression efficiency, the Cookie header field
     TEXT[!MAY,exception]:    ([COOKIES]) MAY be split into separate field lines, each with one or
     TEXT[!MAY,exception]:    more cookie-pairs, before compression.
-    TEXT[!MUST]: If a decompressed field
-    TEXT[!MUST]:    section contains multiple cookie field lines, these MUST be
-    TEXT[!MUST]:    concatenated into a single byte string using the two-byte delimiter
-    TEXT[!MUST]:    of "; " (ASCII 0x3b, 0x20) before being passed into a context other
-    TEXT[!MUST]:    than HTTP/2 or HTTP/3, such as an HTTP/1.1 connection, or a generic
-    TEXT[!MUST]:    HTTP server application.
+    TEXT[!MUST,implementation,test]: If a decompressed field
+    TEXT[!MUST,implementation,test]:    section contains multiple cookie field lines, these MUST be
+    TEXT[!MUST,implementation,test]:    concatenated into a single byte string using the two-byte delimiter
+    TEXT[!MUST,implementation,test]:    of "; " (ASCII 0x3b, 0x20) before being passed into a context other
+    TEXT[!MUST,implementation,test]:    than HTTP/2 or HTTP/3, such as an HTTP/1.1 connection, or a generic
+    TEXT[!MUST,implementation,test]:    HTTP server application.
 
   SECTION: [Header Size Constraints](#section-4.2.2)
     TEXT[!MAY]:    An HTTP/3 implementation MAY impose a limit on the maximum size of
@@ -6932,32 +6932,32 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[implementation]:    server that receives a larger header section than it is willing to
     TEXT[implementation]:    handle can send an HTTP 431 (Request Header Fields Too Large) status
     TEXT[implementation]:    code ([RFC6585]).
-    TEXT[!SHOULD,implementation]: An implementation that
-    TEXT[!SHOULD,implementation]:    has received this parameter SHOULD NOT send an HTTP message header
-    TEXT[!SHOULD,implementation]:    that exceeds the indicated size, as the peer will likely refuse to
-    TEXT[!SHOULD,implementation]:    process it.
+    TEXT[!SHOULD,implementation,test]: An implementation that
+    TEXT[!SHOULD,implementation,test]:    has received this parameter SHOULD NOT send an HTTP message header
+    TEXT[!SHOULD,implementation,test]:    that exceeds the indicated size, as the peer will likely refuse to
+    TEXT[!SHOULD,implementation,test]:    process it.
 
   SECTION: [HTTP Control Data](#section-4.3)
-    TEXT[!MUST]: Endpoints MUST NOT
-    TEXT[!MUST]:    generate pseudo-header fields other than those defined in this
-    TEXT[!MUST]:    document.
-    TEXT[!MUST]: Pseudo-header fields defined for requests MUST NOT appear
-    TEXT[!MUST]:    in responses; pseudo-header fields defined for responses MUST NOT
-    TEXT[!MUST]:    appear in requests.
-    TEXT[!MUST]: Pseudo-header fields MUST NOT appear in trailer
-    TEXT[!MUST]:    sections.
-    TEXT[!MUST]: Endpoints MUST treat a request or response that contains
-    TEXT[!MUST]:    undefined or invalid pseudo-header fields as malformed.
-    TEXT[!MUST]:    All pseudo-header fields MUST appear in the header section before
-    TEXT[!MUST]:    regular header fields.
-    TEXT[!MUST]: Any request or response that contains a
-    TEXT[!MUST]:    pseudo-header field that appears in a header section after a regular
-    TEXT[!MUST]:    header field MUST be treated as malformed.
+    TEXT[!MUST,implementation,test]: Endpoints MUST NOT
+    TEXT[!MUST,implementation,test]:    generate pseudo-header fields other than those defined in this
+    TEXT[!MUST,implementation,test]:    document.
+    TEXT[!MUST,implementation,test]: Pseudo-header fields defined for requests MUST NOT appear
+    TEXT[!MUST,implementation,test]:    in responses; pseudo-header fields defined for responses MUST NOT
+    TEXT[!MUST,implementation,test]:    appear in requests.
+    TEXT[!MUST,implementation,test]: Pseudo-header fields MUST NOT appear in trailer
+    TEXT[!MUST,implementation,test]:    sections.
+    TEXT[!MUST,implementation,test]: Endpoints MUST treat a request or response that contains
+    TEXT[!MUST,implementation,test]:    undefined or invalid pseudo-header fields as malformed.
+    TEXT[!MUST,implementation,test]:    All pseudo-header fields MUST appear in the header section before
+    TEXT[!MUST,implementation,test]:    regular header fields.
+    TEXT[!MUST,implementation,test]: Any request or response that contains a
+    TEXT[!MUST,implementation,test]:    pseudo-header field that appears in a header section after a regular
+    TEXT[!MUST,implementation,test]:    header field MUST be treated as malformed.
 
   SECTION: [Request Pseudo-Header Fields](#section-4.3.1)
-    TEXT[!MUST]: The authority MUST NOT include the
-    TEXT[!MUST]:       deprecated userinfo subcomponent for URIs of scheme "http" or
-    TEXT[!MUST]:       "https".
+    TEXT[!MUST,implementation,test]: The authority MUST NOT include the
+    TEXT[!MUST,implementation,test]:       deprecated userinfo subcomponent for URIs of scheme "http" or
+    TEXT[!MUST,implementation,test]:       "https".
     TEXT[!MUST,exception]:       To ensure that the HTTP/1.1 request line can be reproduced
     TEXT[!MUST,exception]:       accurately, this pseudo-header field MUST be omitted when
     TEXT[!MUST,exception]:       translating from an HTTP/1.1 request that has a request target in
@@ -6969,30 +6969,30 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,exception]:       intermediary that converts an HTTP/3 request to HTTP/1.1 MUST
     TEXT[!MUST,exception]:       create a Host field if one is not present in a request by copying
     TEXT[!MUST,exception]:       the value of the :authority pseudo-header field.
-    TEXT[!MUST]:       This pseudo-header field MUST NOT be empty for "http" or "https"
-    TEXT[!MUST]:       URIs; "http" or "https" URIs that do not contain a path component
-    TEXT[!MUST]:       MUST include a value of / (ASCII 0x2f).
-    TEXT[!MUST]:    All HTTP/3 requests MUST include exactly one value for the :method,
-    TEXT[!MUST]:    :scheme, and :path pseudo-header fields, unless the request is a
-    TEXT[!MUST]:    CONNECT request; see Section 4.4.
-    TEXT[!MUST,implementation]:    If the :scheme pseudo-header field identifies a scheme that has a
-    TEXT[!MUST,implementation]:    mandatory authority component (including "http" and "https"), the
-    TEXT[!MUST,implementation]:    request MUST contain either an :authority pseudo-header field or a
-    TEXT[!MUST,implementation]:    Host header field.
-    TEXT[!MUST]: If these fields are present, they MUST NOT be
-    TEXT[!MUST]:    empty.
-    TEXT[!MUST]: If both fields are present, they MUST contain the same value.
-    TEXT[!MUST]:    If the scheme does not have a mandatory authority component and none
-    TEXT[!MUST]:    is provided in the request target, the request MUST NOT contain the
-    TEXT[!MUST]:    :authority pseudo-header or Host header fields.
+    TEXT[!MUST,implementation,test]:       This pseudo-header field MUST NOT be empty for "http" or "https"
+    TEXT[!MUST,implementation,test]:       URIs; "http" or "https" URIs that do not contain a path component
+    TEXT[!MUST,implementation,test]:       MUST include a value of / (ASCII 0x2f).
+    TEXT[!MUST,implementation,test]:    All HTTP/3 requests MUST include exactly one value for the :method,
+    TEXT[!MUST,implementation,test]:    :scheme, and :path pseudo-header fields, unless the request is a
+    TEXT[!MUST,implementation,test]:    CONNECT request; see Section 4.4.
+    TEXT[!MUST,implementation,test]:    If the :scheme pseudo-header field identifies a scheme that has a
+    TEXT[!MUST,implementation,test]:    mandatory authority component (including "http" and "https"), the
+    TEXT[!MUST,implementation,test]:    request MUST contain either an :authority pseudo-header field or a
+    TEXT[!MUST,implementation,test]:    Host header field.
+    TEXT[!MUST,implementation,test]: If these fields are present, they MUST NOT be
+    TEXT[!MUST,implementation,test]:    empty.
+    TEXT[!MUST,implementation,test]: If both fields are present, they MUST contain the same value.
+    TEXT[!MUST,exception]:    If the scheme does not have a mandatory authority component and none
+    TEXT[!MUST,exception]:    is provided in the request target, the request MUST NOT contain the
+    TEXT[!MUST,exception]:    :authority pseudo-header or Host header fields.
 
   SECTION: [Response Pseudo-Header Fields](#section-4.3.2)
-    TEXT[!MUST]: This pseudo-
-    TEXT[!MUST]:    header field MUST be included in all responses; otherwise, the
-    TEXT[!MUST]:    response is malformed (see Section 4.1.2).
+    TEXT[!MUST,implementation,test]: This pseudo-
+    TEXT[!MUST,implementation,test]:    header field MUST be included in all responses; otherwise, the
+    TEXT[!MUST,implementation,test]:    response is malformed (see Section 4.1.2).
 
   SECTION: [The CONNECT Method](#section-4.4)
-    TEXT[!MUST]:    A CONNECT request MUST be constructed as follows:
+    TEXT[!MUST,implementation,test]:    A CONNECT request MUST be constructed as follows:
     TEXT[implementation]:    Once the CONNECT method has completed, only DATA frames are permitted
     TEXT[implementation]:    to be sent on the stream.
     TEXT[!MAY,implementation,exception]: Extension frames MAY be used if
@@ -7074,37 +7074,37 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MAY,exception]: A gateway MAY
     TEXT[!MAY,exception]:    maintain connections in anticipation of need rather than incur the
     TEXT[!MAY,exception]:    latency cost of connection establishment to servers.
-    TEXT[!SHOULD]: Servers SHOULD
-    TEXT[!SHOULD]:    NOT actively keep connections open.
+    TEXT[!SHOULD,implementation]: Servers SHOULD
+    TEXT[!SHOULD,implementation]:    NOT actively keep connections open.
 
   SECTION: [Connection Shutdown](#section-5.2)
     TEXT[implementation]:    Requests or pushes with the indicated identifier or greater are
     TEXT[implementation]:    rejected (Section 4.1.1) by the sender of the GOAWAY.
     TEXT[!MAY]: This
     TEXT[!MAY]:    identifier MAY be zero if no requests or pushes were processed.
-    TEXT[!SHOULD]: Upon sending a GOAWAY frame, the endpoint
-    TEXT[!SHOULD]:    SHOULD explicitly cancel (see Sections 4.1.1 and 7.2.3) any requests
-    TEXT[!SHOULD]:    or pushes that have identifiers greater than or equal to the one
-    TEXT[!SHOULD]:    indicated, in order to clean up transport state for the affected
-    TEXT[!SHOULD]:    streams.
-    TEXT[!SHOULD]: The endpoint SHOULD continue to do so as more requests or
-    TEXT[!SHOULD]:    pushes arrive.
+    TEXT[!SHOULD,implementation,test]: Upon sending a GOAWAY frame, the endpoint
+    TEXT[!SHOULD,implementation,test]:    SHOULD explicitly cancel (see Sections 4.1.1 and 7.2.3) any requests
+    TEXT[!SHOULD,implementation,test]:    or pushes that have identifiers greater than or equal to the one
+    TEXT[!SHOULD,implementation,test]:    indicated, in order to clean up transport state for the affected
+    TEXT[!SHOULD,implementation,test]:    streams.
+    TEXT[!SHOULD,implementation,test]: The endpoint SHOULD continue to do so as more requests or
+    TEXT[!SHOULD,implementation,test]:    pushes arrive.
     TEXT[!MUST,exception]:    Endpoints MUST NOT initiate new requests or promise new pushes on the
     TEXT[!MUST,exception]:    connection after receipt of a GOAWAY frame from the peer.
     TEXT[!MAY,exception]: Clients
     TEXT[!MAY,exception]:    MAY establish a new connection to send additional requests.
     TEXT[!MAY]:       Servers MAY reject individual requests on streams below the
     TEXT[!MAY]:       indicated ID if these requests were not processed.
-    TEXT[!SHOULD]:    Servers SHOULD send a GOAWAY frame when the closing of a connection
-    TEXT[!SHOULD]:    is known in advance, even if the advance notice is small, so that the
-    TEXT[!SHOULD]:    remote peer can know whether or not a request has been partially
-    TEXT[!SHOULD]:    processed.
+    TEXT[!SHOULD,implementation,test]:    Servers SHOULD send a GOAWAY frame when the closing of a connection
+    TEXT[!SHOULD,implementation,test]:    is known in advance, even if the advance notice is small, so that the
+    TEXT[!SHOULD,implementation,test]:    remote peer can know whether or not a request has been partially
+    TEXT[!SHOULD,implementation,test]:    processed.
     TEXT[!MUST]:    An endpoint MAY send multiple GOAWAY frames indicating different
     TEXT[!MUST]:    identifiers, but the identifier in each frame MUST NOT be greater
     TEXT[!MUST]:    than the identifier in any previous frame, since clients might
     TEXT[!MUST]:    already have retried unprocessed requests on another HTTP connection.
-    TEXT[!MUST]:    Receiving a GOAWAY containing a larger identifier than previously
-    TEXT[!MUST]:    received MUST be treated as a connection error of type H3_ID_ERROR.
+    TEXT[!MUST,implementation,test]:    Receiving a GOAWAY containing a larger identifier than previously
+    TEXT[!MUST,implementation,test]:    received MUST be treated as a connection error of type H3_ID_ERROR.
     TEXT[implementation,test]:    An endpoint that is attempting to gracefully shut down a connection
     TEXT[implementation,test]:    can send a GOAWAY frame with a value set to the maximum possible
     TEXT[implementation,test]:    value (2^62-4 for servers, 2^62-1 for clients).
@@ -7119,9 +7119,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MAY]:    Once all accepted requests and pushes have been processed, the
     TEXT[!MAY]:    endpoint can permit the connection to become idle, or it MAY initiate
     TEXT[!MAY]:    an immediate closure of the connection.
-    TEXT[!SHOULD]: An endpoint that completes a
-    TEXT[!SHOULD]:    graceful shutdown SHOULD use the H3_NO_ERROR error code when closing
-    TEXT[!SHOULD]:    the connection.
+    TEXT[!SHOULD,implementation,test]: An endpoint that completes a
+    TEXT[!SHOULD,implementation,test]:    graceful shutdown SHOULD use the H3_NO_ERROR error code when closing
+    TEXT[!SHOULD,implementation,test]:    the connection.
 
   SECTION: [Immediate Application Closure](#section-5.3)
     TEXT[!MAY]:    Before closing the connection, a GOAWAY frame MAY be sent to allow
@@ -7133,74 +7133,74 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,exception]:    might have been processed.
 
   SECTION: [Bidirectional Streams](#section-6.1)
-    TEXT[!SHOULD]: In order to
-    TEXT[!SHOULD]:    permit these streams to open, an HTTP/3 server SHOULD configure non-
-    TEXT[!SHOULD]:    zero minimum values for the number of permitted streams and the
-    TEXT[!SHOULD]:    initial stream flow-control window.
-    TEXT[!SHOULD]: So as to not unnecessarily limit
-    TEXT[!SHOULD]:    parallelism, at least 100 request streams SHOULD be permitted at a
-    TEXT[!SHOULD]:    time.
+    TEXT[!SHOULD,implementation]: In order to
+    TEXT[!SHOULD,implementation]:    permit these streams to open, an HTTP/3 server SHOULD configure non-
+    TEXT[!SHOULD,implementation]:    zero minimum values for the number of permitted streams and the
+    TEXT[!SHOULD,implementation]:    initial stream flow-control window.
+    TEXT[!SHOULD,implementation]: So as to not unnecessarily limit
+    TEXT[!SHOULD,implementation]:    parallelism, at least 100 request streams SHOULD be permitted at a
+    TEXT[!SHOULD,implementation]:    time.
     TEXT[!MUST,exception]: Clients MUST treat
     TEXT[!MUST,exception]:    receipt of a server-initiated bidirectional stream as a connection
     TEXT[!MUST,exception]:    error of type H3_STREAM_CREATION_ERROR unless such an extension has
     TEXT[!MUST,exception]:    been negotiated.
 
   SECTION: [Unidirectional Streams](#section-6.2)
-    TEXT[!MUST]: Therefore, the transport parameters sent by both clients
-    TEXT[!MUST]:    and servers MUST allow the peer to create at least three
-    TEXT[!MUST]:    unidirectional streams.
-    TEXT[!SHOULD]: These transport parameters SHOULD also
-    TEXT[!SHOULD]:    provide at least 1,024 bytes of flow-control credit to each
-    TEXT[!SHOULD]:    unidirectional stream.
-    TEXT[!SHOULD]:    Endpoints SHOULD create the HTTP control stream as well as the
-    TEXT[!SHOULD]:    unidirectional streams required by mandatory extensions (such as the
-    TEXT[!SHOULD]:    QPACK encoder and decoder streams) first, and then create additional
-    TEXT[!SHOULD]:    streams as allowed by their peer.
-    TEXT[!MUST,implementation]: Recipients of unknown stream types MUST
-    TEXT[!MUST,implementation]:    either abort reading of the stream or discard incoming data without
-    TEXT[!MUST,implementation]:    further processing.
-    TEXT[!SHOULD,implementation]: If reading is aborted, the recipient SHOULD use
-    TEXT[!SHOULD,implementation]:    the H3_STREAM_CREATION_ERROR error code or a reserved error code
-    TEXT[!SHOULD,implementation]:    (Section 8.1).
-    TEXT[!MUST]: The recipient MUST NOT consider unknown stream types
-    TEXT[!MUST]:    to be a connection error of any kind.
-    TEXT[!SHOULD]:    As certain stream types can affect connection state, a recipient
-    TEXT[!SHOULD]:    SHOULD NOT discard data from incoming unidirectional streams prior to
-    TEXT[!SHOULD]:    reading the stream type.
+    TEXT[!MUST,implementation]: Therefore, the transport parameters sent by both clients
+    TEXT[!MUST,implementation]:    and servers MUST allow the peer to create at least three
+    TEXT[!MUST,implementation]:    unidirectional streams.
+    TEXT[!SHOULD,implementation]: These transport parameters SHOULD also
+    TEXT[!SHOULD,implementation]:    provide at least 1,024 bytes of flow-control credit to each
+    TEXT[!SHOULD,implementation]:    unidirectional stream.
+    TEXT[!SHOULD,implementation]:    Endpoints SHOULD create the HTTP control stream as well as the
+    TEXT[!SHOULD,implementation]:    unidirectional streams required by mandatory extensions (such as the
+    TEXT[!SHOULD,implementation]:    QPACK encoder and decoder streams) first, and then create additional
+    TEXT[!SHOULD,implementation]:    streams as allowed by their peer.
+    TEXT[!MUST,implementation,test]: Recipients of unknown stream types MUST
+    TEXT[!MUST,implementation,test]:    either abort reading of the stream or discard incoming data without
+    TEXT[!MUST,implementation,test]:    further processing.
+    TEXT[!SHOULD,implementation,test]: If reading is aborted, the recipient SHOULD use
+    TEXT[!SHOULD,implementation,test]:    the H3_STREAM_CREATION_ERROR error code or a reserved error code
+    TEXT[!SHOULD,implementation,test]:    (Section 8.1).
+    TEXT[!MUST,implementation,test]: The recipient MUST NOT consider unknown stream types
+    TEXT[!MUST,implementation,test]:    to be a connection error of any kind.
+    TEXT[!SHOULD,implementation,test]:    As certain stream types can affect connection state, a recipient
+    TEXT[!SHOULD,implementation,test]:    SHOULD NOT discard data from incoming unidirectional streams prior to
+    TEXT[!SHOULD,implementation,test]:    reading the stream type.
     TEXT[!MAY]:    Implementations MAY send stream types before knowing whether the peer
     TEXT[!MAY]:    supports them.
-    TEXT[!MUST]: However, stream types that could modify the state or
-    TEXT[!MUST]:    semantics of existing protocol components, including QPACK or other
-    TEXT[!MUST]:    extensions, MUST NOT be sent until the peer is known to support them.
-    TEXT[!MUST,implementation]: A receiver MUST tolerate unidirectional streams being
-    TEXT[!MUST,implementation]:    closed or reset prior to the reception of the unidirectional stream
-    TEXT[!MUST,implementation]:    header.
+    TEXT[!MUST,implementation]: However, stream types that could modify the state or
+    TEXT[!MUST,implementation]:    semantics of existing protocol components, including QPACK or other
+    TEXT[!MUST,implementation]:    extensions, MUST NOT be sent until the peer is known to support them.
+    TEXT[!MUST,implementation,test]: A receiver MUST tolerate unidirectional streams being
+    TEXT[!MUST,implementation,test]:    closed or reset prior to the reception of the unidirectional stream
+    TEXT[!MUST,implementation,test]:    header.
 
   SECTION: [Control Streams](#section-6.2.1)
-    TEXT[!MUST,implementation]:    Each side MUST initiate a single control stream at the beginning of
-    TEXT[!MUST,implementation]:    the connection and send its SETTINGS frame as the first frame on this
-    TEXT[!MUST,implementation]:    stream.
-    TEXT[!MUST,implementation]: If the first frame of the control stream is any other frame
-    TEXT[!MUST,implementation]:    type, this MUST be treated as a connection error of type
-    TEXT[!MUST,implementation]:    H3_MISSING_SETTINGS.
-    TEXT[!MUST,implementation]: Only one control stream per peer is permitted;
-    TEXT[!MUST,implementation]:    receipt of a second stream claiming to be a control stream MUST be
-    TEXT[!MUST,implementation]:    treated as a connection error of type H3_STREAM_CREATION_ERROR.
-    TEXT[!MUST]: The
-    TEXT[!MUST]:    sender MUST NOT close the control stream, and the receiver MUST NOT
-    TEXT[!MUST]:    request that the sender close the control stream.
-    TEXT[!MUST,implementation]: If either control
-    TEXT[!MUST,implementation]:    stream is closed at any point, this MUST be treated as a connection
-    TEXT[!MUST,implementation]:    error of type H3_CLOSED_CRITICAL_STREAM.
-    TEXT[!SHOULD]:    Because the contents of the control stream are used to manage the
-    TEXT[!SHOULD]:    behavior of other streams, endpoints SHOULD provide enough flow-
-    TEXT[!SHOULD]:    control credit to keep the peer's control stream from becoming
-    TEXT[!SHOULD]:    blocked.
+    TEXT[!MUST,implementation,test]:    Each side MUST initiate a single control stream at the beginning of
+    TEXT[!MUST,implementation,test]:    the connection and send its SETTINGS frame as the first frame on this
+    TEXT[!MUST,implementation,test]:    stream.
+    TEXT[!MUST,implementation,test]: If the first frame of the control stream is any other frame
+    TEXT[!MUST,implementation,test]:    type, this MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_MISSING_SETTINGS.
+    TEXT[!MUST,implementation,test]: Only one control stream per peer is permitted;
+    TEXT[!MUST,implementation,test]:    receipt of a second stream claiming to be a control stream MUST be
+    TEXT[!MUST,implementation,test]:    treated as a connection error of type H3_STREAM_CREATION_ERROR.
+    TEXT[!MUST,implementation,test]: The
+    TEXT[!MUST,implementation,test]:    sender MUST NOT close the control stream, and the receiver MUST NOT
+    TEXT[!MUST,implementation,test]:    request that the sender close the control stream.
+    TEXT[!MUST,implementation,test]: If either control
+    TEXT[!MUST,implementation,test]:    stream is closed at any point, this MUST be treated as a connection
+    TEXT[!MUST,implementation,test]:    error of type H3_CLOSED_CRITICAL_STREAM.
+    TEXT[!SHOULD,implementation,test]:    Because the contents of the control stream are used to manage the
+    TEXT[!SHOULD,implementation,test]:    behavior of other streams, endpoints SHOULD provide enough flow-
+    TEXT[!SHOULD,implementation,test]:    control credit to keep the peer's control stream from becoming
+    TEXT[!SHOULD,implementation,test]:    blocked.
 
   SECTION: [Push Streams](#section-6.2.2)
-    TEXT[!MUST,implementation]:    Only servers can push; if a server receives a client-initiated push
-    TEXT[!MUST,implementation]:    stream, this MUST be treated as a connection error of type
-    TEXT[!MUST,implementation]:    H3_STREAM_CREATION_ERROR.
+    TEXT[!MUST,implementation,test]:    Only servers can push; if a server receives a client-initiated push
+    TEXT[!MUST,implementation,test]:    stream, this MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_STREAM_CREATION_ERROR.
     TEXT[!SHOULD,exception]:    A client SHOULD NOT abort reading on a push stream prior to reading
     TEXT[!SHOULD,exception]:    the push stream header, as this could lead to disagreement between
     TEXT[!SHOULD,exception]:    client and server on which push IDs have already been consumed.
@@ -7213,36 +7213,36 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
   SECTION: [Reserved Stream Types](#section-6.2.3)
     TEXT[!MAY]: They MAY also be
     TEXT[!MAY]:    sent on connections where no data is currently being transferred.
-    TEXT[!MUST]:    Endpoints MUST NOT consider these streams to have any meaning upon
-    TEXT[!MUST]:    receipt.
+    TEXT[!MUST,implementation,test]:    Endpoints MUST NOT consider these streams to have any meaning upon
+    TEXT[!MUST,implementation,test]:    receipt.
     TEXT[!MAY]: When sending a reserved stream type,
     TEXT[!MAY]:    the implementation MAY either terminate the stream cleanly or reset
     TEXT[!MAY]:    it.
-    TEXT[!SHOULD]: When resetting the stream, either the H3_NO_ERROR error code or
-    TEXT[!SHOULD]:    a reserved error code (Section 8.1) SHOULD be used.
+    TEXT[!SHOULD,exception]: When resetting the stream, either the H3_NO_ERROR error code or
+    TEXT[!SHOULD,exception]:    a reserved error code (Section 8.1) SHOULD be used.
 
   SECTION: [Frame Layout](#section-7.1)
-    TEXT[!MUST]:    Each frame's payload MUST contain exactly the fields identified in
-    TEXT[!MUST]:    its description.
-    TEXT[!MUST,implementation]: A frame payload that contains additional bytes
-    TEXT[!MUST,implementation]:    after the identified fields or a frame payload that terminates before
-    TEXT[!MUST,implementation]:    the end of the identified fields MUST be treated as a connection
-    TEXT[!MUST,implementation]:    error of type H3_FRAME_ERROR.
-    TEXT[!MUST]: In particular, redundant length
-    TEXT[!MUST]:    encodings MUST be verified to be self-consistent; see Section 10.8.
-    TEXT[!MUST,implementation]:    When a stream terminates cleanly, if the last frame on the stream was
-    TEXT[!MUST,implementation]:    truncated, this MUST be treated as a connection error of type
-    TEXT[!MUST,implementation]:    H3_FRAME_ERROR.
+    TEXT[!MUST,implementation,test]:    Each frame's payload MUST contain exactly the fields identified in
+    TEXT[!MUST,implementation,test]:    its description.
+    TEXT[!MUST,implementation,test]: A frame payload that contains additional bytes
+    TEXT[!MUST,implementation,test]:    after the identified fields or a frame payload that terminates before
+    TEXT[!MUST,implementation,test]:    the end of the identified fields MUST be treated as a connection
+    TEXT[!MUST,implementation,test]:    error of type H3_FRAME_ERROR.
+    TEXT[!MUST,implementation,test]: In particular, redundant length
+    TEXT[!MUST,implementation,test]:    encodings MUST be verified to be self-consistent; see Section 10.8.
+    TEXT[!MUST,implementation,test]:    When a stream terminates cleanly, if the last frame on the stream was
+    TEXT[!MUST,implementation,test]:    truncated, this MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_FRAME_ERROR.
 
   SECTION: [DATA](#section-7.2.1)
-    TEXT[!MUST]:    DATA frames MUST be associated with an HTTP request or response.
-    TEXT[!MUST,implementation]: If
-    TEXT[!MUST,implementation]:    a DATA frame is received on a control stream, the recipient MUST
-    TEXT[!MUST,implementation]:    respond with a connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation,test]:    DATA frames MUST be associated with an HTTP request or response.
+    TEXT[!MUST,implementation,test]: If
+    TEXT[!MUST,implementation,test]:    a DATA frame is received on a control stream, the recipient MUST
+    TEXT[!MUST,implementation,test]:    respond with a connection error of type H3_FRAME_UNEXPECTED.
 
   SECTION: [HEADERS](#section-7.2.2)
-    TEXT[!MUST,implementation]:    If a HEADERS frame is received on a control stream, the recipient
-    TEXT[!MUST,implementation]:    MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation,test]:    If a HEADERS frame is received on a control stream, the recipient
+    TEXT[!MUST,implementation,test]:    MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
 
   SECTION: [CANCEL_PUSH](#section-7.2.3)
     TEXT[!SHOULD,exception]: The server SHOULD
@@ -7262,58 +7262,58 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!SHOULD,exception]: The
     TEXT[!SHOULD,exception]:    client SHOULD abort reading the stream with an error code of
     TEXT[!SHOULD,exception]:    H3_REQUEST_CANCELLED.
-    TEXT[!MUST,implementation]: Receiving a
-    TEXT[!MUST,implementation]:    CANCEL_PUSH frame on a stream other than the control stream MUST be
-    TEXT[!MUST,implementation]:    treated as a connection error of type H3_FRAME_UNEXPECTED.
-    TEXT[!MUST]: If a CANCEL_PUSH frame is received that
-    TEXT[!MUST]:    references a push ID greater than currently allowed on the
-    TEXT[!MUST]:    connection, this MUST be treated as a connection error of type
-    TEXT[!MUST]:    H3_ID_ERROR.
-    TEXT[!MUST,implementation]: If a server receives a CANCEL_PUSH frame for a push
-    TEXT[!MUST,implementation]:    ID that has not yet been mentioned by a PUSH_PROMISE frame, this MUST
-    TEXT[!MUST,implementation]:    be treated as a connection error of type H3_ID_ERROR.
+    TEXT[!MUST,implementation,test]: Receiving a
+    TEXT[!MUST,implementation,test]:    CANCEL_PUSH frame on a stream other than the control stream MUST be
+    TEXT[!MUST,implementation,test]:    treated as a connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation,test]: If a CANCEL_PUSH frame is received that
+    TEXT[!MUST,implementation,test]:    references a push ID greater than currently allowed on the
+    TEXT[!MUST,implementation,test]:    connection, this MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_ID_ERROR.
+    TEXT[!MUST,implementation,test]: If a server receives a CANCEL_PUSH frame for a push
+    TEXT[!MUST,implementation,test]:    ID that has not yet been mentioned by a PUSH_PROMISE frame, this MUST
+    TEXT[!MUST,implementation,test]:    be treated as a connection error of type H3_ID_ERROR.
 
   SECTION: [SETTINGS](#section-7.2.4)
-    TEXT[!MUST]: A SETTINGS frame MUST be sent as the first frame of
-    TEXT[!MUST]:    each control stream (see Section 6.2.1) by each peer, and it MUST NOT
-    TEXT[!MUST]:    be sent subsequently.
-    TEXT[!MUST,implementation]: If an endpoint receives a second SETTINGS
-    TEXT[!MUST,implementation]:    frame on the control stream, the endpoint MUST respond with a
-    TEXT[!MUST,implementation]:    connection error of type H3_FRAME_UNEXPECTED.
-    TEXT[!MUST]:    SETTINGS frames MUST NOT be sent on any stream other than the control
-    TEXT[!MUST]:    stream.
-    TEXT[!MUST,implementation]: If an endpoint receives a SETTINGS frame on a different
-    TEXT[!MUST,implementation]:    stream, the endpoint MUST respond with a connection error of type
-    TEXT[!MUST,implementation]:    H3_FRAME_UNEXPECTED.
-    TEXT[!MUST,implementation]:    The same setting identifier MUST NOT occur more than once in the
-    TEXT[!MUST,implementation]:    SETTINGS frame.
+    TEXT[!MUST,implementation,test]: A SETTINGS frame MUST be sent as the first frame of
+    TEXT[!MUST,implementation,test]:    each control stream (see Section 6.2.1) by each peer, and it MUST NOT
+    TEXT[!MUST,implementation,test]:    be sent subsequently.
+    TEXT[!MUST,implementation,test]: If an endpoint receives a second SETTINGS
+    TEXT[!MUST,implementation,test]:    frame on the control stream, the endpoint MUST respond with a
+    TEXT[!MUST,implementation,test]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation]:    SETTINGS frames MUST NOT be sent on any stream other than the control
+    TEXT[!MUST,implementation]:    stream.
+    TEXT[!MUST,implementation,test]: If an endpoint receives a SETTINGS frame on a different
+    TEXT[!MUST,implementation,test]:    stream, the endpoint MUST respond with a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation,test]:    The same setting identifier MUST NOT occur more than once in the
+    TEXT[!MUST,implementation,test]:    SETTINGS frame.
     TEXT[!MAY,implementation]: A receiver MAY treat the presence of duplicate
     TEXT[!MAY,implementation]:    setting identifiers as a connection error of type H3_SETTINGS_ERROR.
-    TEXT[!MUST]:    An implementation MUST ignore any parameter with an identifier it
-    TEXT[!MUST]:    does not understand.
+    TEXT[!MUST,implementation,test]:    An implementation MUST ignore any parameter with an identifier it
+    TEXT[!MUST,implementation,test]:    does not understand.
 
   SECTION: [Defined SETTINGS Parameters](#section-7.2.4.1)
-    TEXT[!SHOULD,implementation]: Endpoints SHOULD include at least one such setting in their
-    TEXT[!SHOULD,implementation]:    SETTINGS frame.
-    TEXT[!MUST]: Endpoints MUST NOT consider such settings to have
-    TEXT[!MUST]:    any meaning upon receipt.
+    TEXT[!SHOULD,implementation,test]: Endpoints SHOULD include at least one such setting in their
+    TEXT[!SHOULD,implementation,test]:    SETTINGS frame.
+    TEXT[!MUST,implementation,test]: Endpoints MUST NOT consider such settings to have
+    TEXT[!MUST,implementation,test]:    any meaning upon receipt.
     TEXT[implementation]:    Setting identifiers that were defined in [HTTP/2] where there is no
     TEXT[implementation]:    corresponding HTTP/3 setting have also been reserved
     TEXT[implementation]:    (Section 11.2.2).
-    TEXT[!MUST,implementation]: These reserved settings MUST NOT be sent, and
-    TEXT[!MUST,implementation]:    their receipt MUST be treated as a connection error of type
-    TEXT[!MUST,implementation]:    H3_SETTINGS_ERROR.
+    TEXT[!MUST,implementation,test]: These reserved settings MUST NOT be sent, and
+    TEXT[!MUST,implementation,test]:    their receipt MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_SETTINGS_ERROR.
 
   SECTION: [Initialization](#section-7.2.4.2)
-    TEXT[!MUST]:    An HTTP implementation MUST NOT send frames or requests that would be
-    TEXT[!MUST]:    invalid based on its current understanding of the peer's settings.
-    TEXT[!SHOULD]: Each endpoint SHOULD use
-    TEXT[!SHOULD]:    these initial values to send messages before the peer's SETTINGS
-    TEXT[!SHOULD]:    frame has arrived, as packets carrying the settings can be lost or
-    TEXT[!SHOULD]:    delayed.
-    TEXT[!MUST,implementation]: Endpoints MUST NOT require any data to be received from
-    TEXT[!MUST,implementation]:    the peer prior to sending the SETTINGS frame; settings MUST be sent
-    TEXT[!MUST,implementation]:    as soon as the transport is ready to send data.
+    TEXT[!MUST,implementation,test]:    An HTTP implementation MUST NOT send frames or requests that would be
+    TEXT[!MUST,implementation,test]:    invalid based on its current understanding of the peer's settings.
+    TEXT[!SHOULD,implementation,test]: Each endpoint SHOULD use
+    TEXT[!SHOULD,implementation,test]:    these initial values to send messages before the peer's SETTINGS
+    TEXT[!SHOULD,implementation,test]:    frame has arrived, as packets carrying the settings can be lost or
+    TEXT[!SHOULD,implementation,test]:    delayed.
+    TEXT[!MUST,implementation,test]: Endpoints MUST NOT require any data to be received from
+    TEXT[!MUST,implementation,test]:    the peer prior to sending the SETTINGS frame; settings MUST be sent
+    TEXT[!MUST,implementation,test]:    as soon as the transport is ready to send data.
     TEXT[!SHOULD,exception]: Clients SHOULD
     TEXT[!SHOULD,exception]:    NOT wait indefinitely for SETTINGS to arrive before sending requests,
     TEXT[!SHOULD,exception]:    but they SHOULD process received datagrams in order to increase the
@@ -7336,8 +7336,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,exception]: If 0-RTT data is accepted by the server, its
     TEXT[!MUST,exception]:    SETTINGS frame MUST NOT reduce any limits or alter any values that
     TEXT[!MUST,exception]:    might be violated by the client with its 0-RTT data.
-    TEXT[!MUST]: The server MUST
-    TEXT[!MUST]:    include all settings that differ from their default values.
+    TEXT[!MUST,implementation,test]: The server MUST
+    TEXT[!MUST,implementation,test]:    include all settings that differ from their default values.
     TEXT[!MUST,exception]: If a
     TEXT[!MUST,exception]:    server accepts 0-RTT but then sends settings that are not compatible
     TEXT[!MUST,exception]:    with the previously specified settings, this MUST be treated as a
@@ -7372,9 +7372,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST,exception]:    If a PUSH_PROMISE frame is received on the control stream, the client
     TEXT[!MUST,exception]:    MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
     TEXT[!MUST,exception]:    A client MUST NOT send a PUSH_PROMISE frame.
-    TEXT[!MUST,implementation]: A server MUST treat the
-    TEXT[!MUST,implementation]:    receipt of a PUSH_PROMISE frame as a connection error of type
-    TEXT[!MUST,implementation]:    H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation,test]: A server MUST treat the
+    TEXT[!MUST,implementation,test]:    receipt of a PUSH_PROMISE frame as a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_FRAME_UNEXPECTED.
 
   SECTION: [GOAWAY](#section-7.2.6)
     TEXT[implementation]:    The GOAWAY frame is always sent on the control stream.
@@ -7385,64 +7385,64 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
 
   SECTION: [MAX_PUSH_ID](#section-7.2.7)
     TEXT[implementation]:    The MAX_PUSH_ID frame is always sent on the control stream.
-    TEXT[!MUST,implementation]: Receipt
-    TEXT[!MUST,implementation]:    of a MAX_PUSH_ID frame on any other stream MUST be treated as a
-    TEXT[!MUST,implementation]:    connection error of type H3_FRAME_UNEXPECTED.
-    TEXT[!MUST]:    A server MUST NOT send a MAX_PUSH_ID frame.
+    TEXT[!MUST,implementation,test]: Receipt
+    TEXT[!MUST,implementation,test]:    of a MAX_PUSH_ID frame on any other stream MUST be treated as a
+    TEXT[!MUST,implementation,test]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation]:    A server MUST NOT send a MAX_PUSH_ID frame.
     TEXT[!MUST,exception]: A client MUST treat the
     TEXT[!MUST,exception]:    receipt of a MAX_PUSH_ID frame as a connection error of type
     TEXT[!MUST,exception]:    H3_FRAME_UNEXPECTED.
-    TEXT[!MUST,implementation]: A MAX_PUSH_ID frame cannot reduce the maximum push
-    TEXT[!MUST,implementation]:    ID; receipt of a MAX_PUSH_ID frame that contains a smaller value than
-    TEXT[!MUST,implementation]:    previously received MUST be treated as a connection error of type
-    TEXT[!MUST,implementation]:    H3_ID_ERROR.
+    TEXT[!MUST,implementation,test]: A MAX_PUSH_ID frame cannot reduce the maximum push
+    TEXT[!MUST,implementation,test]:    ID; receipt of a MAX_PUSH_ID frame that contains a smaller value than
+    TEXT[!MUST,implementation,test]:    previously received MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    H3_ID_ERROR.
 
   SECTION: [Reserved Frame Types](#section-7.2.8)
     TEXT[!MAY]: These frames have no semantics, and
     TEXT[!MAY]:    they MAY be sent on any stream where frames are allowed to be sent.
-    TEXT[!MUST]: Endpoints MUST
-    TEXT[!MUST]:    NOT consider these frames to have any meaning upon receipt.
+    TEXT[!MUST,implementation,test]: Endpoints MUST
+    TEXT[!MUST,implementation,test]:    NOT consider these frames to have any meaning upon receipt.
     TEXT[implementation]:    Frame types that were used in HTTP/2 where there is no corresponding
     TEXT[implementation]:    HTTP/3 frame have also been reserved (Section 11.2.1).
-    TEXT[!MUST,implementation]: These frame
-    TEXT[!MUST,implementation]:    types MUST NOT be sent, and their receipt MUST be treated as a
-    TEXT[!MUST,implementation]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,implementation,test]: These frame
+    TEXT[!MUST,implementation,test]:    types MUST NOT be sent, and their receipt MUST be treated as a
+    TEXT[!MUST,implementation,test]:    connection error of type H3_FRAME_UNEXPECTED.
 
   SECTION: [Error Handling](#section-8)
     TEXT[!MAY]:    An endpoint MAY choose to treat a stream error as a connection error
     TEXT[!MAY]:    under certain circumstances, closing the entire connection in
     TEXT[!MAY]:    response to a condition on a single stream.
-    TEXT[!MUST]:    Because new error codes can be defined without negotiation (see
-    TEXT[!MUST]:    Section 9), use of an error code in an unexpected context or receipt
-    TEXT[!MUST]:    of an unknown error code MUST be treated as equivalent to
-    TEXT[!MUST]:    H3_NO_ERROR.
+    TEXT[!MUST,implementation]:    Because new error codes can be defined without negotiation (see
+    TEXT[!MUST,implementation]:    Section 9), use of an error code in an unexpected context or receipt
+    TEXT[!MUST,implementation]:    of an unknown error code MUST be treated as equivalent to
+    TEXT[!MUST,implementation]:    H3_NO_ERROR.
 
   SECTION: [HTTP/3 Error Codes](#section-8.1)
-    TEXT[!SHOULD,implementation]:    Implementations SHOULD select an error code from this space with some
-    TEXT[!SHOULD,implementation]:    probability when they would have sent H3_NO_ERROR.
+    TEXT[!SHOULD,implementation,test]:    Implementations SHOULD select an error code from this space with some
+    TEXT[!SHOULD,implementation,test]:    probability when they would have sent H3_NO_ERROR.
 
   SECTION: [Extensions to HTTP/3](#section-9)
-    TEXT[!MUST,implementation]:    Implementations MUST ignore unknown or unsupported values in all
-    TEXT[!MUST,implementation]:    extensible protocol elements.
-    TEXT[!MUST]: Implementations MUST discard data or
-    TEXT[!MUST]:    abort reading on unidirectional streams that have unknown or
-    TEXT[!MUST]:    unsupported types.
-    TEXT[!SHOULD]: However, where a known frame type is required to be in
-    TEXT[!SHOULD]:    a specific location, such as the SETTINGS frame as the first frame of
-    TEXT[!SHOULD]:    the control stream (see Section 6.2.1), an unknown frame type does
-    TEXT[!SHOULD]:    not satisfy that requirement and SHOULD be treated as an error.
-    TEXT[!MUST]:    Extensions that could change the semantics of existing protocol
-    TEXT[!MUST]:    components MUST be negotiated before being used.
+    TEXT[!MUST,implementation,test]:    Implementations MUST ignore unknown or unsupported values in all
+    TEXT[!MUST,implementation,test]:    extensible protocol elements.
+    TEXT[!MUST,implementation,test]: Implementations MUST discard data or
+    TEXT[!MUST,implementation,test]:    abort reading on unidirectional streams that have unknown or
+    TEXT[!MUST,implementation,test]:    unsupported types.
+    TEXT[!SHOULD,implementation,test]: However, where a known frame type is required to be in
+    TEXT[!SHOULD,implementation,test]:    a specific location, such as the SETTINGS frame as the first frame of
+    TEXT[!SHOULD,implementation,test]:    the control stream (see Section 6.2.1), an unknown frame type does
+    TEXT[!SHOULD,implementation,test]:    not satisfy that requirement and SHOULD be treated as an error.
+    TEXT[!MUST,implementation]:    Extensions that could change the semantics of existing protocol
+    TEXT[!MUST,implementation]:    components MUST be negotiated before being used.
     TEXT[!MUST,exception]: If a setting is used for extension negotiation, the default
     TEXT[!MUST,exception]:    value MUST be defined in such a fashion that the extension is
     TEXT[!MUST,exception]:    disabled if the setting is omitted.
 
   SECTION: [Intermediary-Encapsulation Attacks](#section-10.3)
-    TEXT[!MUST]:    Requests or responses containing invalid field names MUST be treated
-    TEXT[!MUST]:    as malformed.
-    TEXT[!MUST]: Any request or response that contains a
-    TEXT[!MUST]:    character not permitted in a field value MUST be treated as
-    TEXT[!MUST]:    malformed.
+    TEXT[!MUST,implementation,test]:    Requests or responses containing invalid field names MUST be treated
+    TEXT[!MUST,implementation,test]:    as malformed.
+    TEXT[!MUST,implementation,test]: Any request or response that contains a
+    TEXT[!MUST,implementation,test]:    character not permitted in a field value MUST be treated as
+    TEXT[!MUST,implementation,test]:    malformed.
 
   SECTION: [Cacheability of Pushed Responses](#section-10.4)
     TEXT[!MUST,exception]:    Where multiple tenants share space on the same server, that server
@@ -7452,8 +7452,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
   SECTION: [Denial-of-Service Considerations](#section-10.5)
     TEXT[!SHOULD,exception]: A client that accepts server push SHOULD limit the number
     TEXT[!SHOULD,exception]:    of push IDs it issues at a time.
-    TEXT[!SHOULD]: Implementations SHOULD track the
-    TEXT[!SHOULD]:    use of these features and set limits on their use.
+    TEXT[!SHOULD,implementation]: Implementations SHOULD track the
+    TEXT[!SHOULD,implementation]:    use of these features and set limits on their use.
     TEXT[!MAY]: An endpoint MAY
     TEXT[!MAY]:    treat activity that is suspicious as a connection error of type
     TEXT[!MAY]:    H3_EXCESSIVE_LOAD, but false positives will result in disrupting
@@ -7465,16 +7465,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MAY]:    and risk having the request or response being treated as malformed.
 
   SECTION: [Use of Compression](#section-10.6)
-    TEXT[!MUST]:    Implementations communicating on a secure channel MUST NOT compress
-    TEXT[!MUST]:    content that includes both confidential and attacker-controlled data
-    TEXT[!MUST]:    unless separate compression contexts are used for each source of
-    TEXT[!MUST]:    data.
-    TEXT[!MUST]: Compression MUST NOT be used if the source of data cannot be
-    TEXT[!MUST]:    reliably determined.
+    TEXT[!MUST,exception]:    Implementations communicating on a secure channel MUST NOT compress
+    TEXT[!MUST,exception]:    content that includes both confidential and attacker-controlled data
+    TEXT[!MUST,exception]:    unless separate compression contexts are used for each source of
+    TEXT[!MUST,exception]:    data.
+    TEXT[!MUST,exception]: Compression MUST NOT be used if the source of data cannot be
+    TEXT[!MUST,exception]:    reliably determined.
 
   SECTION: [Frame Parsing](#section-10.8)
-    TEXT[!MUST]: An implementation MUST ensure that the length of a
-    TEXT[!MUST]:    frame exactly matches the length of the fields it contains.
+    TEXT[!MUST,implementation,test]: An implementation MUST ensure that the length of a
+    TEXT[!MUST,implementation,test]:    frame exactly matches the length of the fields it contains.
 
   SECTION: [Early Data](#section-10.9)
     TEXT[!MUST,exception]:    The anti-replay mitigations in [HTTP-REPLAY] MUST be applied when
@@ -7537,8 +7537,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9204
   SECTION: [Encoder](#section-2.1)
     TEXT[!MAY,exception]:    An encoder MAY insert any entry in the dynamic table it chooses; it
     TEXT[!MAY,exception]:    is not limited to field lines it is compressing.
-    TEXT[!MUST]: An encoder MUST emit field representations in the order
-    TEXT[!MUST]:    they appear in the input field section.
+    TEXT[!MUST,implementation,test]: An encoder MUST emit field representations in the order
+    TEXT[!MUST,implementation,test]:    they appear in the input field section.
 
   SECTION: [Limits on Dynamic Table Insertions](#section-2.1.1)
     TEXT[!MUST,exception]:    If the dynamic table does not contain enough room for a new entry
@@ -7550,9 +7550,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9204
     TEXT[!MUST,exception]: An encoder MUST limit the number of streams that could
     TEXT[!MUST,exception]:    become blocked to the value of SETTINGS_QPACK_BLOCKED_STREAMS at all
     TEXT[!MUST,exception]:    times.
-    TEXT[!MUST]: If a decoder encounters more blocked streams than it promised
-    TEXT[!MUST]:    to support, it MUST treat this as a connection error of type
-    TEXT[!MUST]:    QPACK_DECOMPRESSION_FAILED.
+    TEXT[!MUST,implementation,test]: If a decoder encounters more blocked streams than it promised
+    TEXT[!MUST,implementation,test]:    to support, it MUST treat this as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_DECOMPRESSION_FAILED.
 
   SECTION: [Avoiding Flow-Control Deadlocks](#section-2.1.3)
     TEXT[!SHOULD,exception]:    To avoid these deadlocks, an encoder SHOULD NOT write an instruction
@@ -7560,23 +7560,23 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9204
     TEXT[!SHOULD,exception]:    available for the entire instruction.
 
   SECTION: [Decoder](#section-2.2)
-    TEXT[!MUST]:    The decoder MUST emit field lines in the order their representations
-    TEXT[!MUST]:    appear in the encoded field section.
+    TEXT[!MUST,implementation,test]:    The decoder MUST emit field lines in the order their representations
+    TEXT[!MUST,implementation,test]:    appear in the encoded field section.
 
   SECTION: [Blocked Decoding](#section-2.2.1)
-    TEXT[!SHOULD]:    While blocked, encoded field section data SHOULD remain in the
-    TEXT[!SHOULD]:    blocked stream's flow-control window.
-    TEXT[!MUST]: If it encounters a Required Insert
-    TEXT[!MUST]:    Count smaller than expected, it MUST treat this as a connection error
-    TEXT[!MUST]:    of type QPACK_DECOMPRESSION_FAILED; see Section 2.2.3.
+    TEXT[!SHOULD,exception]:    While blocked, encoded field section data SHOULD remain in the
+    TEXT[!SHOULD,exception]:    blocked stream's flow-control window.
+    TEXT[!MUST,implementation,test]: If it encounters a Required Insert
+    TEXT[!MUST,implementation,test]:    Count smaller than expected, it MUST treat this as a connection error
+    TEXT[!MUST,implementation,test]:    of type QPACK_DECOMPRESSION_FAILED; see Section 2.2.3.
     TEXT[!MAY]: If it
     TEXT[!MAY]:    encounters a Required Insert Count larger than expected, it MAY treat
     TEXT[!MAY]:    this as a connection error of type QPACK_DECOMPRESSION_FAILED.
 
   SECTION: [Completed Processing of a Field Section](#section-2.2.2.1)
-    TEXT[!MUST]:    After the decoder finishes decoding a field section encoded using
-    TEXT[!MUST]:    representations containing dynamic table references, it MUST emit a
-    TEXT[!MUST]:    Section Acknowledgment instruction (Section 4.4.1).
+    TEXT[!MUST,exception]:    After the decoder finishes decoding a field section encoded using
+    TEXT[!MUST,exception]:    representations containing dynamic table references, it MUST emit a
+    TEXT[!MUST,exception]:    Section Acknowledgment instruction (Section 4.4.1).
 
   SECTION: [Abandonment of a Stream](#section-2.2.2.2)
     TEXT[!MAY]: A decoder with a maximum dynamic table
@@ -7585,37 +7585,37 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9204
     TEXT[!MAY]:    references.
 
   SECTION: [Invalid References](#section-2.2.3)
-    TEXT[!MUST,implementation]:    If the decoder encounters a reference in a field line representation
-    TEXT[!MUST,implementation]:    to a dynamic table entry that has already been evicted or that has an
-    TEXT[!MUST,implementation]:    absolute index greater than or equal to the declared Required Insert
-    TEXT[!MUST,implementation]:    Count (Section 4.5.1), it MUST treat this as a connection error of
-    TEXT[!MUST,implementation]:    type QPACK_DECOMPRESSION_FAILED.
-    TEXT[!MUST]:    If the decoder encounters a reference in an encoder instruction to a
-    TEXT[!MUST]:    dynamic table entry that has already been evicted, it MUST treat this
-    TEXT[!MUST]:    as a connection error of type QPACK_ENCODER_STREAM_ERROR.
+    TEXT[!MUST,implementation,test]:    If the decoder encounters a reference in a field line representation
+    TEXT[!MUST,implementation,test]:    to a dynamic table entry that has already been evicted or that has an
+    TEXT[!MUST,implementation,test]:    absolute index greater than or equal to the declared Required Insert
+    TEXT[!MUST,implementation,test]:    Count (Section 4.5.1), it MUST treat this as a connection error of
+    TEXT[!MUST,implementation,test]:    type QPACK_DECOMPRESSION_FAILED.
+    TEXT[!MUST,implementation,test]:    If the decoder encounters a reference in an encoder instruction to a
+    TEXT[!MUST,implementation,test]:    dynamic table entry that has already been evicted, it MUST treat this
+    TEXT[!MUST,implementation,test]:    as a connection error of type QPACK_ENCODER_STREAM_ERROR.
 
   SECTION: [Static Table](#section-3.1)
     TEXT[implementation]:    Note that the QPACK static table is indexed from 0, whereas the HPACK
     TEXT[implementation]:    static table is indexed from 1.
-    TEXT[!MUST,implementation]:    When the decoder encounters an invalid static table index in a field
-    TEXT[!MUST,implementation]:    line representation, it MUST treat this as a connection error of type
-    TEXT[!MUST,implementation]:    QPACK_DECOMPRESSION_FAILED.
-    TEXT[!MUST]: If this index is received on the encoder
-    TEXT[!MUST]:    stream, this MUST be treated as a connection error of type
-    TEXT[!MUST]:    QPACK_ENCODER_STREAM_ERROR.
+    TEXT[!MUST,implementation,test]:    When the decoder encounters an invalid static table index in a field
+    TEXT[!MUST,implementation,test]:    line representation, it MUST treat this as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_DECOMPRESSION_FAILED.
+    TEXT[!MUST,implementation,test]: If this index is received on the encoder
+    TEXT[!MUST,implementation,test]:    stream, this MUST be treated as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_ENCODER_STREAM_ERROR.
 
   SECTION: [Dynamic Table](#section-3.2)
-    TEXT[!MUST]: Therefore, duplicate entries MUST NOT
-    TEXT[!MUST]:    be treated as an error by the decoder.
+    TEXT[!MUST,exception]: Therefore, duplicate entries MUST NOT
+    TEXT[!MUST,exception]:    be treated as an error by the decoder.
 
   SECTION: [Dynamic Table Capacity and Eviction](#section-3.2.2)
     TEXT[!MUST,exception]: The
     TEXT[!MUST,exception]:    encoder MUST NOT cause a dynamic table entry to be evicted unless
     TEXT[!MUST,exception]:    that entry is evictable; see Section 2.1.1.
-    TEXT[!MUST]: It is an error if the encoder attempts to add an
-    TEXT[!MUST]:    entry that is larger than the dynamic table capacity; the decoder
-    TEXT[!MUST]:    MUST treat this as a connection error of type
-    TEXT[!MUST]:    QPACK_ENCODER_STREAM_ERROR.
+    TEXT[!MUST,implementation,test]: It is an error if the encoder attempts to add an
+    TEXT[!MUST,implementation,test]:    entry that is larger than the dynamic table capacity; the decoder
+    TEXT[!MUST,implementation,test]:    MUST treat this as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_ENCODER_STREAM_ERROR.
 
   SECTION: [Maximum Dynamic Table Capacity](#section-3.2.3)
     TEXT[!MUST,exception]:    The encoder MUST NOT set a dynamic table capacity that exceeds this
@@ -7626,70 +7626,70 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9204
     TEXT[!MAY,exception]:    SETTINGS frame.
     TEXT[!MUST,exception]: If the remembered value is non-zero, the server MUST
     TEXT[!MUST,exception]:    send the same non-zero value in its SETTINGS frame.
-    TEXT[!MUST]:    When the maximum table capacity is zero, the encoder MUST NOT insert
-    TEXT[!MUST]:    entries into the dynamic table and MUST NOT send any encoder
-    TEXT[!MUST]:    instructions on the encoder stream.
+    TEXT[!MUST,implementation]:    When the maximum table capacity is zero, the encoder MUST NOT insert
+    TEXT[!MUST,implementation]:    entries into the dynamic table and MUST NOT send any encoder
+    TEXT[!MUST,implementation]:    instructions on the encoder stream.
 
   SECTION: [Prefixed Integers](#section-4.1.1)
-    TEXT[!MUST,test]:    QPACK implementations MUST be able to decode integers up to and
-    TEXT[!MUST,test]:    including 62 bits long.
+    TEXT[!MUST,implementation,test]:    QPACK implementations MUST be able to decode integers up to and
+    TEXT[!MUST,implementation,test]:    including 62 bits long.
 
   SECTION: [Encoder and Decoder Streams](#section-4.2)
-    TEXT[!MUST]: Each endpoint
-    TEXT[!MUST]:    MUST initiate, at most, one encoder stream and, at most, one decoder
-    TEXT[!MUST]:    stream.
-    TEXT[!MUST,implementation]: Receipt of a second instance of either stream type MUST be
-    TEXT[!MUST,implementation]:    treated as a connection error of type H3_STREAM_CREATION_ERROR.
-    TEXT[!MUST]:    The sender MUST NOT close either of these streams, and the receiver
-    TEXT[!MUST]:    MUST NOT request that the sender close either of these streams.
-    TEXT[!MUST,implementation]:    Closure of either unidirectional stream type MUST be treated as a
-    TEXT[!MUST,implementation]:    connection error of type H3_CLOSED_CRITICAL_STREAM.
+    TEXT[!MUST,implementation]: Each endpoint
+    TEXT[!MUST,implementation]:    MUST initiate, at most, one encoder stream and, at most, one decoder
+    TEXT[!MUST,implementation]:    stream.
+    TEXT[!MUST,implementation,test]: Receipt of a second instance of either stream type MUST be
+    TEXT[!MUST,implementation,test]:    treated as a connection error of type H3_STREAM_CREATION_ERROR.
+    TEXT[!MUST,implementation]:    The sender MUST NOT close either of these streams, and the receiver
+    TEXT[!MUST,implementation]:    MUST NOT request that the sender close either of these streams.
+    TEXT[!MUST,implementation,test]:    Closure of either unidirectional stream type MUST be treated as a
+    TEXT[!MUST,implementation,test]:    connection error of type H3_CLOSED_CRITICAL_STREAM.
     TEXT[!MAY]:    An endpoint MAY avoid creating an encoder stream if it will not be
     TEXT[!MAY]:    used (for example, if its encoder does not wish to use the dynamic
     TEXT[!MAY]:    table or if the maximum size of the dynamic table permitted by the
     TEXT[!MAY]:    peer is zero).
     TEXT[!MAY]:    An endpoint MAY avoid creating a decoder stream if its decoder sets
     TEXT[!MAY]:    the maximum capacity of the dynamic table to zero.
-    TEXT[!MUST,implementation]:    An endpoint MUST allow its peer to create an encoder stream and a
-    TEXT[!MUST,implementation]:    decoder stream even if the connection's settings prevent their use.
+    TEXT[!MUST,implementation,test]:    An endpoint MUST allow its peer to create an encoder stream and a
+    TEXT[!MUST,implementation,test]:    decoder stream even if the connection's settings prevent their use.
 
   SECTION: [Set Dynamic Table Capacity](#section-4.3.1)
     TEXT[!MUST,exception]:    The new capacity MUST be lower than or equal to the limit described
     TEXT[!MUST,exception]:    in Section 3.2.3.
-    TEXT[!MUST,implementation]: The decoder MUST treat a new dynamic table capacity
-    TEXT[!MUST,implementation]:    value that exceeds this limit as a connection error of type
-    TEXT[!MUST,implementation]:    QPACK_ENCODER_STREAM_ERROR.
+    TEXT[!MUST,implementation,test]: The decoder MUST treat a new dynamic table capacity
+    TEXT[!MUST,implementation,test]:    value that exceeds this limit as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_ENCODER_STREAM_ERROR.
     TEXT[!MUST,exception]: This MUST NOT cause the eviction of entries that
     TEXT[!MUST,exception]:    are not evictable; see Section 2.1.1.
 
   SECTION: [Section Acknowledgment](#section-4.4.1)
-    TEXT[!MUST,implementation]:    If an encoder receives a Section Acknowledgment instruction referring
-    TEXT[!MUST,implementation]:    to a stream on which every encoded field section with a non-zero
-    TEXT[!MUST,implementation]:    Required Insert Count has already been acknowledged, this MUST be
-    TEXT[!MUST,implementation]:    treated as a connection error of type QPACK_DECODER_STREAM_ERROR.
+    TEXT[!MUST,implementation,test]:    If an encoder receives a Section Acknowledgment instruction referring
+    TEXT[!MUST,implementation,test]:    to a stream on which every encoded field section with a non-zero
+    TEXT[!MUST,implementation,test]:    Required Insert Count has already been acknowledged, this MUST be
+    TEXT[!MUST,implementation,test]:    treated as a connection error of type QPACK_DECODER_STREAM_ERROR.
 
   SECTION: [Insert Count Increment](#section-4.4.3)
-    TEXT[!MUST,implementation]:    An encoder that receives an Increment field equal to zero, or one
-    TEXT[!MUST,implementation]:    that increases the Known Received Count beyond what the encoder has
-    TEXT[!MUST,implementation]:    sent, MUST treat this as a connection error of type
-    TEXT[!MUST,implementation]:    QPACK_DECODER_STREAM_ERROR.
+    TEXT[!MUST,implementation,test]:    An encoder that receives an Increment field equal to zero, or one
+    TEXT[!MUST,implementation,test]:    that increases the Known Received Count beyond what the encoder has
+    TEXT[!MUST,implementation,test]:    sent, MUST treat this as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_DECODER_STREAM_ERROR.
 
   SECTION: [Required Insert Count](#section-4.5.1.1)
-    TEXT[!MUST,implementation]: If the decoder encounters a value
-    TEXT[!MUST,implementation]:    of EncodedInsertCount that could not have been produced by a
-    TEXT[!MUST,implementation]:    conformant encoder, it MUST treat this as a connection error of type
-    TEXT[!MUST,implementation]:    QPACK_DECOMPRESSION_FAILED.
+    TEXT[!MUST,implementation,test]: If the decoder encounters a value
+    TEXT[!MUST,implementation,test]:    of EncodedInsertCount that could not have been produced by a
+    TEXT[!MUST,implementation,test]:    conformant encoder, it MUST treat this as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_DECOMPRESSION_FAILED.
 
   SECTION: [Base](#section-4.5.1.2)
-    TEXT[!MUST]:    The value of Base MUST NOT be negative.
-    TEXT[!MUST,implementation]: An endpoint MUST treat a field block
-    TEXT[!MUST,implementation]:    with a Sign bit of 1 as invalid if the value of Required Insert Count
-    TEXT[!MUST,implementation]:    is less than or equal to the value of Delta Base.
+    TEXT[!MUST,implementation,test]:    The value of Base MUST NOT be negative.
+    TEXT[!MUST,implementation,test]: An endpoint MUST treat a field block
+    TEXT[!MUST,implementation,test]:    with a Sign bit of 1 as invalid if the value of Required Insert Count
+    TEXT[!MUST,implementation,test]:    is less than or equal to the value of Delta Base.
 
   SECTION: [Literal Field Line with Name Reference](#section-4.5.4)
-    TEXT[!MUST]: When
-    TEXT[!MUST]:    the 'N' bit is set, the encoded field line MUST always be encoded
-    TEXT[!MUST]:    with a literal representation.
+    TEXT[!MUST,implementation,test]: When
+    TEXT[!MUST,implementation,test]:    the 'N' bit is set, the encoded field line MUST always be encoded
+    TEXT[!MUST,implementation,test]:    with a literal representation.
     TEXT[!MUST,exception]: In particular, when a peer sends a
     TEXT[!MUST,exception]:    field line that it received represented as a literal field line with
     TEXT[!MUST,exception]:    the 'N' bit set, it MUST use a literal representation to forward this
@@ -7706,13 +7706,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9204
     TEXT[!MUST,exception]:    Section 6.2.3 of [RFC7541]) MUST be used.
 
   SECTION: [Implementation Limits](#section-7.4)
-    TEXT[!SHOULD]: These limits SHOULD be large
-    TEXT[!SHOULD]:    enough to process the largest individual field the HTTP
-    TEXT[!SHOULD]:    implementation can be configured to accept.
-    TEXT[!MUST,implementation]:    If an implementation encounters a value larger than it is able to
-    TEXT[!MUST,implementation]:    decode, this MUST be treated as a stream error of type
-    TEXT[!MUST,implementation]:    QPACK_DECOMPRESSION_FAILED if on a request stream or a connection
-    TEXT[!MUST,implementation]:    error of the appropriate type if on the encoder or decoder stream.
+    TEXT[!SHOULD,implementation]: These limits SHOULD be large
+    TEXT[!SHOULD,implementation]:    enough to process the largest individual field the HTTP
+    TEXT[!SHOULD,implementation]:    implementation can be configured to accept.
+    TEXT[!MUST,implementation,test]:    If an implementation encounters a value larger than it is able to
+    TEXT[!MUST,implementation,test]:    decode, this MUST be treated as a stream error of type
+    TEXT[!MUST,implementation,test]:    QPACK_DECOMPRESSION_FAILED if on a request stream or a connection
+    TEXT[!MUST,implementation,test]:    error of the appropriate type if on the encoder or decoder stream.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
   SECTION: [Disabling RFC 7540 Stream Priorities](#section-2.1)
@@ -7735,17 +7735,17 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[!SHOULD]:    until the client receives the SETTINGS frame from the server, the
     TEXT[!SHOULD]:    client SHOULD send both the HTTP/2 priority signals and the signals
     TEXT[!SHOULD]:    of this prioritization scheme (see Sections 5 and 7.1).
-    TEXT[!SHOULD]:    Once the client receives the first SETTINGS frame that contains the
-    TEXT[!SHOULD]:    SETTINGS_NO_RFC7540_PRIORITIES parameter with a value of 1, it SHOULD
-    TEXT[!SHOULD]:    stop sending the HTTP/2 priority signals.
-    TEXT[!SHOULD]:    Similarly, if the client receives SETTINGS_NO_RFC7540_PRIORITIES with
-    TEXT[!SHOULD]:    a value of 0 or if the settings parameter was absent, it SHOULD stop
-    TEXT[!SHOULD]:    sending PRIORITY_UPDATE frames (Section 7.1), since those frames are
-    TEXT[!SHOULD]:    likely to be ignored.
-    TEXT[!MAY]: However, the client MAY continue sending the
-    TEXT[!MAY]:    Priority header field (Section 5), as it is an end-to-end signal that
-    TEXT[!MAY]:    might be useful to nodes behind the server that the client is
-    TEXT[!MAY]:    directly connected to.
+    TEXT[!SHOULD,exception]:    Once the client receives the first SETTINGS frame that contains the
+    TEXT[!SHOULD,exception]:    SETTINGS_NO_RFC7540_PRIORITIES parameter with a value of 1, it SHOULD
+    TEXT[!SHOULD,exception]:    stop sending the HTTP/2 priority signals.
+    TEXT[!SHOULD,exception]:    Similarly, if the client receives SETTINGS_NO_RFC7540_PRIORITIES with
+    TEXT[!SHOULD,exception]:    a value of 0 or if the settings parameter was absent, it SHOULD stop
+    TEXT[!SHOULD,exception]:    sending PRIORITY_UPDATE frames (Section 7.1), since those frames are
+    TEXT[!SHOULD,exception]:    likely to be ignored.
+    TEXT[!MAY,exception]: However, the client MAY continue sending the
+    TEXT[!MAY,exception]:    Priority header field (Section 5), as it is an end-to-end signal that
+    TEXT[!MAY,exception]:    might be useful to nodes behind the server that the client is
+    TEXT[!MAY,exception]:    directly connected to.
 
   SECTION: [Priority Parameters](#section-4)
     TEXT[!SHOULD,implementation,test]: When receiving an HTTP request that does not carry these
@@ -7762,11 +7762,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[implementation,test]:    The urgency (u) parameter value is Integer (see Section 3.3.1 of
     TEXT[implementation,test]:    [STRUCTURED-FIELDS]), between 0 and 7 inclusive, in descending order
     TEXT[implementation,test]:    of priority.  The default is 3.
-    TEXT[!SHOULD]:    A client that fetches a document that likely consists of multiple
-    TEXT[!SHOULD]:    HTTP resources (e.g., HTML) SHOULD assign the default urgency level
-    TEXT[!SHOULD]:    to the main resource.
-    TEXT[!SHOULD]: This urgency level SHOULD NOT be used
-    TEXT[!SHOULD]:    for fetching responses that have any impact on user interaction.
+    TEXT[!SHOULD,exception]:    A client that fetches a document that likely consists of multiple
+    TEXT[!SHOULD,exception]:    HTTP resources (e.g., HTML) SHOULD assign the default urgency level
+    TEXT[!SHOULD,exception]:    to the main resource.
+    TEXT[!SHOULD,exception]: This urgency level SHOULD NOT be used
+    TEXT[!SHOULD,exception]:    for fetching responses that have any impact on user interaction.
 
   SECTION: [Incremental](#section-4.2)
     TEXT[implementation,test]:    The default value of the incremental parameter is false (0).
@@ -7778,8 +7778,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[implementation,test]:    parameter is a signal to use its default value.
     TEXT[!MAY,implementation,test]: Failure to parse the
     TEXT[!MAY,implementation,test]:    Priority Field Value MAY be treated as a connection error.
-    TEXT[!MAY]:    A client MAY send a PRIORITY_UPDATE frame before the stream that it
-    TEXT[!MAY]:    references is open (except for HTTP/2 push streams; see Section 7.1).
+    TEXT[!MAY,exception]:    A client MAY send a PRIORITY_UPDATE frame before the stream that it
+    TEXT[!MAY,exception]:    references is open (except for HTTP/2 push streams; see Section 7.1).
     TEXT[implementation]: To solve this condition, for the purposes of scheduling,
     TEXT[implementation]:    the most recently received PRIORITY_UPDATE frame can be considered as
     TEXT[implementation]:    the most up-to-date information that overrides any other signal.
@@ -7792,10 +7792,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[!MUST,implementation,test]: Receiving a
     TEXT[!MUST,implementation,test]:    PRIORITY_UPDATE frame with a field of any other value MUST be treated
     TEXT[!MUST,implementation,test]:    as a connection error of type PROTOCOL_ERROR.
-    TEXT[!SHOULD]:    When the PRIORITY_UPDATE frame applies to a request stream, clients
-    TEXT[!SHOULD]:    SHOULD provide a prioritized stream ID that refers to a stream in the
-    TEXT[!SHOULD]:    "open", "half-closed (local)", or "idle" state (i.e., streams where
-    TEXT[!SHOULD]:    data might still be received).
+    TEXT[!SHOULD,exception]:    When the PRIORITY_UPDATE frame applies to a request stream, clients
+    TEXT[!SHOULD,exception]:    SHOULD provide a prioritized stream ID that refers to a stream in the
+    TEXT[!SHOULD,exception]:    "open", "half-closed (local)", or "idle" state (i.e., streams where
+    TEXT[!SHOULD,exception]:    data might still be received).
     TEXT[implementation]: Servers can discard frames where the
     TEXT[implementation]:    prioritized stream ID refers to a stream in the "half-closed (local)"
     TEXT[implementation]:    or "closed" state (i.e., streams where no further data will be sent).
@@ -7807,11 +7807,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[!MUST,implementation,test]: Servers that receive such
     TEXT[!MUST,implementation,test]:    a PRIORITY_UPDATE MUST respond with a connection error of type
     TEXT[!MUST,implementation,test]:    PROTOCOL_ERROR.
-    TEXT[!SHOULD]:    When the PRIORITY_UPDATE frame applies to a push stream, clients
-    TEXT[!SHOULD]:    SHOULD provide a prioritized stream ID that refers to a stream in the
-    TEXT[!SHOULD]:    "reserved (remote)" or "half-closed (local)" state.
-    TEXT[!MUST]: Clients MUST NOT provide a prioritized stream ID
-    TEXT[!MUST]:    that refers to a push stream in the "idle" state.
+    TEXT[!SHOULD,exception]:    When the PRIORITY_UPDATE frame applies to a push stream, clients
+    TEXT[!SHOULD,exception]:    SHOULD provide a prioritized stream ID that refers to a stream in the
+    TEXT[!SHOULD,exception]:    "reserved (remote)" or "half-closed (local)" state.
+    TEXT[!MUST,exception]: Clients MUST NOT provide a prioritized stream ID
+    TEXT[!MUST,exception]:    that refers to a push stream in the "idle" state.
     TEXT[!MUST,implementation,test]: Servers that
     TEXT[!MUST,implementation,test]:    receive a PRIORITY_UPDATE for a push stream in the "idle" state MUST
     TEXT[!MUST,implementation,test]:    respond with a connection error of type PROTOCOL_ERROR.
@@ -7819,37 +7819,37 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[!MUST,implementation,test]:    of 0x0, the recipient MUST respond with a connection error of type
     TEXT[!MUST,implementation,test]:    PROTOCOL_ERROR.
     TEXT[!MUST]:    Servers MUST NOT send PRIORITY_UPDATE frames.
-    TEXT[!MUST]: If a client receives a
-    TEXT[!MUST]:    PRIORITY_UPDATE frame, it MUST respond with a connection error of
-    TEXT[!MUST]:    type PROTOCOL_ERROR.
+    TEXT[!MUST,exception]: If a client receives a
+    TEXT[!MUST,exception]:    PRIORITY_UPDATE frame, it MUST respond with a connection error of
+    TEXT[!MUST,exception]:    type PROTOCOL_ERROR.
 
   SECTION: [HTTP/3 PRIORITY_UPDATE Frame](#section-7.2)
-    TEXT[!MUST]:    The PRIORITY_UPDATE frame MUST be sent on the client control stream
-    TEXT[!MUST]:    (see Section 6.2.1 of [HTTP/3]).
-    TEXT[!MUST,implementation]: Receiving a PRIORITY_UPDATE frame
-    TEXT[!MUST,implementation]:    on a stream other than the client control stream MUST be treated as a
-    TEXT[!MUST,implementation]:    connection error of type H3_FRAME_UNEXPECTED.
-    TEXT[!MUST]:    The request-stream variant of PRIORITY_UPDATE (type=0xF0700) MUST
-    TEXT[!MUST]:    reference a request stream.
-    TEXT[!MUST,implementation]: If a server receives a PRIORITY_UPDATE
-    TEXT[!MUST,implementation]:    (type=0xF0700) for a stream ID that is not a request stream, this
-    TEXT[!MUST,implementation]:    MUST be treated as a connection error of type H3_ID_ERROR.
-    TEXT[!MUST,implementation]: The
-    TEXT[!MUST,implementation]:    stream ID MUST be within the client-initiated bidirectional stream
-    TEXT[!MUST,implementation]:    limit.
-    TEXT[!SHOULD,implementation]: If a server receives a PRIORITY_UPDATE (type=0xF0700) with a
-    TEXT[!SHOULD,implementation]:    stream ID that is beyond the stream limits, this SHOULD be treated as
-    TEXT[!SHOULD,implementation]:    a connection error of type H3_ID_ERROR.
-    TEXT[!MUST]:    The push-stream variant of PRIORITY_UPDATE (type=0xF0701) MUST
-    TEXT[!MUST]:    reference a promised push stream.
-    TEXT[!MUST,implementation]: If a server receives a
-    TEXT[!MUST,implementation]:    PRIORITY_UPDATE (type=0xF0701) with a push ID that is greater than
-    TEXT[!MUST,implementation]:    the maximum push ID or that has not yet been promised, this MUST be
-    TEXT[!MUST,implementation]:    treated as a connection error of type H3_ID_ERROR.
-    TEXT[!MUST]:    Servers MUST NOT send PRIORITY_UPDATE frames of either type.
-    TEXT[!MUST]: If a
-    TEXT[!MUST]:    client receives a PRIORITY_UPDATE frame, this MUST be treated as a
-    TEXT[!MUST]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,exception]:    The PRIORITY_UPDATE frame MUST be sent on the client control stream
+    TEXT[!MUST,exception]:    (see Section 6.2.1 of [HTTP/3]).
+    TEXT[!MUST,implementation,test]: Receiving a PRIORITY_UPDATE frame
+    TEXT[!MUST,implementation,test]:    on a stream other than the client control stream MUST be treated as a
+    TEXT[!MUST,implementation,test]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[!MUST,exception]:    The request-stream variant of PRIORITY_UPDATE (type=0xF0700) MUST
+    TEXT[!MUST,exception]:    reference a request stream.
+    TEXT[!MUST,implementation,test]: If a server receives a PRIORITY_UPDATE
+    TEXT[!MUST,implementation,test]:    (type=0xF0700) for a stream ID that is not a request stream, this
+    TEXT[!MUST,implementation,test]:    MUST be treated as a connection error of type H3_ID_ERROR.
+    TEXT[!MUST,implementation,exception]: The
+    TEXT[!MUST,implementation,exception]:    stream ID MUST be within the client-initiated bidirectional stream
+    TEXT[!MUST,implementation,exception]:    limit.
+    TEXT[!SHOULD,implementation,test]: If a server receives a PRIORITY_UPDATE (type=0xF0700) with a
+    TEXT[!SHOULD,implementation,test]:    stream ID that is beyond the stream limits, this SHOULD be treated as
+    TEXT[!SHOULD,implementation,test]:    a connection error of type H3_ID_ERROR.
+    TEXT[!MUST,exception]:    The push-stream variant of PRIORITY_UPDATE (type=0xF0701) MUST
+    TEXT[!MUST,exception]:    reference a promised push stream.
+    TEXT[!MUST,implementation,test]: If a server receives a
+    TEXT[!MUST,implementation,test]:    PRIORITY_UPDATE (type=0xF0701) with a push ID that is greater than
+    TEXT[!MUST,implementation,test]:    the maximum push ID or that has not yet been promised, this MUST be
+    TEXT[!MUST,implementation,test]:    treated as a connection error of type H3_ID_ERROR.
+    TEXT[!MUST,implementation]:    Servers MUST NOT send PRIORITY_UPDATE frames of either type.
+    TEXT[!MUST,exception]: If a
+    TEXT[!MUST,exception]:    client receives a PRIORITY_UPDATE frame, this MUST be treated as a
+    TEXT[!MUST,exception]:    connection error of type H3_FRAME_UNEXPECTED.
 
   SECTION: [Merging Client- and Server-Driven Priority Parameters](#section-8)
     TEXT[implementation]:    An origin can use the Priority response header field to indicate its
@@ -7863,15 +7863,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[test]:    parameter.
 
   SECTION: [Client Scheduling](#section-9)
-    TEXT[!MAY]:    A client MAY use priority values to make local processing or
-    TEXT[!MAY]:    scheduling choices about the requests it initiates.
+    TEXT[!MAY,exception]:    A client MAY use priority values to make local processing or
+    TEXT[!MAY,exception]:    scheduling choices about the requests it initiates.
 
   SECTION: [Server Scheduling](#section-10)
     TEXT[!SHOULD,implementation,test]:    It is RECOMMENDED that, when possible, servers respect the urgency
     TEXT[!SHOULD,implementation,test]:    parameter (Section 4.1), sending higher-urgency responses before
     TEXT[!SHOULD,implementation,test]:    lower-urgency responses.
-    TEXT[!SHOULD]: It is RECOMMENDED that, when possible, servers
-    TEXT[!SHOULD]:    respect the incremental parameter (Section 4.2).
+    TEXT[!SHOULD,implementation,test]: It is RECOMMENDED that, when possible, servers
+    TEXT[!SHOULD,implementation,test]:    respect the incremental parameter (Section 4.2).
     TEXT[!SHOULD,implementation,test]:    Non-incremental responses of the same urgency SHOULD be served by
     TEXT[!SHOULD,implementation,test]:    prioritizing bandwidth allocation in ascending order of the stream
     TEXT[!SHOULD,implementation,test]:    ID, which corresponds to the order in which clients make requests.
@@ -7880,13 +7880,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
     TEXT[!SHOULD,implementation,test]:    It is RECOMMENDED that servers avoid such starvation where possible.
 
   SECTION: [Intermediaries with Multiple Backend Connections](#section-10.1)
-    TEXT[!SHOULD]:    Similarly, servers SHOULD allocate some amount of bandwidths to
-    TEXT[!SHOULD]:    streams acting as tunnels.
+    TEXT[!SHOULD,exception]:    Similarly, servers SHOULD allocate some amount of bandwidths to
+    TEXT[!SHOULD,exception]:    streams acting as tunnels.
 
   SECTION: [Retransmission Scheduling](#section-12)
-    TEXT[!SHOULD]:    Section 13.3 of [QUIC] states the following: "Endpoints SHOULD
-    TEXT[!SHOULD]:    prioritize retransmission of data over sending new data, unless
-    TEXT[!SHOULD]:    priorities specified by the application indicate otherwise".
+    TEXT[!SHOULD,implementation]:    Section 13.3 of [QUIC] states the following: "Endpoints SHOULD
+    TEXT[!SHOULD,implementation]:    prioritize retransmission of data over sending new data, unless
+    TEXT[!SHOULD,implementation]:    priorities specified by the application indicate otherwise".
 
   SECTION: [HTTP/1.x Back Ends](#section-13.2)
     TEXT[!MAY]: However, backend servers MAY still use
@@ -8003,64 +8003,3 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9651
     TEXT[!MUST,implementation,test]:    This specification does not relax the requirements in Sections 3.1
     TEXT[!MUST,implementation,test]:    and 3.3 of [RFC4648]; therefore, parsers MUST fail on characters
     TEXT[!MUST,implementation,test]:    outside the base64 alphabet and on line feeds in encoded data.
-
-SPECIFICATION: .duvet/specifications/www.rfc-editor.org/rfc/rfc9218.txt
-  SECTION: [Advice when Using Extensible Priorities as the Alternative](#section-2.1.1)
-    TEXT[exception]:    Once the client receives the first SETTINGS frame that contains the
-    TEXT[exception]:    SETTINGS_NO_RFC7540_PRIORITIES parameter with a value of 1, it SHOULD
-    TEXT[exception]:    stop sending the HTTP/2 priority signals.
-    TEXT[exception]:    Similarly, if the client receives SETTINGS_NO_RFC7540_PRIORITIES with
-    TEXT[exception]:    a value of 0 or if the settings parameter was absent, it SHOULD stop
-    TEXT[exception]:    sending PRIORITY_UPDATE frames (Section 7.1), since those frames are
-    TEXT[exception]:    likely to be ignored.
-    TEXT[exception]: However, the client MAY continue sending the
-    TEXT[exception]:    Priority header field (Section 5), as it is an end-to-end signal that
-    TEXT[exception]:    might be useful to nodes behind the server that the client is
-    TEXT[exception]:    directly connected to.
-
-  SECTION: [Urgency](#section-4.1)
-    TEXT[exception]:    A client that fetches a document that likely consists of multiple
-    TEXT[exception]:    HTTP resources (e.g., HTML) SHOULD assign the default urgency level
-    TEXT[exception]:    to the main resource.
-    TEXT[exception]: This urgency level SHOULD NOT be used
-    TEXT[exception]:    for fetching responses that have any impact on user interaction.
-
-  SECTION: [The PRIORITY_UPDATE Frame](#section-7)
-    TEXT[exception]:    A client MAY send a PRIORITY_UPDATE frame before the stream that it
-    TEXT[exception]:    references is open (except for HTTP/2 push streams; see Section 7.1).
-
-  SECTION: [HTTP/2 PRIORITY_UPDATE Frame](#section-7.1)
-    TEXT[exception]:    When the PRIORITY_UPDATE frame applies to a request stream, clients
-    TEXT[exception]:    SHOULD provide a prioritized stream ID that refers to a stream in the
-    TEXT[exception]:    "open", "half-closed (local)", or "idle" state (i.e., streams where
-    TEXT[exception]:    data might still be received).
-    TEXT[exception]:    When the PRIORITY_UPDATE frame applies to a push stream, clients
-    TEXT[exception]:    SHOULD provide a prioritized stream ID that refers to a stream in the
-    TEXT[exception]:    "reserved (remote)" or "half-closed (local)" state.
-    TEXT[exception]: Clients MUST NOT provide a prioritized stream ID
-    TEXT[exception]:    that refers to a push stream in the "idle" state.
-    TEXT[exception]: If a client receives a
-    TEXT[exception]:    PRIORITY_UPDATE frame, it MUST respond with a connection error of
-    TEXT[exception]:    type PROTOCOL_ERROR.
-
-  SECTION: [HTTP/3 PRIORITY_UPDATE Frame](#section-7.2)
-    TEXT[exception]:    The PRIORITY_UPDATE frame MUST be sent on the client control stream
-    TEXT[exception]:    (see Section 6.2.1 of [HTTP/3]).
-    TEXT[exception]:    The request-stream variant of PRIORITY_UPDATE (type=0xF0700) MUST
-    TEXT[exception]:    reference a request stream.
-    TEXT[exception]: The
-    TEXT[exception]:    stream ID MUST be within the client-initiated bidirectional stream
-    TEXT[exception]:    limit.
-    TEXT[exception]:    The push-stream variant of PRIORITY_UPDATE (type=0xF0701) MUST
-    TEXT[exception]:    reference a promised push stream.
-    TEXT[exception]: If a
-    TEXT[exception]:    client receives a PRIORITY_UPDATE frame, this MUST be treated as a
-    TEXT[exception]:    connection error of type H3_FRAME_UNEXPECTED.
-
-  SECTION: [Client Scheduling](#section-9)
-    TEXT[exception]:    A client MAY use priority values to make local processing or
-    TEXT[exception]:    scheduling choices about the requests it initiates.
-
-  SECTION: [Intermediaries with Multiple Backend Connections](#section-10.1)
-    TEXT[exception]:    Similarly, servers SHOULD allocate some amount of bandwidths to
-    TEXT[exception]:    streams acting as tunnels.

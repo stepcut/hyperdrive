@@ -7,6 +7,7 @@ module H3Client
   , quicOf
   , connect3
   , over3
+  , over3With
   , stop3
   , forget3
   , request3
@@ -17,6 +18,10 @@ module H3Client
   , soonSeen
   , goAways
   , requestsAllowed
+  , allowed3
+  , allowedUni3
+  , hold3
+  , over3Now
   , Result3(..)
   , ended3
   , framesOf
@@ -46,6 +51,7 @@ data Client3 = Client3
   { quicOf  :: Client
   , c3Got   :: TVar (M.Map Word64 Got)
   , c3Sorts :: ThreadId
+  , c3Holds :: TVar Bool              -- ^ credit is not given back
   , c3Rest  :: TVar [Output]          -- ^ what is not of a stream, newest first
   }
 
@@ -62,25 +68,31 @@ connect3 cs port = clientTo cs port >>= over3
 
 -- | Over a connection whose handshake is under way.
 over3 :: Client -> IO Client3
-over3 c = do
+over3 = over3With []
+
+-- | And with these settings.
+over3With :: [Setting] -> Client -> IO Client3
+over3With settings c = do
   got <- newTVarIO M.empty
   rest <- newTVarIO []
-  t <- mask_ $ forkIOWithUnmask $ \u -> u (sorting c got rest)
-  let c3 = Client3 c got t rest
+  holds <- newTVarIO False
+  t <- mask_ $ forkIOWithUnmask $ \u -> u (sorting c got rest holds)
+  let c3 = Client3 c got t holds rest
   ok <- soon (any started <$> readTVar (c3Rest c3))
   unless ok $ fail "the handshake did not complete"
-  says c (StreamSend (StreamId 2) [B.singleton 0, settingsFrame []] False)
+  says c (StreamSend (StreamId 2) [B.singleton 0, settingsFrame settings] False)
   pure c3
   where
     started = \case { PeerStreamLimit Bidirectional _ -> True; Closed _ -> True; _ -> False }
 
-sorting :: Client -> TVar (M.Map Word64 Got) -> TVar [Output] -> IO ()
-sorting c gots rest = forever $ do
+sorting :: Client -> TVar (M.Map Word64 Got) -> TVar [Output] -> TVar Bool -> IO ()
+sorting c gots rest holds = forever $ do
   new <- atomically $ readTVar (cHeard c) >>= \os -> check (not (null os)) >> reverse os <$ writeTVar (cHeard c) []
   forM_ new $ \case
     StreamData sid@(StreamId n) bs fin -> do
       atomically (modifyTVar' gots (M.alter (\g -> let g' = orNew g in Just g' { gotOctets = bs : gotOctets g', gotFin = fin || gotFin g' }) n))
-      unless (B.null bs) $ says c (StreamConsumed sid (B.length bs))
+      kept <- readTVarIO holds
+      unless (B.null bs || kept) $ says c (StreamConsumed sid (B.length bs))
     StreamResetByPeer (StreamId n) e ->
       atomically (modifyTVar' gots (M.alter (\g -> Just (orNew g) { gotReset = Just e }) n))
     o -> atomically (modifyTVar' rest (o :))
@@ -144,6 +156,28 @@ ended3 c = do
 -- | Whether this comes to be true of a response that has not ended.
 soonSeen :: Client3 -> Word64 -> (Result3 -> Bool) -> IO Bool
 soonSeen c n p = soon (maybe False (p . resultOf) . M.lookup n <$> readTVar (c3Got c))
+
+-- | From here on it gives no credit back: a client that reads no more.
+hold3 :: Client3 -> IO ()
+hold3 c = atomically (writeTVar (c3Holds c) True)
+
+-- | Wait until the server allows this request stream, or the connection is
+-- over: then False.
+allowed3 :: Client3 -> Word64 -> IO Bool
+allowed3 c n = do
+  _ <- soon ((||) <$> there <*> over3Now c)
+  atomically ((&&) <$> there <*> (not <$> over3Now c))
+  where there = (\os -> or [ 4 * m > n | PeerStreamLimit Bidirectional m <- os ]) <$> readTVar (c3Rest c)
+
+-- | The same, of a unidirectional one.
+allowedUni3 :: Client3 -> Word64 -> IO Bool
+allowedUni3 c n = do
+  _ <- soon ((||) <$> there <*> over3Now c)
+  atomically ((&&) <$> there <*> (not <$> over3Now c))
+  where there = (\os -> or [ 4 * m > n | PeerStreamLimit Unidirectional m <- os ]) <$> readTVar (c3Rest c)
+
+over3Now :: Client3 -> STM Bool
+over3Now c = any gone <$> readTVar (c3Rest c)
 
 -- | How many requests the server lets the client have open.
 requestsAllowed :: Client3 -> IO [Word64]

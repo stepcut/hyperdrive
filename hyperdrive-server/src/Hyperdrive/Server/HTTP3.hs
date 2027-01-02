@@ -1,4 +1,5 @@
 {-# LANGUAGE LambdaCase, OverloadedStrings, PatternSynonyms #-}
+{-# OPTIONS_GHC -Werror=incomplete-patterns #-}
 -- | HTTP/3 over the QUIC driver (docs/quic-design.md, step 7, "The driver"):
 -- the IO around 'Hyperdrive.HTTP3.Connection.step'.
 --
@@ -11,7 +12,7 @@ module Hyperdrive.Server.HTTP3
   ) where
 
 import Control.Exception
-import Control.Monad (forM_)
+import Control.Monad (forM_, unless)
 import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
@@ -47,6 +48,7 @@ data Env = Env
   , envConn     :: !(IORef H3.Conn)
   , envInbox    :: !(IORef [Input])                   -- ^ from handlers, newest first
   , envStreams  :: !(IORef (IntMap.IntMap Stream))    -- ^ of each handler that has not said it is done
+  , envTooLarge :: !(IORef Bool)                      -- ^ a response was, for this client, and that was reported
   }
 
 start :: Settings -> H3.Config -> IO FieldValue -> Application -> Connection -> Time -> IO (Running, Said)
@@ -54,7 +56,7 @@ start settings config date app connection _ = do
   seed <- B.foldl' (\n w -> n * 256 + fromIntegral w) 0 <$> randomBytes 8
   inbox <- newIORef []
   env <- Env settings connection (http3Side settings date connection inbox app)
-    <$> newIORef (H3.newConn config seed) <*> pure inbox <*> newIORef IntMap.empty
+    <$> newIORef (H3.newConn config seed) <*> pure inbox <*> newIORef IntMap.empty <*> newIORef False
   pure (Running
     { runEvent = \now e -> said env =<< feed env now [FromQuic e]
     , runTick = tick env
@@ -100,6 +102,11 @@ act env = \case
   RequestEnd sid t -> deliver sid (requestEnd t)
   RequestAborted sid r -> deliver sid (aborted (case r of { ContentNotAsDeclared -> Incomplete; _ -> Gone }))
   Writable sid -> deliver sid writable
+  -- once, as a client that takes next to nothing could fill the log
+  TooLargeForClient _ -> do
+    told <- readIORef (envTooLarge env)
+    writeIORef (envTooLarge env) True
+    [] <$ unless told (settingsOnException (envSettings env) (toException ResponseTooLargeForClient))
   ProtocolMisuse m -> [] <$ settingsOnException (envSettings env) (toException (HTTP3DriverBug m))
   where
     none = pure []

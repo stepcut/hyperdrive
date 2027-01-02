@@ -36,6 +36,7 @@ module Below
   , stops
   , heard
   , actions
+  , toEvent
   ) where
 
 import Data.ByteString (ByteString)

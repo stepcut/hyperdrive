@@ -88,7 +88,9 @@ was built the same day, 7b (`StreamFinished`, and
 `Hyperdrive.HTTP3.Connection`), 7c-ii (requests and responses), 7d (shutdown,
 priorities, time and the budget) 7e-i (`Hyperdrive.Server.Handler`, which HTTP/2 now
 uses) and 7e-ii (the driver, `Hyperdrive.Server.HTTP3`, and one `withServer` for all three
-protocols, with `Alt-Svc`) after it. Next is 7f.
+protocols, with `Alt-Svc`) after it, and 7f: other people's clients (ngtcp2, curl, aioquic, h3spec, and six in the
+interop runner), attacks by name (`H3AttackTests`), and the RFCs' citations. So step 7 is done but for the
+browsers, by hand with the user. Next is step 8, the benchmarks.
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
@@ -613,7 +615,7 @@ Open:
 - `scripts/http2-core-repl [FILE.ghci]`: GHCi on the HTTP/2 core with
   StreamTests' harness in scope.
 - The QUIC interface's checks are `InterfaceTests` in
-  hyperdrive-quic-shell; the sketch type-checks with
+  hyperdrive-quic-shell, and HTTP/3's the module of that name in hyperdrive-http3; the sketch type-checks with
   `nix develop -c ghc -fno-code docs/quic-interface.hs`.
 - `HYPERDRIVE_UPDATE_EXPECTED=1 cabal test --test-options='-p /reviewed/'`
   (in `hyperdrive-semantics/`) rewrites the WPT expected differences.

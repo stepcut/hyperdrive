@@ -207,6 +207,10 @@ data SettingsFault
   deriving (Eq, Show)
 
 -- | The settings in a SETTINGS frame's payload, known or not, in order.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-10.8
+-- # An implementation MUST ensure that the length of a frame exactly matches
+-- # the length of the fields it contains.
 readSettings :: ByteString -> Either SettingsFault [Setting]
 readSettings bs = go S.empty 0
   where
@@ -240,6 +244,14 @@ readSettings bs = go S.empty 0
 
 -- | The payload of a GOAWAY, MAX_PUSH_ID or CANCEL_PUSH: one identifier,
 -- and nothing more (else H3_FRAME_ERROR).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.1
+-- # Each frame's payload MUST contain exactly the fields identified in its
+-- # description.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.1
+-- # In particular, redundant length encodings MUST be verified to be
+-- # self-consistent; see Section 10.8.
 readId :: ByteString -> Maybe Word64
 readId bs = case decodeVarint bs 0 of
   Decoded v i | i == B.length bs -> Just v

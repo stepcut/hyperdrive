@@ -110,6 +110,14 @@ data Refusal
 --
 -- A token (RFC 9110 Section 5.1) has none of those, nor a colon; what
 -- is left to check is upper case.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-10.3
+-- # Requests or responses containing invalid field names MUST be treated as
+-- # malformed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.2
+-- # A request or response containing uppercase characters in field names
+-- # MUST be treated as malformed.
 validName :: ByteString -> Bool
 validName n = isToken n && not (B.any (\w -> w >= 0x41 && w <= 0x5A) n)
 
@@ -120,6 +128,10 @@ validName n = isToken n && not (B.any (\w -> w >= 0x41 && w <= 0x5A) n)
 --
 -- field-value (RFC 9110 Section 5.5) without the whitespace around it:
 -- field-vchar, and SP or HTAB between, which excludes all of those.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-10.3
+-- # Any request or response that contains a character not permitted in a
+-- # field value MUST be treated as malformed.
 validValue :: ByteString -> Bool
 validValue = B.all (\w -> isFieldVChar w || w == 0x20 || w == 0x09)
 
@@ -161,6 +173,15 @@ isPseudo n = not (B.null n) && B.head n == 0x3A
 -- # in Section 7.6.1 of [HTTP] (that is, Proxy-Connection, Keep-Alive,
 -- # Transfer-Encoding, and Upgrade).  Any message containing connection-
 -- # specific header fields MUST be treated as malformed (Section 8.1.1).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.2
+-- # An endpoint MUST NOT generate an HTTP/3 field section containing
+-- # connection-specific fields; any message containing connection-specific
+-- # fields MUST be treated as malformed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+-- # Transfer codings (see Section 7 of [HTTP/1.1]) are not defined for
+-- # HTTP/3; the Transfer-Encoding header field MUST NOT be used.
 connectionSpecific :: ByteString -> Bool
 connectionSpecific n =
   n `elem` ["connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade"]
@@ -210,6 +231,15 @@ sortFields underscores regularSeen parts ((n, v) : rest)
       -- # regular field lines.  Any request or response that contains a pseudo-
       -- # header field that appears in a field block after a regular field line
       -- # MUST be treated as malformed (Section 8.1.1).
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+      -- # All pseudo-header fields MUST appear in the header section before
+      -- # regular header fields.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+      -- # Any request or response that contains a pseudo-header field that
+      -- # appears in a header section after a regular header field MUST be
+      -- # treated as malformed.
       if regularSeen then Left (PseudoHeaderAfterField n) else Right ()
       if validPseudoValue v then Right () else Left (BadFieldValue n)
       parts' <- pseudo n v parts
@@ -236,6 +266,14 @@ sortFields underscores regularSeen parts ((n, v) : rest)
 -- # field block.  A field block for an HTTP request or response that
 -- # contains a repeated pseudo-header field name MUST be treated as
 -- # malformed (Section 8.1.1).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+-- # Pseudo-header fields defined for requests MUST NOT appear in responses;
+-- # pseudo-header fields defined for responses MUST NOT appear in requests.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+-- # Endpoints MUST treat a request or response that contains undefined or
+-- # invalid pseudo-header fields as malformed.
 pseudo :: ByteString -> ByteString -> Parts -> Either Malformation Parts
 pseudo n v parts = case n of
   ":method"    -> once pMethod (\x -> parts { pMethod = x })
@@ -264,6 +302,13 @@ regular underscores n v parts = case n of
   -- # using the two-octet delimiter of 0x3b, 0x20 (the ASCII string "; ")
   -- # before being passed into a non-HTTP/2 context, such as an HTTP/1.1
   -- # connection, or a generic HTTP server application.
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.2.1
+  -- # If a decompressed field section contains multiple cookie field lines,
+  -- # these MUST be concatenated into a single byte string using the
+  -- # two-byte delimiter of "; " (ASCII 0x3b, 0x20) before being passed into
+  -- # a context other than HTTP/2 or HTTP/3, such as an HTTP/1.1 connection,
+  -- # or a generic HTTP server application.
   "cookie" -> Right parts
     { pCookies = v : pCookies parts
       -- the joined field takes the place of the first
@@ -279,6 +324,9 @@ regular underscores n v parts = case n of
 -- = https://www.rfc-editor.org/rfc/rfc9113#section-8.5
 -- # A CONNECT request that does not conform to these restrictions is
 -- # malformed (Section 8.1.1).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.4
+-- # A CONNECT request MUST be constructed as follows:
 connect :: TargetContext -> Method -> Parts -> Either ControlDataError RequestControl
 connect ctx method parts = do
   case (pScheme parts, pPath parts) of
@@ -296,6 +344,11 @@ connect ctx method parts = do
 -- # ":method", ":scheme", and ":path" pseudo-header fields, unless they
 -- # are CONNECT requests (Section 8.5).  An HTTP request that omits
 -- # mandatory pseudo-header fields is malformed (Section 8.1.1).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # All HTTP/3 requests MUST include exactly one value for the :method,
+-- # :scheme, and :path pseudo-header fields, unless the request is a CONNECT
+-- # request; see Section 4.4.
 ordinary :: TargetContext -> Method -> Parts -> Either ControlDataError RequestControl
 ordinary ctx method parts = do
   scheme <- malformed (required ":scheme" (pScheme parts) >>= valid ":scheme" mkScheme)
@@ -337,6 +390,11 @@ ordinary ctx method parts = do
 -- #       MUST include a value of '/'.
 --
 -- The path and query of an origin-form, or Nothing for @*@.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # This pseudo-header field MUST NOT be empty for "http" or "https" URIs;
+-- # "http" or "https" URIs that do not contain a path component MUST include
+-- # a value of / (ASCII 0x2f).
 pathForm :: ByteString -> Either Malformation (Maybe (Path, Maybe Query))
 pathForm "*" = Right Nothing
 pathForm p
@@ -365,6 +423,12 @@ pathForm p
 -- Compared as 'authorityKey' does: the host without case, an
 -- IPv4-mapped address as IPv4, and the scheme's default port; for
 -- CONNECT, which has no scheme, the ports as given.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # If these fields are present, they MUST NOT be empty.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # If both fields are present, they MUST contain the same value.
 hostAgrees :: Maybe Scheme -> Authority -> Parts -> Either ControlDataError Authority
 hostAgrees scheme authority parts = case pHosts parts of
   [] -> Right authority
@@ -380,6 +444,10 @@ hostAgrees scheme authority parts = case pHosts parts of
 
 -- | @:authority@, which must be @uri-host [ ":" port ]@: otherwise the
 -- request is malformed (Section 8.3, "invalid pseudo-header fields").
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
+-- # The authority MUST NOT include the deprecated userinfo subcomponent for
+-- # URIs of scheme "http" or "https".
 pseudoAuthority :: ByteString -> Either ControlDataError Authority
 pseudoAuthority = either (Left . Malformed . InvalidAuthority) Right . parseAuthority
 
@@ -427,6 +495,9 @@ finish method target parts = do
 -- 6.5.1 and RFC 9112 Section 7.1.2 forbid only sending them. @TE@ is
 -- connection-specific here, the exception being for a request's header
 -- section.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+-- # Pseudo-header fields MUST NOT appear in trailer sections.
 trailersFromFields :: [(ByteString, ByteString)] -> Either Malformation Fields
 trailersFromFields list = fieldsFromList <$> traverse one list
   where
@@ -458,6 +529,18 @@ trailersFromFields list = fieldsFromList <$> traverse one list
 -- are already in lower case ('FieldName''s invariant) and hold no
 -- protocol field ('Hyperdrive.Semantics.Message.mkResponse''s). The
 -- protocol layer adds what it generates (@content-length@, @date@).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3.2
+-- # This pseudo-header field MUST be included in all responses; otherwise,
+-- # the response is malformed (see Section 4.1.2).
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+-- # Endpoints MUST NOT generate pseudo-header fields other than those
+-- # defined in this document.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.2
+-- # Characters in field names MUST be converted to lowercase prior to their
+-- # encoding.
 responseToFields :: Status -> Fields -> [(ByteString, ByteString)]
 responseToFields status fields =
   (":status", C.pack (show (statusCode status))) : trailersToFields fields

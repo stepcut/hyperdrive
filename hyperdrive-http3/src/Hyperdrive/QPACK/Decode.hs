@@ -70,6 +70,15 @@ decodeSection maxSize maxFields bs = do
   --
   -- With a capacity of 0 (so MaxEntries is 0) that is every value but 0.
   (count, i1) <- integer 8 bs 0
+  -- = https://www.rfc-editor.org/rfc/rfc9204#section-2.2.1
+  -- # If it encounters a Required Insert Count smaller than expected, it
+  -- # MUST treat this as a connection error of type
+  -- # QPACK_DECOMPRESSION_FAILED; see Section 2.2.3.
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9204#section-2.1.2
+  -- # If a decoder encounters more blocked streams than it promised to
+  -- # support, it MUST treat this as a connection error of type
+  -- # QPACK_DECOMPRESSION_FAILED.
   if count /= 0 then Left InsertCountNotZero else do
     -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.2
     -- # An endpoint MUST treat a field block
@@ -78,11 +87,17 @@ decodeSection maxSize maxFields bs = do
     --
     -- The Delta Base itself may be anything: nothing refers to it.
     (_, i2) <- integer 7 bs i1
+    -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.2
+    -- # The value of Base MUST NOT be negative.
     if BU.unsafeIndex bs i1 .&. 0x80 /= 0 then Left BaseNegative
       else fieldLines maxSize maxFields bs i2 []
 
 -- i: the next octet; size and count: what is left of the limits; acc:
 -- the field lines, last first
+--
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-2.2
+-- # The decoder MUST emit field lines in the order their representations
+-- # appear in the encoded field section.
 fieldLines :: Int -> Int -> ByteString -> Int -> [(ByteString, ByteString)] -> Either DecodeError Section
 fieldLines !size !count !bs !i acc
   | i >= B.length bs = Right (Fields (reverse acc))
@@ -127,6 +142,14 @@ fieldLines !size !count !bs !i acc
       where size' = size - B.length n - B.length v - 32
 
 -- an integer with an n-bit prefix at the offset, and the offset after it
+--
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-4.1.1
+-- # QPACK implementations MUST be able to decode integers up to and
+-- # including 62 bits long.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-7.4
+-- # These limits SHOULD be large enough to process the largest individual
+-- # field the HTTP implementation can be configured to accept.
 integer :: Int -> ByteString -> Int -> Either DecodeError (Int, Int)
 integer n bs i = case decodeInteger n bs i of
   Decoded v i' -> Right (v, i')

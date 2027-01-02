@@ -57,6 +57,27 @@ fine w = counterexample "misuse" (misuses w === [])
 -- Ours
 ------------------------------------------------------------------------------
 
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
+-- # Each side MUST initiate a single control stream at the beginning of the
+-- # connection and send its SETTINGS frame as the first frame on this
+-- # stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-3.2
+-- # After the QUIC connection is established, a SETTINGS frame MUST be sent
+-- # by each endpoint as the initial frame of their respective HTTP control
+-- # stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2
+-- # The server MUST include all settings that differ from their default
+-- # values.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+-- # A SETTINGS frame MUST be sent as the first frame of each control stream
+-- # (see Section 6.2.1) by each peer, and it MUST NOT be sent subsequently.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.1
+-- # Endpoints SHOULD include at least one such setting in their SETTINGS
+-- # frame.
 ourStream :: Property
 ourStream = case B.uncons sent of
   Just (0x00, rest) | Header SETTINGS n r <- readFrame newReader rest, Kept payload left <- readFrame (keep n) r -> conjoin
@@ -76,6 +97,10 @@ ourStream = case B.uncons sent of
 isReserved :: Word64 -> Bool
 isReserved k = k >= 0x21 && (k - 0x21) `mod` 0x1f == 0
 
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2
+-- # Endpoints MUST NOT require any data to be received from the peer prior
+-- # to sending the SETTINGS frame; settings MUST be sent as soon as the
+-- # transport is ready to send data.
 opensOnce :: Property
 opensOnce = conjoin
   [ counterexample "none allowed" (opens w0 === 0)
@@ -118,22 +143,63 @@ rules = conjoin
       [ ("a control stream", [ctl ""], Going)
       , ("its type in two octets", [(uni 0, Octets ("\x40\x00" <> frame SETTINGS "" <> frame DATA ""))], ClosedWith FrameUnexpected)
       , ("its type in eight", [(uni 0, Octets (encodeVarintLength 8 0 <> frame SETTINGS "" <> frame DATA ""))], ClosedWith FrameUnexpected)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
+      -- # Only one control stream per peer is permitted; receipt of a second
+      -- # stream claiming to be a control stream MUST be treated as a
+      -- # connection error of type H3_STREAM_CREATION_ERROR.
       , ("a second one", [ctl "", (uni 1, Octets "\x00")], ClosedWith StreamCreationError)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.2
+      -- # Only servers can push; if a server receives a client-initiated
+      -- # push stream, this MUST be treated as a connection error of type
+      -- # H3_STREAM_CREATION_ERROR.
       , ("a push stream", [(uni 0, Octets "\x01\x05")], ClosedWith StreamCreationError)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.2
+      -- # An endpoint MUST allow its peer to create an encoder stream and a
+      -- # decoder stream even if the connection's settings prevent their
+      -- # use.
       , ("QPACK's two", [(uni 0, Octets "\x02"), (uni 1, Octets "\x03")], Going)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.2
+      -- # Receipt of a second instance of either stream type MUST be treated
+      -- # as a connection error of type H3_STREAM_CREATION_ERROR.
       , ("a second encoder stream", [(uni 0, Octets "\x02"), (uni 1, Octets "\x02")], ClosedWith StreamCreationError)
       , ("a second decoder stream", [(uni 0, Octets "\x03"), (uni 1, Octets "\x03")], ClosedWith StreamCreationError)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+      -- # The recipient MUST NOT consider unknown stream types to be a
+      -- # connection error of any kind.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.3
+      -- # Endpoints MUST NOT consider these streams to have any meaning upon
+      -- # receipt.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-9
+      -- # Implementations MUST discard data or abort reading on
+      -- # unidirectional streams that have unknown or unsupported types.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+      -- # As certain stream types can affect connection state, a recipient
+      -- # SHOULD NOT discard data from incoming unidirectional streams prior
+      -- # to reading the stream type.
       , ("unknown types, more than once", [(uni 0, Octets "\x21 and more"), (uni 1, Octets "\x21"), (uni 2, Octets (number 0x123456789 <> "x"))], Going)
       , ("unknown, and ended", [(uni 0, Last "\x21 and more")], Going)
       , ("unknown, and reset after we stopped it", [(uni 0, Octets "\x21 and more"), (uni 0, Cut)], Going)
       -- ends
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+      -- # A receiver MUST tolerate unidirectional streams being closed or
+      -- # reset prior to the reception of the unidirectional stream header.
       , ("ended before its type", [(uni 0, End)], Going)
       , ("ended within its type", [(uni 0, Octets "\x40"), (uni 0, End)], Going)
       , ("reset before its type", [(uni 0, Cut)], Going)
       , ("reset within its type", [(uni 0, Octets "\xc0\x00\x00"), (uni 0, Cut)], Going)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
+      -- # If either control stream is closed at any point, this MUST be
+      -- # treated as a connection error of type H3_CLOSED_CRITICAL_STREAM.
       , ("the control stream ended", [ctl "", (uni 0, End)], ClosedWith ClosedCriticalStream)
       , ("ended with its type", [(uni 0, Last "\x00")], ClosedWith ClosedCriticalStream)
       , ("the control stream reset", [ctl "", (uni 0, Cut)], ClosedWith ClosedCriticalStream)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.2
+      -- # Closure of either unidirectional stream type MUST be treated as a
+      -- # connection error of type H3_CLOSED_CRITICAL_STREAM.
       , ("the encoder stream ended", [(uni 0, Octets "\x02"), (uni 0, End)], ClosedWith ClosedCriticalStream)
       , ("the encoder stream reset", [(uni 0, Octets "\x02"), (uni 0, Cut)], ClosedWith ClosedCriticalStream)
       , ("the decoder stream ended", [(uni 0, Octets "\x03"), (uni 0, End)], ClosedWith ClosedCriticalStream)
@@ -141,18 +207,51 @@ rules = conjoin
       , ("ours stopped", [(3, Halt)], ClosedWith ClosedCriticalStream)
       -- SETTINGS
       , ("another frame first", [(uni 0, Octets ("\x00" <> frame GOAWAY (number 0)))], ClosedWith MissingSettings)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
+      -- # If the first frame of the control stream is any other frame type,
+      -- # this MUST be treated as a connection error of type
+      -- # H3_MISSING_SETTINGS.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-9
+      -- # However, where a known frame type is required to be in a specific
+      -- # location, such as the SETTINGS frame as the first frame of the
+      -- # control stream (see Section 6.2.1), an unknown frame type does not
+      -- # satisfy that requirement and SHOULD be treated as an error.
       , ("one of no meaning first", [(uni 0, Octets ("\x00" <> frame grease ""))], ClosedWith MissingSettings)
       , ("one of HTTP/2's first", [(uni 0, Octets ("\x00" <> frame (FrameType 0x06) ""))], ClosedWith MissingSettings)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+      -- # If an endpoint receives a second SETTINGS frame on the control
+      -- # stream, the endpoint MUST respond with a connection error of type
+      -- # H3_FRAME_UNEXPECTED.
       , ("SETTINGS twice", [ctl (frame SETTINGS "")], ClosedWith FrameUnexpected)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+      -- # The same setting identifier MUST NOT occur more than once in the
+      -- # SETTINGS frame.
       , ("an identifier twice", [settings (number 0x21 <> number 1 <> number 0x21 <> number 1)], ClosedWith SettingsError)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.1
+      -- # These reserved settings MUST NOT be sent, and their receipt MUST
+      -- # be treated as a connection error of type H3_SETTINGS_ERROR.
       , ("an identifier of HTTP/2's", [settings (number 0x04 <> number 1)], ClosedWith SettingsError)
       , ("SETTINGS cut short", [settings (number 0x06)], ClosedWith FrameError)
       , ("SETTINGS of 1 KiB", [(uni 0, Octets ("\x00" <> frameHeader SETTINGS 1024))], Going)
       , ("SETTINGS over it", [(uni 0, Octets ("\x00" <> frameHeader SETTINGS 1025))], ClosedWith ExcessiveLoad)
       -- frames
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.1
+      -- # If a DATA frame is received on a control stream, the recipient
+      -- # MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
       , ("DATA", [ctl (frame DATA "")], ClosedWith FrameUnexpected)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.2
+      -- # If a HEADERS frame is received on a control stream, the recipient
+      -- # MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
       , ("HEADERS", [ctl (frame HEADERS "")], ClosedWith FrameUnexpected)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
+      -- # A server MUST treat the receipt of a PUSH_PROMISE frame as a
+      -- # connection error of type H3_FRAME_UNEXPECTED.
       , ("PUSH_PROMISE", [ctl (frame PUSH_PROMISE "")], ClosedWith FrameUnexpected)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
+      -- # These frame types MUST NOT be sent, and their receipt MUST be
+      -- # treated as a connection error of type H3_FRAME_UNEXPECTED.
       , ("HTTP/2's PRIORITY", [ctl (frame (FrameType 0x02) "")], ClosedWith FrameUnexpected)
       , ("HTTP/2's PING", [ctl (frame (FrameType 0x06) "")], ClosedWith FrameUnexpected)
       , ("HTTP/2's WINDOW_UPDATE", [ctl (frame (FrameType 0x08) "")], ClosedWith FrameUnexpected)
@@ -161,13 +260,40 @@ rules = conjoin
       , ("one of no meaning of any length", [ctl (number 0x21 <> number maxVarint <> "anything")], Going)
       -- identifiers
       , ("GOAWAY the same and smaller", [ctl (frame GOAWAY (number 9) <> frame GOAWAY (number 9) <> frame GOAWAY (number 0))], Going)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+      -- # Receiving a GOAWAY containing a larger identifier than previously
+      -- # received MUST be treated as a connection error of type
+      -- # H3_ID_ERROR.
       , ("GOAWAY larger", [ctl (frame GOAWAY (number 9) <> frame GOAWAY (number 10))], ClosedWith IdError)
       , ("GOAWAY larger than the last, not the first", [ctl (frame GOAWAY (number 9) <> frame GOAWAY (number 5) <> frame GOAWAY (number 6))], ClosedWith IdError)
       , ("MAX_PUSH_ID the same and larger", [ctl (frame MAX_PUSH_ID (number 0) <> frame MAX_PUSH_ID (number 0) <> frame MAX_PUSH_ID (number 7))], Going)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
+      -- # A MAX_PUSH_ID frame cannot reduce the maximum push ID; receipt of
+      -- # a MAX_PUSH_ID frame that contains a smaller value than previously
+      -- # received MUST be treated as a connection error of type
+      -- # H3_ID_ERROR.
       , ("MAX_PUSH_ID smaller", [ctl (frame MAX_PUSH_ID (number 7) <> frame MAX_PUSH_ID (number 6))], ClosedWith IdError)
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+      -- # If a server receives a CANCEL_PUSH frame for a push ID that has
+      -- # not yet been mentioned by a PUSH_PROMISE frame, this MUST be
+      -- # treated as a connection error of type H3_ID_ERROR.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+      -- # If a CANCEL_PUSH frame is received that references a push ID
+      -- # greater than currently allowed on the connection, this MUST be
+      -- # treated as a connection error of type H3_ID_ERROR.
       , ("CANCEL_PUSH", [ctl (frame MAX_PUSH_ID (number 7) <> frame CANCEL_PUSH (number 0))], ClosedWith IdError)
       , ("PRIORITY_UPDATE of a request", [ctl (frame PRIORITY_UPDATE_REQUEST (number 4 <> "u=1"))], Going)
+      -- = https://www.rfc-editor.org/rfc/rfc9218#section-7.2
+      -- # If a server receives a PRIORITY_UPDATE (type=0xF0700) for a stream
+      -- # ID that is not a request stream, this MUST be treated as a
+      -- # connection error of type H3_ID_ERROR.
       , ("of a stream that is none", [ctl (frame PRIORITY_UPDATE_REQUEST (number 2 <> "u=1"))], ClosedWith IdError)
+      -- = https://www.rfc-editor.org/rfc/rfc9218#section-7.2
+      -- # If a server receives a PRIORITY_UPDATE (type=0xF0701) with a push
+      -- # ID that is greater than the maximum push ID or that has not yet
+      -- # been promised, this MUST be treated as a connection error of type
+      -- # H3_ID_ERROR.
       , ("of a push", [ctl (frame PRIORITY_UPDATE_PUSH (number 0 <> "u=1"))], ClosedWith IdError)
       -- lengths
       , ("PRIORITY_UPDATE of 1 KiB", [ctl (frameHeader PRIORITY_UPDATE_REQUEST 1024)], Going)
@@ -177,14 +303,47 @@ rules = conjoin
       [ [ (show ty ++ " of 8 octets", [ctl (frameHeader ty 8)], Going)
         , (show ty ++ " of 9", [ctl (frameHeader ty 9)], ClosedWith FrameError)
         , (show ty ++ " of nothing", [ctl (frame ty "")], ClosedWith FrameError)
+        -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.1
+        -- # A frame payload that contains additional bytes after the
+        -- # identified fields or a frame payload that terminates before the
+        -- # end of the identified fields MUST be treated as a connection
+        -- # error of type H3_FRAME_ERROR.
+        --
+        -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.1
+        -- # Each frame's payload MUST contain exactly the fields identified
+        -- # in its description.
+        --
+        -- = https://www.rfc-editor.org/rfc/rfc9114#section-10.8
+        -- # An implementation MUST ensure that the length of a frame exactly
+        -- # matches the length of the fields it contains.
+        --
+        -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.1
+        -- # In particular, redundant length encodings MUST be verified to be
+        -- # self-consistent; see Section 10.8.
         , (show ty ++ " with more after the identifier", [ctl (frame ty (number 0 <> "x"))], ClosedWith FrameError) ]
       | ty <- [GOAWAY, MAX_PUSH_ID, CANCEL_PUSH] ] ++
       -- QPACK's streams
       [ ("a table of no size", [(uni 0, Octets "\x02\x20\x20")], Going)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.3.1
+      -- # The decoder MUST treat a new dynamic table capacity value that
+      -- # exceeds this limit as a connection error of type
+      -- # QPACK_ENCODER_STREAM_ERROR.
       , ("a table of 1", [(uni 0, Octets "\x02\x21")], ClosedWith EncoderStreamError)
       , ("a table of 31 and more", [(uni 0, Octets "\x02\x3f")], ClosedWith EncoderStreamError)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-3.1
+      -- # If this index is received on the encoder stream, this MUST be
+      -- # treated as a connection error of type QPACK_ENCODER_STREAM_ERROR.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-3.2.2
+      -- # It is an error if the encoder attempts to add an entry that is
+      -- # larger than the dynamic table capacity; the decoder MUST treat
+      -- # this as a connection error of type QPACK_ENCODER_STREAM_ERROR.
       , ("an insert with a name of the static table", [(uni 0, Octets "\x02\xc1")], ClosedWith EncoderStreamError)
       , ("an insert with a literal name", [(uni 0, Octets "\x02\x41")], ClosedWith EncoderStreamError)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-2.2.3
+      -- # If the decoder encounters a reference in an encoder instruction to
+      -- # a dynamic table entry that has already been evicted, it MUST treat
+      -- # this as a connection error of type QPACK_ENCODER_STREAM_ERROR.
       , ("a duplicate", [(uni 0, Octets "\x02\x20\x00")], ClosedWith EncoderStreamError)
       , ("cancellations, short and long", [(uni 0, Octets "\x03\x40\x7e\x7f\x00\x7f\x80\x01\x44")], Going)
       , ("a cancellation of 31, and an increment", [(uni 0, Octets "\x03\x5f\x00")], ClosedWith DecoderStreamError)
@@ -192,8 +351,19 @@ rules = conjoin
       , ("a cancellation of 2^62 - 1", [(uni 0, Octets ("\x03\x7f\xc0" <> B.replicate 7 0xff <> "\x3f\x40"))], Going)
       , ("a cancellation of 2^62", [(uni 0, Octets ("\x03\x7f\xc1" <> B.replicate 7 0xff <> "\x3f"))], ClosedWith DecoderStreamError)
       , ("a cancellation with no end", [(uni 0, Octets ("\x03\x7f" <> B.replicate 10 0x80))], ClosedWith DecoderStreamError)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.4.1
+      -- # If an encoder receives a Section Acknowledgment instruction
+      -- # referring to a stream on which every encoded field section with a
+      -- # non-zero Required Insert Count has already been acknowledged, this
+      -- # MUST be treated as a connection error of type
+      -- # QPACK_DECODER_STREAM_ERROR.
       , ("an acknowledgement", [(uni 0, Octets "\x03\x80")], ClosedWith DecoderStreamError)
       , ("an increment", [(uni 0, Octets "\x03\x01")], ClosedWith DecoderStreamError)
+      -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.4.3
+      -- # An encoder that receives an Increment field equal to zero, or one
+      -- # that increases the Known Received Count beyond what the encoder
+      -- # has sent, MUST treat this as a connection error of type
+      -- # QPACK_DECODER_STREAM_ERROR.
       , ("an increment of 0", [(uni 0, Octets "\x03\x00")], ClosedWith DecoderStreamError) ]
     ctl more = (uni 0, Octets ("\x00" <> frame SETTINGS "" <> more))
     settings payload = (uni 0, Octets ("\x00" <> frame SETTINGS payload))
@@ -220,6 +390,14 @@ data ControlFrame = Unknown Int | GoAway Word64 | MaxPush Word64 | Update Word64
   deriving (Eq, Show)
 
 -- | Frames of a control stream after its SETTINGS, in any order.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
+-- # Endpoints MUST NOT consider these frames to have any meaning upon
+-- # receipt.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-9
+-- # Implementations MUST ignore unknown or unsupported values in all
+-- # extensible protocol elements.
 controlStream :: Property
 controlStream = forAll (oneof [listOf gen, zipWith inOrder [0 ..] <$> listOf gen]) $ \fs -> forAll (chop (B.cons 0 (frame SETTINGS "") <> B.concat (map octets fs))) $ \pieces ->
   let w = foldl' (\w' p -> send (uni 0) (Octets p) w') (send 0 (Octets "\x01") (start 3)) pieces
@@ -255,6 +433,14 @@ chop b | B.null b = pure []
            n <- frequency [(3, choose (1, 4)), (1, choose (1, 900))]
            (B.take n b :) <$> chop (B.drop n b)
 
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+-- # Recipients of unknown stream types MUST either abort reading of the
+-- # stream or discard incoming data without further processing.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+-- # If reading is aborted, the recipient SHOULD use the
+-- # H3_STREAM_CREATION_ERROR error code or a reserved error code (Section
+-- # 8.1).
 stopped :: Property
 stopped = conjoin
   [ counterexample (show sent) $
@@ -266,6 +452,18 @@ stopped = conjoin
            , ([(uni 0, Octets (number 0x123456789 <> "x")), (uni 1, Octets "\x40\x41")], [(StreamId (uni 0), 0x103), (StreamId (uni 1), 0x103)])
            , ([(uni 0, Octets "\x40"), (uni 0, End)], []), ([(uni 0, Octets "\x02"), (uni 1, Octets "\x03")], []) ]
 
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+-- # An implementation MUST ignore any parameter with an identifier it does
+-- # not understand.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.1
+-- # Endpoints MUST NOT consider such settings to have any meaning upon
+-- # receipt.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2
+-- # Each endpoint SHOULD use these initial values to send messages before
+-- # the peer's SETTINGS frame has arrived, as packets carrying the settings
+-- # can be lost or delayed.
 settingsUsed :: Property
 settingsUsed = conjoin
   [ peerSettings (wHttp (start 3)) === PeerSettings Nothing
@@ -276,6 +474,11 @@ settingsUsed = conjoin
 
 -- | The client may send 4 KiB on a stream and 1 MiB in all before it is
 -- given more.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
+-- # Because the contents of the control stream are used to manage the
+-- # behavior of other streams, endpoints SHOULD provide enough flow-control
+-- # credit to keep the peer's control stream from becoming blocked.
 creditBack :: Property
 creditBack = conjoin
   [ counterexample "a control stream's frames" $ going $

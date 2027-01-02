@@ -4,7 +4,8 @@ to a constructor (the table in the note, "The interface, checked").
 
 Types only. Where step 2 built a piece (the connection core's
 handshake and the connection's shell), its shape here is the built one,
-brought up to date in part 3.3d (2026-12-05); the rest (paths, HTTP/3) is still the design. Check with:
+brought up to date in part 3.3d (2026-12-05), and HTTP/3's is that of part
+7f (2027-01-02); the rest (paths) is still the design. Check with:
 
   nix develop -c ghc -fno-code -Wall docs/quic-interface.hs
 
@@ -673,31 +674,82 @@ data DropCause
   deriving (Eq, Show, Enum, Bounded)
 
 ------------------------------------------------------------------------
--- HTTP/3 (pure), above the QUIC core
+-- What a protocol above QUIC sees (Hyperdrive.QUIC.Application, part 7b)
+
+data Event
+  = Opened StreamId
+  | Arrived StreamId ByteString Bool             -- octets, and whether they are the last
+  | WasReset StreamId Word64
+  | WasStopped StreamId Word64
+  | Writable StreamId Int                        -- the answer to a `Send`: room for this much more
+  | Acknowledged StreamId Int
+  | Finished StreamId                            -- all sent and its end acknowledged
+  | PeerAllows StreamKind Word64
+  | ProbeCame Word64
+  deriving (Show)
+
+data Action
+  = Send StreamId [ByteString] Bool
+  | Reset StreamId Word64
+  | Stop StreamId Word64
+  | Credit StreamId Int                          -- `Consumed` there
+  | Release StreamId
+  | Prioritise StreamId Priority
+  | Ping Word64
+  | Close Word64 ByteString
+  deriving (Show)
+
+------------------------------------------------------------------------
+-- HTTP/3 (pure), above the QUIC core (Hyperdrive.HTTP3.Connection, parts
+-- 7c and 7d). As built; its `Conn`, `step`, `Input`, `Output` and misuses
+-- have an H3 before them here, and heads and fields are abstract
 
 data H3                                          -- abstract
+data Fields                                      -- Hyperdrive.Semantics.Field
+instance Show Fields where show _ = "Fields"
+data RequestHead                                 -- the checked request, and whether content may follow
+instance Show RequestHead where show _ = "RequestHead"
+data ResponseHead                                -- status, fields, whether there is content, its length
+instance Show ResponseHead where show _ = "ResponseHead"
 
-h3Step :: Time -> H3Input -> H3 -> (H3, [H3Output])
+h3Step :: Time -> [H3Input] -> H3 -> (H3, [H3Output])
 h3Step = undefined
 
+-- | The owner waits for the earlier of this and QUIC's.
+h3Deadline :: H3 -> Maybe Time
+h3Deadline = undefined
+
 data H3Input
-  = FromQuic Output                              -- the stream outputs of the QUIC core
-  | H3Tick                                       -- per-stream timers (Q13a)
-  | H3Entropy ByteString                         -- grease (§7.2.4.1, §8.1)
-  | HandlerResponse StreamId ByteString          -- the response head
-  | HandlerBody StreamId ByteString
-  | HandlerEnd StreamId ByteString               -- trailers
-  | HandlerConsumed StreamId Int                 -- the handler read request data: becomes `StreamConsumed` (third review ERROR 5)
-  | HandlerDone StreamId                         -- becomes `StreamRelease`
+  = FromQuic Event
+  | Respond StreamId ResponseHead
+  | WriteBody StreamId ByteString                -- no other before its `MayWrite`
+  | EndBody StreamId Fields                      -- with trailers
+  | Abort StreamId                               -- the handler failed after responding
+  | WantContent StreamId                         -- the handler read with nothing queued
+  | Consumed StreamId Int                        -- the handler took this much: becomes `Credit`
+  | HandlerDone StreamId
   | H3Shutdown
+  | TimedOut                                     -- `h3Deadline` has passed
   deriving (Show)
 
 data H3Output
-  = ToQuic Input                                 -- stream inputs of the QUIC core
-  | NewRequest StreamId ByteString               -- the checked head (a `Request` in the real type)
-  | RequestData StreamId ByteString
-  | RequestEnd StreamId
-  | RequestAborted StreamId
-  | ResponseWritable StreamId Int
-  | H3Deadline Time                              -- the owner waits for the earlier of this and QUIC's
+  = ToQuic Action
+  | NewRequest StreamId RequestHead
+  | Content StreamId ByteString
+  | RequestEnd StreamId Fields
+  | RequestAborted StreamId AbortReason          -- once at most, and not after the handler returned
+  | MayWrite StreamId                            -- `Writable` there
+  | TooLargeForClient StreamId                   -- a response larger than the client takes, for a log
+  | H3ProtocolMisuse H3Misuse                    -- the driver's bug
+  deriving (Show)
+
+data AbortReason
+  = ResetByClient ErrorCode
+  | ResetByServer ErrorCode
+  | StreamTimedOut
+  | ContentNotAsDeclared
+  | ConnectionEnded
+  deriving (Show)
+
+data H3Misuse = ConsumedMoreThanQueued | RespondTwice | BodyBeforeRespond | WroteBeforeWritable
   deriving (Show)

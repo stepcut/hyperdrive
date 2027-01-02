@@ -69,6 +69,26 @@ closed w = outcome w /= Going
 -- Shutdown
 ------------------------------------------------------------------------------
 
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-3.3
+-- # When either endpoint chooses to close the HTTP/3 connection, the
+-- # terminating endpoint SHOULD first send a GOAWAY frame (Section 5.2) so
+-- # that both endpoints can reliably determine whether previously sent
+-- # frames have been processed and gracefully complete or terminate any
+-- # necessary remaining tasks.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+-- # Servers SHOULD send a GOAWAY frame when the closing of a connection is
+-- # known in advance, even if the advance notice is small, so that the
+-- # remote peer can know whether or not a request has been partially
+-- # processed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+-- # An endpoint that completes a graceful shutdown SHOULD use the
+-- # H3_NO_ERROR error code when closing the connection.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
+-- # The sender MUST NOT close the control stream, and the receiver MUST NOT
+-- # request that the sender close the control stream.
 shutdowns :: Property
 shutdowns = conjoin
   [ counterexample "the first is for no request yet" $ let w = says [Shutdown] (start 3) in goAways w === [biggest] .&&. outcome w === Going
@@ -102,6 +122,19 @@ crossing = conjoin
       in goAways w === [biggest, 4] .&&. length (hears 0 w) === 1 .&&. resets w === []
   , counterexample "another PING's answer is not it" $
       nextDeadline (fst (step (wNow (start 3)) [FromQuic (Q.ProbeCame 2)] (wHttp (says [Shutdown] (start 3))))) === nextDeadline (wHttp (says [Shutdown] (start 3)))
+  -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1
+  -- # The server SHOULD abort its response stream with the error code
+  -- # H3_REQUEST_REJECTED.
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+  -- # Upon sending a GOAWAY frame, the endpoint SHOULD explicitly cancel
+  -- # (see Sections 4.1.1 and 7.2.3) any requests or pushes that have
+  -- # identifiers greater than or equal to the one indicated, in order to
+  -- # clean up transport state for the affected streams.
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+  -- # The endpoint SHOULD continue to do so as more requests or pushes
+  -- # arrive.
   , counterexample "after the second it is rejected" $
       let w0 = drive (says [Shutdown] (after [Last (headers get')]))
           w = send 4 (Octets (headers post)) w0
@@ -172,6 +205,9 @@ control bs = send 2 (Octets (B.cons 0 (settingsFrame []) <> bs))
 update :: Word64 -> ByteString -> ByteString
 update sid value = frame PRIORITY_UPDATE_REQUEST (encodeVarint sid <> value)
 
+-- = https://www.rfc-editor.org/rfc/rfc9218#section-10
+-- # It is RECOMMENDED that, when possible, servers respect the incremental
+-- # parameter (Section 4.2).
 priorities :: Property
 priorities = conjoin
   [ counterexample why ([ p | Q.Prioritise (StreamId n) p <- actions w, n == sid ] === expected .&&. fine w .&&. outcome w === Going .&&. timerFaults (wHttp w) === [])
@@ -208,6 +244,10 @@ priorities = conjoin
       , ("nothing after the end", 0, more (update 0 "u=0") (drive (says (small 0) (send 0 (Last (with "u=1")) begun))), [u 1 False])
       , ("before its Send", 0, says (small 0) (after [Last (with "u=1")]), [u 1 False]) ]
 
+-- = https://www.rfc-editor.org/rfc/rfc9218#section-7.2
+-- # If a server receives a PRIORITY_UPDATE (type=0xF0700) with a stream ID
+-- # that is beyond the stream limits, this SHOULD be treated as a connection
+-- # error of type H3_ID_ERROR.
 ahead :: Property
 ahead = conjoin
   [ counterexample "the client may open 100" $ outcome (says' 396 (start 3)) === Going

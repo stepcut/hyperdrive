@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""aioquic's HTTP/3 client against our server, for scripts/interop-clients:
+
+  aioquic-h3 HOST PORT DIRECTORY NAME ...
+
+On one connection, all at once, it gets each file (compared with the one in
+DIRECTORY), has /echo send back 300,000 octets that it sends in pieces, with
+trailers, and stops a second request for the first file after its first
+octets. Then it asks for a file once more, to see that the connection is
+well. It says "ok N responses", or what was wrong.
+"""
+import asyncio
+import os
+import ssl
+import sys
+
+from aioquic.asyncio import QuicConnectionProtocol, connect
+from aioquic.h3.connection import H3Connection
+from aioquic.h3.events import DataReceived, HeadersReceived
+from aioquic.quic.configuration import QuicConfiguration
+
+H3_REQUEST_CANCELLED = 0x10C
+
+
+class Client(QuicConnectionProtocol):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.h3 = H3Connection(self._quic)
+        self.streams = {}
+
+    def quic_event_received(self, event):
+        for e in self.h3.handle_event(event):
+            s = self.streams.get(e.stream_id)
+            if s is None:
+                continue
+            if isinstance(e, HeadersReceived):
+                s["headers"] = s["headers"] or dict(e.headers)
+            elif isinstance(e, DataReceived):
+                s["body"] += e.data
+                s["some"].set()
+            if e.stream_ended:
+                s["done"].set()
+
+    def begin(self, host, method, path, end):
+        sid = self._quic.get_next_available_stream_id()
+        self.streams[sid] = {"headers": None, "body": b"", "some": asyncio.Event(), "done": asyncio.Event()}
+        self.h3.send_headers(sid, [(b":method", method), (b":scheme", b"https"), (b":authority", host.encode()),
+                                   (b":path", path.encode()), (b"user-agent", b"aioquic")], end)
+        self.transmit()
+        return sid
+
+    async def whole(self, sid):
+        await self.streams[sid]["done"].wait()
+        return self.streams[sid]
+
+    async def get(self, host, path):
+        return await self.whole(self.begin(host, b"GET", path, True))
+
+    async def echo(self, host, body):
+        sid = self.begin(host, b"POST", "/echo", False)
+        for i in range(0, len(body), 10000):
+            self.h3.send_data(sid, body[i:i + 10000], False)
+            self.transmit()
+            await asyncio.sleep(0)
+        self.h3.send_headers(sid, [(b"x-after", b"1")], True)
+        self.transmit()
+        return await self.whole(sid)
+
+    async def stopped(self, host, path):
+        sid = self.begin(host, b"GET", path, True)
+        await self.streams[sid]["some"].wait()
+        self._quic.stop_stream(sid, H3_REQUEST_CANCELLED)
+        self.transmit()
+
+
+def check(ok, what):
+    if not ok:
+        sys.exit(what)
+
+
+async def main(host, port, root, names):
+    config = QuicConfiguration(alpn_protocols=["h3"], is_client=True, verify_mode=ssl.CERT_NONE)
+    async with connect(host, port, configuration=config, create_protocol=Client) as c:
+        await c.wait_connected()
+        body = os.urandom(300000)
+        *got, echoed, _ = await asyncio.gather(*[c.get(host, "/" + n) for n in names], c.echo(host, body), c.stopped(host, "/" + names[0]))
+        got.append(await c.get(host, "/" + names[-1]))
+        for n, r in zip(names + [names[-1]], got):
+            with open(os.path.join(root, n), "rb") as f:
+                check(r["headers"].get(b":status") == b"200" and r["body"] == f.read(), n + " arrived otherwise")
+        check(echoed["headers"].get(b":status") == b"200" and echoed["body"] == body, "the echo is not what was sent")
+        print("ok %d responses" % (len(got) + 1))
+
+
+asyncio.run(asyncio.wait_for(main(sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4:]), 60))

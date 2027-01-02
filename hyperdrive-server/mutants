@@ -1935,6 +1935,10 @@ why: each kind is counted by itself
 
 file: src/Hyperdrive/Server/QUIC/Dispatcher.hs
 
+why: what the last connections said is heard before the end
+- Stop -> True <$ hearAll
++ Stop -> pure True
+
 why: the failure is told to who runs the server
 - void (tried (u (ownersReport (dsOwners d) e)))
 + pure ()
@@ -2337,6 +2341,14 @@ why: what was received gives its credit back
 + Arrived sid bs fin -> arrived now sid bs fin
 
 file: src/Hyperdrive/Server/HTTP3.hs
+
+why: a response that is too large for the client is reported
+- [] <$ unless told (settingsOnException (envSettings env) (toException ResponseTooLargeForClient))
++ pure []
+
+why: once for a connection
+- writeIORef (envTooLarge env) True
++ writeIORef (envTooLarge env) False
 
 why: HTTP/3, what handlers say reaches the core in the order they said it
 - msgs <- reverse <$> editRef (envInbox env) (\m -> ([], m))

@@ -144,6 +144,9 @@ data Output
     -- ^ the answer to a 'WriteBody': write again. There may be none for a
     -- write with the response's end after it, and there is none for one that
     -- waited when 'RequestAborted' came
+  | TooLargeForClient !StreamId
+    -- ^ the response's head or trailers are larger than the client takes: a
+    -- 500 went instead, or the response was broken off. For a log
   | ProtocolMisuse !Misuse                -- ^ the driver's bug; the connection closes
   deriving (Show)
 
@@ -478,6 +481,9 @@ touch sid moved c = c { cTouched = M.insertWith (+) sid moved (cTouched c) }
 charged :: Word64 -> Conn -> Either (Conn, [Output]) Conn
 charged n c = either (Left . close c) Right (spend n c)
 
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-10.5
+-- # Implementations SHOULD track the use of these features and set limits on
+-- # their use.
 spend :: Word64 -> Conn -> Either ErrorCode Conn
 spend n c
   | cBudget c < n * 1000000000 = Left ExcessiveLoad
@@ -494,6 +500,20 @@ event e c = case e of
     -- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
     -- # Requests or pushes with the indicated identifier or greater are
     -- # rejected (Section 4.1.1) by the sender of the GOAWAY.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1
+    -- # The server SHOULD abort its response stream with the error code
+    -- # H3_REQUEST_REJECTED.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+    -- # Upon sending a GOAWAY frame, the endpoint SHOULD explicitly cancel
+    -- # (see Sections 4.1.1 and 7.2.3) any requests or pushes that have
+    -- # identifiers greater than or equal to the one indicated, in order to
+    -- # clean up transport state for the affected streams.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+    -- # The endpoint SHOULD continue to do so as more requests or pushes
+    -- # arrive.
     | Draining limit _ _ <- cEnding c, sid >= limit ->
         -- which costs, once the client has that GOAWAY: a shutdown may last
         put sid (answered (cancel (ResetByServer RequestRejected) RequestRejected sid (if goAwayCame c then fault newRequest else newRequest))) opened
@@ -569,6 +589,11 @@ unidirectional sid = sid .&. 2 /= 0
 -- Their credit goes back at once, but for content, which the handler
 -- gives back, and for a field section that is not whole: what it may hold
 -- here is bounded by the client's credit for the connection.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+-- # Because some messages are large or unbounded, endpoints SHOULD begin
+-- # processing partial HTTP messages once enough of the message has been
+-- # received to make progress.
 arrived :: Config -> Word64 -> ByteString -> Bool -> Request -> Outcome
 arrived config sid bs0 fin r0 = case rReading r0 of
   Dropped -> Went r0 []
@@ -709,6 +734,10 @@ section config sid payload isLast r = case Qpack.decodeSection (fromIntegral (co
     ReadingHead -> requestHead config sid decoded isLast r
     _ -> case decoded of
       Qpack.SectionTooLarge -> cancelled (ResetByServer ExcessiveLoad) ExcessiveLoad
+      -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+      -- # On a given stream, receipt of multiple requests or receipt of an
+      -- # additional HTTP response following a final HTTP response MUST be
+      -- # treated as malformed.
       Qpack.Fields fs -> case trailersFromFields fs of
         Left _ -> cancelled (ResetByServer MessageError) MessageError
         Right ts -> Went r { rReading = AfterTrailers ts } []
@@ -759,9 +788,17 @@ requestHead config sid decoded isLast r = case decoded of
 -- # Upon receipt of this error code, a server MAY abruptly
 -- # terminate the response using the error code H3_REQUEST_REJECTED if no
 -- # processing was performed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-8
+-- # Because new error codes can be defined without negotiation (see Section
+-- # 9), use of an error code in an unexpected context or receipt of an
+-- # unknown error code MUST be treated as equivalent to H3_NO_ERROR.
 wasReset :: Word64 -> ErrorCode -> Request -> Outcome
 wasReset sid e r0 = case rReading r of
   Dropped -> Went r []                            -- it is the answer to our stop
+  -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1
+  -- # Servers MUST NOT use the H3_REQUEST_REJECTED error code for requests
+  -- # that were partially or fully processed.
   ReadingHead -> answered (cancel (ResetByClient e) RequestRejected sid (fault r))
   _ | rSending r == Open -> answered (cancel (ResetByClient e) RequestCancelled sid (fault r))
     | otherwise -> answered (tell (ResetByClient e) sid (fst (dropped RequestCancelled sid r)))
@@ -841,7 +878,7 @@ sends !bs r = r { rOut = rOut r |> bs, rOutLength = rOutLength r + B.length bs }
 -- | The handler's response head. One with no content, or to a HEAD, ends the
 -- response.
 respond :: ResponseHead -> Conn -> Word64 -> Request -> Outcome
-respond h c _ r
+respond h c sid r
   | rSending r /= Open = Went r []                -- the handler's answer crossed the abort
   | rResponse r /= Awaiting = Misused RespondTwice
   -- = https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
@@ -849,7 +886,7 @@ respond h c _ r
   -- # has received this parameter SHOULD NOT send an HTTP message header
   -- # that exceeds the indicated size, as the peer will likely refuse to
   -- # process it.
-  | tooLong c fields = Went (ownResponse InternalServerError r) []
+  | tooLong c fields = Went (ownResponse InternalServerError r) [TooLargeForClient (StreamId sid)]
   | otherwise = Went (sends (headersFrame fields) r)
       { rResponse = if headerOnly then Complete else Sending (respLength h) 0
       -- only a 2xx makes a tunnel of it
@@ -869,6 +906,15 @@ respond h c _ r
              ++ [("content-length", C.pack (show n)) | Just n <- [respLength h], respHasContent h]
 
 -- | Larger than the client wants a field section.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2
+-- # An HTTP implementation MUST NOT send frames or requests that would be
+-- # invalid based on its current understanding of the peer's settings.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2
+-- # Each endpoint SHOULD use these initial values to send messages before
+-- # the peer's SETTINGS frame has arrived, as packets carrying the settings
+-- # can be lost or delayed.
 tooLong :: Conn -> [(ByteString, ByteString)] -> Bool
 tooLong c fields = case peerMaxFieldSectionSize (cPeer c) of
   Nothing -> False
@@ -876,6 +922,9 @@ tooLong c fields = case peerMaxFieldSectionSize (cPeer c) of
 
 -- | Response content, as one DATA frame. What is more than the declared
 -- length breaks the response off.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.1
+-- # DATA frames MUST be associated with an HTTP request or response.
 writeBody :: Word64 -> ByteString -> Request -> Outcome
 writeBody sid d r = case rResponse r of
   Awaiting -> Misused BodyBeforeRespond
@@ -902,11 +951,16 @@ endBody ts c sid r = case rResponse r of
   Awaiting -> Misused BodyBeforeRespond
   Complete -> Went r []
   Sending declared written
-    | maybe False (/= written) declared || tooLong c fields -> abort sid r
+    | maybe False (/= written) declared -> abort sid r
+    | tooLong c fields -> answered ((TooLargeForClient (StreamId sid) :) <$> cancel (ResetByServer RequestCancelled) RequestCancelled sid r)
     | otherwise -> Went (if null fields then r else sends (headersFrame fields) r) { rResponse = Complete } []
   where fields = trailersToFields ts
 
 -- | The response is broken off, if it is not whole.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1
+-- # When a server abandons a response after partial processing, it SHOULD
+-- # abort its response stream with the error code H3_REQUEST_CANCELLED.
 abort :: Word64 -> Request -> Outcome
 abort sid r
   | rSending r == Open = answered (cancel (ResetByServer RequestCancelled) RequestCancelled sid r)
@@ -930,6 +984,11 @@ consumed sid n r = case rReading r of
 
 -- | The handler returned. Without a response, it failed: a 500; within
 -- one, that is broken off. What is left of the request nobody will read.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1.1
+-- # When possible, it is RECOMMENDED that servers send an HTTP response with
+-- # an appropriate status code rather than cancelling a request it has
+-- # already begun processing.
 handlerDone :: Word64 -> Request -> Outcome
 handlerDone sid r0
   | rSending r /= Open = answered (dropped NoError sid r)
@@ -993,6 +1052,10 @@ heldUp r = rSending r /= Broken && (owes || wants)
       _ -> False
 
 -- | The next octets for QUIC, unless it has yet to answer for the last.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+-- # After sending a final response, the server MUST close the stream for
+-- # sending.
 sendOut :: StreamId -> Request -> (Request, [Action])
 sendOut stream r
   | rSending r /= Open || rWaiting r || (Seq.null (rOut r) && not ended) = (r, [])
@@ -1049,6 +1112,10 @@ scheduled :: Priority -> PriorityParams -> Urgency -> Urgency
 scheduled client server u = u { uScheduled = applyParams server client, uClient = client, uServer = server }
 
 -- | What QUIC has to hear of a stream's priority.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9218#section-10
+-- # It is RECOMMENDED that, when possible, servers respect the incremental
+-- # parameter (Section 4.2).
 urged :: StreamId -> Urgency -> (Urgency, [Action])
 urged stream u
   | uScheduled u == uTold u = (u, [])
@@ -1145,6 +1212,22 @@ priorityUpdate sid value c
 -- # in-flight requests or pushes to arrive, the endpoint can send another
 -- # GOAWAY frame indicating which requests or pushes it might accept
 -- # before the end of the connection.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-3.3
+-- # When either endpoint chooses to close the HTTP/3 connection, the
+-- # terminating endpoint SHOULD first send a GOAWAY frame (Section 5.2) so
+-- # that both endpoints can reliably determine whether previously sent
+-- # frames have been processed and gracefully complete or terminate any
+-- # necessary remaining tasks.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+-- # Servers SHOULD send a GOAWAY frame when the closing of a connection is
+-- # known in advance, even if the advance notice is small, so that the
+-- # remote peer can know whether or not a request has been partially
+-- # processed.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-5.1
+-- # Servers SHOULD NOT actively keep connections open.
 shutdown :: Conn -> (Conn, [Output])
 shutdown c = case cEnding c of
   Serving -> (\outs -> map ToQuic (outs ++ [Q.Ping 1])) <$> sayControl (goAwayFrame 0x3ffffffffffffffc) c { cEnding = Pinging (cNow c) }
@@ -1162,6 +1245,10 @@ drain sent c = map ToQuic <$> sayControl (goAwayFrame (cNext c)) c { cEnding = D
 -- is left and the client has our GOAWAY, or its time is up. Closing drops
 -- what QUIC has not sent, and a client that has not heard which requests
 -- were refused cannot tell that they may be sent again.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+-- # An endpoint that completes a graceful shutdown SHOULD use the
+-- # H3_NO_ERROR error code when closing the connection.
 windUp :: Conn -> (Conn, [Output])
 windUp c = case cEnding c of
   Serving | isJust (cPeerGoAway c), idle -> shutdown c
@@ -1237,6 +1324,42 @@ ourControl = StreamId 3
 --
 -- QUIC hears of the stream's priority after the 'Q.Send' that opens it: a
 -- priority for a stream that is not open yet is a misuse, or ignored.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-3.2
+-- # After the QUIC connection is established, a SETTINGS frame MUST be sent
+-- # by each endpoint as the initial frame of their respective HTTP control
+-- # stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+-- # A SETTINGS frame MUST be sent as the first frame of each control stream
+-- # (see Section 6.2.1) by each peer, and it MUST NOT be sent subsequently.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+-- # SETTINGS frames MUST NOT be sent on any stream other than the control
+-- # stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2
+-- # The server MUST include all settings that differ from their default
+-- # values.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+-- # Endpoints SHOULD create the HTTP control stream as well as the
+-- # unidirectional streams required by mandatory extensions (such as the
+-- # QPACK encoder and decoder streams) first, and then create additional
+-- # streams as allowed by their peer.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+-- # However, stream types that could modify the state or semantics of
+-- # existing protocol components, including QPACK or other extensions, MUST
+-- # NOT be sent until the peer is known to support them.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-9
+-- # Extensions that could change the semantics of existing protocol
+-- # components MUST be negotiated before being used.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9204#section-4.2
+-- # Each endpoint MUST initiate, at most, one encoder stream and, at most,
+-- # one decoder stream.
 openControl :: Conn -> (Conn, [Action])
 openControl c0 = (c2 { cOurControl = True, cOurWaiting = True, cOurKept = B.empty, cOurUnacked = B.length said }, [Q.Send ourControl [said] False, Q.Prioritise ourControl first])
   where
@@ -1253,6 +1376,18 @@ openControl c0 = (c2 { cOurControl = True, cOurWaiting = True, cOurKept = B.empt
 
 -- | Said on our control stream, now or when it is open and QUIC has answered
 -- for what was said before.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
+-- # The sender MUST NOT close the control stream, and the receiver MUST NOT
+-- # request that the sender close the control stream.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
+-- # A server MUST NOT send a MAX_PUSH_ID frame.
+--
+-- = https://www.rfc-editor.org/rfc/rfc9218#section-7.2
+-- # Servers MUST NOT send PRIORITY_UPDATE frames of either type.
+--
+-- All that its callers say is GOAWAY; SETTINGS are 'openControl''s.
 sayControl :: ByteString -> Conn -> (Conn, [Action])
 sayControl bs c
   | B.null kept || not (cOurControl c) || cOurWaiting c = (c { cOurKept = kept }, [])
@@ -1320,6 +1455,10 @@ uniOver sid u c = case u of
 uniRead :: ByteString -> Uni -> Conn -> Either ErrorCode (Conn, Maybe Uni)
 uniRead bs u c = case u of
   Untyped before ->
+    -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+    -- # As certain stream types can affect connection state, a recipient
+    -- # SHOULD NOT discard data from incoming unidirectional streams prior
+    -- # to reading the stream type.
     -- only as many octets as a type may take are joined
     let joined = before <> B.take (8 - B.length before) bs
     in case decodeVarint joined 0 of
@@ -1338,6 +1477,19 @@ uniRead bs u c = case u of
   -- none.
   EncoderStream
     | B.all (== 0x20) bs -> Right (c, Just u)
+    -- = https://www.rfc-editor.org/rfc/rfc9204#section-2.2.3
+    -- # If the decoder encounters a reference in an encoder instruction to a
+    -- # dynamic table entry that has already been evicted, it MUST treat
+    -- # this as a connection error of type QPACK_ENCODER_STREAM_ERROR.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9204#section-3.1
+    -- # If this index is received on the encoder stream, this MUST be
+    -- # treated as a connection error of type QPACK_ENCODER_STREAM_ERROR.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9204#section-3.2.2
+    -- # It is an error if the encoder attempts to add an entry that is
+    -- # larger than the dynamic table capacity; the decoder MUST treat this
+    -- # as a connection error of type QPACK_ENCODER_STREAM_ERROR.
     | otherwise -> Left EncoderStreamError
   DecoderStream w -> (\w' -> (c, Just (DecoderStream w'))) <$> foldM decoderOctet w (B.unpack bs)
 
@@ -1361,8 +1513,23 @@ uniType ty c = case ty of
   -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.2
   -- # An endpoint MUST allow its peer to create an encoder stream and a
   -- # decoder stream even if the connection's settings prevent their use.
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9204#section-4.2
+  -- # The sender MUST NOT close either of these streams, and the receiver
+  -- # MUST NOT request that the sender close either of these streams.
   0x02 -> once [ () | EncoderStream <- open ] EncoderStream
   0x03 -> once [ () | DecoderStream _ <- open ] (DecoderStream Between)
+  -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2.3
+  -- # Endpoints MUST NOT consider these streams to have any meaning upon
+  -- # receipt.
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+  -- # The recipient MUST NOT consider unknown stream types to be a
+  -- # connection error of any kind.
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9114#section-9
+  -- # Implementations MUST discard data or abort reading on unidirectional
+  -- # streams that have unknown or unsupported types.
   _ -> Right Nothing
   where
     -- one that came before is still there: its end closes the connection
@@ -1424,6 +1591,12 @@ controlHeader settings ty n
   -- # H3_MISSING_SETTINGS.
   --
   -- One of no meaning (Section 7.2.8) too: it is another type.
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9114#section-9
+  -- # However, where a known frame type is required to be in a specific
+  -- # location, such as the SETTINGS frame as the first frame of the control
+  -- # stream (see Section 6.2.1), an unknown frame type does not satisfy
+  -- # that requirement and SHOULD be treated as an error.
   | not settings, ty /= SETTINGS = Left MissingSettings
   | otherwise = case ty of
       -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
@@ -1463,12 +1636,23 @@ controlHeader settings ty n
         -- = https://www.rfc-editor.org/rfc/rfc9114#section-9
         -- # Implementations MUST ignore unknown or unsupported values in all
         -- # extensible protocol elements.
+        --
+        -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
+        -- # Endpoints MUST NOT consider these frames to have any meaning
+        -- # upon receipt.
         | otherwise -> Right (skip n)
   where upTo most e = if n > most then Left e else Right (keep n)
 
 controlPayload :: FrameType -> ByteString -> Conn -> Either ErrorCode Conn
 controlPayload ty payload c = case ty of
   SETTINGS -> case readSettings payload of
+    -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+    -- # An implementation MUST ignore any parameter with an identifier it
+    -- # does not understand.
+    --
+    -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.1
+    -- # Endpoints MUST NOT consider such settings to have any meaning upon
+    -- # receipt.
     Right settings -> Right c { cPeer = PeerSettings (lookup maxFieldSectionSize settings) }
     Left SettingsCut -> Left FrameError
     Left _ -> Left SettingsError
@@ -1477,6 +1661,9 @@ controlPayload ty payload c = case ty of
   -- # the client MAY send subsequent GOAWAY frames so long as the specified
   -- # push ID is no greater than any previously sent value.
   GOAWAY -> do
+    -- = https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+    -- # Receiving a GOAWAY containing a larger identifier than previously
+    -- # received MUST be treated as a connection error of type H3_ID_ERROR.
     pushId <- identifier
     if maybe False (pushId >) (cPeerGoAway c) then Left IdError
       -- the same again costs
@@ -1494,6 +1681,11 @@ controlPayload ty payload c = case ty of
   -- # If a server receives a CANCEL_PUSH frame for a push
   -- # ID that has not yet been mentioned by a PUSH_PROMISE frame, this MUST
   -- # be treated as a connection error of type H3_ID_ERROR.
+  --
+  -- = https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+  -- # If a CANCEL_PUSH frame is received that references a push ID greater
+  -- # than currently allowed on the connection, this MUST be treated as a
+  -- # connection error of type H3_ID_ERROR.
   CANCEL_PUSH -> identifier >> Left IdError
   -- = https://www.rfc-editor.org/rfc/rfc9218#section-7.2
   -- # If a server receives a PRIORITY_UPDATE

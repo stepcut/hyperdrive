@@ -223,15 +223,15 @@ turnLength = 32
 -- stop.
 attend :: Dispatcher -> IO Bool
 attend d = readIORef (dsCommand d) >>= \case
-  Stop -> pure True
+  -- what the last owners said before they ended
+  Stop -> True <$ hearAll
   commanded -> do
     refusing <- readTVarIO (dsRefusing d)
     when (commanded == Refuse && not refusing) $ do
       now <- time
       refuseNew es now >>= mapM_ (carry d now)
       atomically (writeTVar (dsRefusing d) True)
-    mail <- takeMail (mailOf d)
-    unless (null mail) $ time >>= \now -> mapM_ (hear now) mail
+    hearAll
     live <- readTVarIO (ownersLive (dsOwners d))
     told <- readIORef (dsTold d)
     when (live /= told) $ do
@@ -242,6 +242,9 @@ attend d = readIORef (dsCommand d) >>= \case
   where
     es = dsEndpoint d
     time = readClock (driverClock (ownersDriver (dsOwners d)))
+    hearAll = do
+      mail <- takeMail (mailOf d)
+      unless (null mail) $ time >>= \now -> mapM_ (hear now) mail
     hear now = \case
       FromConnection h ev -> do
         when (ends ev) $ modifyIORef' (dsInboxes d) (IntMap.delete (numberOf h))

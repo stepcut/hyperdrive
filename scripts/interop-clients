@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The server against other people's QUIC clients (docs/quic-design.md,
-step 6, part 6e): ngtcp2's example client, for HTTP/0.9, and h3spec's
-cases for QUIC servers.
+step 6, part 6e, and step 7, part 7f): ngtcp2's example client, for HTTP/0.9
+and HTTP/3, curl, aioquic, and h3spec's cases for QUIC and HTTP/3 servers.
 
   nix develop .#interop-clients -c scripts/interop-clients [-j N] [CASE ...]
 
@@ -133,7 +133,7 @@ class Net:
             check(counts.get(zero) == "0", "%s is %s" % (zero, counts.get(zero)))
         return counts
 
-    def get(self, names, *options, host=SERVER, missing=(), seconds=60):
+    def get(self, names, *options, host=SERVER, missing=(), seconds=60, client="ngtcp2-hq-client"):
         """Has ngtcp2's client fetch these, compares them, and gives its log."""
         down = tempfile.mkdtemp(prefix="down", dir=self.dir)
         url = "https://%s/" % ("[%s]" % host if ":" in host else host)
@@ -141,7 +141,7 @@ class Net:
         with open(log, "w") as f:
             try:
                 code = subprocess.run(
-                    self.inside(["ngtcp2-hq-client", host, str(PORT), *[url + n for n in names], "--download=" + down,
+                    self.inside([client, host, str(PORT), *[url + n for n in names], "--download=" + down,
                                  "--exit-on-all-streams-close", "--no-quic-dump", "--no-http-dump", *options]),
                     stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=seconds).returncode
             except subprocess.TimeoutExpired:
@@ -158,10 +158,30 @@ class Net:
         with open(log, errors="replace") as f:
             return f.read()
 
+    def has(self, *command, seconds=60):
+        """What a client says, which is kept."""
+        try:
+            r = subprocess.run(self.inside(command), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=seconds)
+        except subprocess.TimeoutExpired:
+            raise Failed("the client was not done in %d s" % seconds)
+        with open(os.path.join(self.dir, "client.log"), "a") as f:
+            f.write(r.stdout + r.stderr)
+        check(r.returncode == 0, "the client ended with %d: %s" % (r.returncode, (r.stdout + r.stderr)[-1000:]))
+        return r.stdout
+
+    def curl(self, *options):
+        """curl, over HTTP/3 or not at all; what it says of each transfer: version, status, octets each way."""
+        return [tuple(map(int, l.split())) for l in self.has(
+            "curl", "-sSk", "--http3-only", "--max-time", "50", "-w", "%{http_version} %{http_code} %{size_upload} %{size_download}\\n", *options).splitlines()]
+
+    def same(self, name, path):
+        with open(os.path.join(self.dir, "www", name), "rb") as a, open(path, "rb") as b:
+            check(a.read() == b.read(), "%s arrived otherwise" % name)
+
     def requests(self):
         """The client's addresses as each request began and ended: {path: (begin, end)}."""
         found = {}
-        for what, path, peer in re.findall(r"^(begin|end) (\S+) (\S+)$", self.said(), re.M):
+        for what, path, peer in re.findall(r"^(begin|end) (\S+) (\S+)(?: HttpVersion 3 0)?$", self.said(), re.M):
             found.setdefault(path, {})[what] = peer
         return {p: (r.get("begin"), r.get("end")) for p, r in found.items()}
 
@@ -393,6 +413,109 @@ def h3spec(net):
     # the one that is left out is CRYPTO in 0-RTT, which we do not offer
     check(r.returncode == 0 and "44 examples, 0 failures, 1 pending" in r.stdout and "0-RTT is not possible" in r.stdout,
           "not 43 of 44:\n" + r.stdout[-3000:])
+    net.counts()
+
+
+# --- HTTP/3 ----------------------------------------------------------------
+
+@case
+def http3_ngtcp2(net):
+    """HTTP/3: 1000 files for ngtcp2's client, with losses"""
+    names = {"f%d" % i: random.randrange(3000) for i in range(1000)}
+    names["large"] = 3000000
+    net.files(names)
+    net.link("delay", "5ms", "loss", "1%")
+    net.serve("h3")
+    log = net.get(list(names), client="ngtcp2-h3-client")
+    seen(log, r"Negotiated ALPN is h3$", "ALPN")
+    net.counts()
+
+
+@case
+def http3_curl(net):
+    """HTTP/3: curl's downloads at once, an upload that comes back, HEAD, 404"""
+    names = {"a": 3000000, "b": 1, "c": 100000, "none": 0}
+    net.files(names)
+    net.link("delay", "10ms", "loss", "1%")
+    net.serve("h3")
+    url = "https://%s:%d/" % (SERVER, PORT)
+    down = tempfile.mkdtemp(prefix="down", dir=net.dir)
+    args = [x for n in names for x in ["-o", os.path.join(down, n), url + n]]
+    got = net.curl("--parallel", *args)
+    check(sorted(got) == sorted((3, 200, 0, size) for size in names.values()), "curl says %s" % got)
+    for n in names:
+        net.same(n, os.path.join(down, n))
+    got = net.curl("--data-binary", "@" + os.path.join(net.dir, "www", "a"), "-o", os.path.join(down, "echo"), url + "echo")
+    check(got == [(3, 200, 3000000, 3000000)], "curl says %s" % got)
+    net.same("a", os.path.join(down, "echo"))
+    check(net.curl("-I", "-o", "/dev/null", url + "a") == [(3, 200, 0, 0)], "HEAD")
+    check(net.curl("-o", "/dev/null", url + "missing") == [(3, 404, 0, 10)], "404")
+    net.counts()
+
+
+@case
+def http3_refused(net):
+    """HTTP/3: curl sends 20 MB to what answers 413 at once, and shows the 413"""
+    net.files({"large": 20000000})
+    net.link("delay", "10ms", "rate", "50mbit")
+    net.serve("h3")
+    [(version, status, up, down)] = net.curl("--data-binary", "@" + os.path.join(net.dir, "www", "large"),
+                                             "-o", "/dev/null", "https://%s:%d/refuse" % (SERVER, PORT))
+    check((version, status, down) == (3, 413, 10) and up < 10000000, "curl says %s" % ((version, status, up, down),))
+    net.counts()
+
+
+@case
+def http3_alt_svc(net):
+    """curl comes by TCP, is told of HTTP/3, and comes back with it"""
+    net.files({"a": 1000})
+    net.link("delay", "5ms")
+    net.serve("all")
+    cache = os.path.join(net.dir, "alt-svc")
+    versions = [net.has("curl", "-sSk", "--alt-svc", cache, "-o", "/dev/null", "-w", "%{http_version}",
+                        "https://%s:%d/a" % (SERVER, PORT)) for _ in range(2)]
+    check(versions == ["2", "3"], "versions " + " ".join(versions))
+    net.server.stdin.close()
+    check(net.server.wait(20) == 0 and "exception" not in net.said(), "the server ended with an error")
+
+
+@case
+def http3_aioquic(net):
+    """HTTP/3: aioquic's requests at once, trailers, and one that it stops"""
+    names = {"a": 3000000, "b": 1, "c": 100000}
+    net.files(names)
+    net.link("delay", "5ms", "loss", "1%")
+    net.serve("h3")
+    said = net.has(sys.executable, os.path.join(ROOT, "scripts", "aioquic-h3"), SERVER, str(PORT), os.path.join(net.dir, "www"), *names)
+    check(said == "ok 5 responses\n", said)
+    net.counts()
+
+
+# What we do otherwise than h3spec wants, and may:
+# - a request with no authority is answered 400, as RFC 9114 Section 4.1.2
+#   allows; it wants a reset;
+# - a GOAWAY of 2^30 octets is H3_FRAME_ERROR, as Section 7.1 has it for
+#   octets after a frame's fields;
+# - an encoder stream that ends inside an instruction to make the table
+#   larger than our limit of 0 is that error (RFC 9204, Section 4.3.1) by
+#   its first octet, before its end counts.
+OTHERWISE = [
+    "MUST send H3_MESSAGE_ERROR if mandatory pseudo-header fields are absent",
+    "MUST NOT buffer an over-long frame on a control stream",
+    "MUST send H3_CLOSED_CRITICAL_STREAM if an encoder stream ends inside an instruction",
+]
+
+
+@case
+def http3_h3spec(net):
+    """h3spec's cases for HTTP/3 servers"""
+    net.serve("h3")
+    r = subprocess.run(net.inside(["h3spec", "-n", "-m", "HTTP/3 servers", SERVER, str(PORT)]),
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    with open(os.path.join(net.dir, "client.log"), "w") as f:
+        f.write(r.stdout + r.stderr)
+    failed = re.findall(r"^  (.*?) \[[^\]]*\] \[✘\]$", r.stdout, re.M)
+    check("42 examples, 3 failures" in r.stdout and failed == OTHERWISE, "other failures than those expected:\n" + r.stdout[-3000:])
     net.counts()
 
 

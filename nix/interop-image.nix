@@ -17,6 +17,7 @@ let
       # validated, and where the link fails for a while
       case "$TESTCASE" in
         handshake|transfer|chacha20) options=any-port ;;
+        http3) options="any-port h3" ;;
         retry) options="any-port retry" ;;
         multiconnect) options="any-port patient" ;;
         *) exit 127 ;;

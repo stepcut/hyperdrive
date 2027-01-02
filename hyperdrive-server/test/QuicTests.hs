@@ -278,9 +278,11 @@ placed act = withTimers 10000 $ \timers -> withClients timers $ \clients -> do
   closed <- readTVarIO (nClosed net)
   late <- readTVarIO (nLate net)
   counts <- readTVarIO server >>= mapM quicCounts
+  failed <- readTVarIO server >>= maybe (pure False) (atomically . quicFailed)
   pure $ conjoin
     [ r, counterexample "closed once, and not used after" ((closed, late) === (1, 0))
     , counterexample "nothing is left" (fmap (\c -> (countOwners c, countInboxes c, countHeld c)) counts === Just (0, 0, 0))
+    , counterexample "every connection has closed, unless the server failed" (failed || fmap countConnections counts == Just 0)
     , counterexample "no deadline in the past" (fmap countStale counts === Just 0) ]
 
 served :: Settings

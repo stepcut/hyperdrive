@@ -3639,6 +3639,11 @@ streamFrames room0 c0 = go room0 c0 [] [] (Sch.candidates (cSchedule c0))
       -- # Endpoints SHOULD prioritize retransmission of data over sending new
       -- # data, unless priorities specified by the application indicate
       -- # otherwise; see Section 2.3.
+      --
+      -- = https://www.rfc-editor.org/rfc/rfc9218#section-12
+      -- # Section 13.3 of [QUIC] states the following: "Endpoints SHOULD
+      -- # prioritize retransmission of data over sending new data, unless
+      -- # priorities specified by the application indicate otherwise".
       Just s | Just off <- St.sendResendFrom s ->
         let dataRoom = room - streamFrameOverhead sid off room
         -- no room for even a fin alone: the rest in the next packet
