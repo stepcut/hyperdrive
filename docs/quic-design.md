@@ -14778,3 +14778,565 @@ recommended for now, which "The application's side" has.
 
 Of the second review all is taken but G23, no Retry in the multiconnect
 cases: Retry is allowed there, and testing it under loss is a gain.
+
+## Step 7: HTTP/3 and QPACK (plan, 2027-01-02; revised after Fable's two reviews)
+
+Fable's review is `~/src/quic-survey/step7-plan-review.md`; "(F n)" marks what it
+changed, and "(G n)" what the review of the revised plan did
+(`step7-plan-rereview.md` there; "(H1)" to "(H4)" are its third look). The survey made for the plan is `~/src/quic-survey/step7-survey.md`; "(S n)" is its
+section n. It looked at quic-go, haproxy, nghttp3, h3, quiche, lsquic, kazu's
+and neqo, and for `Alt-Svc` at Caddy, hypercorn and nginx too. Nothing is built.
+
+Step 7 ends with `withServer` serving the same `Application` over HTTP/3 beside
+HTTP/1.1 and HTTP/2, to other people's clients, browsers among them.
+
+### What is decided already
+
+- **Q17:** static QPACK only; the limit on field sections; two GOAWAYs; the
+  codes for cancelling; unknown streams and frames; one control stream; RFC 9218
+  with the scheduler in the QUIC core.
+- **Q9, Q13, Q13a:** the budget; 1 MiB a stream and 2 MiB a connection of
+  response data; 100 request streams, 8 unidirectional ones; the HTTP/2 timers.
+- **Missing decisions** 2 (`Release`), 7, 8 (no push), 9 (left to here), 10
+  (`Alt-Svc` from the listener that is bound), 16 (`contextPeer`).
+- **"Decided after checking every requirement",** Streams and HTTP/3.
+- **HTTP/2's own rules** (`http2-core-design.md`, C2 to C13), wherever HTTP/3 has
+  no reason to differ: what the core answers by itself, `Expect`, responses
+  without content, lengths that do not match, priorities (P4, P5, P9, P10).
+
+### What this plan changes in them
+
+1. **A stream that has used up its minimum rate may live on the connection's** (Q13a;
+   C8). By HTTP/2's rule, streams that only wait for their turn are ended. See
+   "Time", and question 4.
+2. **Our SETTINGS go out when the handshake completes** (Q17: "without waiting
+   for the handshake to be confirmed"). At a server the two are the same moment.
+   What Q17 had in mind is a server's data before the client's Finished, which
+   the core refuses (`BeforeHandshake`). Nothing waits for it: a client's first
+   request does not need our SETTINGS, and it goes out with its Finished.
+3. **No list of protocols** (H 7). One server speaks one protocol; the
+   interop runner names its case before the server starts.
+4. **`runEnd` stays without a time.** Nothing that HTTP/3 does there needs one.
+5. **Errors of QPACK are of two kinds** (F16); Q17 did not say which is which. See
+   "QPACK".
+6. **A client may set its table's capacity to 0** (F2). Q17 makes every instruction
+   on the encoder stream an error, but RFC 9204 Section 4.3.1 allows a capacity
+   "lower than or equal to the limit", and ours is 0.
+7. **A client that allows us fewer than three unidirectional streams is served**
+   (F15; H 8 would have closed). We open one. It is opened when the client allows it.
+8. **HTTP/3 has timers of its own** in `withServer`, not TCP's ("Operations and failure modes", CONCERN 15).
+   Their flags for the shutdown are then its own too, so that its failure cannot end
+   TCP's connections (F12).
+9. **There is no second hundred of slots** (C6) for streams reset while their
+   handlers run (F21). The credit for a request comes back when its handler has
+   returned (Missing decision 2). A browser that leaves a page with 100 slow handlers
+   waits for them before it can ask for more, where HTTP/2 lets it have 100 others.
+   It is not refused, and handlers see the abort at their next read or write.
+10. **HTTP/3 has no timer of its own for a connection without requests** (Q13a, "the
+   HTTP/2 rules"). See "Time".
+
+### The driver: from a handler to a QUIC stream
+
+This is settled first, as the rest stands on it. There are three layers, in the
+owner's thread but for the last:
+
+```
+QUIC core  --Event-->  HTTP/3 core (pure)  --Output-->  driver  --box, MVar-->  handler
+           <-Action--                      <--Input---          <--inbox, wake-
+```
+
+**The types.** `Event` and `Action` move from `Hyperdrive.Server.QUIC.Protocol`
+to a module of `hyperdrive-quic`, `Hyperdrive.QUIC.Application`, so that
+`hyperdrive-http3` can use them without the server. `Protocol`, `Running`,
+`Said` and `Connection`, which have IO in them, stay.
+
+```haskell
+-- Hyperdrive.HTTP3.Connection, in hyperdrive-http3
+step :: Time -> [Input] -> Conn -> (Conn, [Output])
+nextDeadline :: Conn -> Maybe Time
+
+data Input
+  = FromQuic     !Event
+  | Respond      !StreamId !ResponseHead
+  | WriteBody    !StreamId !ByteString
+  | EndBody      !StreamId !Fields
+  | Abort        !StreamId
+  | WantContent  !StreamId
+  | Consumed     !StreamId !Int
+  | HandlerDone  !StreamId
+  | Shutdown
+  | TimedOut
+data Output
+  = ToQuic         !Action
+  | NewRequest     !StreamId !RequestHead
+  | Content        !StreamId !ByteString
+  | RequestEnd     !StreamId !Fields
+  | RequestAborted !StreamId !AbortReason
+  | Writable       !StreamId
+```
+
+The names and meanings are those of HTTP/2's core, so that one handler side
+serves both.
+
+**One handler side for both.** What `Server/HTTP2.hs` has for handlers moves to
+`Hyperdrive.Server.Handler`: the box, `addPiece`, `runHandler`, reading content
+and trailers, `write`, `sendResponse`, the time limit and its 503. It is given a
+record of what it may say (`respond`, `writeBody`, `endBody`, `abort`,
+`wantContent`, `consumed`), each of which puts an input in the protocol's inbox
+and wakes the owner. HTTP/2 does the same as before; its tests and mutants show
+it. This is a commit of its own, before anything of HTTP/3 needs it.
+
+**From the handler down.**
+
+1. The handler adds its inputs to the connection's inbox, an `IORef` changed with
+   `editRef`, and then calls `wake`. A response with its content at hand adds
+   `Respond`, `WriteBody` and `EndBody` at once and waits for nothing.
+2. The owner's `runTick` empties the inbox and gives it to `step` in one call.
+3. `step` puts the octets each stream has to send in that stream's entry, and only
+   at the end of the call makes one `Send` of them for each stream. So a small
+   response is one `Send`, with its head, its DATA frame and the fin.
+   The order for a stream is always `Send`, then `Reset` or `Stop`, then `Release`, and
+   `Prioritise` after the `Send` that opens our control stream: the other way round
+   is a misuse, or ignored (F14). A reset in the same call drops what was to be
+   sent.
+4. The QUIC core answers a `Send` without fin with one `Writable`: at once if it has
+   room, else when acknowledgements make some. Until then `step` makes no other
+   `Send` for the stream, which would be a misuse, and keeps what comes: a
+   100 or a head, one write, and the end.
+   **A large write goes to QUIC in pieces** of at most 64 KiB, one for each `Writable`
+   (F3). A `Send` is taken whatever its size, and counts in the connection's 2 MiB;
+   5 MiB at once would leave every other stream without room until 3 of them were
+   acknowledged. (QUIC answers all the streams that wait at once, so 100 of them can
+   take it to 8.4 MiB for a moment, G13.) These pieces are never copied for being a
+   small part of their buffer: that rule is for what the application hands over.
+5. When QUIC answers the `Send` that had the last of the write, `step` says
+   `Writable`, and the driver lets the handler go on. The answer to a head or to a
+   100 alone is not passed on, as no handler waits for it.
+6. A `Send` with the fin has no answer, and nobody waits for one.
+
+**What ends a wait.** Every wait of a handler is on its box, and ends with content,
+the end, `Writable`, or `RequestAborted`. After a reset of ours, QUIC sends no
+`Writable`, and after the client's STOP_SENDING none either. So `step` says
+`RequestAborted` in the same call that resets, or that hears of it, for every
+stream whose handler has not returned. When the connection ends, `runEnd` sets a
+mark that stays, puts the abort in every box, and wakes each one. A handler that
+begins to wait afterwards looks at the mark first. Those that started are then
+given `settingsHandlerGrace`, as now.
+
+**From the client up.** An `Arrived` goes to the stream's parser at once. Content
+becomes `Content`, joined to small pieces in the box by `addPiece`. The client
+gets credit back (`Consumed`) for content when the handler has taken it, and for
+all else (frame headers, heads, frames that are skipped) when the parser is done
+with it. A head that is not complete keeps its credit, which bounds what 100
+of them can hold by the connection's window of 1 MiB. A client that has more than 32
+heads of the full size under way at once, none of them whole, would wait for
+their 30 s (F23). Giving credit sooner would allow 3.2 MiB a connection instead.
+
+**DATA frames.** One for each write, whatever its size (S 4); a file is written
+16 KiB at a time. Turns between streams do not depend on it, as QUIC takes them
+by the packet. The frame's header and a payload of up to 1 KiB are copied into one
+string. A payload that is a slice of under a quarter of its buffer is copied too,
+as it is kept until it is acknowledged (L-11). A frame is never begun without its
+whole payload at hand, so a handler that fails leaves none cut short.
+
+**When a stream is over.**
+
+- `Release` goes out once for each request stream: when its handler has returned
+  and the `Send` with the fin, or the `Reset`, **has been given to QUIC** (F4), or the
+  client's STOP_SENDING has come, after which we give neither (G5). An end
+  that `step` still keeps does not count: QUIC would call it a misuse. For a request
+  that never had a handler, the same without the first condition.
+- As soon as the handler has returned, if the request has not come to its end, `Stop` with
+  H3_NO_ERROR, or with the code of the reset if there was one; for a request that `step`
+  answers itself, with the answer. QUIC needs this to let go of the stream (3d, M4).
+  haproxy turned it off because of its own stream layer (S 5); ours sends the fin all the
+  same, and a test holds it to that. It does not wait for `Release`, which a long
+  response puts off: an upload that nobody reads would keep the connection's window full
+  meanwhile (G4).
+- The entry in `step` goes when it is released and our part is over: `Finished`, our
+  `Reset`, or the client's STOP_SENDING, which can come after our fin and then no
+  `Finished` does (F5). The
+  driver's goes with `HandlerDone`. Events that come later find no entry and are
+  ignored.
+
+**A new event, `Finished !StreamId`** (H 6): all octets and the fin of our part are
+acknowledged. The core says it once, where `sendDone` becomes true; not after a
+reset. HTTP/3 needs it to close a connection only after its last response has
+arrived.
+
+**Unidirectional streams of the client are never released:** QUIC gives their credit
+back itself, and a `Release` is a misuse (F11). `step` only forgets them.
+
+**If a handler cannot start,** because the fork fails, the request is answered as if
+its handler had thrown: a 500.
+
+### QPACK (`Hyperdrive.QPACK.*`)
+
+- **Our own encoder and decoder streams are not opened** (Missing decision 9).
+  RFC 9204 Section 4.2 lets an endpoint leave out the encoder's if it will not
+  use it, and the decoder's if its table's capacity is 0. quic-go and haproxy
+  open neither (S 1).
+- **The client's two are accepted, each once.** On its encoder stream a
+  Set Dynamic Table Capacity of 0 is passed over, and all else is
+  QPACK_ENCODER_STREAM_ERROR (F2). Its decoder stream is read: a Stream
+  Cancellation is allowed, and not charged, since a client with a table of its own has
+  to send one for each stream it gives up (Section 2.2.2.2; F10). A Section
+  Acknowledgment or an Insert Count Increment is QPACK_DECODER_STREAM_ERROR, as
+  we never insert (Sections 4.4.1, 4.4.3).
+- **The decoder** takes a whole field section and counts the decoded size (name,
+  value and 32 a field) and the fields as it goes. Past 32 KiB or 100 fields it
+  stops and says so: 431 for a head, a reset with H3_EXCESSIVE_LOAD for trailers (F18).
+  With Huffman coding, what it writes is bounded by what is left of the 32 KiB, not
+  by the length declared.
+- **Its errors** (F16). For the connection, QPACK_DECOMPRESSION_FAILED: an index outside
+  the static table (Section 3.1), a Required Insert Count that is not 0 (4.5.1.1), a
+  Sign bit of 1 with it (4.5.1.2), any reference to the dynamic table, a fault in
+  Huffman's coding, and a string or integer that runs past the section's end. For the
+  stream, with the same code: an integer over 62 bits (7.4). A string longer than
+  we accept is a section longer than we accept, so 431.
+- **The encoder** uses the static table for whole fields and for names, and Huffman
+  where it is shorter. `neverIndexedNames` get the N bit, as in HPACK.
+
+### Frames and streams (`Hyperdrive.HTTP3.Frame`)
+
+- **The parser** is given octets as they come, at any cut, and holds at most one
+  frame's header (16 octets) beside a payload it has agreed to keep. A length is
+  judged when it is read, before any of the payload:
+
+| frame | kept | too long |
+|---|---|---|
+| HEADERS, a head | to 32 KiB | 431, without reading it |
+| HEADERS, trailers | to 32 KiB | reset, H3_EXCESSIVE_LOAD |
+| DATA | no, passed on | over what `content-length` leaves: H3_MESSAGE_ERROR at once |
+| SETTINGS, PRIORITY_UPDATE | to 1 KiB | H3_EXCESSIVE_LOAD |
+| GOAWAY, MAX_PUSH_ID, CANCEL_PUSH | to 8 octets | H3_FRAME_ERROR |
+| unknown | no, skipped | never |
+
+  32 KiB is enough for every head that we would accept, unless its encoder uses
+  Huffman where that is longer: each field counts 32 octets more than it has, which
+  is more than its representation adds. quic-go does this too (S 2). 1 KiB is well
+  under the 4 KiB of credit that a unidirectional stream has, so a frame that is
+  kept cannot wait for credit that it holds itself.
+- **Request streams:** HEADERS, DATA any number of times, HEADERS, with unknown
+  frames between. Anything else known is H3_FRAME_UNEXPECTED for the connection,
+  and so are HTTP/2's types (0x02, 0x06, 0x08, 0x09). After our 2xx to a CONNECT, of the
+  known types only DATA may come (RFC 9114 Section 4.4).
+- **The head** goes through `requestFromFields`, as HTTP/2's does: malformed is a
+  reset and `Stop` with H3_MESSAGE_ERROR, refused is a response.
+- **Unidirectional streams:** the type is read first. Control and QPACK streams
+  once each, a second one H3_STREAM_CREATION_ERROR; a client's push stream the
+  same; others get `Stop` with H3_STREAM_CREATION_ERROR and are forgotten. One
+  that ends or is reset before its type is whole is let go (RFC 9114 Section 6.2).
+  When a control or QPACK stream ends, is reset, or ours is stopped, the
+  connection closes with H3_CLOSED_CRITICAL_STREAM.
+- **Our control stream** is opened at the first `PeerAllows` of one, which the owner gives
+  right after the start (F15), at urgency 0, with SETTINGS: the field section limit and
+  one reserved setting. The QPACK settings are at their defaults, 0, and left out.
+- **The client's control stream** (F19): a first frame that is not SETTINGS is
+  H3_MISSING_SETTINGS, a second SETTINGS H3_FRAME_UNEXPECTED, an identifier that comes
+  twice or is one of HTTP/2's (0x02 to 0x05) H3_SETTINGS_ERROR. DATA, HEADERS and
+  PUSH_PROMISE there are H3_FRAME_UNEXPECTED, CANCEL_PUSH and a smaller MAX_PUSH_ID
+  H3_ID_ERROR, and a PRIORITY_UPDATE for a push (0xF0701) always H3_ID_ERROR (F17).
+- **The client's SETTINGS are not waited for,** and have no timer: no one has one
+  (S 3), and QUIC's idle time ends a silent connection. Until they come there is no limit
+  on our heads, its default; from then on a longer head becomes a 500, as decided.
+- **Random octets** for the reserved setting and codes come from a small generator
+  in `Conn`, seeded once in `protocolStart`. One H3_NO_ERROR in 32 is replaced by a
+  reserved code; `H3.Config` has the number, so that tests can have it always or never
+  (F22).
+
+### Cancelling
+
+| what happens | to QUIC | to the handler |
+|---|---|---|
+| client resets its request before the end, and our response is not whole in QUIC, and we had not said `Stop` | reset H3_REQUEST_CANCELLED | aborted |
+| the same, before the head is whole | reset H3_REQUEST_REJECTED | there is none |
+| client resets its request when our response is whole in QUIC, or after our `Stop` | nothing: the response goes on | content ends with an abort, if it still reads |
+| client stops our response, at any time before `Finished` | QUIC resets; `Stop` H3_REQUEST_CANCELLED if the request is unfinished | aborted |
+| fin before the head | reset H3_REQUEST_INCOMPLETE | there is none |
+| fin inside a frame | the connection closes, H3_FRAME_ERROR | aborted |
+| fin short of `content-length`, or content past it | reset (and `Stop`) H3_MESSAGE_ERROR | aborted |
+| handler throws before its response | 500 | |
+| handler throws after, or writes the wrong length | reset and `Stop` H3_REQUEST_CANCELLED | |
+| a stream at or past our last GOAWAY | reset and `Stop` H3_REQUEST_REJECTED | there is none |
+| time (below) | reset and `Stop` H3_REQUEST_CANCELLED | aborted |
+
+The third row is there because a client has to answer our `Stop` with a reset (RFC 9000
+Section 3.5). Were our response reset for it, a 413 sent before the upload was read
+would be lost (F5).
+
+A client may reset the request after we have all of it; QUIC does not tell (R15),
+and nothing is lost.
+
+### Priorities
+
+As HTTP/2's (P4, P5, P9, P10), with the result given to QUIC as `Prioritise`.
+A PRIORITY_UPDATE for a stream that is not open yet is kept until it is, the latest
+for each. The ID must be one the client could open: our first limit and a stream
+more for each `Release`, which is a little more than QUIC allows (F17). Beyond that, or for no request stream, it is H3_ID_ERROR
+(RFC 9218 Section 7.2), so at most 100 are kept. One that does not parse is ignored
+and charged, as in HTTP/2; the RFC only allows an error.
+
+### Shutdown and closing
+
+There is one way to end, used by `runStop`, and after a client's GOAWAY once it has no
+requests left:
+
+1. GOAWAY with 2^62−4, and a `Ping`. Requests are still served.
+2. When the `Ping` is acknowledged, or after 1 s: GOAWAY with the first stream
+   that has not been opened. Later ones are rejected.
+3. When every request stream before that is over and released, **and all octets of our
+   control stream are acknowledged:** `Close` with H3_NO_ERROR. What `step` keeps of it, or
+   a control stream that the client has not allowed yet, counts as not acknowledged.
+   This wait ends by itself after 1 s, or four times what the `Ping` took if that is
+   longer (4 s if it was never acknowledged), counted from the later of step 2 and the last request's end (G9). Closing
+   drops whatever QUIC has not sent, so without the wait an idle connection's second
+   GOAWAY would never leave, and the client could not know that a request it had just
+   sent is safe to repeat (F1).
+4. If the shutdown's grace is over first, the owner closes with
+   `protocolStopped`, H3_NO_ERROR, as built.
+
+A client's GOAWAY with a larger ID than its last is H3_ID_ERROR.
+
+### Time
+
+- **A head** must be whole 30 s after its stream opened, else it is reset with
+  H3_REQUEST_REJECTED, which lets the client try again. This is total, as in
+  HTTP/2, and also bounds a stream that is opened and never used.
+- **A connection without requests** has no timer in HTTP/3. In HTTP/2 a client's PING
+  restarts that timer, so a client that wants to keep its connection can (C8). QUIC's
+  idle time of 30 s does just that by itself: only what the client sends restarts it, and
+  our first packet after that (G12). A timer here could not see the PINGs, and would end
+  such connections all the same (F13; the first draft had one). The end is silent, as
+  QUIC's is. An idle timeout of 0 in `http3Quic`, which means none, fails the start.
+- **The minimum rate, as it is in HTTP/2.** Each stream has an allowance, which drains at
+  240 octets a second while the client holds the stream up. HTTP/2's core cannot tell
+  that from waiting behind a more urgent stream. Seen on the core as it is (survey,
+  last section): a small response of low urgency is reset after 5 s, while the client
+  takes another at 32 KB/s. HTTP/3 would have it more often, as it counts what is
+  acknowledged, and up to 2 MiB wait their turn.
+- **A stream is held up** while octets or a fin that we have for the client are not
+  acknowledged, in QUIC or kept in `step`, or while its handler waits for content and no
+  100 is owed. So a handler that computes, or has nothing to say for an hour, is not
+  timed (G1). **Moved** are octets of request streams that are acknowledged, or arrive.
+- **What is added is a reserve for the connection** (F7 to F9, G6, G7):
+  - Each octet moved adds one to its stream's own allowance, as in C8, and one to the
+    reserve. The reserve begins at 0 and holds 72,000 at most.
+  - A stream that is held up and whose own allowance is empty draws 240 a second from the
+    reserve. When it moves octets it has an allowance again, and uses that first.
+  - Streams whose handler has returned, and all of whose octets are in QUIC, **draw as
+    one,** however many. They hold no thread, and QUIC's 2 MiB bound their octets. One
+    with octets kept in `step` draws for itself, as nothing bounds those (G3).
+  - The reserve does not go below 0. When it is empty, as many streams are reset as are
+    needed for the rest to draw no more than the rate at which octets were moved over
+    the last 5 s: the core keeps five counts, one a second, and takes a fifth of their
+    sum. One second would take a burst of acknowledgements, or one lost packet, for a
+    slower link (H2). Those that have drawn the most since they began go first, of
+    equals the highest ID. Those that draw as one count as 240, and go last, together:
+    only when no other draws and less than 240 a second was moved (H1). If the reserve is
+    still empty a second later, the same again.
+- **A stream held up with no octet moved for 5 minutes** is reset, as in C8, whatever the
+  others do, but not one of those that draw as one (G2).
+- **What this does, and what not:**
+  - A stream behind a busy one is paid for by the busy one. A client that moves nothing
+    has all its streams reset at 5 s, as now.
+  - A link that moves L octets a second carries L/240 handlers that wait. On 150 kbit/s
+    that is 78: of 100 handlers at work on large files some 20 are still reset, where now
+    nearly all are. Images whose handlers have returned all arrive.
+  - A handler that waits 5 minutes for its turn is still reset.
+  - To hold a handler costs 120 octets a second, where it was 240, if they move on its own
+    stream, as they count twice; 240 if on another.
+  - HTTP/2 gains least: it holds 16 KiB a stream, so handlers of files have mostly not
+    returned. There nothing draws as one, and moved are octets written to the socket.
+
+HTTP/2 gets the same rule first, as a change of its own (question 4).
+
+### The budget
+
+As C10: a burst of 1,000 and 100 a second; at the end of it, H3_EXCESSIVE_LOAD. Each
+costs one: a request we refuse or answer ourselves; a stream error of ours; a
+client's reset or stop before our response has ended, unless the reset answers our `Stop`; an empty DATA frame; a
+PRIORITY_UPDATE that changes nothing, does not parse, or is for a stream that is
+over; a MAX_PUSH_ID or GOAWAY that says the same again; a
+unidirectional stream that ends before its type. Not charged, as Q9 has it: unknown
+frames, streams and settings. nghttp3 charges those (S 8), but browsers send them on
+purpose, and here each is bounded by its own octets.
+
+### The server
+
+**One `withServer` for all three.** `Settings` gets one field:
+
+```haskell
+  , settingsHTTP3 :: !(Maybe HTTP3Settings)   -- Nothing: no HTTP/3. By default on,
+                                              -- where settingsTLS is set
+
+data HTTP3Settings = HTTP3Settings
+  { http3Core   :: !H3.Config
+  , http3Quic   :: !QuicSettings
+  , http3AltSvc :: !(Maybe AltSvc) }
+data AltSvc = AltSvc
+  { altSvcMaxAge :: !Int                 -- seconds
+  , altSvcPort   :: !(Maybe PortNumber) } -- Nothing: the one that is bound
+```
+
+- **The same host and port number** for UDP as for TCP. With port 0, TCP is bound
+  first, and UDP to the number it got; if that is taken, both are tried again, ten
+  times at most. A UDP port that cannot be bound fails the start. (With no host given,
+  QUIC listens on both families, and TCP as now on the first address that the system
+  names, 0.0.0.0 on Linux.)
+- **QUIC runs in a thread of its own,** inside `withQuicOver`, whose action only waits to
+  be told to stop. So what is built there for failures stays as it is: a
+  `QuicFailed` interrupts that thread, and not the user's action. What that needs (G8):
+  - TCP is bound, then QUIC started, and TCP accepts only when QUIC has said that it is
+    ready, with its port, or what it failed with. That exception is thrown by
+    `withServer`. If anything fails after QUIC's start, QUIC is stopped first.
+  - The thread is forked with its exceptions unmasked, as `bracket`'s first argument
+    runs masked.
+  - To be told to stop is a `TVar`, and its end another, set in a `finally`: telling a
+    thread that has gone does nothing, and all who wait for it are woken.
+  - `serverShutdown` a second time waits for the same end, for TCP's side too, which now
+    returns at once. An interrupt while it waits makes QUIC hurry: `withQuicOver` gives its
+    `hurry` out for that, as `quicHurry` (H3).
+  - The thread catches what `withQuicOver` throws again after a failure, which has been
+    reported by then.
+  - `Alt-Svc` goes off first of all, in the thread's own handler for the failure.
+- **Shared:** the certificate and key, read once, and the permits for handshake steps
+  (T5), both given to `withQuicOver`. **Not shared:** the timers (above), and the limit on
+  connections, which each listener has for itself (Q9).
+- **Shutdown** begins for both at once: QUIC's thread is told, then TCP is stopped as now,
+  then QUIC's thread is waited for. One grace for both, not one after the other.
+- **`Context`:** `contextPeer` is read when the head is whole (16), `contextSecure` is
+  True.
+
+**If the QUIC side fails while running,** it is reported to `settingsOnException`, its
+connections close, `Alt-Svc` is no longer sent, and TCP goes on (question 3).
+
+**`Alt-Svc`** is added to an application's responses over HTTP/1.1 and HTTP/2 on the
+server's TLS listener while QUIC runs: `h3=":443"; ma=86400`. Not if the application has
+set the field, and not on a 421, where clients must ignore it. Not over HTTP/3, as with
+Caddy, nor on the responses that the cores write by themselves. During a shutdown and
+after a failure it is left out. (`clear` would make clients forget other, sound servers
+behind the same name too, F20; they stop trying a dead port by themselves.) The value is
+made once and kept in an `IORef`. **Behind a port mapping** the port that is bound is the
+wrong one to name, and nothing would show it: browsers try, fail, and stay with TCP.
+`altSvcPort` is for that, as `Port` is in quic-go (S 11), and the deployment notes say so.
+
+### Parts, each committed when its tests and mutants pass
+
+- **Before all** (question 4): the reserve in HTTP/2. *Tests:* the
+  starved stream; the slow link, with the number that is reset, also with an ACK lost; C8's as they are.
+  *Mutants:* each line of the rule.
+- **7a, QPACK and frames.** *Tests:* RFC 9204's Appendix B.1; the static table
+  against the RFC's text; round trips; every cut of the input gives the same; the QIF
+  corpus's files made without a dynamic table, and its header lists through our encoder;
+  limits at the octet; what is allocated for a declared length of 2^62. Against
+  nghttp3 (1.18 is in nixpkgs), as HPACK's was against nghttp2: our sections
+  decoded by it, its by us, damaged ones judged the same. *Mutants:* each check, each
+  prefix length, each limit.
+- **7b, the core's side of it.** `Hyperdrive.QUIC.Application`, said there to be internal
+  as `Protocol` is; `Finished` in the QUIC core. *Tests:* `Finished` once, for each order
+  of acknowledgements, never after a reset or a stop, also for a stream freed in the
+  same step. *Mutants:* those of `Finished`.
+- **7c-i, streams without requests.** Stream types, the control stream, SETTINGS, the
+  QPACK streams, the parser's errors. *Tests:* each rule of "Frames and streams", at every
+  cut; the real QUIC core below, so that a misuse fails the test. *Mutants:* each row,
+  `Send` and `Prioritise` the other way round.
+- **7c-ii, requests and responses.** Heads, content, trailers, responses, `Expect`, credit,
+  `Release`. *Tests:* a model of RFC 9114 Section 4.1's sequences, over random frames,
+  cuts, and lists of handlers' inputs in one call, with the connection's 2 MiB full
+  now and then, so that heads, ends and GOAWAYs are kept; 5 MiB in one write
+  beside a stream of small ones; credit: after any request, however it ended, the
+  client's windows are whole again; 40 heads of 32 KiB at once; nothing left in the
+  map. nghttp3's client as the other side, in memory. *Mutants:* `Release` at `EndBody`,
+  each piece of the order, each place that gives credit,
+  `Stop` put off to `Release`, no `Release` after the client's STOP_SENDING.
+- **7d, cancelling, closing, priorities, time, the budget.** *Tests:* each row
+  of "Cancelling", before and after each state; GOAWAY with requests that cross it; no
+  close before the last response, nor on an idle connection before the second GOAWAY, is
+  acknowledged, with its packet lost; the starved stream above, the 100 images, 30 images beside 40 waiting handlers at 56 kbit/s, and a handler that is silent for an hour, not
+  reset; a response kept in `step` that draws for itself; a drip on each of 100 streams, and a fin that is never acknowledged, which are;
+  each charge; a PRIORITY_UPDATE at the edge of our count and of QUIC's. *Mutants:* each
+  row, each time, each charge, the wait for the control stream.
+- **7e-i, one handler side for both.** `Hyperdrive.Server.Handler`, used by HTTP/2, right
+  before its second user. *Tests:* HTTP/2's own and `h2spec` unchanged, and its
+  allocations for each request counted before and after; the mutants follow their code.
+- **7e-ii, the driver and the server.** `Hyperdrive.Server.HTTP3`, `withServer`, `Alt-Svc`.
+  *Tests:* over loopback with our client: the same applications as HTTP/2's tests, with
+  the same results; a handler blocked in a read and in a write, woken by each thing
+  that can end its wait, the connection's end among them, at every point between its
+  look and its wait; 1 MiB in frames of one octet, and what the heap grows by;
+  residency after 10,000 connections of a few requests; the port, the start that
+  fails; the failure of QUIC, with TCP busy, and a shutdown within a second of it; a
+  shutdown with either side idle and the other busy, which takes one grace and cuts
+  none; `Alt-Svc` in each state. *Mutants:* each wake, each place that frees.
+- **7f, other people's clients, and attacks.** In `scripts/interop-clients`: ngtcp2's
+  HTTP/3 client, curl (8.23 with HTTP/3 is in nixpkgs), aioquic, and h3spec's cases for
+  HTTP/3 servers. In the interop runner: `http3`, for each client that has it. Browsers
+  by hand, with the user: Firefox and Chrome, by `Alt-Svc`. curl sends a large POST to a
+  handler that answers 413 at once, and must show the 413. `HostileTests` gets HTTP/3
+  clients that misbehave. Attacks by name, from `docs/advisories.md` D9 to D13: a request
+  that never ends, a slow reader, resets faster than handlers end, a QPACK bomb, a
+  length of 2^62, an authority with userinfo, CR and LF in a value, a fin short of
+  `content-length`, streams finished and cancelled at once, unidirectional streams
+  without end. duvet for RFCs 9114, 9204 and 9218's HTTP/3 parts is closed here; each
+  part before cites what it builds. `InterfaceTests`
+  gets HTTP/3's rows, and `quic-interface.hs` the types above.
+
+Fable reviews each part; then the advisories are read once more for HTTP/3's sake, as
+after steps 4 to 6. 7a and 7b do not depend on each other, and 7e-i on none of the others.
+
+As before, no timing without a go-ahead: allocation for each request and residency
+for each connection are counted in 7e.
+
+### Not in step 7
+
+Benchmarks (step 8). A dynamic table for QPACK (step 9). 0-RTT and tickets. Push.
+Extended CONNECT, WebSocket over HTTP/3 (RFC 9220) and datagrams (RFC 9297). HTTP/3's
+events in qlog: the QUIC ones show the streams, and the runner asks for no more.
+The `HTTPS` DNS record is for whoever deploys; the notes say how. Gathering a handler's
+`Consumed` reports: counted in 7e, and changed only if that shows a need.
+
+### Questions for the user
+
+**Answered (2027-01-02):** 2, 3 and 4 as recommended, by the user. On 1 the user asked
+whether it matters while nobody uses this code. It does not much, so HTTP/3 is **on**
+wherever `settingsTLS` is set, and `Nothing` turns it off; without TLS the setting does
+nothing. This default was chosen for the user, not by them, and is looked at again before a
+release.
+
+1. **`settingsHTTP3`, and is it on by default?** **Recommended:** the field above, and
+   `Nothing`, off, until the benchmarks of step 8. HTTP/3 opens a UDP port that a
+   firewall may not expect, and it is new. nginx and haproxy want it asked for; Caddy has
+   it on. The other choice is on wherever `settingsTLS` is set, as HTTP/2 is. Either way
+   a UDP port that cannot be bound fails the start, and `QuicSettings` and the HTTP/3
+   core's `Config` become part of the public `Settings`, as HTTP/2's `Config` is.
+2. **`Alt-Svc` by itself?** **Recommended:** yes, when HTTP/3 is on, with `ma` of a day,
+   nginx's example and the RFC's default. Caddy and hypercorn add it too, with 30
+   days and an hour. Without it no browser finds HTTP/3, unless DNS says so. Behind a
+   port mapping `altSvcPort` has to be set, or HTTP/3 is silently never used. With a
+   long `ma`, clients go on trying for as long after HTTP/3 is turned off. The other
+   choice leaves it to the application, as quic-go does.
+3. **If QUIC fails while the server runs,** **recommended:** report it, stop sending
+   `Alt-Svc`, and go on over TCP. The other choice ends `withServer`, so that whatever
+   watches the process starts it again with HTTP/3.
+4. **The connection's reserve for the minimum rate** ("Time"). The rule as it is, which
+   Q13a had taken over for HTTP/3, resets streams that only wait behind more urgent
+   ones. **Recommended:** the reserve in both, HTTP/2 first, as a fix of its own. It is
+   more to understand than the old rule, does not help every slow link, and can halve what
+   a client pays to hold a handler; in HTTP/3, 240 octets a second then hold up to 2 MiB of
+   responses whose handlers have returned. The other choices: HTTP/3 alone; or the old rule in
+   both, which is simple, and wrong for pages on slow links; or a higher grace than 5 s,
+   which moves the fault and makes silent clients cheaper.
+
+Two things changed without being asked, since they follow from what was decided, but are
+easily turned round: HTTP/3 has no timer for a connection without requests (change 10), and
+a client with fewer than three unidirectional streams is served (change 7).
+
+### Not taken from the review
+
+- **F23, credit for a head as it is buffered:** three times the memory for a client
+  that no one has seen. A test shows what happens.
+- **F18, 431 for trailers that are too long:** the handler is at work by then, and the
+  response is its own.
+- **F12's (e), one meaning for no host:** TCP's is a change of behaviour, and harmless as
+  it is.

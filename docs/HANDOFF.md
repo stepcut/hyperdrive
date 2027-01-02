@@ -75,7 +75,13 @@ Fable reviewed it twice (`step6f-review.md`, `step6f-rereview.md`); its findings
 **Part 6g, the interop runner, is built** (2027-01-01; "Part 6g as built" in
 the plan): `scripts/interop-runner` runs the server against ngtcp2, picoquic,
 aioquic, kwik, rama and quic-go, and all did as `scripts/interop-expected` has it.
-Its job for `weekly.yml` on `master` has not run yet. **Next is step 7,** HTTP/3 and QPACK.
+Its job for `weekly.yml` on `master` has not run yet.
+**Step 7, HTTP/3 and QPACK, is planned** (2027-01-02; the last section of
+docs/quic-design.md), after a survey (`step7-survey.md`) and two reviews by Fable
+(`step7-plan-review.md`, `step7-plan-rereview.md`, with a third look at its end). Its four questions are
+answered (2027-01-02, in the plan); HTTP/3 will be on by default where there is TLS, to be
+looked at again before a release. Nothing of it is built. First comes a fix of HTTP/2's
+minimum rate, which resets a stream that only waits behind a more urgent one (question 4).
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
