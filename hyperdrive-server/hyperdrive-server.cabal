@@ -35,6 +35,7 @@ library
                     Hyperdrive.Server.Date
                     Hyperdrive.Server.EditRef
                     Hyperdrive.Server.HTTP2
+                    Hyperdrive.Server.Handler
                     Hyperdrive.Server.QUIC
                     Hyperdrive.Server.QUIC.Clock
                     Hyperdrive.Server.QUIC.Counters
@@ -99,6 +100,7 @@ test-suite hyperdrive-server-tests
                     H2Tests
                     HTTP09
                     HTTP09Tests
+                    HandlerTests
                     HostileTests
                     InboxTests
                     LogTests

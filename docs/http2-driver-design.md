@@ -338,7 +338,7 @@ Flow control bounds the content held for a handler that does not read,
 but counts only its octets; each DATA frame's piece costs about 100 more
 to hold. The CVE audit sent 1 MiB an octet a frame, 10 MB on the wire, and
 the live heap grew by 100 MB (the class of grpc-go's CVE-2026-84304). The
-stream's box now joins pieces as they come (`addPiece`): the last piece
+stream's box now joins pieces as they come (`addPiece`, in `Server/Handler.hs` since 2027-01-02): the last piece
 with the new one, while it is no more than twice as large and the two fit
 in 4 KiB. So the pieces held are about a dozen and one for each 2 KiB (5%
 more than the content at worst), each octet is copied about twenty times

@@ -176,13 +176,9 @@ why: the ticker keeps the Date value current
 
 file: src/Hyperdrive/Server/HTTP2.hs
 
-why: content read gives its credit back (D6): uploads beyond the window go on
-- Chunk d -> post env [Consumed sid (B.length d)] >> pure d
-+ Chunk d -> pure d
-
-why: a read on a stream the client reset throws ConnectionClosed (D5)
-- Failed _ -> throwIO ConnectionClosed
-+ Failed _ -> throwIO IncompleteBody
+why: content not as declared is told apart from a stream that is gone (D5)
+- ContentNotAsDeclared -> Incomplete;
++ ContentNotAsDeclared -> Gone;
 
 why: the transport's progress is reported, so paced DATA goes on (C5)
 - feed env (Sent n)
@@ -204,17 +200,126 @@ why: handlers still running when the connection is done are killed (C2, V4)
 - forM_ streams $ \(_, tid) -> forkIO (killThread tid)
 + forM_ streams $ \(_, _) -> pure ()
 
+why: the owner is woken when a handler has something for it (V2)
+- void (tryPutMVar wake WakeHandler)
++ pure ()
+
+# What handlers do on HTTP/2 and HTTP/3 alike
+
+file: src/Hyperdrive/Server/Handler.hs
+
+why: content read gives its credit back (D6): uploads beyond the window go on
+- Chunk d -> post side [consumed side sid (B.length d)] >> pure d
++ Chunk d -> pure d
+
+why: a read on a stream the client reset throws ConnectionClosed (D5)
+- Failed Gone -> throwIO ConnectionClosed
++ Failed Gone -> throwIO IncompleteBody
+
 why: a handler is woken when the owner has something for it (V3)
 - void (tryPutMVar (streamWake st) ())
 + pure ()
 
-why: the owner is woken when a handler has something for it (V2)
-- void (tryPutMVar (envWake env) WakeHandler)
+why: bytes content is written, then ended
+- post side [r, writeBody side sid b, endBody side sid emptyFields]
++ post side [r, endBody side sid emptyFields]
+
+why: the handler time limit after the response started resets the stream (V4)
+- | hasStarted -> post side [abort side sid]
++ | False -> post side [abort side sid]
+
+why: content not as declared is IncompleteBody to the handler (D5)
+- Failed Incomplete -> throwIO IncompleteBody
++ Failed Incomplete -> throwIO ConnectionClosed
+
+why: small pieces of content not yet read are joined
+- boxContent = addPiece d (boxContent b)
++ boxContent = boxContent b |> d
+
+why: pieces are joined only up to 4 KiB, so an upload's are not copied
+- B.length l + B.length d <= 4096 ->
++ B.length l + B.length d <= 65536 ->
+
+why: joined in the order they came
+- addPiece (l <> d) before
++ addPiece (d <> l) before
+
+why: a read with nothing there asks for content
+- unless asked (post side [wantContent side sid])
 + pure ()
 
-why: bytes content is written, then ended
-- post env [r, WriteBody sid b, EndBody sid emptyFields]
-+ post env [r, EndBody sid emptyFields]
+why: a read after the request's end does not wait
+- EmptyL | isJust (boxEnd b) -> (b, Ended)
++ EmptyL | False -> (b, Ended)
+
+why: the request's trailers reach the handler
+- b { boxEnd = Just t }
++ b { boxEnd = Just emptyFields }
+
+why: each write waits for its own answer
+- (x { boxWritable = False }, Just True)
++ (x, Just True)
+
+why: a write on a stream that is gone ends
+- Just _ -> (x, Just False)
++ Just _ -> (x, Nothing)
+
+why: the handler time limit before a response is a 503
+- ServiceUnavailable (withDate date emptyFields) True
++ ServiceUnavailable emptyFields True
+
+why: what a handler throws is reported
+- settingsOnException (sideSettings side) e
++ pure ()
+
+why: a response to HEAD sends none of its file
+- unless (requestMethod req == HEAD) $ do
++ unless False $ do
+
+why: a file's range begins at its offset
+- hSeek hdl AbsoluteSeek (fromIntegral offset)
++ hSeek hdl AbsoluteSeek 0
+
+why: a file that came short fails the response
+- when (B.null chunk) (throwIO FileShrank)
++ when False (throwIO FileShrank)
+
+why: a stream of another length than declared fails
+- Just declared | declared /= n ->
++ Just declared | False, declared /= n ->
+
+why: the trailers of a response are sent
+- post side [endBody side sid checked]
++ post side [endBody side sid emptyFields]
+
+why: a client that has gone is not reported as the application's error
+- | Just ConnectionClosed <- fromException e -> pure ()
++ | False -> pure ()
+
+why: a request without content is read without a word to the owner
+- readChunk    = if hasContent then readChunkFrom side sid st else pure B.empty
++ readChunk    = readChunkFrom side sid st
+
+why: a write woken by something else waits on
+- Nothing -> takeMVar (streamWake st) >> go
++ Nothing -> takeMVar (streamWake st)
+
+why: a read woken by something else does not ask again
+- go True
++ go False
+
+why: trailers that were not declared are not sent
+- pure (checkTrailers resp trailers)
++ pure (Right trailers `asTypeOf` checkTrailers resp trailers)
+
+why: the trailers are read after the content, all of it
+- if not (B.null chunk) then readTrailersFrom side sid st else
++ if False then readTrailersFrom side sid st else
+
+# Not mutated: the abort when a handler fails after its response
+# started (`when hasStarted (post side [abort side sid])`). The core's
+# handlerDone resets a stream whose content was not ended (D10 case 4),
+# so without it the stream is reset all the same: the mutant survived.
 
 file: src/Hyperdrive/Server/Connection.hs
 
@@ -366,21 +471,6 @@ why: a dead connection's handlers are killed after 5 s (C2, V4)
 - , settingsHandlerGrace = 5000000
 + , settingsHandlerGrace = 500000
 
-file: src/Hyperdrive/Server/HTTP2.hs
-
-why: the handler time limit after the response started resets the stream (V4)
-- | hasStarted -> post env [Abort sid]
-+ | False -> post env [Abort sid]
-
-why: content not as declared is IncompleteBody to the handler (D5)
-- Failed ContentNotAsDeclared -> throwIO IncompleteBody
-+ Failed ContentNotAsDeclared -> throwIO ConnectionClosed
-
-# Not mutated: the driver's Abort when a handler fails after its response
-# started (`when hasStarted (post env [Abort sid])`). The core's
-# handlerDone resets a stream whose content was not ended (D10 case 4),
-# so without it the stream is reset all the same: the mutant survived.
-
 file: src/Hyperdrive/Server/TLS.hs
 
 why: one trySend encrypts 64 KiB at most (T1; coverage audit)
@@ -411,21 +501,7 @@ why: the handshake timeout counts from the accept, not from earlier (T4)
 - acceptedAt <- getMonotonicTimeNSec
 + acceptedAt <- subtract 200000000 <$> getMonotonicTimeNSec
 
-# The CVE audit's two gaps (2026-12-23)
-
-file: src/Hyperdrive/Server/HTTP2.hs
-
-why: small pieces of content not yet read are joined
-- boxContent = addPiece d (boxContent b)
-+ boxContent = boxContent b |> d
-
-why: pieces are joined only up to 4 KiB, so an upload's are not copied
-- B.length l + B.length d <= 4096 ->
-+ B.length l + B.length d <= 65536 ->
-
-why: joined in the order they came
-- addPiece (l <> d) before
-+ addPiece (d <> l) before
+# The CVE audit's second gap (2026-12-23); the first is Handler.hs's
 
 file: src/Hyperdrive/Server/Connection.hs
 

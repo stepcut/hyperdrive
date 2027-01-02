@@ -15,6 +15,9 @@ packages: hyperdrive-schedule/
           hyperdrive-http1/
           hyperdrive-hpack-codec/
           hyperdrive-http2/
+          hyperdrive-http3/
+          hyperdrive-quic/
+          hyperdrive-quic-shell/
           hyperdrive-server/
           hyperdrive-tls/
           bench/

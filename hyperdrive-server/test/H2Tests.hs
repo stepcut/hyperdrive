@@ -330,6 +330,7 @@ prop_timeLimit = once $ monadicIO $ do
     pure rs
   monitor (counterexample (show rs))
   assert (status (rs M.! 1) == Just "503")
+  assert (isJust (lookup "date" (resHeaders (rs M.! 1))))
   assert (status (rs M.! 3) == Just "200" && resReset (rs M.! 3) == Just InternalError)
   assert (resBody (rs M.! 5) == "hello")
 

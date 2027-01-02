@@ -15332,6 +15332,28 @@ wrong one to name, and nothing would show it: browsers try, fail, and stay with 
 - **7e-i, one handler side for both.** `Hyperdrive.Server.Handler`, used by HTTP/2, right
   before its second user. *Tests:* HTTP/2's own and `h2spec` unchanged, and its
   allocations for each request counted before and after; the mutants follow their code.
+  *As built (2027-01-02):*
+  - The record is `Side s i`, for streams named `s` and inputs `i`. Its functions are the core's own
+    constructors, and one more, `post`, gives the owner a list of them and wakes it; so a response
+    with its content at hand is still one change of the inbox and one wake. Nothing else in the
+    module knows a protocol, and it imports neither core.
+  - The owner tells a handler things with `tell` and one of `content`, `requestEnd`, `aborted` and
+    `writable`. Of a core's `AbortReason` a handler needs one bit, whether the content was not as
+    declared (`Cut`), so the cores keep their own types, whose error codes differ.
+  - Bytes allocated for each request over loopback, a client of little allocation included, before and
+    after: a GET 37,500 and 37,050; a POST of four small pieces 55,500 and 55,600; a stream of ten writes
+    166,900 and 167,200. The server's tests pass, and `h2spec` in plain and over TLS fails only what it
+    is expected to.
+  - `test/HandlerTests.hs` runs a handler with the test as its owner, no protocol and no socket: each thing
+    that can end a read or a write, put before the handler's look at its box, between that and its wait, and
+    during the wait. It serves HTTP/3 as it is.
+  - Fable's review (`step7e-i-review.md`) found no error. From it: the record has `sideDate` and not the
+    connection's `Timer`, which a protocol over QUIC is not given; six mutants; a test that a wake which is
+    not the answer ends no wait. For 7e-ii: the driver puts a
+    stream in its map in the call that forks its handler, and takes it out at `HandlerDone` alone, never
+    at `RequestAborted`.
+  - `bench/local.project`, with which `h2spec` and others build their server, did not know of the QUIC
+    packages that hyperdrive-server uses, so they did not build; it does now.
 - **7e-ii, the driver and the server.** `Hyperdrive.Server.HTTP3`, `withServer`, `Alt-Svc`.
   *Tests:* over loopback with our client: the same applications as HTTP/2's tests, with
   the same results; a handler blocked in a read and in a write, woken by each thing

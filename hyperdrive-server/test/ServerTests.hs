@@ -28,7 +28,7 @@ import Hyperdrive.Semantics.Method (methodBytes)
 import Hyperdrive.Semantics.Status (mkStatus)
 import Hyperdrive.Server
 import Hyperdrive.Server.Date (formatHttpDate)
-import Hyperdrive.Server.HTTP2 (addPiece)
+import Hyperdrive.Server.Handler (addPiece)
 import Hyperdrive.Server.Timer
 import qualified Hyperdrive.TLS as TLS
 import Hyperdrive.Testing.Client

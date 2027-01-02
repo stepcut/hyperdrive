@@ -6,11 +6,10 @@
 -- (D4); it never blocks on a write (V1). Each request's handler runs in
 -- a thread of its own, and talks to the owner through a list of inputs
 -- beside the connection's 'MVar' (V2); the owner answers each stream
--- through the stream's own box and 'MVar'.
+-- through the stream's own box and 'MVar' ("Hyperdrive.Server.Handler").
 module Hyperdrive.Server.HTTP2
   ( serveHTTP2
   , largeReceive
-  , addPiece
   ) where
 
 import Control.Concurrent
@@ -21,26 +20,21 @@ import qualified Data.ByteString as B
 import Data.Foldable (toList)
 import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
-import Data.Maybe (catMaybes, isJust)
-import Data.Sequence (Seq, ViewL(..), ViewR(..), viewl, viewr, (|>))
+import Data.Maybe (catMaybes)
+import Data.Sequence (Seq, ViewL(..), viewl, (|>))
 import qualified Data.Sequence as Seq
 import Data.Word (Word32, Word64)
 import Hyperdrive.HTTP2.Connection (AbortReason(..), Input(..), Output(..), RequestHead(..), ResponseHead(..))
 import qualified Hyperdrive.HTTP2.Connection as H2
 import Hyperdrive.HTTP2.Frame (StreamId(..))
-import Hyperdrive.Semantics.ControlData (RequestControl(..))
-import Hyperdrive.Semantics.Field
 import Hyperdrive.Semantics.Message
-import Hyperdrive.Semantics.Method (pattern HEAD)
-import Hyperdrive.Semantics.Status (pattern ServiceUnavailable)
 import Hyperdrive.Semantics.Target (TargetContext(..))
 import Hyperdrive.Semantics.URI (pattern HTTP, pattern HTTPS)
+import Hyperdrive.Server.Handler
 import Hyperdrive.Server.Settings
 import Hyperdrive.Server.Timer
 import Hyperdrive.Server.Transport
 import Hyperdrive.Server.Wait
-import System.IO (IOMode(..), SeekMode(..), hFileSize, hSeek, withBinaryFile)
-import System.Timeout (timeout)
 
 ------------------------------------------------------------------------------
 -- State
@@ -52,7 +46,7 @@ data Env = Env
   , envWake      :: !(MVar Wake)
   , envTransport :: !Transport
   , envContext   :: !Context
-  , envApp       :: Application
+  , envSide      :: !(Side StreamId Input)     -- ^ what its handlers are given
   , envConn      :: !(IORef H2.Conn)
   , envInbox     :: !(IORef [Input])          -- ^ from handlers, newest first (V2)
   , envOut       :: !(IORef (Seq ByteString)) -- ^ emitted by the core, not yet written
@@ -65,20 +59,6 @@ data Env = Env
   , envMayRead   :: !(IORef Bool)             -- ^ input may have come since a receive found none
   , envYielded   :: !(IORef Bool)             -- ^ yielded since the last progress
   , envPromising :: !(IORef Bool)             -- ^ a handler started or returned since the last yield or wait
-  }
-
--- | What the owner and a stream's handler share (V3).
-data Stream = Stream
-  { streamWake :: !(MVar ())
-  , streamBox  :: !(IORef Box)
-  }
-
--- | What the owner has for a handler.
-data Box = Box
-  { boxContent  :: !(Seq ByteString)   -- ^ request content not yet read
-  , boxEnd      :: !(Maybe Fields)     -- ^ the request's end, with its trailers
-  , boxAborted  :: !(Maybe AbortReason)
-  , boxWritable :: !Bool               -- ^ the answer to the last write (C5)
   }
 
 ------------------------------------------------------------------------------
@@ -94,8 +74,9 @@ serveHTTP2 settings config timer wake transport context app first = do
   let target = H2.configTarget config
       config' = config { H2.configTarget = target { contextScheme = if contextSecure context then HTTPS else HTTP } }
       (conn, outs) = H2.newConn config' now
-  env <- Env settings timer wake transport context app
-    <$> newIORef conn <*> newIORef [] <*> newIORef Seq.empty <*> newIORef Nothing
+  inbox <- newIORef []
+  env <- Env settings timer wake transport context (http2Side settings timer wake inbox app)
+    <$> newIORef conn <*> pure inbox <*> newIORef Seq.empty <*> newIORef Nothing
     <*> newIORef IntMap.empty <*> newIORef False <*> newIORef False <*> newIORef 0 <*> newIORef False
     <*> newIORef True <*> newIORef False <*> newIORef False
   (do r <- try (act env outs >> feed env (Received first) >> loop env)
@@ -163,10 +144,10 @@ act env = mapM_ $ \case
       writeIORef (envWriteBy env) $! Just (now + writeTimeout env)
     writeIORef (envOut env) $! foldl (|>) out (filter (not . B.null) bs)
   NewRequest (StreamId sid) h -> writeIORef (envPromising env) True >> startHandler env sid h
-  RequestData (StreamId sid) d -> deliver env sid (\b -> b { boxContent = addPiece d (boxContent b) })
-  RequestEnd (StreamId sid) t -> deliver env sid (\b -> b { boxEnd = Just t })
-  RequestAborted (StreamId sid) r -> deliver env sid (\b -> b { boxAborted = Just r })
-  Writable (StreamId sid) -> deliver env sid (\b -> b { boxWritable = True })
+  RequestData (StreamId sid) d -> deliver env sid (content d)
+  RequestEnd (StreamId sid) t -> deliver env sid (requestEnd t)
+  RequestAborted (StreamId sid) r -> deliver env sid (aborted (case r of { ContentNotAsDeclared -> Incomplete; _ -> Gone }))
+  Writable (StreamId sid) -> deliver env sid writable
   Close -> writeIORef (envClosed env) True
   ProtocolMisuse m -> settingsOnException (envSettings env) (toException (HTTP2DriverBug m))
 
@@ -174,30 +155,12 @@ act env = mapM_ $ \case
 writeTimeout :: Env -> Word64
 writeTimeout env = fromIntegral (timeoutWrite (settingsTimeouts (envSettings env))) `div` 1000
 
--- | Something for a stream's handler: into its box, and the handler
--- woken. A stream whose handler has returned has no box.
-deliver :: Env -> Word32 -> (Box -> Box) -> IO ()
-deliver env sid f = do
+-- | Something for a stream's handler. A stream whose handler has returned
+-- is not there.
+deliver :: Env -> Word32 -> News -> IO ()
+deliver env sid news = do
   streams <- readIORef (envStreams env)
-  forM_ (IntMap.lookup (fromIntegral sid) streams) $ \(st, _) -> do
-    atomicModifyIORef' (streamBox st) (\b -> (f b, ()))
-    void (tryPutMVar (streamWake st) ())
-
--- | A piece of content after those not yet read, joined with the last of
--- them while that is no more than twice its size and the two fit in 4 KiB.
---
--- Flow control counts a DATA frame's octets, but holding one costs about
--- 100 more: a megabyte sent an octet a frame to a handler that does not
--- read held 100 MB (the CVE audit, 2026-12-23; grpc-go's CVE-2026-84304).
--- Joined, a piece under 2 KiB is followed by one under half its size or
--- by one over 2 KiB, so there are about a dozen and one for each 2 KiB
--- held, and an octet is copied only into a piece half as large again, so
--- about twenty times at most. Pieces of 4 KiB or more, an ordinary
--- upload's, are never copied.
-addPiece :: ByteString -> Seq ByteString -> Seq ByteString
-addPiece !d ds = case viewr ds of
-  before :> l | B.length l <= 2 * B.length d, B.length l + B.length d <= 4096 -> addPiece (l <> d) before
-  _ -> ds |> d
+  forM_ (IntMap.lookup (fromIntegral sid) streams) $ \(st, _) -> tell st news
 
 -- | Feed what the handlers have said, in the order they said it.
 takeInbox :: Env -> IO Bool
@@ -368,159 +331,29 @@ killHandlers env = do
 -- Handlers
 ------------------------------------------------------------------------------
 
--- | Tell the owner something, and wake it (V2).
-post :: Env -> [Input] -> IO ()
-post env inputs = do
-  atomicModifyIORef' (envInbox env) (\m -> (reverse inputs ++ m, ()))
-  void (tryPutMVar (envWake env) WakeHandler)
+-- | What a handler says is a list of inputs for the owner, which is then
+-- woken (V2).
+http2Side :: Settings -> Timer -> MVar Wake -> IORef [Input] -> Application -> Side StreamId Input
+http2Side settings timer wake inbox app = Side
+  { sideVersion  = HTTP_2
+  , sideSettings = settings
+  , sideDate     = dateNow timer
+  , sideApp      = app
+  , post = \inputs -> do
+      atomicModifyIORef' inbox (\m -> (reverse inputs ++ m, ()))
+      void (tryPutMVar wake WakeHandler)
+  , respond      = \sid status fields hasContent len -> Respond sid (ResponseHead status fields hasContent len)
+  , writeBody    = WriteBody
+  , endBody      = EndBody
+  , abort        = Abort
+  , wantContent  = WantContent
+  , consumed     = Consumed }
 
 startHandler :: Env -> Word32 -> RequestHead -> IO ()
 startHandler env sid0 h = do
   let sid = fromIntegral sid0
-  st <- Stream <$> newEmptyMVar <*> newIORef (Box Seq.empty Nothing Nothing False)
+  st <- newStream
   tid <- mask_ $ forkIOWithUnmask $ \unmask ->
-    unmask (runHandler env sid0 st h) `finally` post env [HandlerDone (StreamId sid0)]
+    unmask (runHandler (envSide env) (envContext env) (StreamId sid0) st (requestControl h) (requestHasContent h))
+      `finally` post (envSide env) [HandlerDone (StreamId sid0)]
   modifyIORef' (envStreams env) (IntMap.insert sid (st, tid))
-
-runHandler :: Env -> Word32 -> Stream -> RequestHead -> IO ()
-runHandler env sid0 st h = do
-  let sid = StreamId sid0
-      rc = requestControl h
-      hasContent = requestHasContent h
-      body = RequestBody
-        { bodyLength   = if hasContent then controlContentLength rc else Just 0
-        , readChunk    = if hasContent then readChunkFrom env sid st else pure B.empty
-        , readTrailers = if hasContent then readTrailersFrom env sid st else pure emptyFields }
-  case mkRequest HTTP_2 (controlMethod rc) (controlTarget rc) (controlFields rc) body of
-    -- the core's 500 answers it when the handler is done
-    Left e -> report (InvalidRequestFromCore e)
-    Right req0 -> do
-      let req = setAcceptsTrailers (controlAcceptsTrailers rc) req0
-      started <- newIORef False
-      r <- try (limited (envApp env (envContext env) req >>= sendResponse env sid st req started))
-      hasStarted <- readIORef started
-      case r of
-        Right (Just ()) -> pure ()
-        -- the handler time limit expired: 503, or the response cut off;
-        -- on HTTP/2 only this stream ends (V4)
-        Right Nothing
-          | hasStarted -> post env [Abort sid]
-          | otherwise -> do
-              date <- dateNow (envTimer env)
-              post env [ Respond sid (ResponseHead ServiceUnavailable (withDate date emptyFields) True (Just 0))
-                       , EndBody sid emptyFields ]
-        Left e
-          | Just ConnectionClosed <- fromException e -> pure ()
-          | Just (_ :: SomeAsyncException) <- fromException e -> throwIO e
-          | otherwise -> do
-              settingsOnException (envSettings env) e
-              -- S3: the core answers 500 before the response starts;
-              -- after, the stream is reset
-              when hasStarted (post env [Abort sid])
-  where
-    report = settingsOnException (envSettings env) . toException
-    limited act' = case settingsHandlerTimeLimit (envSettings env) of
-      Nothing -> Just <$> act'
-      Just t  -> timeout t act'
-
-data Taken = Chunk !ByteString | Ended | Failed !AbortReason | Nothing'
-
--- | The next chunk of the request's content (V3, D6): what the owner has
--- passed on, its credit returned with 'Consumed'; with nothing there,
--- 'WantContent' and a wait. After the end, @""@. A stream that ended
--- early throws: 'IncompleteBody' if its content was not as declared,
--- 'ConnectionClosed' otherwise (D5).
-readChunkFrom :: Env -> StreamId -> Stream -> IO ByteString
-readChunkFrom env sid st = go False
-  where
-    go asked = do
-      taken <- atomicModifyIORef' (streamBox st) $ \b -> case boxAborted b of
-        Just r -> (b, Failed r)
-        Nothing -> case viewl (boxContent b) of
-          d :< rest -> (b { boxContent = rest }, Chunk d)
-          EmptyL | isJust (boxEnd b) -> (b, Ended)
-                 | otherwise -> (b, Nothing')
-      case taken of
-        Chunk d -> post env [Consumed sid (B.length d)] >> pure d
-        Ended -> pure B.empty
-        Failed ContentNotAsDeclared -> throwIO IncompleteBody
-        Failed _ -> throwIO ConnectionClosed
-        Nothing' -> do
-          unless asked (post env [WantContent sid])
-          takeMVar (streamWake st)
-          go True
-
--- | Read and drop what is left of the content, then give its trailers.
-readTrailersFrom :: Env -> StreamId -> Stream -> IO Fields
-readTrailersFrom env sid st = do
-  chunk <- readChunkFrom env sid st
-  if not (B.null chunk) then readTrailersFrom env sid st else
-    maybe emptyFields id . boxEnd <$> readIORef (streamBox st)
-
--- | Write response content and wait for its 'Writable' (C5): every
--- write gets exactly one, or the stream is aborted.
-write :: Env -> StreamId -> Stream -> ByteString -> IO ()
-write env sid st b = do
-  post env [WriteBody sid b]
-  let go = do
-        r <- atomicModifyIORef' (streamBox st) $ \x -> case boxAborted x of
-          Just _ -> (x, Just False)
-          Nothing | boxWritable x -> (x { boxWritable = False }, Just True)
-                  | otherwise -> (x, Nothing)
-        case r of
-          Just True -> pure ()
-          Just False -> throwIO ConnectionClosed
-          Nothing -> takeMVar (streamWake st) >> go
-  go
-
-sendResponse :: Env -> StreamId -> Stream -> Request -> IORef Bool -> Response -> IO ()
-sendResponse env sid st req started resp0 = do
-  resp <- either (throwIO . InvalidResponse) pure (checkResponseFor req resp0)
-  date <- dateNow (envTimer env)
-  let fields = withDate date (responseHeaders resp)
-      begin hasContent len = do
-        writeIORef started True
-        pure (Respond sid (ResponseHead (responseStatus resp) fields hasContent len))
-      aborted = isJust . boxAborted <$> readIORef (streamBox st)
-  case responseContent resp of
-    ContentNone -> begin False Nothing >>= \r -> post env [r]
-    -- the head, the content and its end together: the content's
-    -- Writable is not waited for, since nothing is written after it
-    ContentBytes b -> begin True (Just (fromIntegral (B.length b))) >>= \r ->
-      post env [r, WriteBody sid b, EndBody sid emptyFields]
-    ContentFile path range -> withBinaryFile path ReadMode $ \hdl -> do
-      size <- fromIntegral <$> hFileSize hdl
-      (offset, len) <- case range of
-        Nothing -> pure (0, size)
-        Just r | rangeOffset r + rangeLength r <= size -> pure (rangeOffset r, rangeLength r)
-               | otherwise -> throwIO FileRangeOutside
-      begin True (Just len) >>= \r -> post env [r]
-      -- a response to HEAD has no content to send; frames carry 16 KiB
-      -- at most, so the file is read in pieces of that size (D5)
-      unless (requestMethod req == HEAD) $ do
-        hSeek hdl AbsoluteSeek (fromIntegral offset)
-        let copy 0 = pure ()
-            copy n = do
-              chunk <- B.hGetSome hdl (fromIntegral (min n 16384))
-              when (B.null chunk) (throwIO FileShrank)
-              write env sid st chunk
-              copy (n - fromIntegral (B.length chunk))
-        copy (len :: Word64)
-      post env [EndBody sid emptyFields]
-    ContentStream len _ produce -> do
-      begin True len >>= \r -> post env [r]
-      written <- newIORef (0 :: Word64)
-      let write' b = do
-            gone' <- aborted
-            when gone' (throwIO ConnectionClosed)
-            modifyIORef' written (+ fromIntegral (B.length b))
-            write env sid st b
-      -- V3: the core sends what a write gives it as soon as it can, so
-      -- there is nothing held back to flush
-      trailers <- produce write' (pure ())
-      n <- readIORef written
-      case len of
-        Just declared | declared /= n -> throwIO (StreamLengthMismatch declared n)
-        _ -> pure ()
-      checked <- either (throwIO . InvalidTrailers) pure (checkTrailers resp trailers)
-      post env [EndBody sid checked]

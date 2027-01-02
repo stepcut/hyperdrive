@@ -85,8 +85,9 @@ rate, which reset a stream that only waited behind a more urgent one (question 4
 connection's reserve (C8 in http2-core-design.md), built 2027-01-02. 7a (QPACK and the frames, `hyperdrive-http3`)
 was built the same day, 7b (`StreamFinished`, and
 `Hyperdrive.QUIC.Application`), 7c-i (HTTP/3's streams without requests,
-`Hyperdrive.HTTP3.Connection`), 7c-ii (requests and responses) and 7d (shutdown,
-priorities, time and the budget) after it. Next is 7e-i.
+`Hyperdrive.HTTP3.Connection`), 7c-ii (requests and responses), 7d (shutdown,
+priorities, time and the budget) and 7e-i (`Hyperdrive.Server.Handler`, which HTTP/2 now
+uses) after it. Next is 7e-ii.
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
@@ -374,7 +375,8 @@ Decisions the user made during them, each recorded in its note:
   `interop-aioquic`).
 - `hyperdrive-server`: the IO driver (docs/server-design.md,
   docs/http2-driver-design.md): thread per connection, HTTP/1.1, h2c,
-  TLS with ALPN, `Hyperdrive.Server.HTTP2`, `Hyperdrive.Server.TLS`.
+  TLS with ALPN, `Hyperdrive.Server.HTTP2`, `Hyperdrive.Server.TLS`, and
+  `Hyperdrive.Server.Handler`, what a handler does on HTTP/2 and will on HTTP/3.
 - `bench/` (`hyperdrive-bench`): the same app on hyperdrive, warp and
   ntex, and `bench-driver` (in process). See docs/benchmarks.md, "How
   to measure".
