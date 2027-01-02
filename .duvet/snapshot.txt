@@ -7198,15 +7198,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
   SECTION: [Frame Layout](#section-7.1)
     TEXT[!MUST]:    Each frame's payload MUST contain exactly the fields identified in
     TEXT[!MUST]:    its description.
-    TEXT[!MUST]: A frame payload that contains additional bytes
-    TEXT[!MUST]:    after the identified fields or a frame payload that terminates before
-    TEXT[!MUST]:    the end of the identified fields MUST be treated as a connection
-    TEXT[!MUST]:    error of type H3_FRAME_ERROR.
+    TEXT[!MUST,implementation]: A frame payload that contains additional bytes
+    TEXT[!MUST,implementation]:    after the identified fields or a frame payload that terminates before
+    TEXT[!MUST,implementation]:    the end of the identified fields MUST be treated as a connection
+    TEXT[!MUST,implementation]:    error of type H3_FRAME_ERROR.
     TEXT[!MUST]: In particular, redundant length
     TEXT[!MUST]:    encodings MUST be verified to be self-consistent; see Section 10.8.
-    TEXT[!MUST]:    When a stream terminates cleanly, if the last frame on the stream was
-    TEXT[!MUST]:    truncated, this MUST be treated as a connection error of type
-    TEXT[!MUST]:    H3_FRAME_ERROR.
+    TEXT[!MUST,implementation]:    When a stream terminates cleanly, if the last frame on the stream was
+    TEXT[!MUST,implementation]:    truncated, this MUST be treated as a connection error of type
+    TEXT[!MUST,implementation]:    H3_FRAME_ERROR.
 
   SECTION: [DATA](#section-7.2.1)
     TEXT[!MUST]:    DATA frames MUST be associated with an HTTP request or response.
@@ -7259,10 +7259,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MUST]: If an endpoint receives a SETTINGS frame on a different
     TEXT[!MUST]:    stream, the endpoint MUST respond with a connection error of type
     TEXT[!MUST]:    H3_FRAME_UNEXPECTED.
-    TEXT[!MUST]:    The same setting identifier MUST NOT occur more than once in the
-    TEXT[!MUST]:    SETTINGS frame.
-    TEXT[!MAY]: A receiver MAY treat the presence of duplicate
-    TEXT[!MAY]:    setting identifiers as a connection error of type H3_SETTINGS_ERROR.
+    TEXT[!MUST,implementation]:    The same setting identifier MUST NOT occur more than once in the
+    TEXT[!MUST,implementation]:    SETTINGS frame.
+    TEXT[!MAY,implementation]: A receiver MAY treat the presence of duplicate
+    TEXT[!MAY,implementation]:    setting identifiers as a connection error of type H3_SETTINGS_ERROR.
     TEXT[!MUST]:    An implementation MUST ignore any parameter with an identifier it
     TEXT[!MUST]:    does not understand.
 
@@ -7271,9 +7271,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!SHOULD]:    SETTINGS frame.
     TEXT[!MUST]: Endpoints MUST NOT consider such settings to have
     TEXT[!MUST]:    any meaning upon receipt.
-    TEXT[!MUST]: These reserved settings MUST NOT be sent, and
-    TEXT[!MUST]:    their receipt MUST be treated as a connection error of type
-    TEXT[!MUST]:    H3_SETTINGS_ERROR.
+    TEXT[implementation]:    Setting identifiers that were defined in [HTTP/2] where there is no
+    TEXT[implementation]:    corresponding HTTP/3 setting have also been reserved
+    TEXT[implementation]:    (Section 11.2.2).
+    TEXT[!MUST,implementation]: These reserved settings MUST NOT be sent, and
+    TEXT[!MUST,implementation]:    their receipt MUST be treated as a connection error of type
+    TEXT[!MUST,implementation]:    H3_SETTINGS_ERROR.
 
   SECTION: [Initialization](#section-7.2.4.2)
     TEXT[!MUST]:    An HTTP implementation MUST NOT send frames or requests that would be
@@ -7371,9 +7374,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9114
     TEXT[!MAY]:    they MAY be sent on any stream where frames are allowed to be sent.
     TEXT[!MUST]: Endpoints MUST
     TEXT[!MUST]:    NOT consider these frames to have any meaning upon receipt.
-    TEXT[!MUST]: These frame
-    TEXT[!MUST]:    types MUST NOT be sent, and their receipt MUST be treated as a
-    TEXT[!MUST]:    connection error of type H3_FRAME_UNEXPECTED.
+    TEXT[implementation]:    Frame types that were used in HTTP/2 where there is no corresponding
+    TEXT[implementation]:    HTTP/3 frame have also been reserved (Section 11.2.1).
+    TEXT[!MUST,implementation]: These frame
+    TEXT[!MUST,implementation]:    types MUST NOT be sent, and their receipt MUST be treated as a
+    TEXT[!MUST,implementation]:    connection error of type H3_FRAME_UNEXPECTED.
 
   SECTION: [Error Handling](#section-8)
     TEXT[!MAY]:    An endpoint MAY choose to treat a stream error as a connection error
@@ -7552,19 +7557,21 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9204
     TEXT[!MAY]:    references.
 
   SECTION: [Invalid References](#section-2.2.3)
-    TEXT[!MUST]:    If the decoder encounters a reference in a field line representation
-    TEXT[!MUST]:    to a dynamic table entry that has already been evicted or that has an
-    TEXT[!MUST]:    absolute index greater than or equal to the declared Required Insert
-    TEXT[!MUST]:    Count (Section 4.5.1), it MUST treat this as a connection error of
-    TEXT[!MUST]:    type QPACK_DECOMPRESSION_FAILED.
+    TEXT[!MUST,implementation]:    If the decoder encounters a reference in a field line representation
+    TEXT[!MUST,implementation]:    to a dynamic table entry that has already been evicted or that has an
+    TEXT[!MUST,implementation]:    absolute index greater than or equal to the declared Required Insert
+    TEXT[!MUST,implementation]:    Count (Section 4.5.1), it MUST treat this as a connection error of
+    TEXT[!MUST,implementation]:    type QPACK_DECOMPRESSION_FAILED.
     TEXT[!MUST]:    If the decoder encounters a reference in an encoder instruction to a
     TEXT[!MUST]:    dynamic table entry that has already been evicted, it MUST treat this
     TEXT[!MUST]:    as a connection error of type QPACK_ENCODER_STREAM_ERROR.
 
   SECTION: [Static Table](#section-3.1)
-    TEXT[!MUST]:    When the decoder encounters an invalid static table index in a field
-    TEXT[!MUST]:    line representation, it MUST treat this as a connection error of type
-    TEXT[!MUST]:    QPACK_DECOMPRESSION_FAILED.
+    TEXT[implementation]:    Note that the QPACK static table is indexed from 0, whereas the HPACK
+    TEXT[implementation]:    static table is indexed from 1.
+    TEXT[!MUST,implementation]:    When the decoder encounters an invalid static table index in a field
+    TEXT[!MUST,implementation]:    line representation, it MUST treat this as a connection error of type
+    TEXT[!MUST,implementation]:    QPACK_DECOMPRESSION_FAILED.
     TEXT[!MUST]: If this index is received on the encoder
     TEXT[!MUST]:    stream, this MUST be treated as a connection error of type
     TEXT[!MUST]:    QPACK_ENCODER_STREAM_ERROR.
@@ -7640,16 +7647,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9204
     TEXT[!MUST]:    QPACK_DECODER_STREAM_ERROR.
 
   SECTION: [Required Insert Count](#section-4.5.1.1)
-    TEXT[!MUST]: If the decoder encounters a value
-    TEXT[!MUST]:    of EncodedInsertCount that could not have been produced by a
-    TEXT[!MUST]:    conformant encoder, it MUST treat this as a connection error of type
-    TEXT[!MUST]:    QPACK_DECOMPRESSION_FAILED.
+    TEXT[!MUST,implementation]: If the decoder encounters a value
+    TEXT[!MUST,implementation]:    of EncodedInsertCount that could not have been produced by a
+    TEXT[!MUST,implementation]:    conformant encoder, it MUST treat this as a connection error of type
+    TEXT[!MUST,implementation]:    QPACK_DECOMPRESSION_FAILED.
 
   SECTION: [Base](#section-4.5.1.2)
     TEXT[!MUST]:    The value of Base MUST NOT be negative.
-    TEXT[!MUST]: An endpoint MUST treat a field block
-    TEXT[!MUST]:    with a Sign bit of 1 as invalid if the value of Required Insert Count
-    TEXT[!MUST]:    is less than or equal to the value of Delta Base.
+    TEXT[!MUST,implementation]: An endpoint MUST treat a field block
+    TEXT[!MUST,implementation]:    with a Sign bit of 1 as invalid if the value of Required Insert Count
+    TEXT[!MUST,implementation]:    is less than or equal to the value of Delta Base.
 
   SECTION: [Literal Field Line with Name Reference](#section-4.5.4)
     TEXT[!MUST]: When
@@ -7674,10 +7681,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9204
     TEXT[!SHOULD]: These limits SHOULD be large
     TEXT[!SHOULD]:    enough to process the largest individual field the HTTP
     TEXT[!SHOULD]:    implementation can be configured to accept.
-    TEXT[!MUST]:    If an implementation encounters a value larger than it is able to
-    TEXT[!MUST]:    decode, this MUST be treated as a stream error of type
-    TEXT[!MUST]:    QPACK_DECOMPRESSION_FAILED if on a request stream or a connection
-    TEXT[!MUST]:    error of the appropriate type if on the encoder or decoder stream.
+    TEXT[!MUST,implementation]:    If an implementation encounters a value larger than it is able to
+    TEXT[!MUST,implementation]:    decode, this MUST be treated as a stream error of type
+    TEXT[!MUST,implementation]:    QPACK_DECOMPRESSION_FAILED if on a request stream or a connection
+    TEXT[!MUST,implementation]:    error of the appropriate type if on the encoder or decoder stream.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9218
   SECTION: [Disabling RFC 7540 Stream Priorities](#section-2.1)

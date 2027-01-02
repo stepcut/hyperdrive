@@ -15,6 +15,8 @@ does the IO.
 - `hyperdrive-semantics`: version-independent HTTP semantics (RFC 9110)
 - `hyperdrive-abnf`: ABNF grammars (RFC 5234, RFC 7405) as data
 - `hyperdrive-http1`: HTTP/1.1 (RFC 9112)
+- `hyperdrive-http3`: HTTP/3's frames (RFC 9114) and QPACK (RFC 9204), in
+  progress
 - `hyperdrive-hpack-codec`: HPACK's prefixed integers and Huffman code
   (RFC 7541), for HPACK and QPACK
 - `hyperdrive-http2`: HTTP/2 (RFC 9113) and HPACK (RFC 7541)

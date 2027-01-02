@@ -82,7 +82,8 @@ docs/quic-design.md), after a survey (`step7-survey.md`) and two reviews by Fabl
 answered (2027-01-02, in the plan); HTTP/3 will be on by default where there is TLS, to be
 looked at again before a release. First came a fix of HTTP/2's minimum
 rate, which reset a stream that only waited behind a more urgent one (question 4): the
-connection's reserve (C8 in http2-core-design.md), built 2027-01-02. Next are 7a and 7b.
+connection's reserve (C8 in http2-core-design.md), built 2027-01-02. 7a (QPACK and the frames, `hyperdrive-http3`)
+was built the same day, but for the QIF corpus, which has to be fetched. Next is 7b.
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
@@ -354,6 +355,8 @@ Decisions the user made during them, each recorded in its note:
   `Hyperdrive.Priority`), shared by HTTP/2 and HTTP/3.
 - `hyperdrive-http2`: HPACK, frames, the sans-IO HTTP/2 core
   (docs/http2-core-design.md, docs/priorities-design.md).
+- `hyperdrive-http3`: QPACK without a dynamic table, and HTTP/3's frames and error
+  codes (docs/quic-design.md, "Step 7", part 7a). The connection core comes in 7c.
 - `hyperdrive-tls`: TLS over AWS-LC through a C shim (`cbits/hd_tls.c`,
   `cbits/hd_quic.c`), `Hyperdrive.TLS` and `Hyperdrive.TLS.QUIC`
   (docs/tls-design.md). OpenSSL 3.5 (T9) is postponed until after
@@ -584,6 +587,7 @@ Open:
 - Conformance and differentials: `nix develop .#h2spec -c scripts/h2spec`
   (`TLS=1` for TLS); `nix develop .#tlsfuzzer -c scripts/tlsfuzzer`;
   `scripts/differential-llhttp`, `scripts/differential-nghttp2`,
+  `scripts/differential-nghttp3`,
   `scripts/differential-ngtcp2`, `scripts/differential-http1`;
   `scripts/interop-aioquic [--mutants]`; the server against ngtcp2's client and
   h3spec: `nix develop .#interop-clients -c scripts/interop-clients [CASE ...]`; the quic-interop-runner:

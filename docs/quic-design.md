@@ -14986,8 +14986,9 @@ its handler had thrown: a 500.
 - **The decoder** takes a whole field section and counts the decoded size (name,
   value and 32 a field) and the fields as it goes. Past 32 KiB or 100 fields it
   stops and says so: 431 for a head, a reset with H3_EXCESSIVE_LOAD for trailers (F18).
-  With Huffman coding, what it writes is bounded by what is left of the 32 KiB, not
-  by the length declared.
+  A string's length is judged against the octets that came before anything is
+  allocated, so what a Huffman-coded one takes is at most 8/5 of them, 52 KiB for a
+  section of 32 KiB.
 - **Its errors** (F16). For the connection, QPACK_DECOMPRESSION_FAILED: an index outside
   the static table (Section 3.1), a Required Insert Count that is not 0 (4.5.1.1), a
   Sign bit of 1 with it (4.5.1.2), any reference to the dynamic table, a fault in
@@ -14995,7 +14996,8 @@ its handler had thrown: a 500.
   stream, with the same code: an integer over 62 bits (7.4). A string longer than
   we accept is a section longer than we accept, so 431.
 - **The encoder** uses the static table for whole fields and for names, and Huffman
-  where it is shorter. `neverIndexedNames` get the N bit, as in HPACK.
+  where it is shorter. `neverIndexedNames` get the N bit, as in HPACK; the list is now in
+  hyperdrive-hpack-codec, for both.
 
 ### Frames and streams (`Hyperdrive.HTTP3.Frame`)
 
@@ -15238,6 +15240,15 @@ wrong one to name, and nothing would show it: browsers try, fail, and stay with 
   nghttp3 (1.18 is in nixpkgs), as HPACK's was against nghttp2: our sections
   decoded by it, its by us, damaged ones judged the same. *Mutants:* each check, each
   prefix length, each limit.
+  *As built (2027-01-02):* `hyperdrive-http3`, with `Hyperdrive.QPACK.Static`, `Decode` and
+  `Encode`, and `Hyperdrive.HTTP3.Frame` and `Error`. The reader tells a frame's type and
+  length, and the core then says `keep`, `pass` or `skip`, so the table above stays in
+  the core. A payload that is kept is copied as it comes, in pieces that double in
+  size, so that it holds no datagram and one that comes an octet at a time costs
+  no list; one that comes whole is a slice, and so are the fields decoded from it, so
+  7c-ii has to decide what a request copies of them. nghttp3 agrees on sections whole and damaged (20,000 in the test, 200,000 in a survey), but for a limit
+  of its own: names over 256 octets, or over 160 when Huffman-coded. The QIF corpus
+  is not run yet: it is not in the repository. `scripts/differential-nghttp3`.
 - **7b, the core's side of it.** `Hyperdrive.QUIC.Application`, said there to be internal
   as `Protocol` is; `Finished` in the QUIC core. *Tests:* `Finished` once, for each order
   of acknowledgements, never after a reset or a stop, also for a stream freed in the

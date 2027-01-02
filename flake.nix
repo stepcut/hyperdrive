@@ -40,6 +40,7 @@
         # the tests read the hpack-test-case corpus from HPACK_TEST_CASE
         hyperdrive-http2 = (final.callCabal2nix "hyperdrive-http2" ./hyperdrive-http2 { }).overrideAttrs
           (_: { HPACK_TEST_CASE = "${hpack-test-case}"; });
+        hyperdrive-http3 = final.callCabal2nix "hyperdrive-http3" ./hyperdrive-http3 { };
         hyperdrive-quic = final.callCabal2nix "hyperdrive-quic" ./hyperdrive-quic { };
         hyperdrive-quic-shell = final.callCabal2nix "hyperdrive-quic-shell" ./hyperdrive-quic-shell { };
         # the UDP socket's tests make a network namespace, with unshare and ip
@@ -99,6 +100,7 @@
         hyperdrive-hpack-codec = (haskellPackages pkgs).hyperdrive-hpack-codec;
         hyperdrive-http1 = (haskellPackages pkgs).hyperdrive-http1;
         hyperdrive-http2 = (haskellPackages pkgs).hyperdrive-http2;
+        hyperdrive-http3 = (haskellPackages pkgs).hyperdrive-http3;
         hyperdrive-quic = (haskellPackages pkgs).hyperdrive-quic;
         hyperdrive-quic-shell = (haskellPackages pkgs).hyperdrive-quic-shell;
         hyperdrive-server = (haskellPackages pkgs).hyperdrive-server;
@@ -137,6 +139,7 @@
         hyperdrive-hpack-codec = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-hpack-codec;
         hyperdrive-http1 = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-http1;
         hyperdrive-http2 = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-http2;
+        hyperdrive-http3 = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-http3;
         hyperdrive-quic = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-quic;
         hyperdrive-quic-shell = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-quic-shell;
         hyperdrive-server = self.packages.${pkgs.stdenv.hostPlatform.system}.hyperdrive-server;
@@ -200,7 +203,7 @@
             '';
           });
 
-        # hyperdrive-abnf's, -hpack-codec's, -http2's, -quic's, -quic-shell's and -tls's tests read RFCs from
+        # hyperdrive-abnf's, -hpack-codec's, -http2's, -http3's, -quic's, -quic-shell's and -tls's tests read RFCs from
         # their own copies, which must be the text duvet checks citations
         # against.
         abnf-test-data = pkgs.runCommand "abnf-test-data" { } ''
@@ -210,7 +213,7 @@
           touch $out
         '';
         http2-test-data = pkgs.runCommand "http2-test-data" { } ''
-          for f in ${./hyperdrive-http2/test/data}/rfc*.txt ${./hyperdrive-hpack-codec/test/data}/rfc*.txt ${./hyperdrive-quic/test/data}/rfc*.txt ${./hyperdrive-quic-shell/test/data}/rfc*.txt ${./hyperdrive-tls/test/data}/rfc*.txt; do
+          for f in ${./hyperdrive-http2/test/data}/rfc*.txt ${./hyperdrive-http3/test/data}/rfc*.txt ${./hyperdrive-hpack-codec/test/data}/rfc*.txt ${./hyperdrive-quic/test/data}/rfc*.txt ${./hyperdrive-quic-shell/test/data}/rfc*.txt ${./hyperdrive-tls/test/data}/rfc*.txt; do
             cmp "$f" ${./.duvet/specifications/www.rfc-editor.org/rfc}/"$(basename "$f")"
           done
           touch $out
@@ -231,7 +234,7 @@
 
       devShells = forAllSystems (system: pkgs: {
         default = (haskellPackages pkgs).shellFor {
-          packages = p: [ p.hyperdrive-schedule p.hyperdrive-hpack-codec p.hyperdrive-semantics p.hyperdrive-abnf p.hyperdrive-http1 p.hyperdrive-http2 p.hyperdrive-quic p.hyperdrive-quic-shell p.hyperdrive-server p.hyperdrive-tls ];
+          packages = p: [ p.hyperdrive-schedule p.hyperdrive-hpack-codec p.hyperdrive-semantics p.hyperdrive-abnf p.hyperdrive-http1 p.hyperdrive-http2 p.hyperdrive-http3 p.hyperdrive-quic p.hyperdrive-quic-shell p.hyperdrive-server p.hyperdrive-tls ];
           nativeBuildInputs = [
             pkgs.cabal-install
             pkgs.python3 # for scripts/mutation-test
@@ -253,6 +256,11 @@
         # tests of HPACK against it: scripts/differential-nghttp2
         nghttp2 = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
           buildInputs = old.buildInputs ++ [ pkgs.nghttp2.dev pkgs.nghttp2.lib ];
+        });
+        # the default shell with nghttp3's C library, for the differential
+        # tests of QPACK against it: scripts/differential-nghttp3
+        nghttp3 = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
+          buildInputs = old.buildInputs ++ [ pkgs.nghttp3.dev pkgs.nghttp3 ];
         });
         # the default shell with ngtcp2's library and internal headers, for
         # the differential tests of the QUIC codecs: scripts/differential-ngtcp2

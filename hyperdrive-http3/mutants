@@ -1,0 +1,291 @@
+# Deliberate bugs that the test suite must catch. See scripts/mutation-test.
+#
+# Each mutant should be a plausible mistake that changes behaviour. If
+# one survives, either add a test that catches it or, if the change
+# really makes no observable difference, remove it from this file.
+
+file: src/Hyperdrive/QPACK/Static.hs
+
+why: the table's entries are Appendix A's
+- , ("cache-control", "max-age=2592000")
++ , ("cache-control", "max-age=259200")
+
+why: the table has 99 entries (Appendix A)
+- tableLength = 99
++ tableLength = 98
+
+why: index 99 is no entry (Section 3.1)
+- | i >= 0 && i < tableLength = Just (entries ! i)
++ | i >= 0 && i <= tableLength = Just (entries ! i)
+
+why: a name's lowest index is the shortest to send
+- names = M.fromListWith min (zip (map fst staticTable) [0 ..])
++ names = M.fromListWith max (zip (map fst staticTable) [0 ..])
+
+file: src/Hyperdrive/QPACK/Decode.hs
+
+why: an integer over 62 bits ends the stream only (Section 7.4)
+- errorScope IntegerTooLarge = StreamScope
++ errorScope IntegerTooLarge = ConnectionScope
+
+why: any other error ends the connection (Section 2.2.3)
+- errorScope _ = ConnectionScope
++ errorScope _ = StreamScope
+
+why: the Required Insert Count has an 8-bit prefix (Section 4.5.1)
+- (count, i1) <- integer 8 bs 0
++ (count, i1) <- integer 7 bs 0
+
+why: a Required Insert Count is an error without a dynamic table (Section 4.5.1.1)
+- if count /= 0 then Left InsertCountNotZero else do
++ if count > 1 then Left InsertCountNotZero else do
+
+why: the Delta Base has a 7-bit prefix (Section 4.5.1)
+- (_, i2) <- integer 7 bs i1
++ (_, i2) <- integer 8 bs i1
+
+why: a Sign bit of 1 is invalid with a Required Insert Count of 0 (Section 4.5.1.2)
+- if BU.unsafeIndex bs i1 .&. 0x80 /= 0 then Left BaseNegative
++ if BU.unsafeIndex bs i1 .&. 0x80 == 0x81 then Left BaseNegative
+
+why: the field lines keep their order
+- | i >= B.length bs = Right (Fields (reverse acc))
++ | i >= B.length bs = Right (Fields acc)
+
+why: an indexed field line's index has a 6-bit prefix (Section 4.5.2)
+- (ix, i') <- integer 6 bs i
++ (ix, i') <- integer 5 bs i
+
+why: T=0 in an indexed field line is the dynamic table (Section 4.5.2)
+- (n, v) <- entry 0x40 ix
++ (n, v) <- entry 0x80 ix
+
+why: a name reference's index has a 4-bit prefix (Section 4.5.4)
+- (ix, i') <- integer 4 bs i
++ (ix, i') <- integer 5 bs i
+
+why: T in a name reference is 0x10; 0x20 is N (Section 4.5.4)
+- (n, _) <- entry 0x10 ix
++ (n, _) <- entry 0x20 ix
+
+why: T=0 in a name reference is the dynamic table (Section 4.5.4)
+- (n, _) <- entry 0x10 ix
++ (n, _) <- entry 0x40 ix
+
+why: a literal name's length has a 3-bit prefix, and H is 0x08 (Section 4.5.6)
+- (n, i') <- string 3 bs i
++ (n, i') <- string 4 bs i
+
+why: 0001 and 0000 are post-Base references, always to the dynamic table (Sections 4.5.3, 4.5.5)
+- | otherwise = Left DynamicReference
++ | otherwise = Left Truncated
+
+why: a reference to the dynamic table is an error (Section 2.2.3)
+- | b .&. t == 0 = Left DynamicReference
++ | False = Left DynamicReference
+
+why: a size exactly at the limit is allowed
+- | size' < 0 || count == 0 = Right SectionTooLarge
++ | size' <= 0 || count == 0 = Right SectionTooLarge
+
+why: the number of fields is limited
+- | size' < 0 || count == 0 = Right SectionTooLarge
++ | size' < 0 = Right SectionTooLarge
+
+why: the size is limited
+- | size' < 0 || count == 0 = Right SectionTooLarge
++ | count == 0 = Right SectionTooLarge
+
+why: each field counts one
+- | otherwise = fieldLines size' (count - 1) bs i' ((n, v) : acc)
++ | otherwise = fieldLines size' count bs i' ((n, v) : acc)
+
+why: each field counts 32 octets besides its own (RFC 9114, Section 4.2.2)
+- where size' = size - B.length n - B.length v - 32
++ where size' = size - B.length n - B.length v
+
+why: a section that ends inside an integer is cut short
+- Incomplete -> Left Truncated
++ Incomplete -> Left IntegerTooLarge
+
+why: a string past the section's end is refused, before it is read
+- if len > B.length bs - i' then Left Truncated else do
++ if len > B.length bs - i' + 1 then Left Truncated else do
+
+why: a string may end where the section does
+- if len > B.length bs - i' then Left Truncated else do
++ if len >= B.length bs - i' then Left Truncated else do
+
+why: the Huffman flag is above the length's prefix (Section 4.1.2)
+- huffman = BU.unsafeIndex bs i .&. (2 ^ n) /= 0
++ huffman = BU.unsafeIndex bs i .&. 0x80 /= 0
+
+file: src/Hyperdrive/QPACK/Encode.hs
+
+why: a string is Huffman-coded only when that is strictly shorter (H3)
+- | h < B.length s = Str True h s
++ | h <= B.length s = Str True h s
+
+why: a field never indexed is a literal, even where the table has it (Section 7.1.3)
+- | not never, Just i <- findField n v = Indexed i
++ | Just i <- findField n v = Indexed i
+
+why: N tells intermediaries never to index the field (Section 7.1.3)
+- = NameReference (if never then 0x70 else 0x50) i (str v)
++ = NameReference 0x50 i (str v)
+
+why: N is only for the names never indexed
+- = NameReference (if never then 0x70 else 0x50) i (str v)
++ = NameReference 0x70 i (str v)
+
+why: N in a literal with a literal name is 0x10 (Section 4.5.6)
+- = LiteralName (if never then 0x30 else 0x20) (str n) (str v)
++ = LiteralName 0x20 (str n) (str v)
+
+why: an index past the 6-bit prefix takes two octets
+- lineLength (Indexed i) = integerLength 6 i
++ lineLength (Indexed i) = integerLength 7 i
+
+why: an indexed field line's prefix has 6 bits (Section 4.5.2)
+- pokeLine (Indexed i) p = pokeInteger 6 0xC0 i p
++ pokeLine (Indexed i) p = pokeInteger 7 0x80 i p
+
+why: a name reference's index has a 4-bit prefix (Section 4.5.4)
+- pokeLine (NameReference high i v) p = pokeInteger 4 high i p
++ pokeLine (NameReference high i v) p = pokeInteger 5 high i p
+
+why: the Huffman flag is above the length's prefix (Section 4.1.2)
+- | huffman = pokeInteger n (high .|. 2 ^ n) len p >>= pokeHuffman s
++ | huffman = pokeInteger n (high .|. 0x80) len p >>= pokeHuffman s
+
+file: src/Hyperdrive/HTTP3/Error.hs
+
+why: the codes are the RFC's (RFC 9114, Section 8.1)
+- pattern MessageError = ErrorCode 0x010e
++ pattern MessageError = ErrorCode 0x010d
+
+why: QPACK's codes are the RFC's (RFC 9204, Section 6)
+- pattern DecompressionFailed = ErrorCode 0x0200
++ pattern DecompressionFailed = ErrorCode 0x0201
+
+file: src/Hyperdrive/HTTP3/Frame.hs
+
+why: the types are the RFC's (RFC 9114, Section 11.2.1)
+- pattern MAX_PUSH_ID = FrameType 0x0d
++ pattern MAX_PUSH_ID = FrameType 0x0c
+
+why: a PRIORITY_UPDATE for a request stream is 0xF0700 (RFC 9218, Section 7.2)
+- pattern PRIORITY_UPDATE_REQUEST = FrameType 0xF0700
++ pattern PRIORITY_UPDATE_REQUEST = FrameType 0xF0701
+
+why: HTTP/2's CONTINUATION is reserved (RFC 9114, Section 7.2.8)
+- fromHTTP2 (FrameType t) = t == 0x02 || t == 0x06 || t == 0x08 || t == 0x09
++ fromHTTP2 (FrameType t) = t == 0x02 || t == 0x06 || t == 0x08
+
+why: an empty payload passed on is no step of its own
+- pass 0 = newReader
++ pass 0 = Passing 0
+
+why: a stream may end after an empty frame that is skipped
+- skip 0 = newReader
++ skip 0 = Skipping 0
+
+why: a stream may not end inside a header (RFC 9114, Section 7.1)
+- betweenFrames (InHeader b) = B.null b
++ betweenFrames (InHeader _) = True
+
+why: a stream may not end inside a payload (RFC 9114, Section 7.1)
+- betweenFrames _ = False
++ betweenFrames _ = True
+
+why: a header may take 16 octets
+- let joined = before <> B.take (16 - B.length before) bs
++ let joined = before <> B.take (15 - B.length before) bs
+
+why: the octets after a header that came in pieces are those not used for it
+- Header t n (B.drop (B.length joined - B.length rest - B.length before) bs)
++ Header t n (B.drop (B.length joined - B.length rest) bs)
+
+why: a payload in pieces is whole with its last octet
+- | B.length bs >= n -> Kept (B.concat
++ | B.length bs > n -> Kept (B.concat
+
+why: each piece takes its octets off those to come
+- | otherwise -> More (Keeping (n - B.length bs)
++ | otherwise -> More (Keeping n
+
+why: no more is passed on or skipped than the payload
+- within n b = if n < fromIntegral (B.length b) then fromIntegral n else B.length b
++ within _ b = B.length b
+
+why: each piece passed on comes off the octets to come
+- in Passed (BU.unsafeTake k bs) (pass (n - fromIntegral k))
++ in Passed (BU.unsafeTake k bs) (pass n)
+
+why: a PRIORITY_UPDATE's value comes after its identifier (RFC 9218, Section 7.2)
+- Decoded v i -> Just (v, B.drop i bs)
++ Decoded v _ -> Just (v, bs)
+
+why: the pieces are put together in the order they came
+- Kept (B.concat (reverse (BU.unsafeTake n bs : pieces))) (BU.unsafeDrop n bs)
++ Kept (B.concat (BU.unsafeTake n bs : pieces)) (BU.unsafeDrop n bs)
+
+why: a payload whole at once is not copied
+- | null pieces, B.length bs >= n -> Kept (BU.unsafeTake n bs) (BU.unsafeDrop n bs)
++ | null pieces, B.length bs >= n -> Kept (B.copy (BU.unsafeTake n bs)) (BU.unsafeDrop n bs)
+
+why: a piece kept does not hold its datagram
+- | otherwise -> More (Keeping (n - B.length bs) (piled (B.copy bs) pieces))
++ | otherwise -> More (Keeping (n - B.length bs) (piled bs pieces))
+
+why: small pieces are joined, or a payload an octet at a time costs a list of octets
+- piled new (old : older) | B.length old < 2 * B.length new = piled (old <> new) older
++ piled new (old : older) | B.length old < B.length new = piled (old <> new) older
+
+why: an older piece comes first
+- piled new (old : older) | B.length old < 2 * B.length new = piled (old <> new) older
++ piled new (old : older) | B.length old < 2 * B.length new = piled (new <> old) older
+
+why: only the payload is passed on, not what follows it
+- in Passed (BU.unsafeTake k bs) (pass (n - fromIntegral k)) (BU.unsafeDrop k bs)
++ in Passed bs (pass (n - fromIntegral k)) (BU.unsafeDrop k bs)
+
+why: a payload longer than what came goes on
+- in readFrame (skip (n - fromIntegral k)) (BU.unsafeDrop k bs)
++ in readFrame newReader (BU.unsafeDrop k bs)
+
+why: a header's octets kept do not hold their datagram
+- _ -> More (InHeader (B.copy b))
++ _ -> More (InHeader b)
+
+why: settings of HTTP/2 without a counterpart are an error (RFC 9114, Section 7.2.4.1)
+- | k >= 0x02 && k <= 0x05 = Left (SettingFromHTTP2 k)
++ | k >= 0x02 && k <= 0x04 = Left (SettingFromHTTP2 k)
+
+why: 0x01 is QPACK's setting, not HTTP/2's (RFC 9204, Section 5)
+- | k >= 0x02 && k <= 0x05 = Left (SettingFromHTTP2 k)
++ | k >= 0x01 && k <= 0x05 = Left (SettingFromHTTP2 k)
+
+why: a setting may not come twice (RFC 9114, Section 7.2.4)
+- | S.member k seen = Left (SettingTwice k)
++ | False = Left (SettingTwice k)
+
+why: every setting is remembered, not only the last
+- | otherwise = ((k, v) :) <$> go (S.insert k seen) i2
++ | otherwise = ((k, v) :) <$> go (S.singleton k) i2
+
+why: SETTINGS may not end inside a setting (RFC 9114, Section 7.1)
+- | otherwise = Left SettingsCut
++ | otherwise = Right []
+
+why: nothing may follow the identifier (RFC 9114, Section 7.1)
+- Decoded v i | i == B.length bs -> Just v
++ Decoded v i | i <= B.length bs -> Just v
+
+why: a frame's length is its payload's, not its header's too
+- settingsFrame settings = frameHeader SETTINGS (B.length payload) <> payload
++ settingsFrame settings = frameHeader SETTINGS (B.length payload + 2) <> payload
+
+why: a GOAWAY's length is its identifier's
+- goAwayFrame sid = frameHeader GOAWAY (varintLength sid) <> encodeVarint sid
++ goAwayFrame sid = frameHeader GOAWAY 1 <> encodeVarint sid

@@ -1229,11 +1229,13 @@ why: MAX_FRAME_SIZE is sent only when it differs from the default
 - ++ [ MaxFrameSize (fromIntegral (configMaxFrameSize config)) | configMaxFrameSize config /= defaultMaxFrameSize ]
 + ++ [ MaxFrameSize (fromIntegral (configMaxFrameSize config)) | True ]
 
-file: src/Hyperdrive/HPACK/Encode.hs
+file: ../hyperdrive-hpack-codec/src/Hyperdrive/HPACK/NeverIndexed.hs
 
 why: a WWW-Authenticate challenge is never indexed (H2)
 - neverIndexedNames = ["set-cookie", "www-authenticate", "proxy-authenticate", "authentication-info"]
 + neverIndexedNames = ["set-cookie", "proxy-authenticate", "authentication-info"]
+
+file: src/Hyperdrive/HPACK/Encode.hs
 
 why: access-control-allow-origin reflects the request's Origin and stays out of the table (H1, amended)
 - , "cross-origin-resource-policy", "accept-ranges" ]

@@ -36,6 +36,7 @@ import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import Hyperdrive.HPACK.Huffman (huffmanLength, pokeHuffman)
 import Hyperdrive.HPACK.Integer (integerLength, pokeInteger)
+import Hyperdrive.HPACK.NeverIndexed (neverIndexedNames)
 import Hyperdrive.HPACK.Table
 
 -- | The encoder's state: its copy of the peer's dynamic table, our cap
@@ -92,15 +93,6 @@ indexedNames =
   , "content-security-policy", "permissions-policy", "referrer-policy", "x-frame-options"
   , "cross-origin-opener-policy", "cross-origin-embedder-policy"
   , "cross-origin-resource-policy", "accept-ranges" ]
-
--- = https://www.rfc-editor.org/rfc/rfc7541#section-7.1.3
--- # An encoder might also choose not to index values for header fields
--- # that are considered to be highly valuable or sensitive to recovery,
--- # such as the Cookie or Authorization header fields.
-
--- | The names whose fields are always never-indexed literals (H2).
-neverIndexedNames :: [ByteString]
-neverIndexedNames = ["set-cookie", "www-authenticate", "proxy-authenticate", "authentication-info"]
 
 data Rep
   = Update !Int
