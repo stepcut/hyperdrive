@@ -1028,6 +1028,42 @@ stream is half-closed (remote) (C4).
   moves a deadline later without touching the set, and an entry found
   early when it expires is renewed (one extra `TimedOut` for a stream
   that was held up and moved on).
+- **The connection's reserve** (2027-01-02, question 4 of step 7's plan
+  in quic-design.md). The core cannot tell a stream that the client holds
+  up from one that waits behind a more urgent one, so a small response of
+  low urgency was reset at 5 s while the client took another at 32 KB/s.
+  Now a stream whose allowance is used up is not reset, but draws 240
+  octets a second from a reserve that the connection's streams share.
+  Each octet of content moved on any stream adds one to it, besides the
+  one it adds to its own stream's allowance. It starts empty and holds
+  72,000 octets at most, the idle timeout's worth, as an allowance does
+  (1,200, the grace's, with the idle timeout off). A client that moves
+  nothing still has its streams reset at 5 s; one that fills the reserve
+  first and then stalls with k streams, after 300/k s more.
+  - When the reserve is empty, as many of the streams that draw are reset
+    as are needed for the rest to draw no more than six fifths of what was
+    moved lately:
+    the octets of this second, as far as it has gone, and of the five
+    before it, over the 5 to 6 s that is. The fifth more is for a second
+    in which nothing comes: without it, such a second on a link that just
+    pays for its streams reset 16 of 78; with it, at most 3 (none, if what was
+    late comes after it). So with the reserve empty a stream
+    that waits costs 200 octets a second, not 240. Those that have drawn the longest without a break go first, and of
+    equals the latest opened. An empty reserve is looked at again a second
+    later at the soonest.
+  - The idle timeout is as before, 5 minutes with nothing moved on the
+    stream. With both timers on it now matters: a stream that draws may
+    well reach it.
+  - Moved means what it did: DATA received, and DATA handed to the driver,
+    of which the pacing bound allows 64 KiB not yet written.
+  - The price: a client that holds up a handler by dripping content to it
+    pays 120 octets a second where it was 240, as each octet counts
+    twice, and 240 if it drips to another stream.
+  - On 150 kbit/s, which pays for 78 streams that wait, 100 uploads one
+    after another lose 6, and 100 large files none: the connection's
+    buffer bound (C5) lets few handlers write again, and a stream with
+    nothing buffered is not timed.
+  - Tested against a model that counts each millisecond.
 - Every connection ends with a `RequestAborted ConnectionEnded` for each
   handler still waiting on a stream that was not already told of a
   reset: a connection error, `PeerClosed`, the client's GOAWAY with an

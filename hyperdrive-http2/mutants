@@ -783,8 +783,116 @@ why: the shutdown PING unanswered: on as if it had been (C8)
 + Pinging t | False -> drain c
 
 why: an early timer entry is renewed, not acted on (C8)
-- if d <= now
-+ if True
+- | sBlocked st, maybe False (<= now) (idleDeadline (cConfig c1) st) ->
++ | sBlocked st ->
+
+why: a stream that waits behind others is still reset after the idle timeout (C8)
+- | sBlocked st, maybe False (<= now) (idleDeadline (cConfig c1) st) ->
++ | False ->
+
+why: a stream with its allowance used up keeps its idle timer (C8)
+- | configMinRate cfg > 0 = stored idleAt c { cReserve = drawing (cReserve c) }
++ | configMinRate cfg > 0 = stored Nothing c { cReserve = drawing (cReserve c) }
+
+why: the sooner of a stream's two timers is the one set (C8)
+- stored (Just (maybe t (min t) idleAt)) c
++ stored (Just t) c
+
+why: a stream that draws already keeps the time since when (C8)
+- | M.member sid (rDrawing r) = r
++ | False = r
+
+why: content moved adds to the reserve (C8)
+- !octets = min (allowanceCap cfg) (rOctets r + 1000 * n)
++ !octets = rOctets r
+
+why: the reserve is capped (C8)
+- !octets = min (allowanceCap cfg) (rOctets r + 1000 * n)
++ !octets = rOctets r + 1000 * n
+
+why: the reserve is drawn from at the minimum rate for each stream (C8)
+- configMinRate (cConfig c) * fromIntegral (M.size (rDrawing (cReserve c)))
++ configMinRate (cConfig c)
+
+why: drawing empties the reserve (C8)
+- rOctets r - min (rOctets r) (drawRate c * (now - rAt r))
++ rOctets r
+
+why: a stream that moves content draws no more (C8)
+- && (moved > 0 || not (sBlocked st3))
++ && not (sBlocked st3)
+
+why: a stream no longer held up draws no more (C8)
+- && (moved > 0 || not (sBlocked st3))
++ && moved > 0
+
+why: a stream that stops drawing gets a new deadline, its entry being for the idle timeout (C8)
+- st4 = if stops then st3 { sTimer = Nothing } else st3
++ st4 = st3
+
+why: a stream that ends draws no more (C8)
+- | drawsReserve sid c =
++ | False =
+
+why: with the reserve empty, as many streams stay as what has moved carries (C8)
+- (take (M.size (rDrawing r) - kept) longest)
++ longest
+
+why: what has moved is taken a second (C8)
+- (configMinRate (cConfig c) * span')
++ (configMinRate (cConfig c) * 1000)
+
+why: a second in which nothing came is not taken for a slower link (C8)
+- movedLately now r * 1200 `div`
++ movedLately now r * 1000 `div`
+
+why: what has moved is taken over the time it was counted in, this second's part with it (C8)
+- span' = 5000 + now `mod` 1000
++ span' = 5000
+
+why: a stream draws from when it begins to, not from when another last did (C8)
+- (rDrawing r), rAt = cNow c }
++ (rDrawing r) }
+
+why: an empty reserve is not looked at without end in the same moment (C8)
+- Just (max (rNext r) (rAt r + rOctets r `div` drawRate c))
++ Just (rAt r + rOctets r `div` drawRate c)
+
+why: a stream whose allowance is used up draws, and is not entered with a deadline that has passed (C8)
+- | Just t <- allowanceEnd cfg st, t > cNow c =
++ | Just t <- allowanceEnd cfg st =
+
+why: a stream that stops drawing leaves no entry of the idle timeout's behind (C8)
+- c1 = if stops then forget sid c else c
++ c1 = c
+
+why: those that have drawn the longest are reset first (C8)
+- (sortOn (\(sid, since) -> (since, Down sid)) (M.toList (rDrawing r)))
++ (sortOn (\(sid, since) -> (Down since, Down sid)) (M.toList (rDrawing r)))
+
+why: of streams that have drawn as long, the latest opened are reset first (C8)
+- (sortOn (\(sid, since) -> (since, Down sid)) (M.toList (rDrawing r)))
++ (sortOn (\(sid, since) -> (since, sid)) (M.toList (rDrawing r)))
+
+why: an empty reserve is looked at once a second (C8)
+- cReserve = r { rNext = now + 1000 }
++ cReserve = r { rNext = now + 3000 }
+
+why: octets moved count for 5 seconds, not for ever (C8)
+- in sum (take (6 - gone) (rMoved r : rBefore r))
++ in sum (rMoved r : rBefore r)
+
+why: the seconds in which nothing moved are counted (C8)
+- before = take 5 (replicate (gone - 1) 0 ++ rMoved r : rBefore r)
++ before = take 5 (rMoved r : rBefore r)
+
+why: five seconds are kept before this one (C8)
+- before = take 5 (replicate (gone - 1) 0 ++ rMoved r : rBefore r)
++ before = take 4 (replicate (gone - 1) 0 ++ rMoved r : rBefore r)
+
+why: octets moved in the same second are added up (C8)
+- rMoved = rMoved r + n }
++ rMoved = n }
 
 why: a stream timed out is reset with CANCEL (C8)
 - let (c2, outs) = resetStream sid Cancel c1
@@ -811,7 +919,7 @@ why: content moved adds to the allowance (C8)
 + (sAllowance st1)
 
 why: the allowance is capped, so a fast start cannot buy a slow drip (C8)
-- st2 | moved > 0 = st1 { sAllowance = min (configMinRate cfg * max (configMinRateGrace cfg) (configStreamIdleTimeout cfg))
+- st2 | moved > 0 = st1 { sAllowance = min (allowanceCap cfg)
 + st2 | moved > 0 = st1 { sAllowance = min maxBound
 
 why: a handler waiting for content is held up by the client (C8)

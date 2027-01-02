@@ -34,17 +34,20 @@ module Hyperdrive.HTTP2.Connection
   , ResponseHead(..)
   , Misuse(..)
   , connectionPreface
+    -- * For the tests
+  , timerFaults
   ) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
 import Data.Char (toLower)
-import Data.List (scanl')
+import Data.List (scanl', sortOn)
 import qualified Data.IntSet as IntSet
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromJust, isJust, isNothing, listToMaybe)
 import Data.Sequence (Seq, ViewL(..), viewl, (|>))
+import Data.Ord (Down(..))
 import qualified Data.Sequence as Seq
 import Data.Set (Set)
 import qualified Data.Set as S
@@ -351,6 +354,7 @@ data Conn = Conn
     -- clock has run; an entry may be earlier than its stream's deadline
     -- (progress moves deadlines later), and is then renewed when it expires
   , cTouched     :: ![Word32]       -- ^ streams held up in this step with no deadline yet
+  , cReserve     :: !Reserve        -- ^ the connection's reserve for the minimum rate (C8)
   , cIdleDeadline :: !(Maybe Time)  -- ^ the connection has no streams (C8)
   , cEnding      :: !Ending
   , cPeerGoAway  :: !Bool           -- ^ the client sent GOAWAY (C11)
@@ -365,6 +369,18 @@ data Signals = Signals
     -- ^ the latest PRIORITY_UPDATE for each stream not yet opened (P5)
   , gSignalled :: !Bool             -- ^ the client has sent a priority signal (P9)
   , gProxied   :: !Bool             -- ^ a request came through a proxy (P10)
+  }
+
+-- | What a connection has in reserve for streams whose own allowance
+-- is used up (C8), and how fast its streams have moved content lately.
+data Reserve = Reserve
+  { rOctets  :: !Word64                -- ^ what is left, in thousandths of an octet
+  , rAt      :: !Time                  -- ^ when it was last drawn from
+  , rDrawing :: !(M.Map Word32 Time)   -- ^ the streams drawing from it, and since when
+  , rNext    :: !Time                  -- ^ while it is empty: not looked at again before this
+  , rSecond  :: !Time                  -- ^ the second, of the clock, in which content last moved
+  , rMoved   :: !Word64                -- ^ the octets moved in it
+  , rBefore  :: ![Word64]              -- ^ those moved in each of the 5 seconds before it, latest first
   }
 
 -- | Small DATA frames held for the credit the client owes (C5): none
@@ -442,6 +458,7 @@ newConn config now =
         , cNow = now
         , cTimers = S.empty
         , cTouched = []
+        , cReserve = Reserve 0 now M.empty 0 0 0 []
         , cIdleDeadline = Nothing
         , cEnding = Serving
         , cPeerGoAway = False
@@ -475,7 +492,8 @@ nextDeadline c
                        ++ maybe [] pure (cIdleDeadline c)
                        ++ [t | Pinging t <- [cEnding c]]
                        ++ [t | HoldingUntil t <- [cHold c]]
-                       ++ [t | Just (t, _) <- [S.lookupMin (cTimers c)]] of
+                       ++ [t | Just (t, _) <- [S.lookupMin (cTimers c)]]
+                       ++ maybe [] pure (reserveDeadline c) of
       [] -> Nothing
       ds -> Just (minimum ds)
 
@@ -505,7 +523,7 @@ step time input c0 = afterStep $ case input of
   where
     -- time never runs backwards for the core, whatever it is given
     now = max time (cNow c0)
-    c = refill now c0 { cNow = now }
+    c = draw now (refill now c0 { cNow = now })
 
 -- | The end of every step: deadlines for the streams held up (C8), a
 -- connection that is ending closed once its streams are done (D10,
@@ -626,7 +644,7 @@ timedOut now c = case nextDeadline c of
       else andThen (case cEnding c of
                       Pinging t | t <= now -> drain c
                       _ -> result c [])
-                   (\c1 -> andThen (releaseHold now c1) (expireStreams now))
+                   (\c1 -> andThen (releaseHold now c1) $ \c2 -> andThen (expireStreams now c2) (expireReserve now))
   _ -> misuse TimedOutWithoutDeadline c
   where expired = maybe False (<= now)
 
@@ -636,23 +654,46 @@ releaseHold now c = case cHold c of
   HoldingUntil t | t <= now -> pump c { cHold = Released }
   _ -> result c []
 
--- | The streams whose timers have expired are reset with CANCEL (C8);
--- an entry earlier than its stream's deadline is renewed.
+-- | The streams whose timers have expired (C8): one that has moved
+-- nothing for the idle timeout is reset with CANCEL, and one whose own
+-- allowance is used up draws from the connection's reserve from now on.
+-- An entry earlier than its stream's deadline is renewed.
 expireStreams :: Time -> Conn -> (Conn, [Output])
 expireStreams now c = case S.minView (cTimers c) of
   Just ((t, sid), rest) | t <= now ->
     let c1 = c { cTimers = rest }
     in case M.lookup sid (cStreams c1) of
-         Just st | sBlocked st, Just d <- streamDeadline (cConfig c1) st ->
-           if d <= now
-             then andThen (streamTimedOut sid st c1) (expireStreams now)
-             else expireStreams now c1 { cStreams = M.insert sid st { sTimer = Just d } (cStreams c1)
-                                       , cTimers = S.insert (d, sid) rest }
-         Just st -> expireStreams now c1 { cStreams = M.insert sid st { sTimer = Nothing } (cStreams c1) }
+         Just st
+           | sBlocked st, maybe False (<= now) (idleDeadline (cConfig c1) st) ->
+               andThen (streamTimedOut sid st c1) (expireStreams now)
+           | otherwise -> expireStreams now (arm sid st { sTimer = Nothing } c1)
          Nothing -> expireStreams now c1
   _ -> result c []
 
--- | A stream's timer expired: RST_STREAM CANCEL, not charged (C10), and
+-- | The reserve is empty (C8): of the streams that draw from it, as many
+-- are reset as are needed for the rest to draw no more than six fifths of
+-- what the streams have moved over the last 5 to 6 s. Those that have drawn the longest go
+-- first, and of equals the latest opened. If it is empty still a second
+-- later, the same again.
+expireReserve :: Time -> Conn -> (Conn, [Output])
+expireReserve now c = case reserveDeadline c of
+  Just d | d <= now ->
+    let r = cReserve c
+        -- the milliseconds that 'movedLately' covers
+        span' = 5000 + now `mod` 1000
+        -- six fifths of what they have moved: a second in which nothing
+        -- came, a lost packet's, is not taken for a slower link
+        kept = fromIntegral (movedLately now r * 1200 `div` (configMinRate (cConfig c) * span'))
+        longest = map fst (sortOn (\(sid, since) -> (since, Down sid)) (M.toList (rDrawing r)))
+        reset c1 sid = case M.lookup sid (cStreams c1) of
+          Just st -> streamTimedOut sid st c1
+          Nothing -> result c1 []
+    in foldl (\acc sid -> andThen acc (`reset` sid))
+             (result c { cReserve = r { rNext = now + 1000 } } [])
+             (take (M.size (rDrawing r) - kept) longest)
+  _ -> result c []
+
+-- | A stream's time is up: RST_STREAM CANCEL, not charged (C10), and
 -- the handler told.
 streamTimedOut :: Word32 -> StreamEntry -> Conn -> (Conn, [Output])
 streamTimedOut sid st c =
@@ -1468,6 +1509,16 @@ handlerDone sid c = case M.lookup sid (cStreams c) of
 -- slow drip afterwards (an average since the stream began, Kestrel's
 -- measure, would let 100 MB moved fast buy 116 hours at one octet a
 -- second); a stall is then never allowed longer than the idle timeout.
+--
+-- The core cannot tell a stream the client holds up from one that waits
+-- behind a more urgent one, or takes its turn on a slow link. So a
+-- stream whose own allowance is used up is not reset yet: it draws from
+-- a reserve that the whole connection shares, at the same rate, and
+-- every octet of content that moves on any stream adds to the reserve.
+-- It starts empty, so that a client that moves nothing gets the grace
+-- and no more, and has the allowance's cap. So the connection as a whole
+-- pays 240 octets a second for each stream that waits. Only when the
+-- reserve is empty are streams reset ('expireReserve').
 
 -- | Whether the client holds the stream up: the handler waits for
 -- content, or there is response content (or its end) that the client's
@@ -1489,14 +1540,22 @@ runClock cfg now st
             , sIdleLeft = sIdleLeft st - min (sIdleLeft st) e }
   | otherwise = st { sSince = now }
 
--- | When the stream's timers expire if its clock runs on, if either is
--- enabled. It only ever moves later: running the clock leaves it where
--- it is, and content moved or a pause puts it later.
-streamDeadline :: Config -> StreamEntry -> Maybe Time
-streamDeadline cfg st = case [ sSince st + sAllowance st `div` configMinRate cfg | configMinRate cfg > 0 ]
-                          ++ [ sSince st + sIdleLeft st | configStreamIdleTimeout cfg > 0 ] of
-  [] -> Nothing
-  ds -> Just (minimum ds)
+-- | When the stream has moved nothing for the idle timeout, if its
+-- clock runs on.
+idleDeadline :: Config -> StreamEntry -> Maybe Time
+idleDeadline cfg st
+  | configStreamIdleTimeout cfg > 0 = Just (sSince st + sIdleLeft st)
+  | otherwise = Nothing
+
+-- | When the stream's own allowance is used up, if its clock runs on.
+allowanceEnd :: Config -> StreamEntry -> Maybe Time
+allowanceEnd cfg st
+  | configMinRate cfg > 0 = Just (sSince st + sAllowance st `div` configMinRate cfg)
+  | otherwise = Nothing
+
+-- | The most that an allowance, and the reserve, may hold.
+allowanceCap :: Config -> Word64
+allowanceCap cfg = configMinRate cfg * max (configMinRateGrace cfg) (configStreamIdleTimeout cfg)
 
 -- | A stream's entry stored, after a change that moved this many octets
 -- of content: its clock run, its timers given the progress, and its
@@ -1505,13 +1564,61 @@ putStream :: Word32 -> Int -> StreamEntry -> Conn -> Conn
 putStream sid moved st c =
   let cfg = cConfig c
       st1 = runClock cfg (cNow c) st
-      st2 | moved > 0 = st1 { sAllowance = min (configMinRate cfg * max (configMinRateGrace cfg) (configStreamIdleTimeout cfg))
-                                               (sAllowance st1 + 1000 * fromIntegral moved)
+      st2 | moved > 0 = st1 { sAllowance = min (allowanceCap cfg) (sAllowance st1 + 1000 * fromIntegral moved)
                             , sIdleLeft = configStreamIdleTimeout cfg }
           | otherwise = st1
       st3 = st2 { sBlocked = holdsUp st2 }
-  in c { cStreams = M.insert sid st3 (cStreams c)
-       , cTouched = if sBlocked st3 && isNothing (sTimer st3) then sid : cTouched c else cTouched c }
+      -- it draws no more once it has an allowance again or is not held
+      -- up. Its entry in 'cTimers' was for the idle timeout only, and may
+      -- now be too late
+      stops = drawsReserve sid c && (moved > 0 || not (sBlocked st3))
+      c1 = if stops then forget sid c else c
+      st4 = if stops then st3 { sTimer = Nothing } else st3
+  in c1 { cStreams = M.insert sid st4 (cStreams c1)
+        , cTouched = if sBlocked st4 && isNothing (sTimer st4) then sid : cTouched c1 else cTouched c1
+        , cReserve = if moved > 0 && configMinRate cfg > 0 then credit cfg (cNow c) moved (cReserve c1) else cReserve c1 }
+
+-- whether the stream draws from the reserve
+drawsReserve :: Word32 -> Conn -> Bool
+drawsReserve sid c = M.member sid (rDrawing (cReserve c))
+
+-- | Octets moved, added to the reserve and to the count of their second.
+credit :: Config -> Time -> Int -> Reserve -> Reserve
+credit cfg now moved r
+  | second == rSecond r = r { rOctets = octets, rMoved = rMoved r + n }
+  | otherwise =
+      let gone = fromIntegral (min 6 (second - rSecond r))
+          before = take 5 (replicate (gone - 1) 0 ++ rMoved r : rBefore r)
+      -- 'sum', so that no thunk is kept
+      in sum before `seq` r { rOctets = octets, rSecond = second, rMoved = n, rBefore = before }
+  where
+    !n = fromIntegral moved
+    !octets = min (allowanceCap cfg) (rOctets r + 1000 * n)
+    !second = now `div` 1000
+
+-- | The octets moved in this second, as far as it has gone, and the 5
+-- before it.
+movedLately :: Time -> Reserve -> Word64
+movedLately now r =
+  let gone = fromIntegral (min 6 (now `div` 1000 - rSecond r))
+  in sum (take (6 - gone) (rMoved r : rBefore r))
+
+-- | What the streams have drawn from the reserve up to now, taken out.
+draw :: Time -> Conn -> Conn
+draw now c
+  | M.null (rDrawing (cReserve c)) = c
+  | otherwise = let r = cReserve c in c { cReserve = r { rOctets = rOctets r - min (rOctets r) (drawRate c * (now - rAt r)), rAt = now } }
+
+-- thousandths of an octet a millisecond, or octets a second
+drawRate :: Conn -> Word64
+drawRate c = configMinRate (cConfig c) * fromIntegral (M.size (rDrawing (cReserve c)))
+
+-- | When the reserve is empty, if streams draw from it and nothing moves.
+reserveDeadline :: Conn -> Maybe Time
+reserveDeadline c
+  | M.null (rDrawing r) = Nothing
+  | otherwise = Just (max (rNext r) (rAt r + rOctets r `div` drawRate c))
+  where r = cReserve c
 
 -- | At the end of a step, a deadline for each stream still held up that
 -- has none: not before, since a write holds its stream up only until
@@ -1519,20 +1626,67 @@ putStream sid moved st c =
 armTimers :: Conn -> Conn
 armTimers c
   | null (cTouched c) = c
-  | otherwise = foldl arm c { cTouched = [] } (cTouched c)
+  | otherwise = foldl touched c { cTouched = [] } (cTouched c)
   where
-    arm c1 sid = case M.lookup sid (cStreams c1) of
-      Just st | sBlocked st, isNothing (sTimer st), Just d <- streamDeadline (cConfig c1) st ->
-        c1 { cStreams = M.insert sid st { sTimer = Just d } (cStreams c1), cTimers = S.insert (d, sid) (cTimers c1) }
+    touched c1 sid = case M.lookup sid (cStreams c1) of
+      Just st | sBlocked st, isNothing (sTimer st) -> arm sid st c1
       _ -> c1
 
--- | The stream's deadline taken out, as it leaves the map or is closed.
--- (It stays in the schedule until 'pump' next passes it, so that a
--- stream's last frame can still count as its turn.)
+-- | A stream with no entry in 'cTimers' stored with the one it needs, if
+-- it is held up: for the end of its own allowance, or for the idle
+-- timeout if that is sooner. With its allowance used up it draws from
+-- the reserve, if it does not yet, and the idle timeout alone is left.
+arm :: Word32 -> StreamEntry -> Conn -> Conn
+arm sid st c
+  | not (sBlocked st) = stored Nothing c
+  | Just t <- allowanceEnd cfg st, t > cNow c = stored (Just (maybe t (min t) idleAt)) c
+  | configMinRate cfg > 0 = stored idleAt c { cReserve = drawing (cReserve c) }
+  | otherwise = stored idleAt c
+  where
+    cfg = cConfig c
+    idleAt = idleDeadline cfg st
+    drawing r
+      | M.member sid (rDrawing r) = r
+      | otherwise = r { rDrawing = M.insert sid (cNow c) (rDrawing r), rAt = cNow c }
+    stored timer c1 = c1 { cStreams = M.insert sid st { sTimer = timer } (cStreams c1)
+                         , cTimers = maybe id (\t -> S.insert (t, sid)) timer (cTimers c1) }
+
+-- | What is out of step in the streams' timers (C8) after a step: none,
+-- ever. For the tests.
+timerFaults :: Conn -> [String]
+timerFaults c
+  | cClosed c = []
+  | otherwise =
+      [ "streams left touched" | not (null (cTouched c)) ]
+      ++ [ "the entries are not the streams' own"
+         | cTimers c /= S.fromList [ (t, sid) | (sid, st) <- M.toList (cStreams c), Just t <- [sTimer st] ] ]
+      ++ [ "draws and should not: " ++ show sid
+         | sid <- M.keys (rDrawing (cReserve c))
+         , maybe True (\st -> not (sBlocked st) || maybe True (> cNow c) (allowanceEnd cfg st)) (M.lookup sid (cStreams c)) ]
+      ++ [ "held up with no entry, or one too late: " ++ show sid
+         | (sid, st) <- M.toList (cStreams c), sBlocked st
+         , Just d <- [minimumOf ([t | not (drawsReserve sid c), Just t <- [allowanceEnd cfg st]]
+                                 ++ [t | Just t <- [idleDeadline cfg st]])]
+         , maybe True (> d) (sTimer st) ]
+      ++ [ "a time to come" | any (> cNow c) (rAt (cReserve c) : M.elems (rDrawing (cReserve c))) ]
+      ++ [ "more seconds kept than five" | length (rBefore (cReserve c)) > 5 ]
+  where
+    cfg = cConfig c
+    minimumOf ts = if null ts then Nothing else Just (minimum ts)
+
+-- | The stream's deadline taken out, and the stream from those that draw
+-- from the reserve, as it leaves the map or is closed. (It stays in the
+-- schedule until 'pump' next passes it, so that a stream's last frame
+-- can still count as its turn.)
 forget :: Word32 -> Conn -> Conn
-forget sid c = case M.lookup sid (cStreams c) >>= sTimer of
-  Just t -> c { cTimers = S.delete (t, sid) (cTimers c) }
-  Nothing -> c
+forget sid c
+  | drawsReserve sid c =
+      let r = cReserve c in timerOut c { cReserve = r { rDrawing = M.delete sid (rDrawing r) } }
+  | otherwise = timerOut c
+  where
+    timerOut c1 = case M.lookup sid (cStreams c1) >>= sTimer of
+      Just t -> c1 { cTimers = S.delete (t, sid) (cTimers c1) }
+      Nothing -> c1
 
 ------------------------------------------------------------------------------
 -- Responses (C5, C12)

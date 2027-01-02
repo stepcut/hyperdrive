@@ -80,8 +80,9 @@ Its job for `weekly.yml` on `master` has not run yet.
 docs/quic-design.md), after a survey (`step7-survey.md`) and two reviews by Fable
 (`step7-plan-review.md`, `step7-plan-rereview.md`, with a third look at its end). Its four questions are
 answered (2027-01-02, in the plan); HTTP/3 will be on by default where there is TLS, to be
-looked at again before a release. Nothing of it is built. First comes a fix of HTTP/2's
-minimum rate, which resets a stream that only waits behind a more urgent one (question 4).
+looked at again before a release. First came a fix of HTTP/2's minimum
+rate, which reset a stream that only waited behind a more urgent one (question 4): the
+connection's reserve (C8 in http2-core-design.md), built 2027-01-02. Next are 7a and 7b.
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.

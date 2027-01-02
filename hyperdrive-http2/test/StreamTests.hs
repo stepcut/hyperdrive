@@ -3,6 +3,7 @@
 module StreamTests (streamTests, responseTests, endingTests, priorityTests) where
 
 import Data.Bits (shiftR)
+import Data.List (nub, sort)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C
@@ -10,7 +11,7 @@ import qualified Data.ByteString.Internal as BI
 import Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
 import Foreign.Ptr (minusPtr)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromJust)
+import Data.Maybe (fromJust, isJust, isNothing, listToMaybe)
 import Data.Word (Word32, Word64)
 import Hyperdrive.HPACK.Decode
 import Hyperdrive.HPACK.Encode
@@ -1352,6 +1353,9 @@ prop_priorityUpdates = once $ conjoin
 endingTests :: TestTree
 endingTests = testGroup "The connection core: timers, GOAWAY, shutdown (C2, C8, C11, D10)"
   [ testProperty "a stream's timers run only while the client holds it up" prop_streamTimers
+  , testProperty "a stream that waits its turn is paid for by what the connection moves" prop_reserve
+  , testProperty "the minimum rate, against a model that counts each millisecond" prop_reserveModel
+  , testProperty "the streams' timers and the reserve keep in step, whatever happens" prop_timersInStep
   , testProperty "the idle connection" prop_idle
   , testProperty "graceful shutdown: GOAWAY, PING, the final GOAWAY, the close" prop_shutdown
   , testProperty "the client's GOAWAY" prop_peerGoAway
@@ -1452,6 +1456,217 @@ prop_streamTimers = once $ conjoin
                      , (0, respondOn 1 (ok Nothing)), (0, EndBody (StreamId 1) (fieldsOf [("x-sum", "1")])) ]
       in nextDeadline c === Just 5000
   ]
+
+-- POSTs on streams 1, 3, ... whose handlers all wait for content from 0
+waitingPosts :: Config -> Int -> (Conn, [Output])
+waitingPosts config n =
+  feedAt (serveWith config [] (B.concat [headers (stream i) False b | (i, b) <- zip [1 ..] (blocks (replicate n post))]))
+         [(0, WantContent (StreamId (stream i))) | i <- [1 .. n]]
+
+stream :: Int -> Word32
+stream i = fromIntegral (2 * i - 1)
+
+-- content for a stream, read at once by its handler, which waits again
+feeds :: Word32 -> Int -> [Input]
+feeds sid n = [ Received (dataFrames sid False (B.replicate n 0x61)), Consumed (StreamId sid) n, WantContent (StreamId sid) ]
+
+-- the streams timed out by a run, and when: the inputs at their times,
+-- with a 'TimedOut' at each deadline on the way, until a time
+timeouts :: Conn -> Time -> [(Time, [Input])] -> [(Time, Word32)]
+timeouts c0 end = go (100000 :: Int) c0 0
+  where
+    go 0 _ _ _ = error "timeouts: a deadline that does not move on"
+    go steps c t inputs = case (nextDeadline c, inputs) of
+      (Just d, _) | max t d <= maybe end fst (listToMaybe inputs) -> at steps (max t d) [TimedOut] inputs c
+      (_, (t', is) : rest) -> at steps t' is rest c
+      _ -> []
+    at steps t is rest c =
+      let (c', o) = feedAt (c, []) [(t, i) | i <- is]
+      in [(t, sid) | (sid, StreamTimedOut) <- aborted o] ++ go (steps - 1) c' t rest
+
+prop_reserve :: Property
+prop_reserve = once $ conjoin
+  [ counterexample "a small response of low urgency behind one that the client takes at 32 KB/s: both live (step 7's survey)" $
+      let [b1, b3] = blocks [base ++ [("priority", "u=0")], base ++ [("priority", "u=5")]]
+          chunk = B.replicate 16384 0x61
+          (c, _) = feedAll (serveWith defaultConfig [InitialWindowSize 100000000] (headers 1 True b1 <> headers 3 True b3))
+                           ([respondOn 1 (ok Nothing)] ++ replicate 5 (write 1 chunk) ++ [respondOn 3 (ok Nothing), write 3 "small"])
+      in timeouts c 120000 [(t, [windowUpdate 0 16384, write 1 chunk]) | t <- [500, 1000 .. 120000]] === []
+  , counterexample "but not for longer than the idle timeout: 5 minutes with nothing moved on it" $
+      let (c, _) = waitingPosts defaultConfig 2
+      in timeouts c 301000 [(t, feeds 1 1000) | t <- [1000, 2000 .. 301000]] === [(300000, 3)]
+  , counterexample "a client that moves nothing gets the grace, and no more" $
+      timeouts (fst (waitingPosts defaultConfig 3)) 20000 [] === [(5000, 5), (5000, 3), (5000, 1)]
+  -- 1,200 octets at 3 s and 600 at 5 s: stream 1 has 1,800 then, and
+  -- 7.5 s more. The other two draw 480 a second from 5 s, from the 1,800
+  -- in reserve. It is empty at 8.75 s: the 1,800 over 5.75 s carry one
+  -- stream. At 9.75 s only the 600 count, and carry none
+  , counterexample "the reserve empty, as many go as what was moved does not carry, and a second later again" $
+      timeouts (fst (waitingPosts defaultConfig 3)) 20000 [(3000, feeds 1 1200), (5000, feeds 1 600)]
+        === [(8750, 5), (9750, 3), (12500, 1)]
+  , counterexample "those that have drawn the longest go first" $
+      let [b1, b3, b5] = blocks [post, post, post]
+          (c, _) = feedAt (serveWith defaultConfig [] (headers 1 False b1 <> headers 3 False b3 <> headers 5 False b5))
+                          [(0, WantContent (StreamId 3)), (100, WantContent (StreamId 1)), (200, WantContent (StreamId 5))]
+      in timeouts c 20000 [(3000, feeds 5 1200), (5000, feeds 5 600)] === [(8800, 3), (9800, 1), (12700, 5)]
+  , counterexample "a handler that says again that it waits keeps its place, with the idle timeout off too" $
+      let (c0, _) = serveWith defaultConfig { configStreamIdleTimeout = 0 } []
+                      (B.concat [headers s False b | (s, b) <- zip [1, 3, 5] (blocks [post, post, post])])
+          (c, _) = feedAt (c0, []) [(0, WantContent (StreamId 3)), (100, WantContent (StreamId 1)), (200, WantContent (StreamId 5))]
+      in timeouts c 20000 [(3000, feeds 5 1200), (5000, feeds 5 600), (6000, [WantContent (StreamId 3)])]
+           === [(7550, 3), (9550, 1), (10550, 5)]
+  , counterexample "a request that ends while its handler draws is no longer held up: the handler may take its time" $
+      let (c, _) = waitingPosts defaultConfig 2
+      in timeouts c 60000 [(3000, feeds 1 1200), (6000, [Received (dataFrames 3 True "")])] === [(14000, 1)]
+  , counterexample "an idle timeout shorter than the grace comes first" $
+      timeouts (fst (waitingPosts defaultConfig { configStreamIdleTimeout = 2000 } 2)) 10000 [] === [(2000, 1), (2000, 3)]
+  , counterexample "100 files on a link of 150 kbit/s, one after another: all live, as the buffers' bound keeps most handlers from writing again" $
+      slowLink === []
+  -- it pays for 18,750 / 240 = 78 that wait, and six fifths of that, 93,
+  -- are let be once the reserve is empty: of the 99 that wait, 6 go
+  , counterexample "100 uploads on a link of 150 kbit/s, one after another: 6 go, at once" $
+      let gone = uploads (const True)
+      in counterexample (show gone) (length gone === 6 .&&. length (nub (map fst gone)) === 1)
+  , counterexample "the same with a second in which nothing comes, made up for after it: no more go than the 21 that the link does not pay for" $
+      let gone = length (uploads (\t -> t < 30000 || t >= 31000))
+      in counterexample (show gone) (gone >= 6 && gone <= 21)
+  , counterexample "the reserve is capped at the idle timeout's worth, as an allowance is" $
+      -- 720,000 octets moved on stream 1, and its end; 11 that wait draw
+      -- 2,640 octets a second from 72,000, from 5 s
+      let (c, _) = waitingPosts defaultConfig 12
+          ts = timeouts c 100000 ([(0, feeds 1 14400) | _ <- [1 :: Int .. 50]] ++ [(0, [Received (rst 1 Cancel)])])
+      in (take 1 (map fst ts), length ts) === ([5000 + 72000000 `div` 2640], 11)
+  ]
+  where
+    -- 100 responses without end, the client taking 1,500 octets each 80 ms
+    slowLink =
+      let bs = blocks (replicate 100 base)
+          chunk = B.replicate 16384 0x61
+          start = feedAll (serveWith defaultConfig [InitialWindowSize 100000000]
+                             (B.concat [headers (stream i) True b | (i, b) <- zip [1 ..] bs]))
+                          (concat [[respondOn (stream i) (ok Nothing), write (stream i) chunk] | i <- [1 .. 100]])
+          more t (c, o) = feedAt (c, []) [(t, write sid chunk) | Writable (StreamId sid) <- o]
+          go c t
+            | t > 250000 = []
+            | otherwise =
+                let (c1, o1) = feedAt (c, []) ([(t, TimedOut) | maybe False (<= t) (nextDeadline c)] ++ [(t, windowUpdate 0 1500)])
+                    (c2, o2) = more t (c1, o1)
+                in [sid | (sid, StreamTimedOut) <- aborted (o1 ++ o2)] ++ go c2 (t + 80)
+      in go (fst (more 0 start)) (0 :: Time)
+    -- 100 uploads of which one at a time gets 1,500 octets each 80 ms
+    uploads open =
+      let (c, _) = waitingPosts defaultConfig 100
+      in timeouts c 60000 (arrivals 0 (0 :: Int))
+      where
+        arrivals t late
+          | t > 60000 = []
+          | open t = (t, concat (replicate (late + 1) (feeds 1 1500))) : arrivals (t + 80) 0
+          | otherwise = arrivals (t + 80) (late + 1)
+
+-- what a client and a handler do with a stream in the model's test
+data Move = Feed !Int !Int !Bool     -- ^ a stream gets content, which is read; whether the handler waits again
+          | Wait !Int                -- ^ the handler waits
+  deriving (Show)
+
+prop_reserveModel :: Property
+prop_reserveModel = withMaxSuccess 200 $
+  forAll (choose (1, 6)) $ \n ->
+  forAll (listOf1 ((,) <$> choose (0, 2500) <*> move n)) $ \gaps ->
+    let moves = zip (scanl1 (+) (map fst gaps)) (map snd gaps)
+        end = fst (last moves) + 12000
+        (c, _) = waitingPosts defaultConfig n
+        inputs = [ (t, case m of
+                       Feed i k waits -> (if waits then id else take 2) (feeds (stream i) k)
+                       Wait i -> [WantContent (StreamId (stream i))]) | (t, m) <- moves ]
+        expected = model n end moves
+    in cover 30 (length expected < n) "some live" $ cover 10 (length (nub (map fst expected)) > 1) "at different times" $
+       timeouts c end inputs === expected
+  where
+    move n = frequency
+      [ (6, Feed <$> choose (1, n) <*> oneof [choose (1, 50), choose (100, 1500), choose (2000, 10000)] <*> frequency [(4, pure True), (1, pure False)])
+      , (1, Wait <$> choose (1, n)) ]
+
+-- a stream in the model: its allowance, in thousandths of an octet, and
+-- whether its handler waits, and since when it draws from the reserve
+data Waiter = Waiter { wAllowance :: !Int, wWaits :: !Bool, wDraws :: !(Maybe Time) }
+
+-- C8's minimum rate and the connection's reserve, a millisecond at a
+-- time: who is timed out, and when
+model :: Int -> Time -> [(Time, Move)] -> [(Time, Word32)]
+model n end = go 0 (Modelled (M.fromList [(i, Waiter 1200000 True Nothing) | i <- [1 .. n]]) 0 0 [] [])
+  where
+    cap = 72000000
+    go t m moves
+      | t > end = reverse (mOut m)
+      | otherwise =
+          let (here, later) = span ((== t) . fst) moves
+          in go (t + 1) (drain (foldl' (\m' -> look t . moved t m') (look t m) (map snd here))) later
+    -- who begins to draw; and if the reserve is empty, who is reset
+    look t m0
+      | k > 0 && mReserve m < 240 * k && t >= mNext m =
+          m { mWaiters = foldr M.delete (mWaiters m) out, mNext = t + 1000, mOut = reverse [(t, stream i) | i <- out] ++ mOut m }
+      | otherwise = m
+      where
+        m = m0 { mWaiters = M.map begin (mWaiters m0) }
+        begin w = if wWaits w && wAllowance w < 240 && isNothing (wDraws w) then w { wDraws = Just t } else w
+        drawing = [(since, negate i) | (i, Waiter { wDraws = Just since }) <- M.toList (mWaiters m)]
+        k = length drawing
+        lately = sum [x | (at, x) <- mMoved m, at `div` 1000 + 5 >= t `div` 1000]
+        out = map (negate . snd) (take (k - lately * 1200 `div` (240 * (5000 + fromIntegral (t `mod` 1000)))) (sort drawing))
+    moved t m (Feed i x waits) = case M.lookup i (mWaiters m) of
+      Nothing -> m
+      Just w -> m { mWaiters = M.insert i (Waiter (min cap (wAllowance w + 1000 * x)) waits Nothing) (mWaiters m)
+                  , mReserve = min cap (mReserve m + 1000 * x), mMoved = (t, x) : mMoved m }
+    moved _ m (Wait i) = m { mWaiters = M.adjust (\w -> w { wWaits = True }) i (mWaiters m) }
+    drain m = m { mWaiters = M.map (\w -> if wWaits w then w { wAllowance = max 0 (wAllowance w - 240) } else w) (mWaiters m)
+                , mReserve = max 0 (mReserve m - 240 * length (filter (isJust . wDraws) (M.elems (mWaiters m)))) }
+
+-- the model's connection: its streams, the reserve, when it may be
+-- looked at again, what moved and when, and who was timed out (latest first)
+data Modelled = Modelled
+  { mWaiters :: !(M.Map Int Waiter), mReserve :: !Int, mNext :: !Time, mMoved :: ![(Time, Int)], mOut :: ![(Time, Word32)] }
+
+-- random inputs of a client and of handlers, with a 'TimedOut' at each
+-- deadline on the way: after every step 'timerFaults' finds nothing, and
+-- a 'TimedOut' leaves no deadline that has passed
+prop_timersInStep :: Property
+prop_timersInStep = withMaxSuccess 500 $
+  forAll (elements [(r, i) | r <- [0, 240, 240], i <- [0, 3000, 20000]]) $ \(rate, idle) ->
+  forAll (listOf1 ((,) <$> oneof [pure 0, choose (0, 300), choose (0, 4000)] <*> input)) $ \gaps ->
+    let config = defaultConfig { configMinRate = rate, configMinRateGrace = 500, configStreamIdleTimeout = idle }
+        bs = zip [1 ..] (blocks (replicate 3 post ++ replicate 3 base))
+        start = serveWith config [InitialWindowSize 2000] (B.concat [headers (stream i) (i > 3) b | (i, b) <- bs])
+        -- the uploads' handlers wait from the start
+        (c0, _) = feedAt start [(0, WantContent (StreamId (stream i))) | i <- [1 .. 3]]
+        -- with the idle timeout off, only an empty reserve times a stream out
+        go _ hit [] = cover 10 (hit && idle == 0) "the reserve was empty" (property True)
+        go c hit ((t, i) : rest) = case nextDeadline c of
+          Just d | d <= t ->
+            let (c', o) = writeAll (step d TimedOut c)
+            in check ("TimedOut at " ++ show d) c' $
+                 counterexample ("a deadline that has passed, at " ++ show d) (maybe True (> d) (nextDeadline c'))
+                 .&&. go c' (hit || not (null [() | (_, StreamTimedOut) <- aborted o])) ((t, i) : rest)
+          _ -> let c' = fst (writeAll (step t i c)) in check (show (t, i)) c' (go c' hit rest)
+        check at c next = counterexample (at ++ ": " ++ show (timerFaults c)) (null (timerFaults c)) .&&. next
+    in check "the start" c0 $ go c0 False (zip (scanl1 (+) (map fst gaps)) (map snd gaps))
+  where
+    input = do
+      sid <- stream <$> choose (1, 6)
+      n <- oneof [choose (1, 50), choose (100, 3000)]
+      let up = stream <$> choose (1, 3)
+      frequency
+        [ (8, pure (WantContent (StreamId sid)))
+        , (3, (\s -> Received (dataFrames s False (B.replicate n 0x61))) <$> up)
+        , (1, (\s -> Received (dataFrames s True "")) <$> up)
+        , (6, pure (Consumed (StreamId sid) n))
+        , (3, pure (respondOn sid (ok Nothing)))
+        , (4, pure (write sid (B.replicate n 0x61)))
+        , (1, pure (endOn sid))
+        , (1, pure (Abort (StreamId sid)))
+        , (1, pure (HandlerDone (StreamId sid)))
+        , (1, pure (Received (rst sid Cancel)))
+        , (2, pure (windowUpdate sid (fromIntegral n)))
+        , (1, pure (windowUpdate 0 (fromIntegral n))) ]
 
 prop_idle :: Property
 prop_idle = once $ conjoin

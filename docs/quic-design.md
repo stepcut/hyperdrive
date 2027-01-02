@@ -15141,13 +15141,18 @@ A client's GOAWAY with a larger ID than its last is H3_ID_ERROR.
   - A stream behind a busy one is paid for by the busy one. A client that moves nothing
     has all its streams reset at 5 s, as now.
   - A link that moves L octets a second carries L/240 handlers that wait. On 150 kbit/s
-    that is 78: of 100 handlers at work on large files some 20 are still reset, where now
-    nearly all are. Images whose handlers have returned all arrive.
+    that is 78: of 100 that all wait at once some 20 are still reset, where now nearly all
+    are. Images whose handlers have returned all arrive.
   - A handler that waits 5 minutes for its turn is still reset.
   - To hold a handler costs 120 octets a second, where it was 240, if they move on its own
     stream, as they count twice; 240 if on another.
-  - HTTP/2 gains least: it holds 16 KiB a stream, so handlers of files have mostly not
-    returned. There nothing draws as one, and moved are octets written to the socket.
+  - In HTTP/2, where it is built (http2-core-design.md, C8), nothing draws as one, and
+    moved are octets handed to the driver. Of 100 large files at 150 kbit/s none is reset,
+    as few handlers get to write again; of 100 uploads, 6.
+  - As built there: "drawn the most" is drawn the longest without a break, and the counts
+    are of this second so far and the five before it, divided by the 5 to 6 s they cover.
+    The rest may draw six fifths of that, so that one second without an octet resets few.
+    With five counts, the last 4 s alone would at times decide.
 
 HTTP/2 gets the same rule first, as a change of its own (question 4).
 
