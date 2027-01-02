@@ -15248,7 +15248,9 @@ wrong one to name, and nothing would show it: browsers try, fail, and stay with 
   no list; one that comes whole is a slice, and so are the fields decoded from it, so
   7c-ii has to decide what a request copies of them. nghttp3 agrees on sections whole and damaged (20,000 in the test, 200,000 in a survey), but for a limit
   of its own: names over 256 octets, or over 160 when Huffman-coded. The QIF corpus
-  is not run yet: it is not in the repository. `scripts/differential-nghttp3`.
+  (an input of the flake) has 201 files made without a dynamic table, by h2o, ls-qpack,
+  nghttp3, qthingey and quinn: all decode to their lists, and ours are no longer. Of the files
+  made with a table, just the sections that use it are refused. `scripts/differential-nghttp3`.
 - **7b, the core's side of it.** `Hyperdrive.QUIC.Application`, said there to be internal
   as `Protocol` is; `Finished` in the QUIC core. *Tests:* `Finished` once, for each order
   of acknowledgements, never after a reset or a stop, also for a stream freed in the

@@ -32,10 +32,27 @@
         "type": "github"
       }
     },
+    "qifs": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1611773371,
+        "narHash": "sha256-EHnV/q20YupsPCRFgiicsMuQ9lkJC6vnhFCEFoUkayM=",
+        "owner": "qpackers",
+        "repo": "qifs",
+        "rev": "da52cd936b3e34dac7ac12aa8066fc57676af106",
+        "type": "github"
+      },
+      "original": {
+        "owner": "qpackers",
+        "repo": "qifs",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "hpack-test-case": "hpack-test-case",
         "nixpkgs": "nixpkgs",
+        "qifs": "qifs",
         "structured-field-tests": "structured-field-tests",
         "tlsfuzzer": "tlsfuzzer",
         "tlslite-ng": "tlslite-ng"

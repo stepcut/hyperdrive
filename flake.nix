@@ -5,6 +5,9 @@
   # HPACK encodings of real header sets by several implementations, for
   # hyperdrive-http2's tests (MIT licence)
   inputs.hpack-test-case = { url = "github:http2jp/hpack-test-case"; flake = false; };
+  # QPACK encodings of real header lists by several implementations, for
+  # hyperdrive-http3's tests (MIT licence)
+  inputs.qifs = { url = "github:qpackers/qifs"; flake = false; };
   # the httpwg's tests of structured fields (RFC 9651), for
   # hyperdrive-semantics's parser and serializer (BSD licence)
   inputs.structured-field-tests = { url = "github:httpwg/structured-field-tests"; flake = false; };
@@ -13,7 +16,7 @@
   inputs.tlsfuzzer = { url = "github:tlsfuzzer/tlsfuzzer/51aad6e9ae42f5b045fa9b76129fe0746631784d"; flake = false; };
   inputs.tlslite-ng = { url = "github:tlsfuzzer/tlslite-ng/v0.9.0b2"; flake = false; };
 
-  outputs = { self, nixpkgs, hpack-test-case, structured-field-tests, tlsfuzzer, tlslite-ng }:
+  outputs = { self, nixpkgs, hpack-test-case, qifs, structured-field-tests, tlsfuzzer, tlslite-ng }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
@@ -40,7 +43,9 @@
         # the tests read the hpack-test-case corpus from HPACK_TEST_CASE
         hyperdrive-http2 = (final.callCabal2nix "hyperdrive-http2" ./hyperdrive-http2 { }).overrideAttrs
           (_: { HPACK_TEST_CASE = "${hpack-test-case}"; });
-        hyperdrive-http3 = final.callCabal2nix "hyperdrive-http3" ./hyperdrive-http3 { };
+        # the tests read the QIF corpus from QIFS
+        hyperdrive-http3 = (final.callCabal2nix "hyperdrive-http3" ./hyperdrive-http3 { }).overrideAttrs
+          (_: { QIFS = "${qifs}"; });
         hyperdrive-quic = final.callCabal2nix "hyperdrive-quic" ./hyperdrive-quic { };
         hyperdrive-quic-shell = final.callCabal2nix "hyperdrive-quic-shell" ./hyperdrive-quic-shell { };
         # the UDP socket's tests make a network namespace, with unshare and ip
@@ -243,6 +248,7 @@
             pkgs.util-linux pkgs.iproute2 # for hyperdrive-server's UDP tests
           ];
           HPACK_TEST_CASE = "${hpack-test-case}";
+          QIFS = "${qifs}";
           SF_TESTS = "${structured-field-tests}";
         };
         # the default shell with llhttp's C library, for the differential
