@@ -206,6 +206,7 @@ hear os own now = \case
   StreamStopSending sid e   -> event (P.WasStopped sid e)
   StreamWritable sid n      -> event (P.Writable sid n)
   StreamAcknowledged sid n  -> event (P.Acknowledged sid n)
+  StreamFinished sid        -> event (P.Finished sid)
   PeerStreamLimit kind n    -> event (P.PeerAllows kind n)
   ProbeAcked n              -> event (P.ProbeCame n)
   ToEndpoint HandshakeCompleted -> Just <$> starting os own now

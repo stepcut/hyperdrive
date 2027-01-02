@@ -320,7 +320,7 @@ wholeLife = ioProperty $ do
     seen <- atomically calls
     addrs <- readTVarIO addressed
     reports <- readTVarIO (wReports w)
-    let sure = filter (\case { Ticked -> False; Told (Acknowledged _ _) -> False; _ -> True }) seen
+    let sure = filter (\case { Ticked -> False; Told (Acknowledged _ _) -> False; Told (Finished _) -> False; _ -> True }) seen
     pure $ conjoin
       [ got
       , sure === [ Started, Told (PeerAllows Bidirectional 100), Told (PeerAllows Unidirectional 8)
@@ -345,10 +345,10 @@ actions = conjoin
 
 events :: Property
 events = withScript setup script
-  { onStart = \_ -> pure (Said [Send answer ["12345"] False, Ping 77] Nothing) } $ \w calls -> do
+  { onStart = \_ -> pure (Said [Send answer ["12345"] False, Send (StreamId 7) ["all"] True, Ping 77] Nothing) } $ \w calls -> do
   _ <- started w calls
   let come e = counterexample ("no " ++ show e) <$> soon ((Told e `elem`) <$> calls)
-  one <- mapM come [Acknowledged answer 5, ProbeCame 77]
+  one <- mapM come [Acknowledged answer 5, Finished (StreamId 7), ProbeCame 77]
   room <- soon (any (\case { Told (Writable s n) -> s == answer && n > 0; _ -> False }) <$> calls)
   says w (StreamSend request ["x"] False)
   two <- mapM come [Opened request, Arrived request "x" False]

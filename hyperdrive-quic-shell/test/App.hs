@@ -59,6 +59,7 @@ data StreamLog = StreamLog
   , slResetByPeer  :: !(Maybe Word64)
   , slStopByPeer   :: !(Maybe Word64)
   , slAcknowledged :: !Int
+  , slFinished     :: !Int             -- ^ how often told that all was acknowledged
   , slFinSent      :: !Bool
   , slResetSent    :: !Bool
   , slReleased     :: !Bool
@@ -89,7 +90,7 @@ newApp :: Role -> Behaviour -> Int -> App
 newApp role b chunk = App role b chunk M.empty []
 
 emptyLog :: StreamLog
-emptyLog = StreamLog B.empty False Nothing Nothing 0 False False False
+emptyLog = StreamLog B.empty False Nothing Nothing 0 0 False False False
 
 newStr :: Int -> Str
 newStr chunk = Str emptyLog [] B.empty False False chunk 0 False
@@ -161,6 +162,7 @@ output o a = case o of
     in (a', [])
   StreamWritable (StreamId sid) room -> (withStr sid (\s -> s { sWaiting = False, sRoom = room }) a, [])
   StreamAcknowledged (StreamId sid) n -> (withStr sid (logged (\l -> l { slAcknowledged = slAcknowledged l + n })) a, [])
+  StreamFinished (StreamId sid) -> (withStr sid (logged (\l -> l { slFinished = slFinished l + 1 })) a, [])
   ProtocolMisuse m -> (a { aMisuses = m : aMisuses a }, [])
   ProbeAcked _ -> (a, [])
   PathNew _ -> (a, [])

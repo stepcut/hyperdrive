@@ -227,6 +227,7 @@ echoes = forAll (vectorOf 40 (choose (0, kib 200))) $ \sizes -> forAll (choose (
   ca <- appOf r TheClient
   opened <- (\os -> [ sid | StreamOpened (StreamId sid) <- os ]) <$> outputsOf (runLink r) TheServer
   let acked = [ (sid, n, maybe 0 slAcknowledged (streamLog (StreamId sid) ca)) | (sid, n) <- sent ]
+      finished = [ (sid, maybe 0 slFinished (streamLog (StreamId sid) ca)) | (sid, _) <- sent ]
   ended <- allEnded r (map fst sent)
   found <- mapM (fmap (pmSize . connPathMtu) . connOf (runLink r)) [TheServer, TheClient]
   linked <- linkOk (runLink r)
@@ -234,6 +235,7 @@ echoes = forAll (vectorOf 40 (choose (0, kib 200))) $ \sizes -> forAll (choose (
     [ counterexample "echoes wrong (stream, octets back)" (wrongEchoes ca sent === [])
     , counterexample "opened at the server" (opened === map fst sent)
     , counterexample "acknowledged (stream, sent, told)" ([ x | x@(_, n, a) <- acked, n /= a ] === [])
+    , counterexample "finished, each once (stream, told)" ([ x | x@(_, k) <- finished, k /= 1 ] === [])
     , counterexample "each path's MTU, up to what a side may send" (found === [largest, largest])
     , ended, linked ]
 
@@ -582,10 +584,12 @@ lossyEchoes seed = do
   ca <- appOf r TheClient
   opened <- (\os -> [ sid | StreamOpened (StreamId sid) <- os ]) <$> outputsOf (runLink r) TheServer
   let acked = [ (sid, n, maybe 0 slAcknowledged (streamLog (StreamId sid) ca)) | (sid, n) <- sent ]
+      finished = [ (sid, maybe 0 slFinished (streamLog (StreamId sid) ca)) | (sid, _) <- sent ]
   lossyEnd r (map fst sent)
     [ counterexample "echoes wrong (stream, octets back)" (wrongEchoes ca sent === [])
     , counterexample "opened at the server, each once" (sort opened === map fst sent)
-    , counterexample "acknowledged (stream, sent, told)" ([ x | x@(_, n, a) <- acked, n /= a ] === []) ]
+    , counterexample "acknowledged (stream, sent, told)" ([ x | x@(_, n, a) <- acked, n /= a ] === [])
+    , counterexample "finished, each once (stream, told)" ([ x | x@(_, k) <- finished, k /= 1 ] === []) ]
 
 lossyBothOpen :: Word64 -> IO Property
 lossyBothOpen seed = do

@@ -391,6 +391,10 @@ data Output
                                                      --   room left (Q9's bounds, R12)
   | StreamAcknowledged !StreamId !Int                -- ^ this many more of a stream's octets acknowledged, as a
                                                      --   prefix (Q13a)
+  | StreamFinished !StreamId                         -- ^ every octet of our sending part and its fin acknowledged:
+                                                     --   once, after the step's 'StreamAcknowledged' if it has one, and never of
+                                                     --   a part that was reset, by us or at the peer's STOP_SENDING
+                                                     --   (step 7, part 7b)
   | ProtocolMisuse !Misuse                           -- ^ the application's bug: the connection closes with
                                                      --   INTERNAL_ERROR (as HTTP/2's)
   | StreamStopSending !StreamId !Word64              -- ^ the peer's STOP_SENDING, with its code: the stream is

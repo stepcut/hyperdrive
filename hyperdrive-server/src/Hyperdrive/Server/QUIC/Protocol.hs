@@ -7,6 +7,9 @@
 -- each the turn's time, and none of them may wait. What takes time is a
 -- handler's work: a handler is a thread, started with 'fork', that puts
 -- what it has to say where 'runTick' looks, and then calls 'wake'.
+--
+-- What is said in both directions, 'Event' and 'Action', is
+-- "Hyperdrive.QUIC.Application"'s, which has no IO in it.
 module Hyperdrive.Server.QUIC.Protocol
   ( Protocol(..)
   , Running(..)
@@ -26,9 +29,8 @@ module Hyperdrive.Server.QUIC.Protocol
 
 import Data.ByteString (ByteString)
 import Data.Word (Word64)
-import Hyperdrive.Priority (Priority)
-import Hyperdrive.QUIC.Connection.Types (CloseCode(..), CloseReason(..), StreamId(..))
-import Hyperdrive.QUIC.Frame (StreamKind(..))
+import Hyperdrive.QUIC.Application
+import Hyperdrive.QUIC.Connection.Types (CloseCode(..), CloseReason(..))
 import Hyperdrive.QUIC.Time (Time)
 import Network.Socket (SockAddr)
 
@@ -74,25 +76,3 @@ data Connection = Connection
                              --   connection still remembers it counts at once, before it is validated again
   , local :: !SockAddr       -- ^ ours, as the handshake began
   }
-
-data Event
-  = Opened       !StreamId
-  | Arrived      !StreamId !ByteString !Bool  -- ^ octets, and whether they are the last
-  | WasReset     !StreamId !Word64
-  | WasStopped   !StreamId !Word64            -- ^ STOP_SENDING
-  | Writable     !StreamId !Int               -- ^ the answer to a 'Send': there is room for this much more
-  | Acknowledged !StreamId !Int
-  | PeerAllows   !StreamKind !Word64          -- ^ the streams of a kind that we may open, in all
-  | ProbeCame    !Word64                      -- ^ the 'Ping' of this number was acknowledged
-  deriving (Eq, Show)
-
-data Action
-  = Send       !StreamId ![ByteString] !Bool
-  | Reset      !StreamId !Word64
-  | Stop       !StreamId !Word64              -- ^ STOP_SENDING
-  | Consumed   !StreamId !Int
-  | Release    !StreamId
-  | Prioritise !StreamId !Priority
-  | Ping       !Word64
-  | Close      !Word64 !ByteString            -- ^ what is said after it does not count
-  deriving (Eq, Show)

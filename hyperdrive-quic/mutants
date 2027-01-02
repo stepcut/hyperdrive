@@ -1860,6 +1860,34 @@ why: StreamAcknowledged for nothing acknowledged
 - in if n == 0 then (c { cSends = M.insert sid s' (cSends c) }, fr)
 + in if False then (c { cSends = M.insert sid s' (cSends c) }, fr)
 
+why: StreamFinished never told (step 7, part 7b)
+- ++ map (StreamFinished . StreamId) finished ++ writable
++ ++ writable
+
+why: StreamFinished told for every ACK of a stream that is done, or that is not
+- finished = [ sid | sid <- Set.toAscList touched, done c1 sid, not (done c0 sid) ]
++ finished = [ sid | sid <- Set.toAscList touched, not (done c0 sid) ]
+
+why: StreamFinished told again at a later ACK
+- finished = [ sid | sid <- Set.toAscList touched, done c1 sid, not (done c0 sid) ]
++ finished = [ sid | sid <- Set.toAscList touched, done c1 sid ]
+
+why: StreamFinished after the answers to the streams that wait
+- ++ map (StreamFinished . StreamId) finished ++ writable
++ ++ writable ++ map (StreamFinished . StreamId) finished
+
+why: StreamFinished looked for only where octets were acknowledged, not for a fin alone
+- finished = [ sid | sid <- Set.toAscList touched, done c1 sid, not (done c0 sid) ]
++ finished = [ sid | sid <- M.keys freed, done c1 sid, not (done c0 sid) ]
+
+why: StreamFinished looked for after the stream is freed
+- finished = [ sid | sid <- Set.toAscList touched, done c1 sid, not (done c0 sid) ]
++ finished = [ sid | sid <- Set.toAscList touched, done c2 sid, not (done c0 sid) ]
+
+why: StreamFinished told of a part that was reset
+- done c sid = maybe False St.sendDone (M.lookup sid (cSends c))
++ done c sid = maybe False (\s -> St.sendDone s || St.sendResetRecvd s) (M.lookup sid (cSends c))
+
 why: every waiting stream answered, room or not
 - let ready = [ sid | sid <- Set.toAscList (cWaiting c), roomOf sid c > 0 ]
 + let ready = Set.toAscList (cWaiting c)

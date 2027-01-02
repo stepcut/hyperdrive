@@ -366,6 +366,7 @@ handle now outs st0 = go outs st0
       StreamResetByPeer _ _ -> pure $! out o st
       StreamWritable _ _ -> pure $! out o st
       StreamAcknowledged _ _ -> pure $! out o st
+      StreamFinished _ -> pure $! out o st
       StreamStopSending _ _ -> pure $! out o st
       PeerStreamLimit _ _ -> pure $! out o st
       ProbeAcked _ -> pure $! out o st

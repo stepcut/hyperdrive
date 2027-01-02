@@ -247,6 +247,8 @@ data World = World
   , wWants     :: !Int                           -- ^ how many it was asked for
     -- the application
   , wApp       :: !(M.Map Word64 Str)
+  , wOver      :: !(Set.Set Word64)              -- ^ streams whose sending part was told finished, or stopped
+  , wCut       :: !(Set.Set Word64)              -- ^ streams the application reset before it had ended them
   , wReleased  :: !(Set.Set Word64)              -- ^ streams it is done with, in 'wApp' no more
   , wEvents    :: ![Output]                      -- ^ for it, newest first
   , wMayOpen   :: !Word64
@@ -305,7 +307,7 @@ begin a = entry a (\w -> performAll a outs w) World
   , wSent = M.empty, wOpened = Set.empty, wIn = M.empty, wOut = M.empty, wMost = csConfidentialityLimit (settingsOf a), wSealed = M.empty, wLast = Nothing
   , wCloseSize = Nothing, wDraining = False, wClosed = Nothing, wEarly = M.empty, wReplays = []
   , wOurs = [ours], wMade = 0, wWants = 0
-  , wApp = M.empty, wReleased = Set.empty, wEvents = [], wMayOpen = 0, wOpen = 0, wAsked = 0
+  , wApp = M.empty, wReleased = Set.empty, wOver = Set.empty, wCut = Set.empty, wEvents = [], wMayOpen = 0, wOpen = 0, wAsked = 0
   , wNumber = M.empty, wGave = M.empty, wCrypto = M.empty, wIds = 0, wPrior = 0, wChallenges = [], wLimit = 0, wStreams = 0, wTheirs = M.empty }
   where (c, outs) = newConn (settingsOf a) t0 (NewConn home (ours, ResetToken (B.replicate 16 0x55)) original Nothing theirs False False B.empty)
 
@@ -603,12 +605,18 @@ application a w0 =
           let s = strOf sid w
               answer = bidi sid && not (sEnded s)
           in if sid `Set.member` wReleased w then (w, is) else
-             (put sid s { sFinished = True, sHolds = 0, sEnded = sEnded s || answer, sWaits = False } w, is ++ [ StreamReset (StreamId sid) 0 | answer ])
-        StreamStopSending (StreamId sid) _ | sid `Set.member` wReleased w -> (w, is)
-                                           | otherwise -> (put sid (strOf sid w) { sEnded = True } w, is)
+             (put sid s { sFinished = True, sHolds = 0, sEnded = sEnded s || answer, sWaits = False } (if answer then cut sid w else w), is ++ [ StreamReset (StreamId sid) 0 | answer ])
+        StreamStopSending (StreamId sid) _ | sid `Set.member` wOver w -> (wrong ("stopped after it was over: " ++ show sid) w, is)
+                                           | sid `Set.member` wReleased w -> (over sid w, is)
+                                           | otherwise -> (over sid (put sid (strOf sid w) { sEnded = True } w), is)
+        StreamFinished (StreamId sid)
+          | sid `Set.member` wOver w || sid `Set.member` wCut w -> (wrong ("finished after it was over: " ++ show sid) w, is)
+          | sid `Set.member` wReleased w || sEnded (strOf sid w) -> (over sid w, is)
+          | otherwise -> (wrong ("finished with its end not sent: " ++ show sid) w, is)
         StreamWritable (StreamId sid) room -> (put sid (strOf sid w) { sWaits = False, sRoom = room } w, is)
         PeerStreamLimit Unidirectional n -> (w { wMayOpen = max n (wMayOpen w) }, is)
         _ -> (w, is)
+    over sid w = w { wOver = Set.insert sid (wOver w) }
     -- a reset and a STOP_SENDING may still come, until it is freed
     streamOf o = case o of
       StreamData (StreamId sid) _ _ -> Just sid
@@ -630,6 +638,9 @@ ourUni sid = sid .&. 3 == 3
 strOf :: Word64 -> World -> Str
 strOf sid w = M.findWithDefault (Str 0 chunk False False False False 0 False) sid (wApp w)
 
+cut :: Word64 -> World -> World
+cut sid w = w { wCut = Set.insert sid (wCut w) }
+
 put :: Word64 -> Str -> World -> World
 put sid s w = w { wApp = M.insert sid s (wApp w) }
 
@@ -645,7 +656,7 @@ doing a d w = case d of
              inputs [T.StopSending (StreamId sid) 9] (put sid s { sHolds = 0, sStopped = True } w)
          | otherwise -> w
   Abandon n | (sid, s) : _ <- drop n [ x | x@(sid', s') <- M.toList (wApp w), bidi sid' || ourUni sid', not (sEnded s') ] ->
-                inputs [StreamReset (StreamId sid) 8] (put sid s { sEnded = True, sWaits = False } w)
+                inputs [StreamReset (StreamId sid) 8] (put sid s { sEnded = True, sWaits = False } (if sEnded s then w else cut sid w))
             | otherwise -> w
   Prefer n u -> inputs [ StreamPriority (StreamId sid) p | (sid, _) <- take 1 (drop n (M.toList (wApp w))), Just p <- [mkPriority u (even n)] ] w
   Ask -> inputs [Probe (wAsked w)] w { wAsked = wAsked w + 1 }

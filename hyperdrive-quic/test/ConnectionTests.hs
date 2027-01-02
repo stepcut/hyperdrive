@@ -7,7 +7,7 @@ module ConnectionTests (connectionTests) where
 
 import qualified Data.ByteString as B
 import Data.ByteString (ByteString)
-import Data.List (nub, sort, sortOn)
+import Data.List (nub, permutations, sort, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (isJust)
 import Data.Word (Word64, Word8)
@@ -103,6 +103,8 @@ connectionTests = testGroup "Connection: receiving (step 2, part 3.1)"
     , testProperty "each send answered by StreamWritable with the room left, at once while there is room (R12)" (once sendAnswered)
     , testProperty "past the room: no answer until acknowledgements free some; a send meanwhile is misuse, the fin alone is not" (once sendWaiting)
     , testProperty "acknowledgements in any order: StreamAcknowledged for the prefix's growth, then StreamWritable" (once sendAcknowledged)
+    , testProperty "StreamFinished once, with the last of a stream's octets and its fin acknowledged, in any order (step 7, 7b)" (once sendFinished)
+    , testProperty "StreamFinished: not of a part that was reset or stopped, and one or the other when both come together" (once sendFinishedOrNot)
     , testProperty "the peer's limits: each stream's and the connection's; the fin withheld, or alone" (once sendLimits)
     , testProperty "the schedule: non-incremental streams one after another, in ascending order (RFC 9218)" (once sendOrder)
     , testProperty "room of exactly nothing is no answer: a stream at 1 MiB, the connection at 2 MiB" (once sendRoomZero)
@@ -1348,6 +1350,78 @@ sendAcknowledged =
            (fmap (all S.sentAckEliciting . fst) (S.ackReceived [(head pns, lastOne)] (connSpace ApplicationSpace c)) === Right True)
        , counterexample "lost past the newest 256: a late ACK frees nothing"
            (length pns > 300 .&&. acknowledged late === [] .&&. length (S.lostPackets (connSpace ApplicationSpace evicted)) === S.maxLost) ]
+
+finishes :: [Output] -> [Word64]
+finishes outs = [ s | StreamFinished (StreamId s) <- outs ]
+
+sendFinished :: Property
+sendFinished =
+  let (c, o) = feed [StreamSend (StreamId 0) [B.replicate 3500 1] True] (servingUnwindowed id)
+      pns = dataPacketsOf o
+      -- one ACK for each packet: what each tells
+      acks start order = snd (foldl' (\((c', n), told) pn -> let (c'', out) = feed [ackOf n [pn]] c' in ((c'', n + 1), told ++ [finishes out])) ((start, 2), []) order)
+      -- a stream ended by a fin alone
+      (d1, p1) = feed [StreamSend (StreamId 0) ["abc"] False] (serving id)
+      (d2, e1) = feed [ackOf 2 (dataPacketsOf p1)] d1
+      (d3, p2) = feed [StreamSend (StreamId 0) [] True] d2
+      (_, e2) = feed [ackOf 3 (packetsOf 0 p2)] d3
+      -- the request ended and released: the stream is gone in the same step
+      (f1, q1) = feed [oneRtt 2 [Stream 8 0 "q" True], StreamSend (StreamId 8) ["x"] True, StreamRelease (StreamId 8)] (serving id)
+      (f2, q2) = feed [ackOf 3 (packetsOf 8 q1)] f1
+      (f3, _) = feed [oneRtt 2 [Stream 8 0 "q" True]] (serving id)
+      -- a stream that is nothing but its end, and one of ours, which has
+      -- no other side to end
+      (h1, s1) = feed [StreamSend (StreamId 0) [] True] (serving id)
+      (_, s2) = feed [ackOf 2 (packetsOf 0 s1)] h1
+      (u1, v1) = feed [StreamSend (StreamId 3) ["ours"] True] (servingUni 1 id)
+      (u2, v2) = feed [ackOf 2 (packetsOf 3 v1)] u1
+      -- lost, sent again, and both acknowledged: the one sent last first, or
+      -- the one declared lost
+      (l1, w1) = feed [StreamSend (StreamId 0) ["abc"] True, StreamSend (StreamId 4) [B.replicate 6000 4] True] (servingUnwindowed id)
+      firstOne = packetsOf 0 w1
+      (l2, w2) = feed [ackOf 2 (filter (> maximum firstOne + 2) (dataPacketsOf w1))] l1
+      again = packetsOf 0 w2
+      bothOrders = [ map finishes [x, y] | (a, b) <- [(again, firstOne), (firstOne, again)]
+                   , let { (m1, x) = feed [ackOf 3 a] l2; (_, y) = feed [ackOf 4 b] m1 } ]
+      -- with a stream that waited for room in the same step
+      (r3, r4) = feed [StreamSend (StreamId 4) [B.replicate big 4] False, StreamSend (StreamId 0) ["0"] True] (servingUnwindowed id)
+      (_, r5) = feed [ackOf 2 (dataPacketsOf r4)] r3
+      order5 = [ k | out <- r5, k <- case out of { StreamAcknowledged _ _ -> ['a']; StreamFinished _ -> ['f']; StreamWritable _ _ -> ['w']; _ -> [] } ]
+      -- two streams, lowest first, after what was acknowledged of them
+      (g1, r1) = feed [StreamSend (StreamId 4) ["4"] True, StreamSend (StreamId 0) ["0"] True] (serving id)
+      (_, r2) = feed [ackOf 2 (packetsOf 0 r1 ++ packetsOf 4 r1)] g1
+      streamEvents outs = [ out | out <- outs, case out of { StreamAcknowledged _ _ -> True; StreamFinished _ -> True; _ -> False } ]
+  in conjoin
+       [ counterexample "three packets or more" (length pns >= 3)
+       , conjoin [ counterexample (show order) (acks c order === replicate (length pns - 1) [] ++ [[0]]) | order <- permutations pns ]
+       , counterexample "all at once, and again" (acksAll c pns === ([0], []))
+       , counterexample "no fin yet" (finishes e1 === [])
+       , counterexample "the fin alone" (finishes e2 === [0] .&&. acknowledged e2 === [])
+       , counterexample "the stream freed" (finishes q2 === [8] .&&. (connMentions 8 f2, null (connMentions 8 f3)) === ([], False))
+       , counterexample "nothing but its end" (finishes s2 === [0] .&&. acknowledged s2 === [])
+       , counterexample "ours, with no release" (finishes v2 === [3] .&&. connMentions 3 u2 === [])
+       , counterexample "sent again" (length again === 1) .&&. bothOrders === [[[0], []], [[0], []]]
+       , counterexample "before the answers" (order5 === "aafw")
+       , counterexample "in order" (streamEvents r2 === [StreamAcknowledged (StreamId 0) 1, StreamAcknowledged (StreamId 4) 1, StreamFinished (StreamId 0), StreamFinished (StreamId 4)]) ]
+  where
+    acksAll c pns = let (c', a) = feed [ackOf 2 pns] c in (finishes a, finishes (snd (feed [ackOf 3 pns] c')))
+
+sendFinishedOrNot :: Property
+sendFinishedOrNot =
+  let (c, o) = feed [StreamSend (StreamId 0) ["abc"] True] (serving id)
+      pns = packetsOf 0 o
+      acked n c' = snd (feed [ackOf n pns] c')
+      together fs = let out = snd (feed [oneRtt 2 fs] c) in (finishes out, stopsTold out)
+      (c1, _) = feed [StreamReset (StreamId 0) 1] c
+      (c2, _) = feed [oneRtt 2 [StopSending 0 7]] c
+      (c3, _) = feed [ackOf 2 pns] c
+      late = snd (feed [StreamReset (StreamId 0) 1, oneRtt 3 [StopSending 0 7]] c3)
+  in conjoin
+       [ counterexample "reset by us first" (finishes (acked 2 c1) === [])
+       , counterexample "stopped first" (finishes (acked 3 c2) === [])
+       , counterexample "ACK, then STOP_SENDING, in a packet" (together [ackFrameOf pns, StopSending 0 7] === ([0], []))
+       , counterexample "STOP_SENDING, then ACK, in a packet" (together [StopSending 0 7, ackFrameOf pns] === ([], [(0, 7)]))
+       , counterexample "finished, then reset or stopped: neither counts" (stopsTold late === [] .&&. resetsSent late === [] .&&. finishes late === []) ]
 
 -- = https://www.rfc-editor.org/rfc/rfc9000#section-2.2
 -- # An endpoint MUST NOT send data on any stream without ensuring that it

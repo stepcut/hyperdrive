@@ -388,6 +388,7 @@ data Output
   | StreamData StreamId ByteString Bool          -- a copy, never a pooled buffer (Q3)
   | StreamWritable StreamId Int                  -- room, counting data not yet acknowledged (Q9)
   | StreamAcknowledged StreamId Int              -- octets acknowledged (Q13a)
+  | StreamFinished StreamId                      -- all of it and the fin acknowledged, once (step 7, part 7b)
   | StreamResetByPeer StreamId ErrorCode
   | StreamStopSending StreamId ErrorCode
       -- the peer's STOP_SENDING: RESET_STREAM owed with its code, and a

@@ -1917,7 +1917,8 @@ streamReset sid e size c outs = case M.lookup sid (cStreams c) of
 
 -- | The stream ranges the newly acknowledged packets carried: each
 -- stream's acknowledged prefix grows ('StreamAcknowledged'), what it
--- passes is freed, and the streams waiting for room that now have some
+-- passes is freed, a part that is now done is told ('StreamFinished',
+-- step 7, part 7b), and the streams waiting for room that now have some
 -- are answered ('StreamWritable', R12). A RESET_STREAM acknowledged
 -- takes its part to "Reset Recvd"; the other control frames need
 -- nothing until step 4. Each stream reached is freed if it has ended
@@ -1943,6 +1944,10 @@ streamsAcked lvl newly acked c0 =
         S.CarriedRetireId n -> (c { cPeerIds = I.retireAcked n (cPeerIds c) }, fr)
         _ -> (c, fr)
       touched = Set.fromList ([ sid | S.CarriedStream sid _ _ _ <- ranges ] ++ [ sid | S.CarriedReset sid <- ranges ])
+      -- before they are freed; an acknowledgement changes nothing of a part
+      -- that was reset, so none of those becomes done here
+      done c sid = maybe False St.sendDone (M.lookup sid (cSends c))
+      finished = [ sid | sid <- Set.toAscList touched, done c1 sid, not (done c0 sid) ]
       (c2, writable) = answerWaiting (foldr freeIfEnded c1 (Set.toAscList touched))
       -- each outstanding number once, at the first newly acknowledged
       -- packet carrying it (R G7); not a late ACK of a packet declared
@@ -1950,7 +1955,8 @@ streamsAcked lvl newly acked c0 =
       -- 4b-ii, C1): its PING was owed again, and that one answers
       pinged = nub [ n | p <- newly, S.CarriedPing n <- S.sentCarried p, Set.member n (cPingsOut c0) ]
       c3 = c2 { cPingsOut = foldr Set.delete (cPingsOut c2) pinged, cPing = filter (`notElem` pinged) (cPing c2) }
-  in (c3, [ StreamAcknowledged (StreamId sid) n | (sid, n) <- M.toAscList freed ] ++ writable ++ map ProbeAcked pinged)
+  in (c3, [ StreamAcknowledged (StreamId sid) n | (sid, n) <- M.toAscList freed ]
+         ++ map (StreamFinished . StreamId) finished ++ writable ++ map ProbeAcked pinged)
 
 -- | A server's early resend on a duplicate Initial, once a connection
 -- (RFC 9002 Section 6.2.3): the oldest packet in flight at the Initial

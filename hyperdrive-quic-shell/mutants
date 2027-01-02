@@ -184,6 +184,10 @@ why: acknowledgements of stream data are told
 - StreamAcknowledged _ _ -> pure $! out o st
 + StreamAcknowledged _ _ -> pure st
 
+why: that a stream is finished does not reach the application (step 7, part 7b)
+- StreamFinished _ -> pure $! out o st
++ StreamFinished _ -> pure st
+
 why: the peer's STOP_SENDING is told, with its code
 - StreamStopSending _ _ -> pure $! out o st
 + StreamStopSending _ _ -> pure st

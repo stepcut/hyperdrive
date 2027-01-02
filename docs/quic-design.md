@@ -15255,6 +15255,12 @@ wrong one to name, and nothing would show it: browsers try, fail, and stay with 
   as `Protocol` is; `Finished` in the QUIC core. *Tests:* `Finished` once, for each order
   of acknowledgements, never after a reset or a stop, also for a stream freed in the
   same step. *Mutants:* those of `Finished`.
+  *As built (2027-01-02):* the core's output is `StreamFinished`, told after the step's
+  `StreamAcknowledged`s, before the `StreamWritable`s, and before the stream is freed. A
+  STOP_SENDING that comes after it is ignored and not told, as is our own reset, so a
+  sending part ends for the application in exactly one of `Finished`, `WasStopped` and
+  a `Reset` of its own. `Hyperdrive.QUIC.Application` has `Event` and `Action`, and the
+  server's `Protocol` exports them as before.
 - **7c-i, streams without requests.** Stream types, the control stream, SETTINGS, the
   QPACK streams, the parser's errors. *Tests:* each rule of "Frames and streams", at every
   cut; the real QUIC core below, so that a misuse fails the test. *Mutants:* each row,

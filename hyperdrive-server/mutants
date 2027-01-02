@@ -1408,6 +1408,10 @@ why: events that throw are reported, and a fault of the files
 
 file: src/Hyperdrive/Server/QUIC/Owner.hs
 
+why: that a stream is finished does not reach the protocol (step 7, part 7b)
+- StreamFinished sid        -> event (P.Finished sid)
++ StreamFinished _          -> pure Nothing
+
 why: a connection is counted from its start
 - void (addGauge live 1)
 + pure ()

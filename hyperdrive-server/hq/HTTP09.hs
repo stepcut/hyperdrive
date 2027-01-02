@@ -154,6 +154,7 @@ start site conn _ = do
           pure [ Release sid | asked || not (null answer) ]
         Writable sid _ -> modifyIORef' answers (Map.adjust (\a -> a { anRoom = True }) sid) >> next sid
         Acknowledged {} -> pure []
+        Finished {} -> pure []
         PeerAllows {} -> pure []
         ProbeCame {} -> pure []
 
