@@ -334,3 +334,22 @@ why: a small record is copied out of the session's buffer, not handed over with 
 why: the session's receive buffer is reused, not made for each call
 - scratch <- readIORef scratchRef
 + scratch <- BI.mallocByteString recordSize
+
+# the key log (step 6, part 6f)
+file: cbits/hd_tls.c
+
+why: the key log's lines are kept each on its own line
+- b->data[b->len + len] = '\n';
++ b->data[b->len + len] = ' ';
+
+why: the key log's lines are wiped in C as they are taken
+- OPENSSL_cleanse(t->key_log.data, len);
++ (void)0;
+
+why: the key log's lines are given once
+- t->key_log.len = 0;
++ t->key_log.len = len;
+
+why: a configuration asked to keep a key log does
+- SSL_CTX_set_keylog_callback(c->ctx, key_log_line);
++ (void)c;

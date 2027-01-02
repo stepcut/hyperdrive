@@ -25,8 +25,11 @@ module Hyperdrive.Server.QUIC
   , QuicServer(..)
   , QuicSettings(..)
   , defaultQuicSettings
+  , QlogSettings(..)
+  , defaultQlogSettings
     -- * What it counts
   , QuicCounts(..)
+  , LogCounts(..)
     -- * For the tests
   , withQuicOver
   , QuicFailed(..)
@@ -39,18 +42,19 @@ import Control.Exception
 import Control.Monad (when)
 import Data.IORef
 import qualified Data.IntMap.Strict as IntMap
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64)
 import Hyperdrive.QUIC.Connection.Types (Address(..), ConnSettings(..), defaultConnSettings)
 import Hyperdrive.QUIC.Endpoint
   (AdmissionSettings(..), DropCause, EndpointSettings(..), StandInTotals, defaultEndpointSettings)
-import Hyperdrive.QUIC.Shell (newShellConfig)
+import Hyperdrive.QUIC.Shell (newShellConfig, withKeyLog)
 import Hyperdrive.QUIC.Shell.Endpoint (closeEndpointShell, newEndpointShell, shellStandIns)
 import Hyperdrive.QUIC.TransportParameters (TransportParameters(..))
 import Hyperdrive.Server.QUIC.Clock
 import Hyperdrive.Server.QUIC.Counters
 import Hyperdrive.Server.QUIC.Dispatcher
 import Hyperdrive.Server.QUIC.Inbox (Budget, Put, budgetUsed, newBudget, newMail)
+import Hyperdrive.Server.QUIC.Log
 import Hyperdrive.Server.QUIC.Owner
 import Hyperdrive.Server.QUIC.Protocol (Protocol(..))
 import Hyperdrive.Server.QUIC.Turn (Driver(..))
@@ -80,6 +84,15 @@ data QuicSettings = QuicSettings
     -- ^ and that wait for the socket to take them
   , quicSay        :: String -> IO ()
     -- ^ told, in a line each, what of the socket's options could not be had
+  , quicQlog       :: !(Maybe QlogSettings)
+    -- ^ a log of each connection in qlog, a file each, for finding faults:
+    -- it has the clients' addresses and connection IDs. The first file that cannot be made or
+    -- written ends all logging, secrets too, and is told to
+    -- 'settingsOnException'
+  , quicKeyLog     :: !(Maybe FilePath)
+    -- ^ a file to which the connections' secrets are added, as lines of the
+    -- NSS key log format. Who has it can read all that they carry. A
+    -- fault of its file ends 'quicQlog' too, and the other way round
   }
 
 defaultQuicSettings :: QuicSettings
@@ -90,6 +103,8 @@ defaultQuicSettings = QuicSettings
   , quicInboxes = 64 * 1024 * 1024
   , quicHeld = 16 * 1024 * 1024
   , quicSay = \line -> putStrLn ("hyperdrive: " ++ line)
+  , quicQlog = Nothing
+  , quicKeyLog = Nothing
   }
 
 -- | A running server.
@@ -150,7 +165,8 @@ withQuicOver settings quic protocol timers clock open act = mask $ \restore -> d
   steps <- newSteps tls
   -- RFC 9000 Section 18.2: "Values below 1200 are invalid."
   when (udpReceiveSize (quicUDP quic) < 1200) $ throwIO (userError "QUIC: datagrams of 1200 octets must be received")
-  (d, server, inboxes) <- bracketOnError open closeUdp $ \socket -> do
+  (d, server, inboxes) <- bracketOnError open closeUdp $ \socket ->
+   bracketOnError (startLogging (settingsOnException settings) (quicQlog quic) (quicKeyLog quic)) (mapM_ (endLogging timers)) $ \logging -> do
     now <- readClock clock
     let connection = quicConnection quic
         conn = connection
@@ -162,12 +178,13 @@ withQuicOver settings quic protocol timers clock open act = mask $ \restore -> d
     config <- newShellConfig (TLS.defaultConfigSettings TLS.Server)
       { TLS.csCertificate = Just (certs, key), TLS.csGroups = Just (tlsGroups tls) } conn
       >>= either (\(TLS.TLSError e) -> throwIO (userError ("TLS configuration: " ++ e))) pure
+    shell <- maybe pure (\l -> if isJust (quicKeyLog quic) then withKeyLog (logKeys l) else pure) logging config
     driver <- Driver socket clock <$> newBudget (quicHeld quic) <*> newMail <*> newCounters
     inboxes <- newBudget (quicInboxes quic)
     live <- newTVarIO 0
     threads <- newTVarIO IntMap.empty
     let owners = Owners
-          { ownersDriver = driver, ownersInboxes = inboxes, ownersShell = config, ownersSteps = steps, ownersTimers = timers
+          { ownersDriver = driver, ownersInboxes = inboxes, ownersShell = shell, ownersLog = logging, ownersSteps = steps, ownersTimers = timers
           , ownersProtocol = protocol, ownersGrace = settingsHandlerGrace settings
           , ownersReport = settingsOnException settings, ownersLive = live, ownersThreads = threads }
     es <- newEndpointShell endpoint now
@@ -181,7 +198,7 @@ withQuicOver settings quic protocol timers clock open act = mask $ \restore -> d
   hurry <- newTVarIO False
   let interrupt e = withMVar inAction (\there -> when there (throwTo me (QuicFailed e)))
       stop = orderly settings timers d begun done hurry
-  _ <- forkIOWithUnmask (runDispatcher d interrupt) `onException` (closeSocket d >> closeEndpointShell (dsEndpoint d))
+  _ <- forkIOWithUnmask (runDispatcher d interrupt) `onException` (closeSocket d >> closeEndpointShell (dsEndpoint d) >> mapM_ (endLogging timers) (ownersLog (dsOwners d)))
   r <- try (restore (act (QuicServer (fromIntegral (addrPort (udpLocal server))) server (readCounts d inboxes) stop)))
   -- From here on the dispatcher throws nothing at us; what it may be
   -- throwing now arrives while we wait for the lock.
@@ -203,7 +220,7 @@ withQuicOver settings quic protocol timers clock open act = mask $ \restore -> d
 
 -- | An orderly stop, by whoever calls first; the others wait for it. All
 -- waits have an end: but for the handlers' and the protocol's time, which
--- the graces bound, two seconds. If the first is interrupted it goes on
+-- the graces bound, four seconds, two of them for the logs. If the first is interrupted it goes on
 -- at once to the forced part, which cannot be; and so it does if
 -- 'withQuic' itself is, while another is at it.
 orderly :: Settings -> Timers -> Dispatcher -> IORef Bool -> TVar Bool -> TVar Bool -> IO ()
@@ -229,6 +246,11 @@ orderly settings timers d begun done hurry = mask_ $ do
       expelOwners d (endShutdownGrace timers)
       closeSocket d
       closeEndpointShell (dsEndpoint d)
+      mapM_ (endLogging timers) (ownersLog (dsOwners d))
+
+-- | What is queued for the logs is written, for two seconds at most.
+endLogging :: Timers -> Log -> IO ()
+endLogging timers l = expiry (timersQueue timers) 2000000 >>= stopLogging l
 
 ------------------------------------------------------------------------------
 -- Counts
@@ -257,6 +279,7 @@ data QuicCounts = QuicCounts
   , countTimeouts     :: !Int                  -- ^ connections' deadlines met
   , countTimeoutsLate :: !Int                  -- ^ of those, more than 2 ms late
   , countStale        :: !Int                  -- ^ deadlines set in the past: a bug of ours
+  , countLogs         :: !(Maybe LogCounts)    -- ^ if anything is logged
   , countOwners       :: !Int                  -- ^ connections now, with those whose handlers are still at work
   , countConnections  :: !Int                  -- ^ of those, the ones that have not closed
   , countInboxes      :: !Int                  -- ^ octets that wait now for connections' threads
@@ -271,6 +294,7 @@ readCounts d inboxes = QuicCounts
   <*> readGauge (cSent c) <*> readGauge (cBlocked c) <*> readGauge (cUnblocked c) <*> readGauge (cLetGo c)
   <*> readGauge (cTooLarge c) <*> errnos (cSendErrnos c)
   <*> readGauge (cTimeouts c) <*> readGauge (cTimeoutsLate c) <*> readGauge (cStaleDeadline c)
+  <*> mapM logCounts (ownersLog (dsOwners d))
   <*> readTVarIO (ownersLive (dsOwners d)) <*> (IntMap.size <$> readIORef (dsInboxes d)) <*> budgetUsed inboxes <*> budgetUsed (driverHeld driver)
   where
     driver = ownersDriver (dsOwners d)

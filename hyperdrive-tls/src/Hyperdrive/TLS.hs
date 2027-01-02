@@ -35,6 +35,9 @@ module Hyperdrive.TLS
     -- * QUIC
   , quicSetTransportParams
   , quicProvide
+  , keepKeyLog
+  , keyLogTake
+  , keyLogWiped
   , quicTake
   , quicTakeKeys
   , quicTakenWiped
@@ -398,6 +401,29 @@ quicTakeKeys sess = withSession sess $ \s -> alloca $ \lp -> alloca $ \wp -> all
             Just k -> loop ((fromIntegral l, w == 1, k) : acc)
             Nothing -> Left <$> lastError s
   loop []
+
+-- | From now on the secrets of every session of this configuration are
+-- kept for 'keyLogTake'. Who has them reads all that the connection
+-- carries, and can change it: for finding faults only.
+keepKeyLog :: Config -> IO ()
+keepKeyLog (Config cfp _) = withForeignPtr cfp C.configSetKeyLog
+
+-- | The secrets that the handshake has made since last asked, as lines
+-- of the NSS key log format, each with its newline: none without
+-- 'keepKeyLog'. They are wiped in C as they are taken, and nothing wipes
+-- what is given here.
+keyLogTake :: Session -> IO ByteString
+keyLogTake sess = withSession sess $ \s -> do
+  len <- C.keyLogPending s
+  if len == 0 then pure B.empty else
+    BI.create (fromIntegral len) $ \buf -> do
+      n <- C.keyLogTake s buf len
+      -- defensive, as 'quicTake' is
+      when (fromIntegral n /= len) $ ioError (userError "keyLogTake: not the length waiting")
+
+-- | For the tests only: whether the key log's buffer in C holds nothing.
+keyLogWiped :: Session -> IO Bool
+keyLogWiped sess = withSession sess $ fmap (/= 0) . C.keyLogWiped
 
 -- | For the tests only: whether every secret taken has been wiped.
 quicTakenWiped :: Session -> IO Bool

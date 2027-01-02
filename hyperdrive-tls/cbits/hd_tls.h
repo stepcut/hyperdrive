@@ -21,11 +21,15 @@ int hd_tls_config_set_groups(hd_tls_config *c, const char *groups, char *err, si
 int hd_tls_config_set_versions(hd_tls_config *c, int min_version, int max_version);
 int hd_tls_config_set_ciphers(hd_tls_config *c, const char *list, char *err, size_t errcap);
 int hd_tls_config_set_ciphersuites(hd_tls_config *c, const char *list, char *err, size_t errcap);
+void hd_tls_config_set_key_log(hd_tls_config *c);
 void hd_tls_config_free(hd_tls_config *c);
 
 hd_tls *hd_tls_new(hd_tls_config *c, const char *servername, size_t max_buffered);
 void hd_tls_free(hd_tls *t);
 const char *hd_tls_error(hd_tls *t);
+size_t hd_tls_key_log_pending(const hd_tls *t);
+long hd_tls_key_log_take(hd_tls *t, uint8_t *out, size_t cap);
+int hd_tls_key_log_wiped(const hd_tls *t);   /* for the tests only */
 int hd_tls_handshake(hd_tls *t);
 
 int hd_tls_feed(hd_tls *t, const uint8_t *in, size_t len);

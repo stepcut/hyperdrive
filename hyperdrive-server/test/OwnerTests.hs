@@ -8,6 +8,7 @@ module OwnerTests
   ( ownerTests
     -- * For the dispatcher's
   , Script(..), script, scripted, silent, Call(..), isTheEnd
+  , World(..), Setup(..), setup, withScript, started
   , soon, home, flipped, settings, request, answer, byClient, byServer, bugCode, stoppedCode
   ) where
 
@@ -30,6 +31,7 @@ import Hyperdrive.QUIC.Time
 import Hyperdrive.Server.QUIC.Clock
 import Hyperdrive.Server.QUIC.Counters
 import Hyperdrive.Server.QUIC.Inbox
+import Hyperdrive.Server.QUIC.Log (Log)
 import Hyperdrive.Server.QUIC.Owner
 import Hyperdrive.Server.QUIC.Protocol
   (Action(..), Connection(..), Ended(..), Event(..), Protocol(..), Running(..), Said(..))
@@ -111,11 +113,12 @@ data Setup = Setup
   , sPermits  :: Int
   , sConfig   :: ShellConfig -> ShellConfig
   , sReport   :: SomeException -> IO ()
+  , sLog      :: Maybe Log
   , sFork     :: ((forall a. IO a -> IO a) -> IO ()) -> IO ThreadId
   }
 
 setup :: Setup
-setup = Setup 20000000 1 id (const (pure ())) forkIOWithUnmask
+setup = Setup 20000000 1 id (const (pure ())) Nothing forkIOWithUnmask
 
 home, elsewhere :: PathInfo
 home = PathInfo (Address (IPv4 0x7f000001) 4433) (Address (IPv4 0x7f000001) 50000)
@@ -168,7 +171,7 @@ withWorld s protocol act = ioProperty $ withTimers 10000 $ \timers -> do
       fromClient _ bs = readTVarIO whereabouts >>= \p -> Gone <$ putDatagram boxS p bs
       owners = Owners
         { ownersDriver = Driver (socket fromServer) clock heldS mailS counters
-        , ownersInboxes = inboxes, ownersShell = sc, ownersSteps = steps, ownersTimers = timers
+        , ownersInboxes = inboxes, ownersShell = sc, ownersLog = sLog s, ownersSteps = steps, ownersTimers = timers
         , ownersProtocol = protocol, ownersGrace = sGrace s
         , ownersReport = \e -> atomically (modifyTVar' reports (show e :)) >> sReport s e
         , ownersLive = live, ownersThreads = threads }

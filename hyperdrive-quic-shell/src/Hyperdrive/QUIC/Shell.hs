@@ -30,6 +30,8 @@ module Hyperdrive.QUIC.Shell
   , newShellConfig
   , withEntropySource
   , withStepObserver
+  , addStepObserver
+  , withKeyLog
   , Observer
     -- * Connections
   , Shell
@@ -54,6 +56,7 @@ module Hyperdrive.QUIC.Shell
   ) where
 
 import Control.Exception (Exception, onException, throwIO)
+import Control.Monad (forM_, unless)
 import Data.Bits (testBit, xor, (.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
@@ -94,18 +97,27 @@ data ShellConfig = ShellConfig
   , scSettings :: !ConnSettings
   , scEntropy  :: !(Int -> IO ByteString)   -- ^ random octets for the core ('entropyWanted'): AWS-LC's
                                             --   generator; the tests give a seeded sequence (4a-ii)
-  , scObserver :: !(Maybe Observer)         -- ^ for tests: told of every step of the core (4a-iii)
+  , scObserver :: !(Maybe Observer)         -- ^ told of every step of the core: for the log in qlog (6f) and for tests (4a-iii)
+  , scKeyLog   :: !(Maybe (ByteString -> IO ()))   -- ^ given the lines of the key log ('withKeyLog')
   }
 
 -- | Told of each step of the core as it is taken: its time, its input,
--- the connection after it, and its outputs. For the tests' oracle of
--- loss recovery, which follows the connection step by step (step 4,
--- part 4a-iii); it reads, and changes nothing.
+-- the connection after it, and its outputs. For the log in qlog (step
+-- 6, part 6f), and for the tests' oracle of loss recovery, which follows
+-- the connection step by step (step 4, part 4a-iii); it reads, and
+-- changes nothing.
+--
+-- It is told too of a packet that the shell only counts as dropped
+-- ('walk'), as of a step that changed nothing: 'PacketDropped' and its
+-- 'Dropped'. So it hears of everything in the order in which it was.
+--
+-- The octets in an input can be the receive buffer's: they are to be read
+-- before it returns. What it throws ends the connection.
 type Observer = Time -> Input -> Conn -> [Output] -> IO ()
 
 -- | QUIC over TLS 1.3 only, with the core's ALPN list.
 newShellConfig :: ConfigSettings -> ConnSettings -> IO (Either TLSError ShellConfig)
-newShellConfig tcs cs = fmap (\c -> ShellConfig c cs Q.randomBytes Nothing) <$>
+newShellConfig tcs cs = fmap (\c -> ShellConfig c cs Q.randomBytes Nothing Nothing) <$>
   T.newConfig tcs { csQuic = True, csVersions = (TLS13, TLS13), csALPN = csAlpn cs }
 
 -- | The configuration with another source of random octets: for tests,
@@ -113,10 +125,27 @@ newShellConfig tcs cs = fmap (\c -> ShellConfig c cs Q.randomBytes Nothing) <$>
 withEntropySource :: (Int -> IO ByteString) -> ShellConfig -> ShellConfig
 withEntropySource f sc = sc { scEntropy = f }
 
--- | The configuration with every connection's core steps observed: for
--- tests.
+-- | The configuration with every connection's core steps observed, by
+-- this observer alone: for tests.
 withStepObserver :: Observer -> ShellConfig -> ShellConfig
 withStepObserver f sc = sc { scObserver = Just f }
+
+-- | The configuration with one more observer, told after those there are.
+addStepObserver :: Observer -> ShellConfig -> ShellConfig
+addStepObserver f sc = sc { scObserver = Just (maybe f (\g now i c outs -> g now i c outs >> f now i c outs) (scObserver sc)) }
+
+-- | The configuration with its connections' secrets given to this, as
+-- lines of the NSS key log format, each with its newline: a connection's
+-- in two or so calls during its handshake, one that fails too. Who has
+-- them reads all that the connections carry: for finding faults only.
+-- The lines are not wiped from Haskell's heap. What it throws ends the
+-- connection. TLS's configuration, which other copies of this one share,
+-- is changed: their connections keep their lines in C until their session
+-- is freed.
+withKeyLog :: (ByteString -> IO ()) -> ShellConfig -> IO ShellConfig
+withKeyLog f sc = do
+  T.keepKeyLog (scTls sc)
+  pure sc { scKeyLog = Just f }
 
 ------------------------------------------------------------------------
 -- State
@@ -141,6 +170,7 @@ data St = St
   , stClose     :: !(Maybe ByteString)         -- ^ our CONNECTION_CLOSE, sealed once, sent on each 'SendClose'
   , stEntropy   :: !(Int -> IO ByteString)     -- ^ the configuration's 'scEntropy'
   , stObserver  :: !(Maybe Observer)           -- ^ the configuration's 'scObserver'
+  , stKeyLog    :: !(Maybe (ByteString -> IO ()))   -- ^ the configuration's 'scKeyLog'
   }
 
 -- | A datagram to send, and the packets in it by their levels and
@@ -182,7 +212,7 @@ newSt sc c s = do
   pure St { stConn = c, stTls = Just s, stTlsDone = False, stKeys = IM.empty, stNextKey = 1
           , stRecv = r, stRecvCap = recvStart, stSend = w, stSendCap = sendStart
           , stReplays = [], stOut = [], stOutputs = [], stWiped = Nothing, stClose = Nothing, stEntropy = scEntropy sc
-          , stObserver = scObserver sc }
+          , stObserver = scObserver sc, stKeyLog = scKeyLog sc }
 
 ------------------------------------------------------------------------
 -- Entry points
@@ -268,10 +298,13 @@ freeAll st = do
 stepCore :: Time -> Input -> St -> IO St
 stepCore now i st = do
   let (c', outs) = C.step now i (stConn st)
-  case stObserver st of
-    Nothing -> pure ()
-    Just f -> f now i c' outs
+  observed now i c' outs st
   handle now outs st { stConn = c' }
+
+observed :: Time -> Input -> Conn -> [Output] -> St -> IO ()
+observed now i c outs st = case stObserver st of
+  Nothing -> pure ()
+  Just f -> f now i c outs
 
 -- | Performs the outputs that need crypto, in order; 'Replay' waits.
 handle :: Time -> [Output] -> St -> IO St
@@ -401,6 +434,11 @@ tlsProvide lvl d st = case stTls st of
         | stTlsDone st -> T.quicPostHandshake s >>= pure . fmap (const Nothing)
         | otherwise -> T.handshake s >>= pure . fmap Just
     taken <- T.quicTakeKeys s
+    -- before TLS's verdict is looked at: the client may have the keys of
+    -- a handshake that fails here, and what it sealed is worth reading
+    forM_ (stKeyLog st) $ \f -> do
+      ls <- T.keyLogTake s
+      unless (B.null ls) (f ls)
     case (stepped, taken) of
       (Right r, Right ks) -> do
         (keyEvents, st1) <- foldIO installed ([], st) ks
@@ -469,7 +507,9 @@ walk now path buf bs dgram firstDcid packets st0 = case packets of
     if fate == Unopened && isReset st then stepCore now PeerReset st else foldIO (\s p -> snd <$> packet counted p s) st rest
   where
     isReset st = B.length dgram >= leastReset && resetMatches (B.takeEnd 16 dgram) (C.connResetTokens path (stConn st))
-    counted r st = pure st { stOutputs = Dropped r : stOutputs st }
+    counted r st = do
+      observed now (PacketDropped r) (stConn st) [Dropped r] st
+      pure st { stOutputs = Dropped r : stOutputs st }
     packet dropped (i, parsed) st = case parsed of
       Discarded P.TooShortToSample -> notOpened (dropped TooShortToSample st)
       Discarded d -> notOpened (dropped (Unparseable d) st)

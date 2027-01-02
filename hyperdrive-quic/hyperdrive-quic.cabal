@@ -41,6 +41,7 @@ library
                     Hyperdrive.QUIC.Packet
                     Hyperdrive.QUIC.PathMtu
                     Hyperdrive.QUIC.PathValidation
+                    Hyperdrive.QUIC.Qlog
                     Hyperdrive.QUIC.Recovery
                     Hyperdrive.QUIC.Congestion
                     Hyperdrive.QUIC.Space
@@ -56,17 +57,20 @@ library
 -- RFC 9002 Appendix A as the tests' oracle of loss recovery, and what
 -- is compared with the core's (step 4, part 4a): for this package's
 -- tests and hyperdrive-quic-shell's, which put it beside each shell
--- (4a-iii). And the walk over the heap for thunks, which both use. Test
--- code; nothing else should depend on it.
+-- (4a-iii). And the walk over the heap for thunks, and a reader of qlog
+-- (step 6, part 6f), which both use. Test code; nothing else should
+-- depend on it.
 library recovery-oracle
   import:           warnings
   visibility:       public
   hs-source-dirs:   test-model
   default-language: GHC2021
-  exposed-modules:  RecoveryModel
+  exposed-modules:  QlogCheck
+                    RecoveryModel
                     RecoveryView
                     Thunks
   build-depends:    base
+                  , bytestring
                   , containers
                   , ghc-heap
                   , hyperdrive-quic
@@ -90,6 +94,7 @@ test-suite hyperdrive-quic-tests
                     PacketTests
                     PathMtuTests
                     PathTests
+                    QlogTests
                     RecoveryTests
                     SendScenario
                     SendTests

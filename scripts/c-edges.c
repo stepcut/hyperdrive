@@ -148,6 +148,7 @@ static void configure(void) {
     size_t cap = 1 + below(300);
     struct edged err = buffer(cap), wire = holding(alpn, 6);
     hd_tls_config *c = hd_tls_config_new(server, quic, (char *)err.at, cap);
+    if (quic) hd_tls_config_set_key_log(c);
     CHECK(c);
     if (server) {
       struct edged part = holding(chain.at, below(chain.len - 30));
@@ -261,6 +262,16 @@ static void keys_of(hd_tls *t, int *taken) {
     ++*taken;
   }
   CHECK(hd_tls_quic_taken_wiped(t));
+  size_t lines = hd_tls_key_log_pending(t);
+  if (lines) {
+    struct edged small = buffer(below(lines)), all = buffer(lines + below(3));
+    CHECK(hd_tls_key_log_take(t, small.at, small.len) == HD_ERROR && hd_tls_key_log_pending(t) == lines);
+    if (below(4)) {   /* or left, for the next or for the session's end */
+      CHECK(hd_tls_key_log_take(t, all.at, all.len) == (long)lines && all.at[lines - 1] == '\n');
+      CHECK(hd_tls_key_log_pending(t) == 0 && hd_tls_key_log_take(t, small.at, 0) == 0 && hd_tls_key_log_wiped(t));
+    }
+    drop(small); drop(all);
+  }
 }
 
 static void crypto(hd_tls *from, hd_tls *to, int hostile) {

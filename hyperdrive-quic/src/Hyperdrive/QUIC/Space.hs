@@ -45,6 +45,7 @@ module Hyperdrive.QUIC.Space
   , bytesInFlight
   , bytesInFlightIn
   , packetsInFlight
+  , packetsSent
   , elicitingInFlight
   , sentUpTo
   , declareLost
@@ -557,6 +558,10 @@ elicitingInFlight = spElicitingInFlight
 -- them); both sizes are O(1) (step 4, part 4c-iii).
 packetsInFlight :: Space -> Int
 packetsInFlight sp = M.size (spSent sp) - Set.size (spForgettable sp)
+
+-- | The sent packets that are tracked, in flight or not.
+packetsSent :: Space -> Int
+packetsSent = M.size . spSent
 
 -- | The sent packets up to a packet number, lowest first: those loss
 -- detection looks at (RFC 9002 A.10).

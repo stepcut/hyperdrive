@@ -26,11 +26,12 @@ import qualified Data.IntMap.Strict as IntMap
 import Data.Maybe (catMaybes)
 import Hyperdrive.QUIC.Connection.Types
 import Hyperdrive.QUIC.Endpoint (ConnHandle(..))
-import Hyperdrive.QUIC.Shell (Shell, ShellConfig, closeShell, newServer)
+import Hyperdrive.QUIC.Shell (Shell, ShellConfig, addStepObserver, closeShell, newServer)
 import Hyperdrive.QUIC.Time (Duration(..), Time, addDuration)
 import Hyperdrive.Server.QUIC.Clock
 import Hyperdrive.Server.QUIC.Counters
 import Hyperdrive.Server.QUIC.Inbox
+import Hyperdrive.Server.QUIC.Log
 import Hyperdrive.Server.QUIC.Protocol (Protocol(..), Running(..), Said(..))
 import qualified Hyperdrive.Server.QUIC.Protocol as P
 import Hyperdrive.Server.QUIC.Turn
@@ -43,6 +44,7 @@ data Owners = Owners
   { ownersDriver   :: !Driver
   , ownersInboxes  :: !Budget        -- ^ their inboxes': counted there from the start until the inbox is closed
   , ownersShell    :: !ShellConfig
+  , ownersLog      :: !(Maybe Log)
   , ownersSteps    :: !QSem          -- ^ bounds the handshake steps that run at once, TCP's among them (T5)
   , ownersTimers   :: !Timers        -- ^ for the shutdown's two stages, and nothing else
   , ownersProtocol :: !Protocol
@@ -111,8 +113,9 @@ life os handle@(ConnHandle number) inbox nc unmask = (listed >> lives) `finally`
       own <- newOwn nc
       shell <- newIORef Nothing
       loops <- newIORef Nothing
+      logged <- newConnLog
       withTimer (ownersTimers os) (const (join (readIORef (ownWake own)))) (pure ()) $ \timer -> do
-        r <- try (serve own shell loops timer)
+        r <- try (serve own shell loops logged timer)
         inTurn
           [ -- first, so that handlers see the end before anything is gone
             ending os own P.Broke
@@ -122,15 +125,16 @@ life os handle@(ConnHandle number) inbox nc unmask = (listed >> lives) `finally`
           , do told <- maybe (pure False) handedOver =<< readIORef loops
                unless told (post (driverMail driver) (FromConnection handle ConnClosed))
           , readIORef shell >>= mapM_ closeShell
+          , mapM_ (`endConnLog` logged) (ownersLog os)
             -- the handlers may take a while, and nothing is to wait with them
           , writeIORef shell Nothing >> writeIORef loops Nothing
           , either (reportIf os) pure r
           , dismiss os own timer
           ]
 
-    serve own shell loops timer = do
+    serve own shell loops logged timer = do
       now <- readClock (driverClock driver)
-      (sh, first) <- newServer (ownersShell os) now nc
+      (sh, first) <- newServer (observing logged) now nc
       writeIORef shell (Just sh)
       loop <- newLoop driver handle inbox (ncPath nc) (stepping os own sh) (above os own timer)
       writeIORef loops (Just loop)
@@ -140,6 +144,12 @@ life os handle@(ConnHandle number) inbox nc unmask = (listed >> lives) `finally`
       stopping <- isShuttingDown timer
       when stopping (wakeAbove loop)
       unmask (begin loop now first >> runLoop loop)
+
+    -- a step in the handshake is logged while its permit is held: to make
+    -- the events takes far less than the signature
+    observing logged = case ownersLog os of
+      Just l | logsSteps l -> addStepObserver (observeStep l logged) (ownersShell os)
+      _ -> ownersShell os
 
 -- | Each, though those before it threw or were interrupted.
 inTurn :: [IO ()] -> IO ()

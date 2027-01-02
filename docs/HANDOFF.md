@@ -69,7 +69,10 @@ people's clients, is built** (2026-12-30; "Part 6e as built" in the plan): an
 HTTP/0.9 responder (`hyperdrive-server/hq`), and `scripts/interop-clients` with
 ngtcp2's client in 14 cases and h3spec's QUIC cases, each in network namespaces of its own.
 Fable reviewed it (`step6e-review.md`): no error; its findings are settled.
-**Next is 6f,** qlog and a key log.
+**Part 6f, qlog and a key log, is built** (2027-01-01; "Part 6f as built" in the
+plan): `quicQlog` and `quicKeyLog` in `QuicSettings`, both off unless asked for.
+Fable reviewed it twice (`step6f-review.md`, `step6f-rereview.md`); its findings are settled.
+**Next is 6g,** the interop runner.
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.

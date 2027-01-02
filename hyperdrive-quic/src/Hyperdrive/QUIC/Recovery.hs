@@ -37,6 +37,7 @@ module Hyperdrive.QUIC.Recovery
   , onPacketUnsent
   , onAckReceived
   , AckOutcome(..)
+  , detectLost
   , onTimeout
   , Fired(..)
   , onDatagramReceived

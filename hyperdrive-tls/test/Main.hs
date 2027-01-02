@@ -8,6 +8,9 @@ import Data.ByteString (ByteString)
 import Data.Maybe (isJust)
 import Data.Word (Word16, Word8)
 import qualified Data.ByteString as B
+import qualified Data.ByteString.Builder as BB
+import qualified Data.ByteString.Char8 as BC
+import qualified Data.ByteString.Lazy as BL
 import Data.IORef (modifyIORef, newIORef, readIORef)
 import GHC.Conc (getAllocationCounter)
 import Data.List (sort)
@@ -51,6 +54,7 @@ main = do
   , testProperty "QUIC: the handshake by level, keys agreeing, secrets wiped" (once prop_quic)
   , testProperty "QUIC: a flight over 64 KiB, a long certificate chain, taken whole (coverage audit TLS-Q1)" (once prop_quicLongFlight)
   , testProperty "QUIC: each side reads the other's transport parameters" (once prop_quicPeerParams)
+  , testProperty "QUIC: the key log: the keys' own secrets, wiped in C once taken; none unless asked for" (once prop_quicKeyLog)
   , testProperty "QUIC: no ALPN in common, alert 120 for QUIC to send" (once prop_quicAlpnAlert)
   , testProperty "QUIC: each TLS 1.3 suite, chosen by the server" (once prop_quicSuites)
   , testProperty "QUIC: a KeyUpdate after the handshake, refused with unexpected_message" (once prop_quicKeyUpdate)
@@ -643,6 +647,43 @@ prop_quicNoCertificateRequest = ioProperty $ do
           let flight = B.concat (reverse [ b | (True, 1, b) <- taken ])
           pure ((rs, rc), handshakeMessages flight)) [("ec.pem", "ec.key"), ("rsa.pem", "rsa.key")]
   pure $ rs === replicate 2 ((Right Done, Right Done), [8, 11, 15, 20])
+
+-- | The key log of a server: the secrets of the keys it took, by the
+-- labels of the NSS format, each line with the same client random; taken
+-- once, and the buffer wiped then. A client that did not ask has none.
+prop_quicKeyLog :: Property
+prop_quicKeyLog = ioProperty $ do
+  scs <- quicServer
+  sc <- config scs { csQuic = True, csVersions = (TLS13, TLS13) }
+  keepKeyLog sc
+  (_, c) <- quicSessions scs quicClient "\x01\x02\x40\x64" "\x01\x02\x40\x64"
+  s <- newSession sc Nothing 65536
+  quicSetTransportParams s "\x01\x02\x40\x64" >>= either (fail . show) pure
+  before <- keyLogTake s
+  _ <- quicHandshake s c
+  filled <- keyLogWiped s
+  took <- keyLogTake s
+  wiped <- keyLogWiped s
+  again <- keyLogTake s
+  other <- keyLogTake c
+  ks <- quicTakeKeys s >>= either (fail . show) pure
+  secrets <- sequence [ (,) (label l w) . hex <$> packetKeysSecret k | (l, w, k) <- ks ]
+  let ls = map BC.words (BC.lines took)
+      logged = [ (l, x) | [l, _, x] <- ls ]
+  pure $ counterexample (show ls) $ conjoin
+    [ (before, again, other) === (B.empty, B.empty, B.empty)
+    , (filled, wiped) === (False, True)
+    , property (BC.isSuffixOf "\n" took)
+    , length secrets === 4
+    , sort (map fst logged) === sort ("EXPORTER_SECRET" : map fst secrets)
+    , conjoin [ lookup l logged === Just x | (l, x) <- secrets ]
+    , property (case [ r | [_, r, _] <- ls ] of
+        rs@(r : _) -> length rs == length ls && B.length r == 64 && all (== r) rs
+        [] -> False)
+    ]
+ where
+  label l w = (if w then "SERVER" else "CLIENT") <> (if l == 1 then "_HANDSHAKE_TRAFFIC_SECRET" else "_TRAFFIC_SECRET_0")
+  hex = BL.toStrict . BB.toLazyByteString . BB.byteStringHex
 
 quicServer :: IO ConfigSettings
 quicServer = (\scs -> scs { csALPN = ["h3"] }) <$> server "ec.pem" "ec.key"

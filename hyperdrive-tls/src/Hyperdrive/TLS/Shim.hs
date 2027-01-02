@@ -15,9 +15,13 @@ module Hyperdrive.TLS.Shim
   , configSetVersions
   , configSetCiphers
   , configSetCiphersuites
+  , configSetKeyLog
   , p_configFree
     -- * Sessions
   , sessionNew
+  , keyLogPending
+  , keyLogTake
+  , keyLogWiped
   , p_sessionFree
   , sessionError
   , handshake
@@ -88,6 +92,14 @@ foreign import capi unsafe "hd_tls.h hd_tls_config_set_ciphers"
   configSetCiphers :: Ptr Config -> CString -> CString -> CSize -> IO CInt
 foreign import capi unsafe "hd_tls.h hd_tls_config_set_ciphersuites"
   configSetCiphersuites :: Ptr Config -> CString -> CString -> CSize -> IO CInt
+foreign import capi unsafe "hd_tls.h hd_tls_config_set_key_log"
+  configSetKeyLog :: Ptr Config -> IO ()
+foreign import capi unsafe "hd_tls.h hd_tls_key_log_pending"
+  keyLogPending :: Ptr Session -> IO CSize
+foreign import capi unsafe "hd_tls.h hd_tls_key_log_take"
+  keyLogTake :: Ptr Session -> Ptr Word8 -> CSize -> IO CLong
+foreign import capi unsafe "hd_tls.h hd_tls_key_log_wiped"
+  keyLogWiped :: Ptr Session -> IO CInt
 foreign import capi unsafe "hd_tls.h &hd_tls_config_free"
   p_configFree :: FunPtr (Ptr Config -> IO ())
 

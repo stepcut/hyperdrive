@@ -29,6 +29,7 @@
 #define HD_LEVELS 3          /* QUIC's: 0 Initial, 1 Handshake, 2 1-RTT */
 #define HD_MAX_SECRETS 8
 #define HD_ERROR_LEN 256
+#define HD_KEY_LOG_LEN 4096  /* TLS 1.3's five lines are less than 1 KiB */
 
 struct hd_tls_config {
   SSL_CTX *ctx;
@@ -52,6 +53,9 @@ struct hd_tls {
   struct hd_buf out[HD_LEVELS];
   struct hd_secret secrets[HD_MAX_SECRETS]; int nsecrets, next_secret;
   int alert;
+  /* the key log's lines, not yet taken: NULL until there is one, and
+     HD_KEY_LOG_LEN octets then, never moved, which would leave a copy */
+  struct hd_buf key_log;
 };
 
 /* the oldest error on this thread's queue, or the given text; the queue
@@ -77,6 +81,25 @@ static int buf_append(struct hd_buf *b, const uint8_t *data, size_t len) {
   memcpy(b->data + b->len, data, len);
   b->len += len;
   return 1;
+}
+
+/* ---- the key log ---------------------------------------------------- */
+
+/* A line of the NSS key log format: a label, the client's random and a
+   secret in hex. Kept, with a newline, for hd_tls_key_log_take; one for
+   which there is no room is left out. */
+static void key_log_line(const SSL *ssl, const char *line) {
+  hd_tls *t = of((SSL *)ssl);
+  struct hd_buf *b = &t->key_log;
+  size_t len = strlen(line);
+  if (!b->data) {
+    if (!(b->data = calloc(1, HD_KEY_LOG_LEN))) return;
+    b->cap = HD_KEY_LOG_LEN;
+  }
+  if (len + 1 > b->cap - b->len) return;
+  memcpy(b->data + b->len, line, len);
+  b->data[b->len + len] = '\n';
+  b->len += len + 1;
 }
 
 /* ---- ALPN ----------------------------------------------------------- */
@@ -379,6 +402,11 @@ int hd_tls_config_set_ciphersuites(hd_tls_config *c, const char *list, char *err
   return 0;
 }
 
+/* every session's secrets kept as lines for hd_tls_key_log_take */
+void hd_tls_config_set_key_log(hd_tls_config *c) {
+  SSL_CTX_set_keylog_callback(c->ctx, key_log_line);
+}
+
 void hd_tls_config_free(hd_tls_config *c) {
   if (!c) return;
   SSL_CTX_free(c->ctx);
@@ -420,10 +448,35 @@ void hd_tls_free(hd_tls *t) {
   /* secrets not taken: wiped, not left in freed memory (step 2, review
      C, S4); OPENSSL_cleanse, which the compiler may not drop */
   OPENSSL_cleanse(t->secrets, sizeof t->secrets);
+  if (t->key_log.data) OPENSSL_cleanse(t->key_log.data, t->key_log.len);
+  free(t->key_log.data);
   free(t);
 }
 
 const char *hd_tls_error(hd_tls *t) { return t->error; }
+
+/* the length of the key log's lines not yet taken: 0 if there are none,
+   or if the configuration asks for no key log */
+size_t hd_tls_key_log_pending(const hd_tls *t) { return t->key_log.len; }
+
+/* the lines, each ended by a newline, and then wiped here: their length,
+   or HD_ERROR if cap is too small */
+long hd_tls_key_log_take(hd_tls *t, uint8_t *out, size_t cap) {
+  size_t len = t->key_log.len;
+  if (len > cap) return HD_ERROR;
+  if (len == 0) return 0;
+  memcpy(out, t->key_log.data, len);
+  OPENSSL_cleanse(t->key_log.data, len);
+  t->key_log.len = 0;
+  return (long)len;
+}
+
+/* For the tests only: whether the key log's buffer holds nothing. */
+int hd_tls_key_log_wiped(const hd_tls *t) {
+  for (size_t i = 0; i < t->key_log.cap; i++)
+    if (t->key_log.data[i]) return 0;
+  return 1;
+}
 
 int hd_tls_handshake(hd_tls *t) {
   ERR_clear_error();

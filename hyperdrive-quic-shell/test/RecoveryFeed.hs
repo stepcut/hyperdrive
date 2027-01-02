@@ -88,6 +88,7 @@ module RecoveryFeed
   , feedProblems
   , feedCounts
   , feedLost
+  , feedLogged
   , feedInputsSeen
   , sealedThenDiscarded
   , Counts(..)
@@ -100,7 +101,7 @@ import Data.IORef
 import Data.List (find, (\\))
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64, Word8)
 import Hyperdrive.QUIC.Connection
 import Hyperdrive.QUIC.Connection.Types
@@ -118,11 +119,12 @@ import qualified Hyperdrive.QUIC.Space as S
 import Hyperdrive.QUIC.Time
 import Hyperdrive.QUIC.TransportParameters (Role(..), TransportParameters(..))
 import Constructors (constructorOf)
+import QlogFeed
 import qualified RecoveryModel as M
 import RecoveryView
 
--- | One connection's model, fed by its shell.
-newtype Feed = Feed (IORef F)
+-- | One connection's model, fed by its shell, and its log ('QlogFeed').
+data Feed = Feed !(IORef F) !(IORef LogFeed)
 
 -- | What the model met, so a test can see the comparison was not empty.
 data Counts = Counts
@@ -151,7 +153,7 @@ data F = F
 
 -- | A model for a connection with this initial RTT.
 newFeed :: Duration -> IO Feed
-newFeed rtt = Feed <$> newIORef F
+newFeed rtt = (\ref -> Feed ref <$> newIORef newLogFeed) =<< newIORef F
   { fModel = M.initialize (dur rtt) windowDatagram, fPrev = Nothing, fInitial = dur rtt, fOwed = [], fDone = False
   , fProblems = [], fCounts = Counts 0 0 0 0, fLost = [], fMtuProbes = [], fSent = False, fSealedThenDiscarded = False
   , fContexts = Map.empty, fAcks = Map.empty, fInputs = Set.empty }
@@ -170,21 +172,25 @@ limitedFor mds st b w ss = R.applicationLimited st (fromInteger b)
               , CC.ccMds = fromInteger mds, CC.ccPending = 0 })
 
 feedProblems :: Feed -> IO [String]
-feedProblems (Feed ref) = reverse . fProblems <$> readIORef ref
+feedProblems (Feed ref logged) = (\f l -> reverse (fProblems f) ++ logProblems l) <$> readIORef ref <*> readIORef logged
 
 feedCounts :: Feed -> IO Counts
-feedCounts (Feed ref) = fCounts <$> readIORef ref
+feedCounts (Feed ref _) = fCounts <$> readIORef ref
 
 -- | The packets declared lost, newest first.
 feedLost :: Feed -> IO [(M.Space, Integer)]
-feedLost (Feed ref) = fLost <$> readIORef ref
+feedLost (Feed ref _) = fLost <$> readIORef ref
+
+-- | How many events of each name its log has ('logSeen').
+feedLogged :: Feed -> IO (Map.Map String Int)
+feedLogged (Feed _ logged) = logSeen <$> readIORef logged
 
 -- | The constructors of the inputs the core was given.
 feedInputsSeen :: Feed -> IO (Set.Set String)
-feedInputsSeen (Feed ref) = fInputs <$> readIORef ref
+feedInputsSeen (Feed ref _) = fInputs <$> readIORef ref
 
 feedObserver :: Feed -> Observer
-feedObserver (Feed ref) now i c outs = do
+feedObserver (Feed ref logged) now i c outs = do
   f0 <- readIORef ref
   -- the order of sealing and discarding, across the steps of one entry
   let isTransmit o = case o of
@@ -194,14 +200,16 @@ feedObserver (Feed ref) now i c outs = do
       f = f0 { fSent = fSent f0 || any isTransmit outs
              , fSealedThenDiscarded = fSealedThenDiscarded f0 || or [ True | KeysDiscard _ <- after ]
              , fInputs = Set.insert (constructorOf i) (fInputs f0) }
-  writeIORef ref $! if fDone f then f else observe f (time now) i c outs
+      f' = if fDone f then f else observe f (time now) i c outs
+  writeIORef ref $! f'
+  modifyIORef' logged (logStep (if fDone f' then Nothing else Just [ (toKind s, n) | (s, n) <- take (length (fLost f') - length (fLost f)) (fLost f') ]) now i c outs)
 
 -- | Whether, since the last ask, a step sent something and a step at
 -- or after it discarded a key: in one shell entry, a packet then sealed
 -- with a key the shell has since freed (the harness's 'readBack').
 -- Asking starts again.
 sealedThenDiscarded :: Feed -> IO Bool
-sealedThenDiscarded (Feed ref) = atomicModifyIORef' ref (\f -> (f { fSent = False, fSealedThenDiscarded = False }, fSealedThenDiscarded f))
+sealedThenDiscarded (Feed ref _) = atomicModifyIORef' ref (\f -> (f { fSent = False, fSealedThenDiscarded = False }, fSealedThenDiscarded f))
 
 -- | The connection before the step, as A asks about it.
 data Before = Before

@@ -7,6 +7,10 @@
 -- It says "ready PORT", then a line for each request as it begins and as it
 -- ends, with the client's address; and when its standard input ends, it stops
 -- and says what it counted.
+--
+-- As the interop runner has it, connections are logged in qlog to the
+-- directory QLOGDIR, and their secrets to the file SSLKEYLOGFILE, if these
+-- are set and not empty.
 module Main (main) where
 
 import Control.Concurrent.MVar
@@ -19,7 +23,7 @@ import Hyperdrive.Server.QUIC
 import Hyperdrive.Server.QUIC.Protocol
 import Hyperdrive.Server.Settings
 import Hyperdrive.Server.TLS
-import System.Environment (getArgs)
+import System.Environment (getArgs, lookupEnv)
 import System.Exit (die)
 import System.IO
 
@@ -32,6 +36,8 @@ serve :: Int -> FilePath -> FilePath -> FilePath -> Bool -> IO ()
 serve port cert key root retries = do
   hSetBuffering stdout LineBuffering
   lock <- newMVar ()
+  logs <- filled "QLOGDIR"
+  secrets <- filled "SSLKEYLOGFILE"
   let line = withMVar lock . const . putStrLn
       settings = defaultSettings
         { settingsPort = fromIntegral port, settingsShutdownGrace = 1000000, settingsHandlerGrace = 1000000
@@ -39,7 +45,8 @@ serve port cert key root retries = do
         , settingsOnException = \e -> line ("exception " ++ show e) }
       quic = defaultQuicSettings
         { quicEndpoint = endpoint { esAdmission = (esAdmission endpoint) { alwaysRetry = retries } }
-        , quicSay = \s -> line ("socket " ++ s) }
+        , quicSay = \s -> line ("socket " ++ s)
+        , quicQlog = defaultQlogSettings <$> logs, quicKeyLog = secrets }
       endpoint = quicEndpoint defaultQuicSettings
       -- the site is the same for every connection, but these lines are not
       protocol = Protocol
@@ -51,6 +58,7 @@ serve port cert key root retries = do
     void getContents'
     quicShutdown server
     quicCounts server >>= line . ("counts " ++) . show
+  where filled name = mfilter (not . null) <$> lookupEnv name
 
 noted :: (String -> IO ()) -> Connection -> Site -> Site
 noted line conn site path = do

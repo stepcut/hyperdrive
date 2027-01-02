@@ -4,6 +4,7 @@ import H2Tests (h2Tests)
 import HostileTests (hostileTests)
 import HTTP09Tests (http09Tests)
 import InboxTests (inboxTests)
+import LogTests (logTests)
 import ServerTests (serverTests)
 import TLSTests (tlsTests)
 import Data.List (intercalate)
@@ -25,9 +26,10 @@ main = getArgs >>= \args -> if args == ["--in-a-namespace"] then namespaceMain e
   [ serverTests, udpTests, timerQueueTests, inboxTests, http09Tests
   , after AllFinish "$2 == \"hyperdrive-server\"" h2Tests
   , after AllFinish "$2 == \"hyperdrive-server\"" tlsTests
-  , after AllFinish (others ["turn", "owner", "quic", memory, hostile, held]) turnTests
-  , after AllFinish (others ["turn", "owner", "quic", memory, hostile, held]) ownerTests
-  , after AllFinish (others ["turn", "owner", "quic", memory, hostile, held]) quicTests
+  , after AllFinish (others ["turn", "owner", "quic", "logs", memory, hostile, held]) turnTests
+  , after AllFinish (others ["turn", "owner", "quic", "logs", memory, hostile, held]) ownerTests
+  , after AllFinish (others ["turn", "owner", "quic", "logs", memory, hostile, held]) quicTests
+  , after AllFinish (others ["logs", memory, hostile, held]) logTests
   , after AllFinish (others [memory, hostile, held]) quicMemoryTests
   , after AllFinish (others [hostile, held]) hostileTests
   , after AllFinish (others [held]) heldTests ]

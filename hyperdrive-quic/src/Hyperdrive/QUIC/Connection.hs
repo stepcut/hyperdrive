@@ -42,6 +42,7 @@ module Hyperdrive.QUIC.Connection
   , connRecovery
   , connSpaces
   , connProbesOwed
+  , whileReceiving
   , connConfirmedAt
   , connSendStop
   , connPathMtu
@@ -426,15 +427,30 @@ planOpen c p first truncated pnLen = case levelOf (packetType p) of
 ------------------------------------------------------------------------
 -- The step
 
+-- | The inputs of a datagram taken in, and the answers they ask for: no
+-- PTO's probe is sent in such a step.
+whileReceiving :: Input -> Bool
+whileReceiving i = case i of
+  DatagramArrived {} -> True
+  PacketOpened {} -> True
+  PacketOpenedAt {} -> True
+  PacketUndecryptable {} -> True
+  PacketDropped {} -> True
+  PacketBuffered {} -> True
+  RetryReceived {} -> True
+  Tls {} -> True
+  KeysDerived {} -> True
+  _ -> False
+
 step :: Time -> Input -> Conn -> (Conn, [Output])
 step now input c
-  | cState c == Ended = (c, [ Dropped AfterClose | isPacket input ])
+  | cState c == Ended = (c, droppedAtEnd)
   | otherwise = run steps c { cNow = now }
   where
     steps = do
       expire now
       ended <- (== Ended) . cState <$> get
-      if ended then when (isPacket input) (emit (Dropped AfterClose)) else do
+      if ended then mapM_ emit droppedAtEnd else do
         ((), outs) <- held (input' now input)
         mapM_ emit (filter (not . asks) outs)
         c1 <- get
@@ -450,7 +466,7 @@ step now input c
         -- is owed would take the room the probes need first. Other inputs
         -- send them at once.
         ((), sent) <- held $ do
-          when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
+          when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (whileReceiving input) || cProbes c1 == 0)) (send now)
           -- after the Transmit, whose packets were sealed with the keys
           -- the close discards (part 6, review 5)
           c2 <- get
@@ -462,28 +478,17 @@ step now input c
         let asked = if cState c3 < Closing then filter asks (outs ++ sent) else []
         unless (cState c3 == Ended || not (null asked) || another c3) (deadline now)
         mapM_ emit asked
-    isPacket i = case i of
-      PacketOpened {} -> True
-      PacketOpenedAt {} -> True
-      _ -> False
+    droppedAtEnd = case input of
+      PacketOpened {} -> [Dropped AfterClose]
+      PacketOpenedAt {} -> [Dropped AfterClose]
+      PacketDropped r -> [Dropped r]
+      _ -> []
     -- a datagram whose packets are yet to come, from an address being
     -- validated: a PATH_CHALLENGE in it is answered out of the octets it
     -- brought, so nothing else takes them first. The first packet is a
     -- step, dropped or not, so what is owed waits for no more than that
     unread c = case input of
       DatagramArrived path _ -> maybe False (\p -> not (pValidated p) && isJust (pValidation p)) (pathAt path c)
-      _ -> False
-    -- the inputs of a datagram taken in, and the answers they ask for
-    receiving i = case i of
-      DatagramArrived {} -> True
-      PacketOpened {} -> True
-      PacketOpenedAt {} -> True
-      PacketUndecryptable {} -> True
-      PacketDropped {} -> True
-      PacketBuffered {} -> True
-      RetryReceived {} -> True
-      Tls {} -> True
-      KeysDerived {} -> True
       _ -> False
     -- the step that takes the shell's answer sends instead: keys are
     -- installed and discarded there, so no packet is sealed with a key

@@ -1223,6 +1223,189 @@ why: timers that have all passed are met in one turn
 - others (4 :: Int)
 + others (0 :: Int)
 
+file: src/Hyperdrive/Server/QUIC/Log.hs
+
+why: a full queue costs no encoding, and a step that is not logged is counted
+- if used >= qlogQueue q then miss
++ if False then miss
+
+why: a step that is not logged is counted
+- count (logMissed l)
++ pure ()
+
+why: after a gap the log says how many steps are not in it
+- writeIORef ref $! Going n lg size (missed + 1) now
++ writeIORef ref $! Going n lg size missed now
+
+why: the count of a gap begins again after it was told
+- writeIORef ref (Going n lg' (size + more) 0 now)
++ writeIORef ref (Going n lg' (size + more) missed now)
+
+why: what does not fit in the queue is not in the sum of all files either
+- else void (addGauge (logSize l) (negate more)) >> miss
++ else miss
+
+why: a file grows to its limit and no further
+- else if size + more > qlogFileSize q then
++ else if size + more > qlogFileSize q + 1000 then
+
+why: a file's octets are added up
+- (Going n lg' (size + more) 0 now)
++ (Going n lg' size 0 now)
+
+why: all files together grow to their limit and no further
+- fits <- took (logSize l) (qlogAllSize q) more
++ fits <- pure True
+
+why: room for the last record is kept
+- let whole = B.length first + endRoom
++ let whole = B.length first
+
+why: a limit that a log's beginning passes refuses the log
+- [ (pure (whole <= qlogFileSize q), pure ())
++ [ (pure True, pure ())
+
+why: what a missed step would have said is said later
+- lg <- evaluate (afterGap before $! after)
++ lg <- evaluate after
+
+why: so many files are open at once, and no more
+- , (took (logOpen l) (qlogOpen q) 1, gives (logOpen l) 1)
++ , (True <$ addGauge (logOpen l) 1, gives (logOpen l) 1)
+
+why: a connection refused a log for the files' number leaves a place among the open ones
+- (qlogOpen q) 1, gives (logOpen l) 1)
++ (qlogOpen q) 1, pure ())
+
+why: a header waits in the queue as the rest does
+- , (reserve (logRoom l) (cost first), release (logRoom l) (cost first))
++ , (True <$ reserve (logRoom l) (cost first), release (logRoom l) (cost first))
+
+why: a server makes so many files, and no more
+- , (took (logMade l) (qlogFiles q) 1, pure ()) ]
++ , (True <$ addGauge (logMade l) 1, pure ()) ]
+
+why: the first step is in the log
+- first <- evaluate (header <> eventOctets events)
++ first <- evaluate header
+
+why: a connection without a log is counted
+- count (logNone l) >> writeIORef ref Over
++ writeIORef ref Over
+
+why: what is refused gives back what was taken before it
+- unless all' giving
++ pure ()
+
+why: what is refused is not in the gauge
+- False <$ addGauge gauge (negate n)
++ pure False
+
+why: a file has the connection's ID in its name
+- hex group)
++ hex "")
+
+why: events that throw end the log, and not the connection
+- | otherwise -> do
++ | otherwise -> throwIO e >> do
+
+why: events that throw are counted
+- count (logFaults l)
++ pure ()
+
+why: nothing is logged after a fault of the files
+- if off then writeIORef ref Over else
++ if False then writeIORef ref Over else
+
+why: a log says why it ends before its connection
+- ++ maybe [] pure why
++ ++ []
+
+why: a log says at its end how many steps it has not
+- | missed > 0 ] ++
++ | False ] ++
+
+why: so many secrets are written and no more
+- [ (took (logKeySize l) keysWhole (B.length ls),
++ [ (took (logKeySize l) maxBound (B.length ls),
+
+why: secrets that found no room are not among those written
+- void (addGauge (logKeySize l) (negate (B.length ls))))
++ pure ())
+
+why: so many secrets wait and no more
+- , (reserve (logKeyRoom l) (cost ls), pure ()) ]
++ , (True <$ reserve (logKeyRoom l) (cost ls), pure ()) ]
+
+why: secrets not written are counted
+- unless taken (count (logKeyMiss l))
++ pure ()
+
+why: a fault of the files ends all logging
+- atomicWriteIORef (logOff l) True
++ pure ()
+
+why: an event written gives its room back
+- More _ bs -> release (logRoom l) (cost bs)
++ More _ _ -> pure ()
+
+why: a header written gives its room back
+- Begin _ _ bs -> release (logRoom l) (cost bs)
++ Begin _ _ _ -> pure ()
+
+why: secrets written give their room back
+- Secrets ls -> release (logKeyRoom l) (cost ls)
++ Secrets _ -> pure ()
+
+why: a connection's file is closed with its log
+-   closeFile fd
++   pure ()
+
+why: a place among the open files is free again
+- void (addGauge (logOpen l) (-1))
++ pure ()
+
+why: the key log's file is added to
+- (`Open` []) <$> openFile path oAPPEND
++ (`Open` []) <$> openFile path 0
+
+why: what is queued is written in its order
+- (reverse waiting)
++ waiting
+
+why: a file is its owner's alone
+- .|. flags) 0o600)
++ .|. flags) 0o644)
+
+why: a link is not followed
+- .|. oNOFOLLOW .|.
++ .|.
+
+why: a program that is started does not get the files
+- .|. oNOFOLLOW .|. oCLOEXEC .|.
++ .|. oNOFOLLOW .|.
+
+why: a log that could not begin does not try again
+- _ -> writeIORef ref Over
++ _ -> pure ()
+
+why: the writer that hangs is left
+- (||) <$> readTVar (logDone l) <*> readTVar late >>= check
++ readTVar (logDone l) >>= check
+
+why: the writer is waited for
+- (||) <$> readTVar (logDone l) <*> readTVar late >>= check
++ pure ()
+
+why: events that throw are reported, and a fault of the files
+- tellOf l e = void (try
++ tellOf l e = when False $ void (try
+
+# Not here: that no secrets are queued after a fault, as the writer then
+# only gives their room back; 'closeAll' after a fault of the files, as the files are then
+# closed when the writer ends; and the two safe foreign calls, as the whole
+# suite then hangs for longer than a mutant is given.
+
 file: src/Hyperdrive/Server/QUIC/Owner.hs
 
 why: a connection is counted from its start
@@ -1548,6 +1731,14 @@ why: a report that throws harms nothing
 why: a handler cannot start another, which nobody would kill
 - when (me /= owner) $
 + when (me /= me) $
+
+why: a connection's log ends with it
+- , mapM_ (`endConnLog` logged) (ownersLog os)
++ , pure ()
+
+why: a connection's steps are logged
+- Just l | logsSteps l -> addStepObserver
++ Just l | False, logsSteps l -> addStepObserver
 
 file: src/Hyperdrive/Server/EditRef.hs
 
@@ -1938,6 +2129,18 @@ why: the socket is closed at the end
 # the forced end, and 'dsRefusing' in the wait before it. Each is for a
 # connection that begins just as the shutdown does, and the other meets it
 # too. Nor closing the endpoint, whose keys the garbage collector would free.
+
+why: the secrets go to the key log
+- if isJust (quicKeyLog quic) then withKeyLog
++ if False then withKeyLog
+
+why: what is queued for the logs is written before the server has ended
+- endLogging timers l = expiry (timersQueue timers) 2000000 >>= stopLogging l
++ endLogging _ _ = pure ()
+
+why: what was logged is counted
+- <*> mapM logCounts (ownersLog (dsOwners d))
++ <*> pure Nothing
 
 file: hq/HTTP09.hs
 

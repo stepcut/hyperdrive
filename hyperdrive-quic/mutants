@@ -877,8 +877,8 @@ why: a client's Retry asks for keys too, and its step neither sends nor sets the
 + InitialKeys {} -> False
 
 why: a step that asks TLS sends nothing (review E4)
-- when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
-+ when (cState c1 < Closing && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
+- when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (whileReceiving input) || cProbes c1 == 0)) (send now)
++ when (cState c1 < Closing && not (unread c1) && (not (whileReceiving input) || cProbes c1 == 0)) (send now)
 
 why: the 1-RTT ACK timer is announced
 - S.AckAt t | t > now, ApplicationSpace `notElem` cDiscarded c -> Just t
@@ -1393,8 +1393,12 @@ why: the deadline armed after completion: while confirmed, closing or draining (
 +   | cState c /= Complete = addDuration (cStarted c) <$> csHandshakeTimeout (cSettings c)
 
 why: a packet in the step at the deadline processed (the timers are checked first; part 5 review G7)
--       if ended then when (isPacket input) (emit (Dropped AfterClose)) else do
-+       if False then when (isPacket input) (emit (Dropped AfterClose)) else do
+-       if ended then mapM_ emit droppedAtEnd else do
++       if False then mapM_ emit droppedAtEnd else do
+
+why: a packet that the shell drops after the end is told of with its own reason
+-       PacketDropped r -> [Dropped r]
++       PacketDropped _ -> []
 
 why: the Deadline output without the handshake's deadline (part 5)
 - | otherwise = [ackAt, idleAt c, handshakeAt c, cPreviousUntil c, I.nextExpiry (cOurIds c), fst <$> R.lossTimer (cRecovery c), probesAt, cPaceAt c]
@@ -2972,11 +2976,11 @@ why: an ACK's RTT sample is from when it arrived (F16)
 + in case R.onAckReceived (recoveryContext c0) (cNow c0) lvl largest
 
 why: while a datagram is taken in, probes owed wait for the Timeout (found by the interop runs)
-- when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
+- when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (whileReceiving input) || cProbes c1 == 0)) (send now)
 + when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1)) (send now)
 
 why: other inputs send the probes owed at once
-- when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (receiving input) || cProbes c1 == 0)) (send now)
+- when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && (not (whileReceiving input) || cProbes c1 == 0)) (send now)
 + when (cState c1 < Closing && not (any asks outs || another c1) && not (unread c1) && cProbes c1 == 0) (send now)
 
 why: probes owed make the Deadline now
@@ -6212,3 +6216,258 @@ why: no thunk is kept in a hand-over
 why: nor after an answer that did not go
 - unsent s = s { siClose = again <$!> siClose s }
 + unsent s = s { siClose = again <$> siClose s }
+
+# a connection's log in qlog (step 6, part 6f)
+file: src/Hyperdrive/QUIC/Qlog.hs
+
+why: the events' times are counted from the log's start
+- duration (now `since` lgStart lg)
++ duration (now `since` Time 0)
+
+why: the common group_id is the client's first Destination Connection ID
+- ("group_id", idHex (connOriginalDcid c))
++ ("group_id", idHex (connOurId c))
+
+why: the log's vantage point is the connection's role
+- Server -> "server"; Client -> "client"
++ Server -> "client"; Client -> "client"
+
+why: the step after the end is not the first again
+- lgBefore = Just c
++ lgBefore = if connState c == Ended then Nothing else Just c
+
+why: a packet that is dropped names no path
+- _ | dropped -> [] -- a path
++ _ | False -> [] -- a path
+
+why: a path's name goes with the path
+- | connState c < Closing, n <- left ]
++ | n <- take 0 left ]
+
+why: no path is taken back once the connection closes
+- | connState c < Closing, n <- left ]
++ | n <- left ]
+
+why: a path is named when it is first used
+- Tuple p n <- tuples, n >= lgNamed lg ]
++ Tuple p n <- tuples, n >= lgNamed lg, n > 1 ]
+
+why: a path named is not named again
+- (ts, n) p | any (\(Tuple q _) -> q == p) ts = (ts, n)
++ (ts, n) p | False = (ts, n)
+
+why: each packet dropped is logged
+- [ packetDropped r | Dropped r <- outs ]
++ take 1 [ packetDropped r | Dropped r <- outs ]
+
+why: a packet opened late says that its keys had been missing
+- PacketOpenedAt _ p o payload -> Just (p, o, payload, [("trigger", text "keys_available")])
++ PacketOpenedAt _ p o payload -> Just (p, o, payload, [])
+
+why: the peer's ACK delays are scaled by the peer's exponent
+- framesOf (fromMaybe 3 (lgPeer lg))
++ framesOf 3
+
+why: our ACK delays are scaled by our exponent
+- framesOf (lgExponent lg) lvl
++ framesOf 3 lvl
+
+why: no packet is logged as lost once the connection closes
+- Just _ | connState c < Closing -> concatMap lostIn
++ Just _ -> concatMap lostIn
+
+why: a packet that the socket refused is not logged as lost
+- SendFailed _ ps _ -> ps
++ SendFailed _ ps _ | False -> ps
+
+why: a loss that the timer declares is logged, whatever the step does then
+- connState b < Closing, connState c /= Ended
++ connState b < Closing, connState c < Closing
+
+why: the timer declares a loss when it is due
+- t <= now ->
++ t < now ->
+
+why: what the timer declares is told once
+- | (l, n) <- told, l == lvl ]
++ | (l, n) <- told, l == lvl, False ]
+
+why: only a packet no higher than the largest acknowledged is lost
+- missing still (S.sentUpTo largest (sentBefore lvl))
++ missing still (S.sentUpTo maxBound (sentBefore lvl))
+
+why: a packet that this step's ACK covers is not lost
+- known = acknowledged lvl ++
++ known =
+
+why: both ends of an ACK's range are acknowledged
+- | lo <= sentNumber p = outside
++ | lo < sentNumber p = outside
+
+why: both ends of an ACK's range are acknowledged
+- | hi < sentNumber p = outside
++ | hi <= sentNumber p = outside
+
+why: a packet that is forgotten is not lost
+- sentInFlight p || not forgetful
++ True
+
+why: a packet three behind the largest acknowledged is lost by the packet threshold
+- largest >= sentNumber p + R.packetThreshold
++ largest > sentNumber p + R.packetThreshold
+
+why: a lost probe of the path MTU is marked
+- | S.isMtuProbe p ]
++ | False ]
+
+why: an update of the read keys is the peer's if they pass our write keys
+- update Read r1 (r1 > w0)
++ update Read r1 (r1 >= w0)
+
+why: an update of the write keys that we began is ours
+- update Write w1 (r1 > r0 && r1 >= w1 && r1 > w0)
++ update Write w1 True
+
+why: keys are discarded once
+- lvl `notElem` maybe [] connDiscarded before, dir
++ True, dir
+
+why: the peer's parameters are logged once
+- Just p | not (lgPeerTold lg) ->
++ Just p ->
+
+why: the packets that a PTO asked for are marked
+- | probe ]) : notes
++ | False ]) : notes
+
+why: a probe of the path MTU is marked as it is sent
+- lvl == ApplicationSpace, outNumber o `elem` mtuProbes
++ False
+
+why: a 1-RTT packet sent before an update in the same step has the phase before
+- if odd generation == octet h 0 `testBit` 2 then generation else max 1 generation - 1
++ generation
+
+why: our close is logged when it goes, which can be steps after it was sealed
+- [] -> lgClose lg
++ [] -> Nothing
+
+why: the metrics are logged as they change
+- fields = changed (lgMetrics lg) metrics
++ fields = changed noMetrics metrics
+
+why: a connection closes once in its log
+- | not (lgEndTold lg), Just why <- [reason] ]
++ | Just why <- [reason] ]
+
+why: after a gap the metrics are logged again
+- lg { lgMetrics = noMetrics, lgNamed
++ lg { lgNamed
+
+why: after a gap a path named in it is named
+- lgNamed = lgNamed before, lgPeerTold
++ lgPeerTold
+
+why: after a gap the peer's parameters are logged, if they came in it
+- , lgPeerTold = lgPeerTold before
++ , lgPeerTold = lgPeerTold lg
+
+why: after a gap the close is logged, if it was in it
+- , lgEndTold = lgEndTold before
++ , lgEndTold = lgEndTold lg
+
+why: a close's reason that waits is not a part of the receive buffer
+- ClosedByPeer code r -> ClosedByPeer code (B.copy r)
++ ClosedByPeer code r -> ClosedByPeer code r
+
+why: the ranges of several ACKs are gone through in order
+- outside (sortOn fst known)
++ outside known
+
+why: a path's own packets, which go before the probes, are none
+- | n > 0, not (ofPath dg) =
++ | n > 0 =
+
+why: no probe is sent while a datagram is taken in
+- Just b | not (whileReceiving input) ->
++ Just b ->
+
+why: at most 64 frames of a packet are logged
+- (some, rest) = splitAt maxFrames fs
++ (some, rest) = (fs, drop maxFrames fs)
+
+why: frames left out are told of
+- | more > 0 ]
++ | more > 1 ]
+
+why: at most 64 ranges of an ACK are logged
+- | (lo, hi) <- take maxRanges ranges ]
++ | (lo, hi) <- ranges ]
+
+why: ranges left out are told of
+- length (drop maxRanges rs), r > 0 ]
++ length (drop maxRanges rs), r > 1 ]
+
+why: a range of one packet is one number
+- if lo == hi then [number lo]
++ if False then [number lo]
+
+why: an unknown frame type that caused a close has its value
+- ("trigger_frame_type_value", number t)
++ ("trigger_frame_type_value", number 0)
+
+why: TLS's alerts are crypto errors by their code
+- code >= 0x100 && code <= 0x1ff
++ code >= 0x100 && code <= 0x1fe
+
+why: a reason phrase that is not UTF-8 is in hex
+- | B.isValidUtf8 r = [("reason", escaped r)]
++ | True = [("reason", escaped r)]
+
+why: a close's reason that is not UTF-8 is left out
+- | not (B.null r), B.isValidUtf8 r ]
++ | not (B.null r) ]
+
+why: an RTT is logged once there is a sample
+- if isJust (R.firstRttSample r) then given (f r) else Nothing
++ given (f r)
+
+why: an IPv4 address mapped into IPv6 is the IPv4 address
+- lo `shiftR` 32 == 0xffff -> v4
++ lo `shiftR` 32 == 0xfffe -> v4
+
+why: the handshake's path has the empty name
+- if n == 0 then "\"\""
++ if n < 0 then "\"\""
+
+why: a record begins with RS
+- BB.word8 0x1e <> e
++ BB.word8 0x1f <> e
+
+why: control characters, the quote and the backslash are escaped
+- w < 0x20 || w == 0x7f || w == 0x22 || w == 0x5c
++ w < 0x20 || w == 0x7f || w == 0x22
+
+why: control characters, the quote and the backslash are escaped
+- w < 0x20 || w == 0x7f || w == 0x22 || w == 0x5c
++ w < 0x20 || w == 0x7f || w == 0x5c
+
+why: control characters, the quote and the backslash are escaped
+- w < 0x20 || w == 0x7f || w == 0x22 || w == 0x5c
++ w < 0x1f || w == 0x7f || w == 0x22 || w == 0x5c
+
+why: an integer that a double does not hold is a string
+- n < 1 `shiftL` 53
++ n < 1 `shiftL` 54
+
+why: times are milliseconds to the microsecond
+- ms <> "." <> mconcat
++ ms <> ".0" <> mconcat
+
+why: a reset token is not logged
+- NewConnectionId sq prior cid _ -> typed
++ NewConnectionId sq prior _ cid -> typed
+
+why: a token is logged by its length alone
+- ("raw", object [("length", int (B.length token))])
++ ("raw", object [("length", hex token)])

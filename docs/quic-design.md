@@ -14429,6 +14429,160 @@ the first write error ends it for good. The key log needs one function
 more in the TLS shim. Both are off unless asked for in `QuicSettings`; the
 key log's setting says that it gives away every connection's contents.
 
+**Part 6f, the plan in detail** (2027-01-01; revised the same day after
+Fable's review, `step6f-plan-review.md`, and its review of the revision,
+`step6f-plan-rereview.md`; where the work changed it, it is given as built).
+
+- **Two halves.** What a connection's log says is pure, in the core's
+  package (`Hyperdrive.QUIC.Qlog`): from a step's time, input, connection
+  after it and outputs, and the log's own state, to the events' octets. It
+  takes nothing from the core that is not already read by the tests, and
+  the core does not know of it. Where the octets go is the server's
+  (`Hyperdrive.Server.QUIC.Log`).
+- **The hook** is the observer that the shell already has for the harness's
+  model. The owner adds its own to whatever observer is there, for each
+  connection, if a log was asked for and there is room for one more. Off,
+  it costs the one comparison a step that it costs now. What an observer
+  throws ends the connection, so the log's catches it: that log ends, with
+  one report to the server, and the connection goes on.
+- **The first events** (version_information, connection_started, our
+  parameters_set) are written at the first step that is observed, which
+  takes TLS's Initial keys, in the same moment as the connection is made.
+- **What is logged:** the Core events of the QUIC draft
+  (version_information, parameters_set, packet_sent, packet_received,
+  recovery_metrics_updated, packet_lost), and of Base: connection_started,
+  connection_closed, packet_dropped, packet_buffered, key_updated,
+  key_discarded and tuple_assigned. Left out: what the endpoint sends and
+  drops where there is no connection, or none any more (Retry, Version
+  Negotiation, stateless resets, and the close repeated by a stand-in),
+  the frames of a packet lost (they are in its packet_sent), mtu_updated
+  (a probe is marked as one), and congestion_state_updated (Base), which
+  recovery_metrics_updated's window and threshold give. What has no event
+  there is a `loglevel:warning`: a datagram refused by the socket for its
+  size, and what was left out of an event or of the log.
+- **A packet is received** once the core took it: one that is a duplicate,
+  forged, late or from a wrong address is a packet_dropped. There is one for
+  each `Dropped` the core or the shell gives, and for nothing else. The shell
+  tells the observer of the drops that it only counts (those after the
+  first in a datagram), so that all are in the order in which they were,
+  those after the peer's close too.
+- **Losses** are found from the spaces before and after the step: a packet
+  that was there, numbered no higher than the largest acknowledged, and is
+  there no more, was acknowledged by this step's ACKs, refused by the
+  socket, or lost. Packets not in flight are lost by the same rule (RFC
+  9002 A.10); but once 1000 of them are tracked the core forgets the oldest
+  as it sends another, and no loss of such a packet is told. What the timer
+  declares comes before the step's input, which can close the connection and
+  leave nothing to see it by, so it is found again with the core's own
+  function. None is lost of a level whose keys are discarded, nor by the ACK
+  in a step that closes the connection. The trigger is the packet threshold
+  if the number is that far back, or else the time's. (Fable would have the
+  core keep what it declared. This needs nothing of the core. It looks only
+  if fewer packets are tracked than were and were sent, and then at those up
+  to the largest acknowledged, as the core does on an ACK.) The harness
+  compares them with its model's, in every test over a link, but for the step
+  that closes, where the model has stopped: a test of the log's own has that.
+- **What is never in a log:** keys, tokens, reset tokens, and the octets of
+  streams and of CRYPTO. Lengths are. IP addresses and connection IDs are in
+  it, and the setting says so.
+- **key_discarded** is written for a level's keys. It is not for those of
+  the generation before a key update, nor for what is freed as the
+  connection ends.
+- **A peer's text** is only the reason phrase of its close: every control
+  character, quote and backslash in it is escaped, so that it cannot end a
+  record and begin another; one that is not UTF-8 is logged in hex. Integers
+  from 2^53 are strings.
+- **Caps:** 64 frames a packet, 64 ranges an ACK, the rest counted in a
+  warning. Everything else in an event has a size of its own, or is no
+  longer than the packet it came in.
+- **Encoded on the owner's thread,** to octets of exact size, since an event
+  not yet evaluated would hold packets and connections. They go to one
+  queue for the server, bounded in octets (8 MiB). When it is full, a
+  step's events are dropped, and the steps are counted: in the connection's
+  log, as a warning with the number when there is room again or at its end,
+  and in `QuicCounts`.
+  Whether there is room is asked before a step is encoded.
+- **One writer thread,** which makes, writes and closes the files. A file is
+  `<original ID>_server_<32 hex digits>.sqlog`, as the draft has it: the
+  client's first Destination Connection ID, at most 40 hex digits, which is
+  the group_id too, and 128 random bits of ours. It is made exclusively, with
+  mode 0600, and no symbolic link is followed. What is to be written waits in
+  the writer until all that was in the queue has been taken, or the file ends.
+- **Limits,** in the settings: the files from the start to the end of the
+  server (1000), those open at once (64: a process may often have only 1024
+  descriptors, the server's sockets among them), the octets of each (64 MiB)
+  and of all (1 GiB). After the last whole step within them comes a warning
+  that the log ends there. A connection for which there is no file is not
+  logged, which is counted.
+- **The first write error ends logging** for the server's life, with one
+  report, and what is queued is thrown away. The connections go on.
+- **The key log:** a flag of the TLS configuration, which sets the library's
+  callback. It puts the line in the session's buffer in C (4 KiB, made for
+  the first line, so that a session without it has none; the five lines
+  there are take less than 1 KiB, and what does not fit is left out). The
+  shell takes it after every call of TLS for the handshake, one that failed
+  too, and gives it to a function of its configuration (`withKeyLog`). The writer adds it to
+  the file, which is opened for appending with mode 0600, no symbolic link
+  followed. The buffer is wiped when taken and when freed; the line is then
+  on Haskell's heap, which is not, until it is written. Lines are not under
+  the queue's limit for events, but have one of their own (1 MiB, and in the
+  file 64 MiB from the start of the server), so that a busy log does not
+  lose keys; those past it are dropped and counted.
+- **At shutdown** the writer finishes what is queued after the last owner has
+  gone, and has 2 s for it. Then it is left where it is, not killed: a
+  thread in a write to a disk that hangs takes no exception, and who kills
+  it would wait with it.
+- **Tests:** every event against the draft's definitions, as a table of
+  fields and types that an encoder's output is parsed with; each record one
+  line of JSON; hostile values (largest integers, reasons of every octet, 700
+  ranges, 1200 PINGs); the log beside every link of the harness, its
+  packets against the wire's and its losses against the model's; the
+  writer with a full queue, a full disk (`/dev/full`), each limit, a
+  directory that is not there, a symbolic link; an encoder that throws; a
+  datagram with drops around a good packet and after a close; a forged
+  record in a reason phrase; no secret in any log; the key log's secrets
+  against the keys in use, and after a handshake that fails. By hand, once:
+  real logs against the drafts' own CDDL.
+
+**Part 6f as built** (2027-01-01; `Hyperdrive.QUIC.Qlog`,
+`Hyperdrive.Server.QUIC.Log`, `withKeyLog` and `addStepObserver` in the
+shell, `keepKeyLog` in the TLS package). `quicQlog` and `quicKeyLog` in
+`QuicSettings` turn them on; `hyperdrive-hq` does for `QLOGDIR` and
+`SSLKEYLOGFILE`, as the interop runner sets them.
+
+- **The writer's `open` and `close` are foreign calls of our own,** declared
+  safe. The unix package's are not: a directory on a file system that hangs,
+  or a FIFO that no one reads, held up every thread of the server, and the
+  connections with them. A test with a FIFO found it.
+- **No path is told as given up as the connection ends.** The core has none
+  then, and the first real logs had a tuple_assigned after their
+  connection_closed.
+- **Real logs:** the 15 cases of `interop-clients` pass with both logs on. All
+  64,600 events of the 58 logs are as the test suite's table of the drafts has
+  them, and, as that table is ours, as the drafts' own CDDL has them too, by
+  the `cddl` tool, with each event's data against its own name's type. The key
+  log has TLS 1.3's five kinds of line for each of 69 sessions.
+- **Mutants** found what the tests had left open in the events: losses at the
+  very time or threshold, of a probe of the path MTU or as the connection
+  closes, our own ACK delay exponent, who began an update of the read keys, a
+  packet's key phase in the step that updates, one frame or range too many.
+  Each has a test now.
+- **Fable's review** (`~/src/quic-survey/step6f-review.md`): the build was
+  sound, with no forged record, no secret in a log and nothing done per step
+  when off; its findings are settled. What is logged once (a path's name, the
+  peer's parameters, the close) was lost for good if its step found the queue
+  full: it is now logged with the next step that is. The first step's events
+  are in one piece with the header, so that there is no log without them. The
+  check of which packets an ACK covers was quadratic in what the peer sends,
+  and is one pass now. A packet after the connection's end is dropped with
+  its own reason. No probe is marked in a step that takes in a datagram, as
+  none is sent there; the test for that found that a path's own challenges,
+  which go before a PTO's probes, were marked in their place. Files are
+  tested to be closed in a program that is started. A second review, of these
+  changes (`step6f-rereview.md`), found no error in them.
+- **Not seen in qvis,** the usual viewer: building it means running other
+  people's npm code here, which was not allowed.
+
 **6g, the interop runner.** An image made by nix, and a job weekly and on
 demand, from `master` as the others are, with the runner and the clients'
 images at fixed versions. Clients: ngtcp2, picoquic, aioquic, kwik, rama,

@@ -79,8 +79,12 @@ why: the packets dropped after it are not (Fable's review of step 5, L2)
 + foldIO (\s p -> snd <$> packet (stepCore now . PacketDropped) p s) st rest
 
 why: but are counted
-- counted r st = pure st { stOutputs = Dropped r : stOutputs st }
-+ counted _ st = pure st
+- pure st { stOutputs = Dropped r : stOutputs st }
++ pure st
+
+why: and the observer is told of them (step 6, part 6f)
+- observed now (PacketDropped r) (stConn st) [Dropped r] st
++ pure ()
 
 why: a datagram's packets in order, each's TLS step before the next is admitted (part 3 review E1)
 - walk now path buf bs dgram firstDcid packets st0 = case packets of
@@ -343,8 +347,8 @@ why: the core's entropy is topped up before each step, or nothing is skipped (st
 file: src/Hyperdrive/QUIC/Shell.hs
 
 why: every step of the core is told to the observer, or the model beside the shell compares nothing
--     Just f -> f now i c' outs
-+     Just _ -> pure ()
+- observed now i c' outs st
++ pure ()
 
 file: test/RecoveryFeed.hs
 
@@ -969,8 +973,8 @@ why: and of the IDs retired and wanted
 file: test/InterfaceTests.hs
 
 why: an input that nothing gives is reported
-- mapM feedsOf [retried, early, updated, s, lost, refused]
-+ mapM feedsOf [early, updated, s, lost, refused]
+- mapM feedsOf [retried, early, updated, s, lost, refused, runLink lossy]
++ mapM feedsOf [early, updated, s, lost, refused, runLink lossy]
 
 # Validation and migration (step 5, part 5d-iii)
 
@@ -1116,3 +1120,22 @@ why: the names are evaluated: a thunk holds the unsealed packets
 why: the numbers too
 - !packets = foldr (\(l, n) r -> l `seq` n `seq` r) named named
 + !packets = foldr (\(l, _) r -> l `seq` r) named named
+
+# what a log is given (step 6, part 6f)
+file: src/Hyperdrive/QUIC/Shell.hs
+
+why: an observer added is told besides those there are
+- addStepObserver f sc = sc { scObserver = Just (maybe f (\g now i c outs -> g now i c outs >> f now i c outs) (scObserver sc)) }
++ addStepObserver f sc = sc { scObserver = Just f }
+
+why: an observer added is told after those there are
+- addStepObserver f sc = sc { scObserver = Just (maybe f (\g now i c outs -> g now i c outs >> f now i c outs) (scObserver sc)) }
++ addStepObserver f sc = sc { scObserver = Just (maybe f (\g now i c outs -> f now i c outs >> g now i c outs) (scObserver sc)) }
+
+why: the key log is asked of TLS
+- T.keepKeyLog (scTls sc)
++ pure ()
+
+why: the key log's lines are given on
+- unless (B.null ls) (f ls)
++ unless True (f ls)
