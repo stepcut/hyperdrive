@@ -396,8 +396,12 @@ why: a handler that returns without reading gives back its content's credit
 - Awaiting -> andThen (giveBack (sQueued st) (forget sid c) { cStreams = M.delete sid (cStreams c) })
 + Awaiting -> andThen (giveBack 0 (forget sid c) { cStreams = M.delete sid (cStreams c) })
 
+why: no 100 after the response has begun
+- owed st = sExpect100 st && case sResponse st of { Awaiting -> True; Sending {} -> False }
++ owed st = sExpect100 st
+
 why: the 100 is sent only when one is owed (C9)
-- in if not (sExpect100 st) then result c1 []
+- in if not (owed st) then result c1 []
 + in if False then result c1 []
 
 why: the 100 never carries END_STREAM (Section 8.1)

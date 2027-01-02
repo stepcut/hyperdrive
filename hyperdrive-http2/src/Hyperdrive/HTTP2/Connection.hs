@@ -1168,11 +1168,16 @@ wantContent :: Word32 -> Conn -> (Conn, [Output])
 wantContent sid c = case M.lookup sid (cStreams c) of
   Just st | sState st == Open ->
     let c1 = putStream sid 0 st { sExpect100 = False, sWanting = sQueued st == 0 } c
-    in if not (sExpect100 st) then result c1 []
+    in if not (owed st) then result c1 []
        else
          let (block, enc) = encodeBlock (cEncoder c1) [(":status", "100")]
          in emit (renderHeaders (fromIntegral (peerMaxFrameSize (cPeer c1))) (StreamId sid) False block) c1 { cEncoder = enc }
   _ -> result c []
+  where
+    -- RFC 9113, Section 8.1: "a server MAY send any number of interim
+    -- responses before the HEADERS frame containing a final response"; so none
+    -- once that has gone
+    owed st = sExpect100 st && case sResponse st of { Awaiting -> True; Sending {} -> False }
 
 -- = https://www.rfc-editor.org/rfc/rfc9113#section-5.1.1
 -- # Streams

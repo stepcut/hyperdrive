@@ -655,6 +655,11 @@ prop_continue = once $ conjoin
       let [b] = blocks [post ++ [("expect", "100-continue")]]
           (c, _) = run (received (headers 1 False b <> dataFrames 1 False "x"))
       in seen (snd (step 0 (WantContent (StreamId 1)) c)) === []
+  , counterexample "no 100 after the response has begun: an interim response comes before the final one" $
+      let [b] = blocks [post ++ [("expect", "100-continue")]]
+          (c, _) = run (received (headers 1 False b))
+          (c1, o1) = step 0 (Respond (StreamId 1) (response 200 [] Nothing)) c
+      in seen o1 === [SeenHeaders 1 [(":status", "200")] False] .&&. seen (snd (step 0 (WantContent (StreamId 1)) c1)) === []
   , counterexample "no 100 without Expect" $
       let [b] = blocks [post]
           (c, _) = run (received (headers 1 False b))
