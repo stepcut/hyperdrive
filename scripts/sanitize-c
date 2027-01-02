@@ -20,6 +20,11 @@ mkdir -p $out
   scripts/c-edges.c hyperdrive-tls/cbits/*.c hyperdrive-server/cbits/*.c \
   $(pkg-config --cflags --libs libssl-awslc libcrypto-awslc) -o $out/c-edges
 export ASAN_OPTIONS=detect_stack_use_after_return=1
+# GHC's runtime loses an array of an octet for each capability when a
+# collection begins as the program ends (scheduleDoGC's idle_cap, in 9.14.1).
+# None of our C allocates with the runtime's function
+echo leak:stgMallocBytes > $out/suppressions
+export LSAN_OPTIONS=suppressions=$PWD/$out/suppressions
 if [ "${1:-}" = "--edges" ]; then
   shift
   exec $out/c-edges hyperdrive-tls/test/data "$@"
