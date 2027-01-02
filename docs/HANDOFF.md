@@ -72,7 +72,10 @@ Fable reviewed it (`step6e-review.md`): no error; its findings are settled.
 **Part 6f, qlog and a key log, is built** (2027-01-01; "Part 6f as built" in the
 plan): `quicQlog` and `quicKeyLog` in `QuicSettings`, both off unless asked for.
 Fable reviewed it twice (`step6f-review.md`, `step6f-rereview.md`); its findings are settled.
-**Next is 6g,** the interop runner.
+**Part 6g, the interop runner, is built** (2027-01-01; "Part 6g as built" in
+the plan): `scripts/interop-runner` runs the server against ngtcp2, picoquic,
+aioquic, kwik, rama and quic-go, and all did as `scripts/interop-expected` has it.
+Its job for `weekly.yml` on `master` has not run yet. **Next is step 7,** HTTP/3 and QPACK.
 The aioquic runs go all at once, and on a
 machine busy with mutants some then outlast the 5 s their peer is given:
 `scripts/interop-aioquic -j 3` there.
@@ -576,7 +579,9 @@ Open:
   `scripts/differential-llhttp`, `scripts/differential-nghttp2`,
   `scripts/differential-ngtcp2`, `scripts/differential-http1`;
   `scripts/interop-aioquic [--mutants]`; the server against ngtcp2's client and
-  h3spec: `nix develop .#interop-clients -c scripts/interop-clients [CASE ...]`; the C under sanitizers:
+  h3spec: `nix develop .#interop-clients -c scripts/interop-clients [CASE ...]`; the quic-interop-runner:
+  `nix develop .#interop-runner -c scripts/interop-runner [-c CLIENT] [-t CASE] ...` (9 minutes for
+  all; 4.5 GB of images in `~/.cache/hyperdrive-interop`, which `--clean` removes); the C under sanitizers:
   `scripts/sanitize-c [--edges [ROUNDS [SEED]]]`; `scripts/harness-trace
   record DIR` / `compare A B` (the QUIC shell harness's order, before
   and after a change to it). `*_SURVEY=N` in front of a

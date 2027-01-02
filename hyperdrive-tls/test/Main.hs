@@ -29,6 +29,7 @@ main = do
   [ packetProtectionTests rfc9001
   , testProperty "handshakes: each key, each version" (once prop_handshakes)
   , testProperty "a certificate chain" (once prop_chain)
+  , testProperty "a key file with the curve's parameters first" (once prop_ecParameters)
   , testProperty "configurations refused" (once prop_configErrors)
   , testProperty "ALPN" (once prop_alpn)
   , testProperty "groups, in the server's order" (once prop_groups)
@@ -226,6 +227,15 @@ prop_chain = ioProperty $ do
   r <- handshakePair scs client (Just "localhost") >>= traverse (agreed . pClient)
   -- the leaf and the CA, both sent
   pure (fmap agreedPeerCertificates r === Right 2)
+
+-- | The curve's parameters in a block of their own before the key, and the
+-- key in its older form, as @openssl ecparam -genkey@ writes them and the
+-- quic-interop-runner has them: the block is skipped.
+prop_ecParameters :: Property
+prop_ecParameters = ioProperty $ do
+  scs <- server "ec.pem" "ec-parameters.key"
+  r <- handshakePair scs client (Just "localhost") >>= traverse (agreed . pClient)
+  pure (fmap agreedPeerCertificates r === Right 1)
 
 prop_configErrors :: Property
 prop_configErrors = ioProperty $ do

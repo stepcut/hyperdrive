@@ -14606,6 +14606,58 @@ quic-go.
   handshakeloss and handshakecorruption fail now and then for every
   server, so a failure there is run once more before it counts.
 
+**Part 6g as built** (2027-01-01; `nix/interop-image.nix`,
+`nix/interop-runner.nix`, `scripts/interop-runner`,
+`scripts/interop-expected`). All 16 cases expected to pass do, with each of
+the six clients, and the other six are answered 127: 132 results.
+Three whole runs on one machine gave that, two of them with one
+`handshakecorruption` run a second time.
+
+- **The image** is 41 MB. Its script turns TESTCASE into options of
+  `hyperdrive-hq`: `any-port` always, `retry`, and `patient` (180 s for the
+  handshake and for a silent client, no path MTU probes) for the two
+  multiconnect cases. The others
+  are all "transfer" to it, with the one configuration.
+- **A SIGTERM ends the server in order,** with its counts said, and with
+  status 143: the runner goes on to judge a case if client or server ends with
+  0, so a server that did would speak for a client that failed.
+- **The script** runs rootless podman here and in CI alike, with the runner
+  at commit 1458e18 and the images by digest. Every client has a store and
+  networks of its own, so that all run at once: about 9 minutes, where one
+  after another they would take 45. It fails a case that succeeded if the
+  server reported an exception or a bug.
+- **The runner is changed** as little as podman wants (`interop-runner.nix`
+  says how), and fetches no image itself: it cleaned up with one of its own.
+- **The key file** with its EC PARAMETERS first is read as it is: the TLS
+  package has a test of that.
+- **The job** is two in `weekly.yml` on `master`: the image, built once, and
+  one job for each client. New digests go in `nix/interop-images.json` by
+  hand, so that a failure is ours or the new image's, never a mystery. The
+  jobs have not run on GitHub yet.
+- **What failed now and then,** once each, in some 340 cases:
+  - ngtcp2, `handshakecorruption`: one handshake of 50 never ended. Its log
+    was not kept. What was on the link fits our idle timeout: 30 s, where a
+    client's probes come further apart than that after some losses. So the
+    timeout is 180 s in these cases now, as the handshake's is; that it was
+    the cause is a guess.
+  - quic-go, `handshakeloss`: its own limit of 10 s for a handshake. It had
+    all but the last 29 octets of our ServerHello after 1.2 s, both of its ACKs
+    were lost, and we had no round-trip time but the first guess, so our probes went 1, 2 and
+    4 s apart, though its own PINGs arrived all the while. By RFC 9002; but a
+    server that took such PINGs as a reason to send again (ours does, once a
+    connection, 4b-ii) would have got through.
+  - kwik, `handshakecorruption`, after the change above: 49 of 50 files came.
+    Why was not found.
+  - docker compose, over podman, waited for containers that had all ended,
+    until the time was up. The script knows this by the log, and runs such a case again.
+- **A server that sends no Retry,** made for the purpose, fails `retry` and
+  passes `handshake`, and the script says so.
+- **Fable's review** (`~/src/quic-survey/step6g-review.md`): no error in the
+  results above. Settled: a fault that our server reports in a multiconnect
+  case is no longer forgiven by the second run; a server that ends without its
+  counts is a failure; one client's trouble with podman leaves the others'
+  results; an interrupted run leaves no service behind.
+
 ### Parts, each committed when its tests and mutants pass
 
 - **6a, the core and the shell:** freeing at closing; `Outgoing`; the

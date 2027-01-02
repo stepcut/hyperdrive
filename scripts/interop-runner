@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""The server in the quic-interop-runner, against six other QUIC clients
+(docs/quic-design.md, step 6, part 6g).
+
+  nix develop .#interop-runner -c scripts/interop-runner [-j N] [-c CLIENT] [-t CASE] ...
+
+Without -c and -t it runs every client in every case, N clients at once. It
+fetches the clients' images, at the versions of nix/interop-images.json, and
+builds ours first, unless HYPERDRIVE_INTEROP_IMAGE says where that is.
+
+The results are compared with scripts/interop-expected, and it ends with 1 if
+any is different, better or worse. handshakeloss and handshakecorruption fail
+now and then for every server, so each is run once more if it failed, and the
+second run counts; but not if our server itself reported a fault. So is any
+case whose containers had all ended while docker compose went on waiting for
+them until the time was up, as it does now and then with podman.
+
+It runs rootless podman, with images and networks of its own for each client,
+as the runner's addresses and names are fixed, and apart from any podman of
+yours: in ~/.cache/hyperdrive-interop (HYPERDRIVE_INTEROP_STATE), which
+--clean removes. One run at a time. The logs of the cases that did not do as
+expected, with the packets on the link, qlog and keys, are in the directory
+named at the end.
+"""
+import argparse
+import concurrent.futures
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CASES = ["handshake", "transfer", "longrtt", "chacha20", "multiplexing", "retry", "resumption", "zerortt", "http3",
+         "blackhole", "keyupdate", "ecn", "amplificationlimit", "handshakeloss", "transferloss", "handshakecorruption",
+         "transfercorruption", "ipv6", "v2", "rebind-port", "rebind-addr", "connectionmigration"]
+UNSTEADY = {"handshakeloss", "handshakecorruption"}
+
+
+def expectations(file, clients, cases):
+    """{(client, case): (result, reason)} of the lines that are not "succeeded"."""
+    found = {}
+    with open(file) as f:
+        for n, line in enumerate(f, 1):
+            if line.strip() and not line.startswith("#"):
+                fields = line.split(None, 3)
+                if (len(fields) < 4 or fields[0] not in cases or fields[1] not in ["*", *clients]
+                        or fields[2] not in ["failed", "unsupported"] or (fields[1], fields[0]) in found):
+                    sys.exit("%s:%d: not CASE CLIENT RESULT REASON, or there already" % (file, n))
+                found[fields[1], fields[0]] = (fields[2], fields[3].strip())
+    return {(c, t): found.get((c, t)) or found.get(("*", t)) or ("succeeded", "") for c in clients for t in cases}
+
+
+def server_said(output):
+    """What is wrong by the server's own account, in a case's output.txt."""
+    lines = [l.split("| ", 1)[1] for l in output.splitlines() if re.match(r"\S* *\S* *server +\| ", l)]
+    wrong = [l for l in lines if l.startswith("exception")]
+    counts = [l for l in lines if l.startswith("counts ")]
+    if not any(l.startswith("ready ") for l in lines):
+        wrong.append("the server did not say that it was ready")
+    # what it says last, so that one without it was killed or has hung
+    if not counts:
+        wrong.append("the server did not say what it counted")
+    wrong += ["countBugs = " + n for l in counts for n in re.findall(r"countBugs = (\d+)", l) if n != "0"]
+    return wrong
+
+
+def compose_hung(output):
+    """Did the time run out on docker compose alone, with every container stopped?"""
+    before, late, _ = output.partition("Test failed: took longer than")
+    return bool(late) and all("Container %s Stopped" % c in before for c in ["client", "server", "sim"])
+
+
+class Podman:
+    """Images and networks of our own, and podman's service for the runner."""
+
+    def __init__(self, state, runtime, name):
+        self.home = os.path.join(state, name)
+        self.runtime = os.path.join(runtime, name)
+        config = os.path.join(self.home, ".config", "containers")
+        os.makedirs(config, exist_ok=True)
+        os.makedirs(self.runtime, mode=0o700, exist_ok=True)
+        for name, text in {
+                "policy.json": '{"default": [{"type": "insecureAcceptAnything"}]}',
+                "registries.conf": "unqualified-search-registries = []\n",
+                # locks in files, as those in shared memory would be one set for
+                # every podman of this user
+                "containers.conf": '[engine]\nlock_type = "file"\ncgroup_manager = "cgroupfs"\nevents_logger = "file"\n'}.items():
+            with open(os.path.join(config, name), "w") as f:
+                f.write(text)
+        self.socket = os.path.join(self.runtime, "podman.sock")
+        self.env = {k: v for k, v in os.environ.items() if k not in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "DOCKER_CONTEXT"]}
+        self.env.update(HOME=self.home, XDG_RUNTIME_DIR=self.runtime, DOCKER_HOST="unix://" + self.socket,
+                        # networks that another project's name left would be in the way
+                        COMPOSE_PROJECT_NAME="interop")
+        self.service = None
+
+    def run(self, *args, **more):
+        return subprocess.run(["podman", *args], env=self.env, **more)
+
+    def image(self, name, image, digest):
+        tag = "localhost/interop/%s:pinned" % name
+        pinned = image + "@" + digest
+        if self.run("image", "exists", pinned).returncode != 0:
+            print("fetching " + pinned, flush=True)
+            self.run("pull", "-q", pinned, check=True, stdout=subprocess.DEVNULL)
+        self.run("tag", pinned, tag, check=True)
+
+    def start(self):
+        if os.path.exists(self.socket):
+            os.unlink(self.socket)
+        self.log = open(os.path.join(self.runtime, "service.log"), "w")
+        self.service = subprocess.Popen(["podman", "system", "service", "--time=0", self.env["DOCKER_HOST"]],
+                                        env=self.env, stdout=self.log, stderr=subprocess.STDOUT)
+        end = time.monotonic() + 30
+        while not os.path.exists(self.socket):
+            if self.service.poll() is not None or time.monotonic() > end:
+                raise RuntimeError("podman's service did not start: see " + self.log.name)
+            time.sleep(0.05)
+
+    def tidy(self):
+        """No container or network of a run before this one."""
+        self.run("rm", "-af", "-t", "0", stdout=subprocess.DEVNULL)
+        self.run("network", "prune", "-f", stdout=subprocess.DEVNULL)
+
+    def stop(self):
+        if self.service is not None:
+            self.tidy()
+            self.service.send_signal(signal.SIGTERM)
+            self.service.wait()
+        # the process that keeps podman's user namespace
+        try:
+            pause = os.path.join(self.runtime, "libpod", "tmp", "pause.pid")
+            with open(pause) as f:
+                os.kill(int(f.read()), signal.SIGKILL)
+            os.unlink(pause)
+        except (OSError, ValueError):
+            pass
+
+
+# the runners that are at it, to be ended if we are
+RUNNING = set()
+
+
+def run_cases(podman, client, cases, logs):
+    """{case: (result, what the server said, whether compose hung)}; the result is None if the runner did not run it."""
+    os.makedirs(os.path.dirname(logs), exist_ok=True)
+    shutil.rmtree(logs, ignore_errors=True)
+    podman.tidy()
+    runner = os.environ["INTEROP_RUNNER"]
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "results.json")
+        with open(logs + ".log", "w") as log:
+            process = subprocess.Popen(
+                [sys.executable, "run.py", "-d", "-s", "hyperdrive", "-c", client, "-t", ",".join(cases), "-l", logs, "-j", out],
+                cwd=runner, env=dict(podman.env, PYTHONDONTWRITEBYTECODE="1"), stdin=subprocess.DEVNULL,
+                stderr=log, stdout=subprocess.DEVNULL)
+            RUNNING.add(process)
+            process.wait()
+            RUNNING.remove(process)
+        try:
+            with open(out) as f:
+                given = {r["name"]: r["result"] for r in json.load(f)["results"][0]}
+        except FileNotFoundError:
+            given = {}
+    results = {}
+    for case in cases:
+        result, wrong, hung = given.get(case), [], False
+        output = os.path.join(logs, "hyperdrive_" + client, case, "output.txt")
+        if os.path.exists(output):
+            with open(output, errors="replace") as f:
+                text = f.read()
+            wrong, hung = server_said(text), compose_hung(text)
+        results[case] = ("failed" if result == "succeeded" and wrong else result, wrong, hung)
+    return results
+
+
+def our_image():
+    subprocess.run(["nix", "build", "--out-link", os.path.join(tempfile.gettempdir(), "hyperdrive-interop-image"),
+                    "git+file://%s#interop-image" % ROOT], check=True)
+    return os.path.realpath(os.path.join(tempfile.gettempdir(), "hyperdrive-interop-image"))
+
+
+def main():
+    with open(os.path.join(ROOT, "nix", "interop-images.json")) as f:
+        images = json.load(f)
+    clients = [n for n in images if n != "sim"]
+    p = argparse.ArgumentParser(description="The server in the quic-interop-runner.")
+    p.add_argument("-c", action="append", choices=clients, metavar="CLIENT", help="of " + ", ".join(clients))
+    p.add_argument("-t", action="append", choices=CASES, metavar="CASE", help="of " + ", ".join(CASES))
+    p.add_argument("-j", type=int, default=max(1, (os.cpu_count() or 1) // 4), metavar="N",
+                   help="clients at once (a quarter of the processors)")
+    p.add_argument("--keep", action="store_true", help="keep every case's logs")
+    p.add_argument("--clean", action="store_true", help="remove the images, and do nothing else")
+    a = p.parse_args()
+    if "INTEROP_RUNNER" not in os.environ:
+        sys.exit("to be run in its shell: nix develop .#interop-runner -c scripts/interop-runner")
+    # ended in order, or podman's services would outlive us
+    for s in [signal.SIGTERM, signal.SIGHUP]:
+        signal.signal(s, signal.default_int_handler)
+    state = os.environ.get("HYPERDRIVE_INTEROP_STATE") or os.path.expanduser("~/.cache/hyperdrive-interop")
+    # a socket's path must be short
+    given = os.environ.get("XDG_RUNTIME_DIR")
+    runtime = os.path.join(given, "hdi") if given and os.access(given, os.W_OK | os.X_OK) else "/tmp/hdi-%d" % os.getuid()
+    os.makedirs(runtime, mode=0o700, exist_ok=True)
+    if os.stat(runtime).st_uid != os.getuid():
+        sys.exit(runtime + " is someone else's")
+    lock = open(os.path.join(runtime, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("another run is at it")
+    if a.clean:
+        for client in os.listdir(state) if os.path.isdir(state) else []:
+            # an image's files have owners that only podman can remove
+            if os.path.isdir(os.path.join(state, client, ".config", "containers")):
+                Podman(state, runtime, client).run("system", "reset", "-f", check=True)
+                shutil.rmtree(os.path.join(state, client))
+        shutil.rmtree(os.path.join(state, "logs"), ignore_errors=True)
+        return 0
+    chosen, cases = a.c or clients, a.t or CASES
+    expected = expectations(os.path.join(ROOT, "scripts", "interop-expected"), clients, CASES)
+    ours = os.environ.get("HYPERDRIVE_INTEROP_IMAGE") or our_image()
+    # not in the temporary directory, which nix develop removes
+    logs = os.path.join(state, "logs")
+
+    def one(client):
+        """How many cases did otherwise than expected, and the lines that say so."""
+        different, lines, began, dir = 0, [], time.monotonic(), os.path.join(logs, client)
+        podman = Podman(state, runtime, client)
+        try:
+            for name in ["sim", client]:
+                podman.image(name, images[name]["image"], images[name]["digest"])
+            podman.run("load", "-q", "-i", ours, check=True, stdout=subprocess.DEVNULL)
+            podman.start()
+            results = run_cases(podman, client, cases, dir)
+            again = [t for t in cases if results[t][0] == "failed" != expected[client, t][0] and not results[t][1]
+                     and (t in UNSTEADY or results[t][2])]
+            if again:
+                lines.append("%s: run once more: %s" % (client, ", ".join(again)))
+                results.update(run_cases(podman, client, again, dir + "-again"))
+        except (subprocess.SubprocessError, OSError, RuntimeError) as e:
+            return len(cases), ["DIFF %-9s was not run: %s" % (client, e)]
+        finally:
+            podman.stop()
+        for case in cases:
+            result, wrong, _ = results[case]
+            want, reason = expected[client, case]
+            ok = result == want
+            different += not ok
+            lines.append("%-4s %-9s %-20s %s%s" % ("ok" if ok else "DIFF", client, case, result or "not run",
+                                                   (": " + reason if reason else "") if ok else ", expected " + want))
+            lines += ["     " + w for w in wrong]
+            if ok and not a.keep:
+                for d in [dir, dir + "-again"]:
+                    shutil.rmtree(os.path.join(d, "hyperdrive_" + client, case), ignore_errors=True)
+        lines.append("%s took %d s" % (client, time.monotonic() - began))
+        return different, lines
+
+    different = 0
+    with concurrent.futures.ThreadPoolExecutor(a.j) as pool:
+        try:
+            for done in concurrent.futures.as_completed([pool.submit(one, c) for c in chosen]):
+                n, lines = done.result()
+                different += n
+                print("\n".join(lines), flush=True)
+        except KeyboardInterrupt:
+            pool.shutdown(wait=False, cancel_futures=True)
+            for process in list(RUNNING):
+                process.terminate()
+            raise
+    print("%d of %d as expected; logs in %s" % (len(chosen) * len(cases) - different, len(chosen) * len(cases), logs))
+    return 1 if different else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,37 @@
+{
+  "sim": {
+    "image": "docker.io/martenseemann/quic-network-simulator",
+    "digest": "sha256:6f2ff16e82be32204b789eff2459ebfc23347979fe01713304a39270a889c678",
+    "made": "2026-11-25"
+  },
+  "ngtcp2": {
+    "image": "ghcr.io/ngtcp2/ngtcp2-interop",
+    "digest": "sha256:806a7089977aee3360ff756e729d00f320aad329caeafe72b2d9fc2fa49891ae",
+    "made": "2026-12-27"
+  },
+  "picoquic": {
+    "image": "docker.io/privateoctopus/picoquic",
+    "digest": "sha256:4d1da8e8557cbe526fda8ea7741ff9278aafb7f7c37d3f96a3e38441cfd9ccce",
+    "made": "2026-10-25"
+  },
+  "aioquic": {
+    "image": "docker.io/aiortc/aioquic-qns",
+    "digest": "sha256:69e342820dbf2c49c0ebd2fea1b882942c31cb0fbf663ebc6faf1d4505d8493c",
+    "made": "2026-12-30"
+  },
+  "kwik": {
+    "image": "docker.io/peterdoornbosch/kwik_n_flupke-interop",
+    "digest": "sha256:0b98acb0c004116c3b71a9245d76d2357ec57c5d538d775e42ac6b5665f12b98",
+    "made": "2026-12-31"
+  },
+  "rama": {
+    "image": "docker.io/glendc/rama-quic-interop",
+    "digest": "sha256:222820b7050fbef568c3ea27f9313766dd370963137484803980965237550fef",
+    "made": "2027-01-01"
+  },
+  "quic-go": {
+    "image": "docker.io/martenseemann/quic-go-interop",
+    "digest": "sha256:a847169793f94e42a23900434f8544cf3302d40cd5252c152c6cca3abf943f69",
+    "made": "2027-01-01"
+  }
+}

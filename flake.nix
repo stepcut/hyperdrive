@@ -120,6 +120,11 @@
         '';
         ngtcp2-hq-client = pkgs.callPackage ./nix/ngtcp2-hq-client.nix { };
         h3spec-released = pkgs.callPackage ./nix/h3spec.nix { };
+        # for scripts/interop-runner: the server as the
+        # quic-interop-runner wants it, and the runner
+        interop-image = pkgs.callPackage ./nix/interop-image.nix {
+          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) hyperdrive-hq; };
+        quic-interop-runner = pkgs.callPackage ./nix/interop-runner.nix { };
       });
 
       # `nix flake check` builds the packages (which runs their test
@@ -268,6 +273,15 @@
         interop-clients = self.devShells.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
           nativeBuildInputs = old.nativeBuildInputs ++ interopClients pkgs;
         });
+        # the quic-interop-runner and what it runs, without our packages, so
+        # that CI can build those once: scripts/interop-runner
+        interop-runner = pkgs.mkShell {
+          packages = [
+            (pkgs.python3.withPackages (p: [ p.pycryptodome p.termcolor p.prettytable ]))
+            pkgs.podman pkgs.docker-client pkgs.wireshark-cli pkgs.openssl
+          ];
+          INTEROP_RUNNER = "${self.packages.${pkgs.stdenv.hostPlatform.system}.quic-interop-runner}";
+        };
       } // {
         # the default shell with h2spec, for conformance over h2c:
         # nix develop .#h2spec -c scripts/h2spec

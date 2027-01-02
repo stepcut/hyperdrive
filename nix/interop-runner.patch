@@ -1,0 +1,23 @@
+--- a/testcase.py
++++ b/testcase.py
+@@ -34,15 +34,13 @@
+     try:
+         subprocess.run(
+             [
+-                "docker",
+-                "run",
+-                "--rm",
+-                "-v",
+-                f"{directory}:/cleanup",
+-                "alpine:3.18",
++                "podman",
++                "unshare",
+                 "sh",
+                 "-c",
+-                "rm -rf /cleanup/*",
++                'rm -rf "$1"/*',
++                "sh",
++                directory,
+             ],
+             stdout=subprocess.PIPE,
+             stderr=subprocess.STDOUT,

@@ -1,0 +1,16 @@
+# What each client of the quic-interop-runner is expected to do with our
+# server in each case (docs/quic-design.md, step 6, part 6g), read by
+# scripts/interop-runner: a case that is not named here succeeds, and any
+# difference, better or worse, fails the run. A line is
+#
+#   CASE  CLIENT  RESULT  the reason
+#
+# with * for every client, and failed or unsupported for the result. A line
+# for one client counts before one for all.
+
+resumption           *  unsupported  no session is resumed
+zerortt              *  unsupported  nor is there 0-RTT
+http3                *  unsupported  step 7
+ecn                  *  unsupported  no ECN yet (step 9)
+v2                   *  unsupported  only version 1
+connectionmigration  *  unsupported  we send no preferred_address

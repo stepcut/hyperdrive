@@ -88,6 +88,7 @@ executable hyperdrive-hq
                   , hyperdrive-quic
                   , hyperdrive-server
                   , stm
+                  , unix
 
 test-suite hyperdrive-server-tests
   import:           warnings
